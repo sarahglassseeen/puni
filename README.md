@@ -4,6 +4,10 @@ Trợ lý AI cho máy tính Windows, viết hoàn toàn bằng Rust: một file 
 
 **Phát triển bởi CTY GILOTEX VN — <https://gilotex.pro.vn/>**
 
+## Tải về
+
+**[Tải PUNI.exe (bản mới nhất)](https://github.com/sarahglassseeen/puni/releases/latest)**: một file duy nhất cho Windows 10/11 64-bit, không cần bộ cài. Bấm đúp để chạy; lần đầu PUNI tự tạo lối tắt trong Start menu và khởi động cùng Windows. Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
+
 ---
 
 ## PUNI làm được gì
