@@ -1,0 +1,115 @@
+﻿; Tiếng Việt cho trình cài đặt PUNI (Inno Setup 6).
+; Chỉ có các câu hiện ra khi cài và gỡ; puni.iss nạp file này chồng lên
+; compiler:Default.isl, nên câu nào không có ở đây sẽ dùng tiếng Anh.
+; Bản dịch: CTY GILOTEX VN.
+
+[LangOptions]
+LanguageName=Tiếng Việt
+LanguageID=$042A
+LanguageCodePage=0
+
+[Messages]
+SetupAppTitle=Cài đặt
+SetupWindowTitle=Cài đặt - %1
+UninstallAppTitle=Gỡ cài đặt
+UninstallAppFullTitle=Gỡ cài đặt %1
+InformationTitle=Thông tin
+ConfirmTitle=Xác nhận
+ErrorTitle=Lỗi
+SetupLdrStartupMessage=Chương trình này sẽ cài %1. Bạn có muốn tiếp tục?
+SetupAlreadyRunning=Trình cài đặt đang chạy rồi.
+WindowsVersionNotSupported=Chương trình này không hỗ trợ phiên bản Windows trên máy bạn.
+WinVersionTooLowError=Chương trình này cần %1 phiên bản %2 trở lên.
+ErrorCreatingDir=Không tạo được thư mục "%1"
+ExitSetupTitle=Thoát cài đặt
+ExitSetupMessage=Việc cài đặt chưa xong. Nếu thoát bây giờ, chương trình sẽ không được cài.%n%nBạn có thể chạy lại trình cài đặt lúc khác để cài tiếp.%n%nThoát cài đặt?
+ButtonBack=< &Quay lại
+ButtonNext=&Tiếp >
+ButtonInstall=&Cài đặt
+ButtonOK=OK
+ButtonCancel=Huỷ
+ButtonYes=&Có
+ButtonYesToAll=Có &tất cả
+ButtonNo=&Không
+ButtonNoToAll=K&hông tất cả
+ButtonFinish=&Xong
+ButtonBrowse=&Chọn...
+ButtonWizardBrowse=C&họn...
+ButtonNewFolder=&Tạo thư mục mới
+SelectLanguageTitle=Chọn ngôn ngữ cài đặt
+SelectLanguageLabel=Chọn ngôn ngữ dùng trong lúc cài đặt.
+ClickNext=Bấm Tiếp để tiếp tục, hoặc Huỷ để thoát.
+BrowseDialogTitle=Chọn thư mục
+BrowseDialogLabel=Chọn một thư mục trong danh sách dưới đây, rồi bấm OK.
+NewFolderName=Thư mục mới
+WelcomeLabel1=Chào mừng bạn đến với trình cài đặt [name]
+WelcomeLabel2=Trình này sẽ cài [name/ver] lên máy tính của bạn.%n%nNên đóng các ứng dụng khác trước khi tiếp tục.
+WizardSelectDir=Chọn nơi cài đặt
+SelectDirDesc=Cài [name] vào đâu?
+SelectDirLabel3=[name] sẽ được cài vào thư mục sau.
+SelectDirBrowseLabel=Bấm Tiếp để tiếp tục. Muốn chọn thư mục khác thì bấm Chọn.
+DiskSpaceGBLabel=Cần ít nhất [gb] GB dung lượng trống.
+DiskSpaceMBLabel=Cần ít nhất [mb] MB dung lượng trống.
+InvalidPath=Bạn phải nhập đường dẫn đầy đủ có ký tự ổ đĩa, ví dụ:%n%nC:\APP%n%nhoặc đường dẫn UNC dạng:%n%n\\server\share
+InvalidDrive=Ổ đĩa hoặc thư mục chia sẻ bạn chọn không có hoặc không truy cập được. Hãy chọn chỗ khác.
+DiskSpaceWarningTitle=Không đủ dung lượng
+DiskSpaceWarning=Cần ít nhất %1 KB dung lượng trống để cài, nhưng ổ đã chọn chỉ còn %2 KB.%n%nVẫn tiếp tục?
+DirExistsTitle=Thư mục đã có
+DirExists=Thư mục:%n%n%1%n%nđã có sẵn. Vẫn cài vào thư mục này?
+DirDoesntExistTitle=Thư mục chưa có
+DirDoesntExist=Thư mục:%n%n%1%n%nchưa có. Tạo thư mục này?
+WizardSelectTasks=Chọn việc làm thêm
+SelectTasksDesc=Bạn muốn làm thêm những việc nào?
+SelectTasksLabel2=Chọn những việc trình cài đặt sẽ làm thêm khi cài [name], rồi bấm Tiếp.
+WizardReady=Sẵn sàng cài đặt
+ReadyLabel1=Trình cài đặt đã sẵn sàng cài [name] lên máy của bạn.
+ReadyLabel2a=Bấm Cài đặt để bắt đầu, hoặc Quay lại nếu muốn xem lại hay đổi lựa chọn.
+ReadyLabel2b=Bấm Cài đặt để bắt đầu.
+ReadyMemoDir=Nơi cài đặt:
+ReadyMemoGroup=Thư mục Start menu:
+ReadyMemoTasks=Việc làm thêm:
+WizardPreparing=Đang chuẩn bị cài đặt
+PreparingDesc=Trình cài đặt đang chuẩn bị cài [name] lên máy của bạn.
+CannotContinue=Không thể tiếp tục cài đặt. Bấm Huỷ để thoát.
+ApplicationsFound=Các ứng dụng sau đang dùng những file cần cập nhật. Nên để trình cài đặt tự đóng chúng.
+ApplicationsFound2=Các ứng dụng sau đang dùng những file cần cập nhật. Nên để trình cài đặt tự đóng chúng. Cài xong, trình cài đặt sẽ thử mở lại chúng.
+CloseApplications=&Tự đóng các ứng dụng
+DontCloseApplications=&Không đóng các ứng dụng
+WizardInstalling=Đang cài đặt
+InstallingLabel=Vui lòng đợi trong lúc [name] được cài lên máy của bạn.
+FinishedHeadingLabel=Đã cài xong [name]
+FinishedLabelNoIcons=[name] đã được cài lên máy của bạn.
+FinishedLabel=[name] đã được cài lên máy của bạn. Bạn có thể mở ứng dụng bằng lối tắt vừa tạo.
+ClickFinish=Bấm Xong để thoát.
+RunEntryExec=Mở %1
+SetupAborted=Việc cài đặt chưa hoàn tất.%n%nHãy khắc phục sự cố rồi chạy lại trình cài đặt.
+AbortRetryIgnoreSelectAction=Chọn cách xử lý
+AbortRetryIgnoreRetry=&Thử lại
+AbortRetryIgnoreIgnore=&Bỏ qua lỗi và tiếp tục
+AbortRetryIgnoreCancel=Huỷ cài đặt
+StatusClosingApplications=Đang đóng ứng dụng...
+StatusCreateDirs=Đang tạo thư mục...
+StatusExtractFiles=Đang giải nén file...
+StatusCreateIcons=Đang tạo lối tắt...
+StatusCreateRegistryEntries=Đang ghi registry...
+StatusSavingUninstall=Đang lưu thông tin gỡ cài đặt...
+StatusRunProgram=Đang hoàn tất...
+StatusRollback=Đang hoàn tác thay đổi...
+ConfirmUninstall=Bạn có chắc muốn gỡ hẳn %1 và mọi thành phần của nó?
+UninstallStatusLabel=Vui lòng đợi trong lúc %1 được gỡ khỏi máy của bạn.
+UninstalledAll=Đã gỡ %1 khỏi máy của bạn.
+UninstalledMost=Đã gỡ xong %1.%n%nMột vài thành phần không gỡ được, bạn có thể tự xoá.
+WizardUninstalling=Đang gỡ cài đặt
+StatusUninstalling=Đang gỡ %1...
+ShutdownBlockReasonInstallingApp=Đang cài %1.
+ShutdownBlockReasonUninstallingApp=Đang gỡ %1.
+
+[CustomMessages]
+NameAndVersion=%1 phiên bản %2
+AdditionalIcons=Lối tắt thêm:
+CreateDesktopIcon=Tạo lối tắt trên &màn hình nền
+ProgramOnTheWeb=%1 trên web
+UninstallProgram=Gỡ %1
+LaunchProgram=Mở %1
+AutoStartProgramGroupDescription=Khởi động:
+AutoStartProgram=Tự chạy %1 khi mở máy

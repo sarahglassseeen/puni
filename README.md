@@ -6,7 +6,12 @@ Trợ lý AI cho máy tính Windows, viết hoàn toàn bằng Rust: một file 
 
 ## Tải về
 
-**[Tải PUNI.exe (bản mới nhất)](https://github.com/sarahglassseeen/puni/releases/latest)**: một file duy nhất cho Windows 10/11 64-bit, không cần bộ cài. Bấm đúp để chạy; lần đầu PUNI tự tạo lối tắt trong Start menu và khởi động cùng Windows. Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
+Trang phát hành: **<https://github.com/sarahglassseeen/puni/releases/latest>** (Windows 10/11 64-bit).
+
+- **`PUNI-Setup-<phiên bản>.exe`** (khuyên dùng): bộ cài tiếng Việt / tiếng Anh, không cần quyền quản trị. Cài vào `%LOCALAPPDATA%\Programs\PUNI`, tạo lối tắt Start menu, có mục gỡ trong *Settings → Apps*; khi gỡ sẽ hỏi có xoá dữ liệu không (mặc định giữ lại).
+- **`PUNI.exe`**: bản chạy ngay, không cần cài. Lần đầu chạy, PUNI tự tạo lối tắt trong Start menu và khởi động cùng Windows.
+
+Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 
 ---
 
@@ -30,6 +35,7 @@ Yêu cầu: Windows 10/11, Rust stable (toolchain MSVC).
 cargo build --release -p punibot      # -> target/release/PUNI.exe
 cargo run -p punibot                  # bản debug, có cửa sổ console để xem log
 cargo test --workspace                # toàn bộ test
+.\installer\build.ps1                 # bộ cài -> target\installer\PUNI-Setup-<phiên bản>.exe (cần Inno Setup 6)
 ```
 
 Thử app mà không đụng dữ liệu thật: đặt biến môi trường `PUNIBOT_HOME` trỏ tới một thư mục tạm trước khi chạy.
@@ -46,6 +52,7 @@ Thử app mà không đụng dữ liệu thật: đặt biến môi trường `P
 | `vendor/` | Crate chép vào và vá (`egui_commonmark_backend`) |
 | `assets/` | Prompt mẫu, agent, skill có sẵn, icon, font icon, hình linh vật |
 | `scripts/mascot/` | Script đóng gói hình linh vật |
+| `installer/` | Bộ cài Inno Setup: `puni.iss`, tiếng Việt cho bộ cài (`Vietnamese.isl`), `build.ps1` |
 | `THIRD_PARTY_LICENSES/` | Nguyên văn giấy phép của các dự án có mã được chép hoặc chuyển thể |
 
 ---
@@ -121,6 +128,7 @@ Ngày 18/12/2026, khung chat và chuyển động được làm lại sau khi đ
 | Earshot (phát hiện giọng nói) | pykeio — <https://github.com/pykeio/earshot> | MIT OR Apache-2.0, dùng qua crates.io |
 | Font chữ | Microsoft (Segoe UI, Cascadia Mono), Google Fonts (DM Sans) | Lấy từ Windows lúc chạy, không kèm trong repo |
 | Windows API | Microsoft | SAPI (nhận "Hey PUNI" khi chưa dạy giọng), GDI+ (đọc ảnh), waveIn/waveOut, DirectComposition, Job Object |
+| Inno Setup | Jordan Russell, Martijn Laan — <https://jrsoftware.org/isinfo.php> | Dùng để làm bộ cài `PUNI-Setup-*.exe` (Inno Setup License); bản dịch tiếng Việt các màn hình cài đặt do CTY GILOTEX VN viết (`installer/Vietnamese.isl`) |
 
 ### 5. Dịch vụ và công cụ bên ngoài PUNI kết nối tới (không có mã của họ trong repo)
 
