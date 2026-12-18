@@ -1,0 +1,269 @@
+//! The environment commands run in, and which shells this PC has.
+//!
+//! Commands get the user's own environment (JAVA_HOME, proxies, GOPATH …),
+//! without variables that look like secrets, plus switches that keep programs
+//! from waiting for a person or drawing progress bars. PATH is read from the
+//! registry again: PUNI starts with Windows and runs for days, and what was
+//! installed meanwhile (also by the agent itself) would not be found.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::config::ExecToolConfig;
+
+/// A variable whose value must not reach a command the model wrote.
+pub fn is_secret_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    if up.starts_with("PUNIBOT_") || up.starts_with("NANOBOT_") {
+        return true;
+    }
+    const PARTS: &[&str] = &["KEY", "KEYS", "APIKEY", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS", "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "COOKIE", "PAT", "JWT", "AUTH", "AUTHORIZATION"];
+    up.split(['_', '-', '.']).any(|p| PARTS.contains(&p)) && up != "SSH_AUTH_SOCK" || ["APIKEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|s| up.ends_with(s))
+}
+
+/// Set for every command unless the user's environment says otherwise.
+const DEFAULTS: &[(&str, &str)] = &[
+    ("NO_COLOR", "1"),
+    ("TERM", "dumb"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("GH_PAGER", "cat"),
+    ("SYSTEMD_PAGER", "cat"),
+    // Ask nobody: there is no one at the keyboard of this process.
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GCM_INTERACTIVE", "never"),
+    ("PIP_NO_INPUT", "1"),
+    ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+    ("NPM_CONFIG_YES", "true"),
+    ("NPM_CONFIG_FUND", "false"),
+    ("NPM_CONFIG_AUDIT", "false"),
+    ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+    ("CARGO_TERM_PROGRESS_WHEN", "never"),
+    ("DOTNET_NOLOGO", "1"),
+    // Python on Windows would read and write files in the old code page.
+    ("PYTHONUTF8", "1"),
+    ("PYTHONIOENCODING", "utf-8"),
+    ("PYTHONUNBUFFERED", "1"),
+    ("AI_AGENT", "PUNI"),
+];
+
+/// The environment of a command.
+pub fn build_env(ex: &ExecToolConfig) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| !k.is_empty() && !k.starts_with('='))
+        .filter(|(k, _)| !is_secret_name(k) || ex.allowed_env_keys.iter().any(|a| a.eq_ignore_ascii_case(k)))
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("PATH"))
+        .collect();
+    let has = |env: &[(String, String)], k: &str| env.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+    let get = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let sr = get("SYSTEMROOT", r"C:\Windows");
+    for (k, v) in [
+        ("SYSTEMROOT", sr.clone()),
+        ("WINDIR", sr.clone()),
+        ("COMSPEC", format!(r"{sr}\system32\cmd.exe")),
+        ("TEMP", format!(r"{sr}\Temp")),
+        ("TMP", format!(r"{sr}\Temp")),
+        ("PATHEXT", ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.PS1".into()),
+        ("OS", "Windows_NT".into()),
+    ] {
+        if !has(&env, k) {
+            env.push((k.to_string(), v));
+        }
+    }
+    for (k, v) in DEFAULTS {
+        if !has(&env, k) {
+            env.push((k.to_string(), v.to_string()));
+        }
+    }
+    let mut path = current_path();
+    if path.is_empty() {
+        path = format!(r"{sr}\system32;{sr}");
+    }
+    if !ex.path_prepend.trim().is_empty() {
+        path = format!("{};{path}", ex.path_prepend.trim().trim_end_matches(';'));
+    }
+    if !ex.path_append.trim().is_empty() {
+        path = format!("{};{}", path.trim_end_matches(';'), ex.path_append.trim().trim_start_matches(';'));
+    }
+    env.push(("PATH".into(), path));
+    env.retain(|(_, v)| !v.is_empty());
+    env
+}
+
+/// PATH of this process plus what the registry has by now.
+pub fn current_path() -> String {
+    static CACHE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, p)) = g.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(5)) {
+        let _ = at;
+        return p.clone();
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let own = std::env::var("PATH").unwrap_or_default();
+    for source in [own, registry_path(true), registry_path(false)] {
+        for part in source.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            let key = part.trim_end_matches(['\\', '/']).to_lowercase();
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(part.to_string());
+            }
+        }
+    }
+    let path = out.join(";");
+    *g = Some((Instant::now(), path.clone()));
+    path
+}
+
+fn registry_path(machine: bool) -> String {
+    let sub = if machine { r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment" } else { "Environment" };
+    registry_string(machine, sub, "Path")
+}
+
+/// A text value under HKEY_LOCAL_MACHINE.
+pub fn registry_text(sub: &str, name: &str) -> Option<String> {
+    Some(registry_string(true, sub, name)).filter(|s| !s.trim().is_empty())
+}
+
+#[cfg(windows)]
+fn registry_string(machine: bool, sub: &str, name: &str) -> String {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let root = if machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+    let (sub, name) = (wide(sub), wide(name));
+    // %SystemRoot% and the like are filled in by the call.
+    let mut size = 0u32;
+    unsafe {
+        if RegGetValueW(root, sub.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) != 0 || size == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; size as usize / 2 + 2];
+        let mut size = (buf.len() * 2) as u32;
+        if RegGetValueW(root, sub.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) != 0 {
+            return String::new();
+        }
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+}
+
+#[cfg(not(windows))]
+fn registry_string(_machine: bool, _sub: &str, _name: &str) -> String {
+    String::new()
+}
+
+/// Output that is not UTF-8, read in the PC's own code page.
+pub fn decode_output(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => from_code_page(bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+#[cfg(windows)]
+fn from_code_page(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    unsafe {
+        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0);
+        if n <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; n as usize];
+        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), bytes.len() as i32, buf.as_mut_ptr(), n);
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+    }
+}
+
+#[cfg(not(windows))]
+fn from_code_page(_bytes: &[u8]) -> Option<String> {
+    None
+}
+
+/// Shells beside Windows PowerShell 5.1 and cmd.exe, which are always there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shells {
+    /// PowerShell 7 or newer.
+    pub pwsh: Option<PathBuf>,
+    /// Git for Windows' bash (never WSL's, which sees another file system).
+    pub bash: Option<PathBuf>,
+}
+
+pub fn shells() -> Shells {
+    static CACHE: Mutex<Option<(Instant, Shells)>> = Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, s)) = g.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(120)) {
+        return s.clone();
+    }
+    let found = look_for_shells(&current_path());
+    *g = Some((Instant::now(), found.clone()));
+    found
+}
+
+fn look_for_shells(path: &str) -> Shells {
+    let dirs: Vec<PathBuf> = path.split(';').filter(|p| !p.trim().is_empty()).map(|p| PathBuf::from(p.trim().trim_matches('"'))).collect();
+    let on_path = |exe: &str| dirs.iter().map(|d| d.join(exe)).filter(|p| p.is_file()).collect::<Vec<_>>();
+    let standard = |sub: &str| {
+        ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(|v| std::env::var(v).ok())
+            .flat_map(|d| [PathBuf::from(&d).join(sub), PathBuf::from(&d).join("Programs").join(sub)])
+            .find(|p| p.is_file())
+    };
+    let pwsh = on_path("pwsh.exe").into_iter().next().or_else(|| standard(r"PowerShell\7\pwsh.exe"));
+    let not_wsl = |p: &Path| {
+        let l = p.to_string_lossy().to_lowercase().replace('/', "\\");
+        !l.contains(r"\system32\") && !l.contains(r"\windowsapps\") && !l.contains(r"\sysnative\")
+    };
+    // <git>\cmd\git.exe, <git>\mingw64\bin\git.exe → <git>\bin\bash.exe, which
+    // also puts Git's tools on PATH.
+    let bash = on_path("git.exe")
+        .iter()
+        .flat_map(|g| g.ancestors().skip(2).take(2).map(|r| r.join(r"bin\bash.exe")).collect::<Vec<_>>())
+        .find(|p| p.is_file() && not_wsl(p))
+        .or_else(|| standard(r"Git\bin\bash.exe"))
+        .or_else(|| on_path("bash.exe").into_iter().find(|p| not_wsl(p)));
+    Shells { pwsh, bash }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_stay_home() {
+        for n in ["OPENAI_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD", "MYAPIKEY", "NPM_AUTH", "PUNIBOT_HOME", "HF_TOKEN", "SESSION_COOKIE"] {
+            assert!(is_secret_name(n), "{n}");
+        }
+        for n in ["PATH", "JAVA_HOME", "KEYBOARD", "MONKEY", "HTTP_PROXY", "SSH_AUTH_SOCK", "AUTHOR", "PATHEXT", "PASSENGER_HOME", "GOPATH"] {
+            assert!(!is_secret_name(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn env_and_path() {
+        let mut ex = ExecToolConfig::default();
+        ex.path_prepend = r"C:\tools".into();
+        ex.path_append = r"D:\more".into();
+        let env = build_env(&ex);
+        let get = |k: &str| env.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+        let path = get("PATH").unwrap();
+        assert!(path.starts_with(r"C:\tools;") && path.ends_with(r";D:\more"), "{path}");
+        assert_eq!(env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("path")).count(), 1);
+        assert_eq!((get("NO_COLOR"), get("GIT_TERMINAL_PROMPT")), (Some("1"), Some("0")));
+        assert!(get("SYSTEMROOT").is_some() && get("TEMP").is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn old_code_pages_and_shells() {
+        assert_eq!(decode_output("tiếng Việt".as_bytes()), "tiếng Việt");
+        assert!(!decode_output(b"caf\xE9").contains('\u{fffd}'));
+        let s = shells();
+        assert!(s.bash.iter().all(|b| !b.to_string_lossy().to_lowercase().contains("system32")), "{s:?}");
+    }
+}

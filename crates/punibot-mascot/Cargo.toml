@@ -1,0 +1,10 @@
+[package]
+name = "punibot-mascot"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust 2D Live2D fox-girl mascot rig, physics, and bilingual chat-mood engine"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }

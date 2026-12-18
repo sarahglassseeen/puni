@@ -1,0 +1,594 @@
+{
+ "depth": {
+  "chin_right": "head",
+  "fold_left": "head",
+  "hip_left": "cape",
+  "hip_right": "cape",
+  "clasp_left": "cape",
+  "clasp_right": "cape",
+  "rest_left": "cape",
+  "rest_right": "cape",
+  "upper_left": "cape",
+  "upper_right": "cape"
+ },
+ "forearm_only": [
+  "chest_left",
+  "chest_right",
+  "chin_right",
+  "fist_left",
+  "fist_right",
+  "fold_left",
+  "heart_left",
+  "heart_right",
+  "palm_left",
+  "palm_right",
+  "point_left",
+  "point_right"
+ ],
+ "arms": {
+  "rest_left": {
+   "shoulder": [
+    0.39784,
+    0.29647
+   ],
+   "elbow": [
+    0.34675,
+    0.41747
+   ],
+   "wrist": [
+    0.26863,
+    0.51282
+   ]
+  },
+  "rest_right": {
+   "shoulder": [
+    0.60096,
+    0.29647
+   ],
+   "elbow": [
+    0.65204,
+    0.41747
+   ],
+   "wrist": [
+    0.73017,
+    0.51282
+   ]
+  },
+  "hip_left": {
+   "shoulder": [
+    0.39784,
+    0.29447
+   ],
+   "elbow": [
+    0.29447,
+    0.39463
+   ],
+   "wrist": [
+    0.36058,
+    0.44471
+   ]
+  },
+  "palm_right": {
+   "shoulder": [
+    0.60096,
+    0.29447
+   ],
+   "elbow": [
+    0.65625,
+    0.41587
+   ],
+   "wrist": [
+    0.69712,
+    0.34054
+   ]
+  },
+  "chest_left": {
+   "shoulder": [
+    0.39784,
+    0.29447
+   ],
+   "elbow": [
+    0.33654,
+    0.42468
+   ],
+   "wrist": [
+    0.41466,
+    0.35457
+   ]
+  },
+  "point_right": {
+   "shoulder": [
+    0.60096,
+    0.29447
+   ],
+   "elbow": [
+    0.65385,
+    0.42147
+   ],
+   "wrist": [
+    0.70613,
+    0.34856
+   ]
+  },
+  "fist_right": {
+   "shoulder": [
+    0.60096,
+    0.29447
+   ],
+   "elbow": [
+    0.64784,
+    0.42268
+   ],
+   "wrist": [
+    0.71514,
+    0.34856
+   ]
+  },
+  "heart_left": {
+   "shoulder": [
+    0.39784,
+    0.29447
+   ],
+   "elbow": [
+    0.33774,
+    0.42067
+   ],
+   "wrist": [
+    0.42067,
+    0.3746
+   ]
+  },
+  "heart_right": {
+   "shoulder": [
+    0.60096,
+    0.29447
+   ],
+   "elbow": [
+    0.66106,
+    0.42067
+   ],
+   "wrist": [
+    0.57812,
+    0.3746
+   ]
+  },
+  "clasp_left": {
+   "shoulder": [
+    0.39784,
+    0.29447
+   ],
+   "elbow": [
+    0.38762,
+    0.42067
+   ],
+   "wrist": [
+    0.45793,
+    0.51683
+   ]
+  },
+  "clasp_right": {
+   "shoulder": [
+    0.60096,
+    0.29447
+   ],
+   "elbow": [
+    0.60998,
+    0.42067
+   ],
+   "wrist": [
+    0.54387,
+    0.51683
+   ]
+  },
+  "fold_left": {
+   "shoulder": [
+    0.39784,
+    0.29447
+   ],
+   "elbow": [
+    0.36779,
+    0.43069
+   ],
+   "wrist": [
+    0.53185,
+    0.44271
+   ]
+  },
+  "chin_right": {
+   "shoulder": [
+    0.60096,
+    0.29447
+   ],
+   "elbow": [
+    0.628,
+    0.40665
+   ],
+   "wrist": [
+    0.54387,
+    0.31851
+   ]
+  },
+  "upper_right": {
+   "shoulder": [
+    0.60096,
+    0.29647
+   ],
+   "elbow": [
+    0.65204,
+    0.41747
+   ],
+   "wrist": [
+    0.73017,
+    0.51282
+   ]
+  },
+  "hip_right": {
+   "shoulder": [
+    0.60096,
+    0.29447
+   ],
+   "elbow": [
+    0.70433,
+    0.39463
+   ],
+   "wrist": [
+    0.63822,
+    0.44471
+   ]
+  },
+  "palm_left": {
+   "shoulder": [
+    0.39784,
+    0.29447
+   ],
+   "elbow": [
+    0.34255,
+    0.41587
+   ],
+   "wrist": [
+    0.30168,
+    0.34054
+   ]
+  },
+  "point_left": {
+   "shoulder": [
+    0.39784,
+    0.29447
+   ],
+   "elbow": [
+    0.34495,
+    0.42147
+   ],
+   "wrist": [
+    0.29267,
+    0.34856
+   ]
+  },
+  "chest_right": {
+   "shoulder": [
+    0.60096,
+    0.29447
+   ],
+   "elbow": [
+    0.66226,
+    0.42468
+   ],
+   "wrist": [
+    0.58414,
+    0.35457
+   ]
+  },
+  "upper_left": {
+   "shoulder": [
+    0.39784,
+    0.29647
+   ],
+   "elbow": [
+    0.34676,
+    0.41747
+   ],
+   "wrist": [
+    0.26863,
+    0.51282
+   ]
+  },
+  "fist_left": {
+   "shoulder": [
+    0.39784,
+    0.29447
+   ],
+   "elbow": [
+    0.35096,
+    0.42268
+   ],
+   "wrist": [
+    0.28366,
+    0.34856
+   ]
+  }
+ },
+ "layers": [
+  {
+   "id": "body",
+   "file": "outfits/elegant/body.webp",
+   "cols": 56,
+   "rows": 38,
+   "bbox": [
+    0.225962,
+    0.250801,
+    0.772837,
+    0.992788
+   ]
+  },
+  {
+   "id": "over_arms",
+   "file": "outfits/elegant/over_arms.webp",
+   "cols": 30,
+   "rows": 16,
+   "bbox": [
+    0.295072,
+    0.269631,
+    0.703726,
+    0.411058
+   ]
+  },
+  {
+   "id": "head_front",
+   "file": "outfits/elegant/head_front.webp",
+   "cols": 14,
+   "rows": 12,
+   "bbox": [
+    0.354567,
+    0.086538,
+    0.644832,
+    0.227163
+   ]
+  },
+  {
+   "id": "rest_left",
+   "file": "outfits/elegant/rest_left.webp",
+   "cols": 18,
+   "rows": 24,
+   "bbox": [
+    0.185096,
+    0.279647,
+    0.430288,
+    0.571314
+   ]
+  },
+  {
+   "id": "rest_right",
+   "file": "outfits/elegant/rest_right.webp",
+   "cols": 18,
+   "rows": 24,
+   "bbox": [
+    0.569111,
+    0.279647,
+    0.814303,
+    0.571314
+   ]
+  },
+  {
+   "id": "hip_left",
+   "file": "outfits/elegant/hip_left.webp",
+   "cols": 18,
+   "rows": 24,
+   "bbox": [
+    0.262019,
+    0.282051,
+    0.453726,
+    0.482772
+   ]
+  },
+  {
+   "id": "palm_right",
+   "file": "outfits/elegant/palm_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.618389,
+    0.250801,
+    0.787861,
+    0.435897
+   ]
+  },
+  {
+   "id": "chest_left",
+   "file": "outfits/elegant/chest_left.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.322716,
+    0.307692,
+    0.519231,
+    0.446314
+   ]
+  },
+  {
+   "id": "point_right",
+   "file": "outfits/elegant/point_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.605168,
+    0.25641,
+    0.760216,
+    0.443109
+   ]
+  },
+  {
+   "id": "fist_right",
+   "file": "outfits/elegant/fist_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.615986,
+    0.289263,
+    0.76863,
+    0.446715
+   ]
+  },
+  {
+   "id": "heart_left",
+   "file": "outfits/elegant/heart_left.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.308894,
+    0.320513,
+    0.503005,
+    0.446715
+   ]
+  },
+  {
+   "id": "heart_right",
+   "file": "outfits/elegant/heart_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.496394,
+    0.320513,
+    0.690505,
+    0.446715
+   ]
+  },
+  {
+   "id": "clasp_left",
+   "file": "outfits/elegant/clasp_left.webp",
+   "cols": 18,
+   "rows": 24,
+   "bbox": [
+    0.355769,
+    0.285657,
+    0.548678,
+    0.579728
+   ]
+  },
+  {
+   "id": "clasp_right",
+   "file": "outfits/elegant/clasp_right.webp",
+   "cols": 18,
+   "rows": 24,
+   "bbox": [
+    0.47476,
+    0.284856,
+    0.644231,
+    0.578926
+   ]
+  },
+  {
+   "id": "fold_left",
+   "file": "outfits/elegant/fold_left.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.347957,
+    0.404247,
+    0.64363,
+    0.465545
+   ]
+  },
+  {
+   "id": "chin_right",
+   "file": "outfits/elegant/chin_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.496995,
+    0.231971,
+    0.646635,
+    0.441106
+   ]
+  },
+  {
+   "id": "upper_right",
+   "file": "outfits/elegant/upper_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.583534,
+    0.330529,
+    0.682692,
+    0.436699
+   ]
+  },
+  {
+   "id": "hip_right",
+   "file": "outfits/elegant/hip_left.webp",
+   "cols": 18,
+   "rows": 24,
+   "bbox": [
+    0.545072,
+    0.282051,
+    0.736779,
+    0.482772
+   ],
+   "flip": true
+  },
+  {
+   "id": "palm_left",
+   "file": "outfits/elegant/palm_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.210937,
+    0.250801,
+    0.380409,
+    0.435897
+   ],
+   "flip": true
+  },
+  {
+   "id": "point_left",
+   "file": "outfits/elegant/point_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.238582,
+    0.25641,
+    0.39363,
+    0.443109
+   ],
+   "flip": true
+  },
+  {
+   "id": "chest_right",
+   "file": "outfits/elegant/chest_left.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.479567,
+    0.307692,
+    0.676082,
+    0.446314
+   ],
+   "flip": true
+  },
+  {
+   "id": "upper_left",
+   "file": "outfits/elegant/upper_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.316106,
+    0.330529,
+    0.415264,
+    0.436699
+   ],
+   "flip": true
+  },
+  {
+   "id": "fist_left",
+   "file": "outfits/elegant/fist_right.webp",
+   "cols": 10,
+   "rows": 12,
+   "bbox": [
+    0.230168,
+    0.289263,
+    0.382812,
+    0.446715
+   ],
+   "flip": true
+  }
+ ]
+}

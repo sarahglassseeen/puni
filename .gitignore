@@ -1,0 +1,13 @@
+# Build output
+/target/
+*.pdb
+
+# Python caches of the helper scripts
+__pycache__/
+*.pyc
+
+# Local secrets never belong here
+.env
+.env.*
+*.pem
+*.key

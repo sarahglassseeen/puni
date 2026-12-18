@@ -1,0 +1,481 @@
+//! Is this turn getting anywhere? Judged by what the calls bring back, not by
+//! how often they are made: the same test run after an edit is work, the same
+//! call with the same result is not.
+//!
+//! A turn has `base` rounds. A round that brings something new (a file changed,
+//! a result not seen before) costs none of them, up to `most` rounds in all;
+//! a round that brings nothing eats one. So long work is not cut off in the
+//! middle, and a turn that goes in circles ends early.
+
+use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+pub struct CallOutcome<'a> {
+    pub name: &'a str,
+    pub args: &'a Value,
+    pub output: &'a str,
+    pub is_error: bool,
+    pub changed_files: bool,
+    /// Asks how something that runs by itself is getting on.
+    pub waits: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    Ok,
+    /// For the model, behind the results.
+    Nudge(String),
+    /// No more tools: the model has to answer now, and why.
+    Stop(String),
+}
+
+/// The same call with the same result: first word, plain word, the end.
+const REPEATS: (u32, u32, u32) = (3, 5, 8);
+/// The same for calls that wait for something.
+const POLLS: (u32, u32, u32) = (10, 20, 30);
+/// The same error of one tool, whatever the arguments.
+const ERRORS: (u32, u32, u32) = (4, 7, 11);
+/// Rounds in a row that brought nothing new.
+const FLAT: (u32, u32, u32) = (5, 8, 12);
+/// The same result although files were changed in between.
+const EDITS_WITHOUT_EFFECT: u32 = 4;
+/// A call made again after this many rounds is a fresh look, not a repeat.
+const FORGET_AFTER: u32 = 6;
+/// How far productive work may go past the configured rounds.
+const STRETCH: u32 = 5;
+
+/// Tools that only look: an answer already seen from them is no news, even when
+/// the question was another one ("No matches found").
+const LOOKING: &[&str] = &["read_file", "grep", "find_files", "list_dir", "code_search", "lsp", "git", "web_search", "web_fetch", "tool_search", "history_search", "search_sessions", "read_session"];
+
+struct Call {
+    result: u64,
+    same: u32,
+    /// Runs with this result after files had changed.
+    after_edits: u32,
+    round: u32,
+    edits: u32,
+}
+
+pub struct Ledger {
+    base: u32,
+    most: u32,
+    used: u32,
+    /// Rounds that brought nothing new.
+    eaten: u32,
+    flat: u32,
+    /// How often files were changed.
+    edits: u32,
+    calls: HashMap<u64, Call>,
+    results: HashSet<u64>,
+    errors: HashMap<u64, u32>,
+    warned_of_end: bool,
+}
+
+fn hash(parts: &[&str]) -> u64 {
+    let mut h = DefaultHasher::new();
+    parts.hash(&mut h);
+    h.finish()
+}
+
+/// JSON text with sorted keys, so the order of the arguments does not matter.
+fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            format!("{{{}}}", keys.iter().map(|k| format!("{k:?}:{}", canonical(&m[*k]))).collect::<Vec<_>>().join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        other => other.to_string(),
+    }
+}
+
+/// What differs between two runs without meaning anything: clock times,
+/// durations, long numbers and ids. Other numbers stay: "3 failed" and
+/// "1 failed" are not the same result.
+fn masked(text: &str) -> String {
+    use std::sync::LazyLock;
+    static VOLATILE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?x)
+            \d{4}-\d\d-\d\d(?:[T\ ]\d\d:\d\d(?::\d\d)?(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?)?
+            | \b\d{1,2}:\d\d(?::\d\d)?(?:[.,]\d+)?\b
+            | \b\d+(?:[.,]\d+)?\s?(?:ms|µs|ns|s|sec|secs|seconds?|min|mins|minutes?|giây|phút)\b
+            | \b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b
+            | \b(?:0x)?[0-9a-fA-F]*\d[0-9a-fA-F]{11,}\b
+            | \b\d{9,}\b",
+        )
+        .unwrap()
+    });
+    let end = text.char_indices().nth(40_000).map(|(i, _)| i).unwrap_or(text.len());
+    VOLATILE.replace_all(&text[..end], "#").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// An error without what was asked for: quoted parts, paths and numbers.
+fn error_shape(text: &str) -> String {
+    use std::sync::LazyLock;
+    static GIVEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""[^"\n]*"|'[^'\n]*'|`[^`\n]*`|(?:[A-Za-z]:)?[^\s"'`]*[\\/][^\s"'`]*|\d+"#).unwrap());
+    let first: String = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(300).collect();
+    GIVEN.replace_all(&first, "#").to_string()
+}
+
+fn excerpt(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("nothing");
+    let mut out: String = line.chars().take(160).collect();
+    if out.len() < line.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn shown(name: &str, args: &Value) -> String {
+    let mut a: String = canonical(args).chars().take(140).collect();
+    if a.chars().count() == 140 {
+        a.push('…');
+    }
+    format!("{name}({a})")
+}
+
+/// How loud: 0 nothing, 1 first word, 2 plain word, 3 the end.
+fn level(n: u32, at: (u32, u32, u32)) -> u8 {
+    match n {
+        n if n >= at.2 => 3,
+        n if n == at.1 => 2,
+        n if n == at.0 => 1,
+        _ => 0,
+    }
+}
+
+impl Ledger {
+    /// `strict`: the rounds are a fixed allowance, also for productive work.
+    pub fn new(base: u32, strict: bool) -> Self {
+        let base = base.max(1);
+        Ledger {
+            base,
+            most: if strict { base } else { base.saturating_mul(STRETCH) },
+            used: 0,
+            eaten: 0,
+            flat: 0,
+            edits: 0,
+            calls: HashMap::new(),
+            results: HashSet::new(),
+            errors: HashMap::new(),
+            warned_of_end: false,
+        }
+    }
+
+    /// The user said something, or a check sent the model back to work.
+    pub fn new_input(&mut self) {
+        let edits = self.edits;
+        *self = Ledger { most: self.most, edits, ..Ledger::new(self.base, true) };
+    }
+
+    /// Rounds made since the last input.
+    pub fn used(&self) -> u32 {
+        self.used
+    }
+
+    /// Rounds still allowed if nothing new comes.
+    pub fn rounds_left(&self) -> u32 {
+        (self.base.saturating_sub(self.eaten)).min(self.most.saturating_sub(self.used))
+    }
+
+    /// At least `n` rounds from here on: a failed check has to be repaired.
+    pub fn grant(&mut self, n: u32) {
+        self.eaten = self.eaten.min(self.base.saturating_sub(n));
+        self.used = self.used.min(self.most.saturating_sub(n));
+        self.warned_of_end = false;
+    }
+
+    /// One round of tool calls with their results.
+    pub fn round(&mut self, calls: &[CallOutcome]) -> Verdict {
+        self.used += 1;
+        let (mut worst, mut text) = (0u8, String::new());
+        let mut say = |l: u8, t: &dyn Fn() -> String| {
+            if l > worst {
+                (worst, text) = (l, t());
+            }
+        };
+        let (mut progress, mut news, mut keeping_books, mut repeated) = (false, false, true, false);
+        let mut this_round: HashSet<u64> = HashSet::new();
+        for c in calls {
+            let args = canonical(c.args);
+            let key = hash(&[c.name, &args]);
+            if !this_round.insert(key) {
+                continue;
+            }
+            keeping_books &= c.name == "todo_write";
+            let result = hash(&[c.name, &masked(c.output)]);
+            let new_result = self.results.insert(result);
+            let new_call = !self.calls.contains_key(&key);
+            if c.changed_files {
+                self.edits += 1;
+            }
+            if c.changed_files || (!c.is_error && (new_result || (new_call && !LOOKING.contains(&c.name)))) {
+                progress = true;
+            }
+            news |= new_result;
+
+            // The same call, the same result.
+            let (round, edits) = (self.used, self.edits);
+            let e = self.calls.entry(key).or_insert(Call { result, same: 0, after_edits: 0, round, edits });
+            if e.result != result {
+                (e.same, e.after_edits) = (0, 0);
+            } else if edits != e.edits && !c.changed_files {
+                e.after_edits += 1;
+                e.same = 0;
+            } else if round - e.round > FORGET_AFTER {
+                e.same = 0;
+            }
+            e.same += 1;
+            (e.result, e.round, e.edits) = (result, round, edits);
+            let (same, after_edits) = (e.same, e.after_edits);
+            repeated |= same > 1;
+            let at = if c.waits { POLLS } else { REPEATS };
+            say(level(same, at), &|| {
+                let what = format!("You called {} {same} times and got the same result every time: {}", shown(c.name, c.args), excerpt(c.output));
+                match (c.waits, level(same, at)) {
+                    (_, 3) => format!("{what}\nDo not call tools any more. Tell the user what you tried, what came back, what stands in the way, and what you need from them or what they can do themselves."),
+                    (true, _) => format!("{what}\nIt is not moving. Wait longer in one call, look at what it is waiting for (a question on its input?), stop it, or do other work meanwhile: when a background command ends, you are told."),
+                    (false, 2) => format!("{what}\nAnother call like this will bring the same again. Take another way now: other arguments, another tool, or a smaller step that shows why it behaves like this. If you know enough, answer; if only the user can help, ask them."),
+                    _ => format!("{what}\nIt will not change by repeating it. Read what the result says, change the arguments or the tool, or go on with what you already know."),
+                }
+            });
+            if after_edits == EDITS_WITHOUT_EFFECT {
+                say(1, &|| format!("{} has given the same result after {after_edits} edits: {}\nYour edits may not reach what runs: another copy of the file, a build that was not made again, a cached result, another cause. Find that out first (print something from the changed place, check which file is loaded) before you edit further.", shown(c.name, c.args), excerpt(c.output)));
+            }
+
+            // The same error, whatever is tried.
+            if c.is_error {
+                let n = self.errors.entry(hash(&[c.name, &error_shape(c.output)])).or_insert(0);
+                *n += 1;
+                let n = *n;
+                say(level(n, ERRORS), &|| {
+                    let what = format!("{} has failed {n} times in the same way: {}", c.name, excerpt(c.output));
+                    if n >= ERRORS.2 {
+                        format!("{what}\nDo not call tools any more. Tell the user what you tried, the exact error, and what is needed to go on.")
+                    } else {
+                        format!("{what}\nStop guessing: find out first what is really there (list the folder, search by name, read the description of the tool), or take another tool.")
+                    }
+                });
+            } else if new_result {
+                // Something works: older failures count less.
+                self.errors.retain(|_, n| {
+                    *n = n.saturating_sub(2);
+                    *n > 0
+                });
+            }
+        }
+
+        if progress {
+            self.flat = 0;
+        } else {
+            self.eaten += 1;
+            // Writing the plan down is neither news nor standing still; calls
+            // made again have their own count.
+            if !news && !keeping_books && !repeated {
+                self.flat += 1;
+                let flat = self.flat;
+                say(level(flat, FLAT), &|| {
+                    if flat >= FLAT.2 {
+                        format!("The last {flat} rounds brought nothing you had not seen before. Do not call tools any more: answer with what you know, and say plainly what you could not find out.")
+                    } else {
+                        format!("The last {flat} rounds brought nothing you had not seen before. Say to yourself what exactly is still missing and where it could be; then look there, try something of another kind, or answer with what you know.")
+                    }
+                });
+            } else if news {
+                self.flat = 0;
+            }
+        }
+
+        if worst == 3 {
+            return Verdict::Stop(text);
+        }
+        let left = self.rounds_left();
+        if left <= 2 && left > 0 && !self.warned_of_end && self.base > 3 {
+            self.warned_of_end = true;
+            let end = format!("Only {left} more round(s) of tools are left for this request. Finish the part that matters most, so that what is there works; then answer and say what is left to do.");
+            return Verdict::Nudge(if text.is_empty() { end } else { format!("{text}\n\n{end}") });
+        }
+        if worst > 0 { Verdict::Nudge(text) } else { Verdict::Ok }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call<'a>(name: &'a str, args: &'a Value, output: &'a str) -> CallOutcome<'a> {
+        CallOutcome { name, args, output, is_error: output.starts_with("Error"), changed_files: false, waits: name == "exec_session" }
+    }
+
+    fn one(l: &mut Ledger, name: &str, args: Value, output: &str) -> Verdict {
+        l.round(&[call(name, &args, output)])
+    }
+
+    fn edit(l: &mut Ledger, n: usize) {
+        l.round(&[CallOutcome { changed_files: true, ..call("edit_file", &json!({ "path": "a.rs", "n": n }), "Edited a.rs") }]);
+    }
+
+    #[test]
+    fn the_same_call_with_the_same_result_is_noticed_and_stopped() {
+        let mut l = Ledger::new(40, false);
+        let mut seen = Vec::new();
+        for i in 1..=8 {
+            // Another order of the arguments is the same call; times do not count.
+            let args = if i % 2 == 0 { json!({"path": "a", "limit": 5}) } else { serde_json::from_str(r#"{"limit":5,"path":"a"}"#).unwrap() };
+            match one(&mut l, "grep", args, &format!("no match, took {i}.2 s at 10:0{i}:11")) {
+                Verdict::Ok => {}
+                Verdict::Nudge(t) => {
+                    assert!(t.contains("grep(") && t.contains("no match"), "{t}");
+                    seen.push(i);
+                }
+                Verdict::Stop(t) => {
+                    assert!(t.contains("Do not call tools"), "{t}");
+                    seen.push(100 + i);
+                }
+            }
+        }
+        assert!(seen.contains(&3) && seen.contains(&5) && seen.last() == Some(&108), "{seen:?}");
+    }
+
+    #[test]
+    fn another_result_is_progress() {
+        let mut l = Ledger::new(5, false);
+        for i in 0..20 {
+            edit(&mut l, i);
+            let out = format!("{} failed", 20 - i);
+            assert_eq!(one(&mut l, "exec", json!({"command": "cargo test"}), &out), Verdict::Ok, "round {i}");
+            if l.used() >= 22 {
+                break;
+            }
+        }
+        assert!(l.rounds_left() > 0);
+        // But never without an end.
+        let mut l = Ledger::new(5, false);
+        for i in 0..25 {
+            one(&mut l, "exec", json!({"command": format!("step {i}")}), "done");
+        }
+        assert_eq!(l.rounds_left(), 0);
+        let mut l = Ledger::new(5, true);
+        for i in 0..5 {
+            one(&mut l, "exec", json!({"command": format!("step {i}")}), "done");
+        }
+        assert_eq!(l.rounds_left(), 0);
+    }
+
+    #[test]
+    fn taking_turns_between_two_calls_is_a_loop_too() {
+        let mut l = Ledger::new(40, false);
+        let mut first = None;
+        for i in 0..16 {
+            let p = if i % 2 == 0 { "a" } else { "b" };
+            match one(&mut l, "read_file", json!({ "path": p }), &format!("text of {p}")) {
+                Verdict::Ok => {}
+                Verdict::Nudge(_) => first = first.or(Some(i)),
+                Verdict::Stop(_) => {
+                    assert!(first == Some(4), "{first:?}");
+                    return;
+                }
+            }
+        }
+        panic!("never stopped");
+    }
+
+    #[test]
+    fn a_fresh_look_later_on_is_no_repeat() {
+        let mut l = Ledger::new(40, false);
+        for i in 0..30 {
+            let v = if i % 8 == 0 { one(&mut l, "git", json!({"action": "status"}), "clean") } else { one(&mut l, "exec", json!({"command": format!("c{i}")}), "ok") };
+            assert_eq!(v, Verdict::Ok, "round {i}");
+        }
+    }
+
+    #[test]
+    fn edits_that_change_nothing_are_pointed_out() {
+        let mut l = Ledger::new(40, false);
+        let mut told = 0;
+        for i in 0..7 {
+            edit(&mut l, i);
+            if let Verdict::Nudge(t) = one(&mut l, "exec", json!({"command": "pytest"}), "Exit code: 1\nE  assert 2 == 3") {
+                assert!(t.contains("may not reach what runs"), "{t}");
+                told += 1;
+            }
+        }
+        assert_eq!(told, 1);
+    }
+
+    #[test]
+    fn waiting_has_more_patience() {
+        let mut l = Ledger::new(40, false);
+        for i in 1..=29 {
+            let v = one(&mut l, "exec_session", json!({"session_id": "s1"}), &format!("still running for {i} s"));
+            match i {
+                10 | 20 => assert!(matches!(v, Verdict::Nudge(ref t) if t.contains("not moving")), "{i}: {v:?}"),
+                _ => assert_eq!(v, Verdict::Ok, "{i}"),
+            }
+        }
+        assert!(matches!(one(&mut l, "exec_session", json!({"session_id": "s1"}), "still running for 31 s"), Verdict::Stop(_)));
+        // A poll that moves is fine for ever.
+        let mut l = Ledger::new(40, false);
+        for i in 0..60 {
+            assert_eq!(one(&mut l, "exec_session", json!({"session_id": "s1"}), &format!("Compiling {i}/300")), Verdict::Ok);
+        }
+    }
+
+    #[test]
+    fn guessing_paths_is_stopped() {
+        let mut l = Ledger::new(40, false);
+        let mut levels = Vec::new();
+        for i in 1..=11 {
+            match one(&mut l, "read_file", json!({"path": format!("src/f{i}.rs")}), &format!("Error: \"src/f{i}.rs\" does not exist")) {
+                Verdict::Nudge(t) => {
+                    assert!(t.contains("Stop guessing"), "{t}");
+                    levels.push(i)
+                }
+                Verdict::Stop(_) => levels.push(100 + i),
+                Verdict::Ok => {}
+            }
+        }
+        assert_eq!(levels, [4, 7, 111]);
+    }
+
+    #[test]
+    fn looking_in_vain_is_flat() {
+        let mut l = Ledger::new(40, false);
+        let mut said = Vec::new();
+        for i in 1..=13 {
+            match one(&mut l, "grep", json!({"pattern": format!("p{i}")}), "No matches found") {
+                Verdict::Nudge(_) => said.push(i),
+                Verdict::Stop(_) => {
+                    said.push(100 + i);
+                    break;
+                }
+                Verdict::Ok => {}
+            }
+        }
+        // The first one was news.
+        assert_eq!(said, [6, 9, 113]);
+        // Commands that print nothing still do something.
+        let mut l = Ledger::new(40, false);
+        for i in 0..30 {
+            assert_eq!(one(&mut l, "exec", json!({"command": format!("mkdir d{i}")}), "Exit code: 0"), Verdict::Ok);
+        }
+    }
+
+    #[test]
+    fn the_end_is_announced_once() {
+        let mut l = Ledger::new(6, true);
+        let said: Vec<u32> = (1..=6).filter(|i| matches!(one(&mut l, "exec", json!({"command": format!("c{i}")}), "ok"), Verdict::Nudge(t) if t.contains("more round"))).collect();
+        assert_eq!(said, [4]);
+        assert_eq!(l.rounds_left(), 0);
+        l.grant(3);
+        assert_eq!(l.rounds_left(), 3);
+        l.new_input();
+        assert_eq!(l.rounds_left(), 6);
+    }
+}

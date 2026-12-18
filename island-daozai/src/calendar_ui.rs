@@ -1,0 +1,657 @@
+//! 岛内日程的月历和按日期排列的列表。
+use crate::{app::{App, Cmd, Env, CALENDAR_PAGE}, calendar, mail, paint::{self,Card,H}, theme::{self,W}};
+#[cfg(all(windows, feature = "sdk-material"))]
+use crate::material::ControlRole;
+use chrono::{Datelike, NaiveDate};
+use eframe::egui::{self,Color32};
+use std::collections::{BTreeMap, HashMap};
+
+const AGENDA_ROWS: usize = 7;
+const AGENDA_TOP: f32 = 53.0;
+const AGENDA_ROW_H: f32 = 22.0;
+const DAY_ROWS: usize = 4;
+fn short_weekday(day: NaiveDate) -> &'static str {
+    let labels = if crate::locale::is_vietnamese() {["T2","T3","T4","T5","T6","T7","CN"]} else if crate::locale::is_english() {["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]} else {["周一","周二","周三","周四","周五","周六","周日"]};
+    labels[day.weekday().num_days_from_monday() as usize]
+}
+
+pub(crate) struct State {
+    pub month: NaiveDate,
+    pub day: NaiveDate,
+    pub loaded: Option<NaiveDate>,
+    pub events: Vec<mail::Meeting>,
+    pub loading: bool,
+    pub error: String,
+    pub warning:String,
+    pub focus: Option<String>,
+    pub scroll_to_focus: bool,
+    pub first: usize,
+    pub show_ended: bool,
+}
+impl Default for State {
+    fn default() -> Self {
+        let day=chrono::Local::now().date_naive();
+        Self { month:calendar::month_start(day), day, loaded:None, events:vec![], loading:false,
+            error:String::new(), warning:String::new(), focus:None, scroll_to_focus:false, first:0, show_ended:false }
+    }
+}
+
+fn event_day(event:&mail::Meeting)->Option<NaiveDate> {
+    chrono::DateTime::from_timestamp(event.start,0).map(|at|at.with_timezone(&chrono::Local).date_naive())
+}
+
+fn event_days(event:&mail::Meeting)->Option<(NaiveDate,NaiveDate)> {
+    let start=event_day(event)?;
+    let last=event.end.and_then(|end|chrono::DateTime::from_timestamp(end-1,0)).map(|at|at.with_timezone(&chrono::Local).date_naive()).unwrap_or(start);
+    Some((start,last))
+}
+
+fn occurs_on(event:&mail::Meeting,day:NaiveDate)->bool {
+    let Some((start,last))=event_days(event) else{return false;};
+    start<=day && day<=last
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum Source<'a> { Calendar(Option<calendar::Provider>), Mail(&'a str), Local }
+impl Source<'_> {
+    fn icon_key(self)->&'static str {
+        match self {Self::Calendar(Some(provider))=>provider.key(),Self::Calendar(None)=>"calendar",Self::Mail(_)=>"mail",Self::Local=>"local"}
+    }
+    fn label(self)->String {
+        match self {Self::Calendar(provider)=>provider.map(|p|p.label()).unwrap_or(crate::tr!("工作日历", "Work calendar", "Lịch công việc")).to_string(),Self::Mail(account)=>crate::tr!("邮件 · {account}", "Email · {account}", "Thư · {account}";),Self::Local=>crate::tr!("本机日程", "Local event", "Sự kiện cục bộ").into()}
+    }
+    fn color(self)->Color32 {
+        match self {
+            Self::Calendar(Some(calendar::Provider::WeCom))=>Color32::from_rgb(105,208,157),
+            Self::Calendar(Some(calendar::Provider::DingTalk))=>Color32::from_rgb(77,192,242),
+            Self::Calendar(Some(calendar::Provider::ICloud))=>Color32::from_rgb(255,105,97),
+            Self::Calendar(_)=>Color32::from_rgb(112,162,255),
+            Self::Mail(_)=>Color32::from_rgb(199,168,255),
+            Self::Local=>Color32::from_rgb(105,208,157),
+        }
+    }
+}
+
+pub(crate) fn marker_colors(sources:&[Source<'_>])->Vec<Color32> {
+    let mut colors=Vec::new();
+    for source in sources {
+        let color=source.color();
+        if !colors.contains(&color){colors.push(color);}
+        if colors.len()==3{break;}
+    }
+    colors
+}
+
+pub(crate) struct Entry<'a> {pub event:&'a mail::Meeting,pub sources:Vec<Source<'a>>}
+fn merge_entries<'a>(items: impl IntoIterator<Item=(&'a mail::Meeting, Source<'a>)>) -> Vec<Entry<'a>> {
+    let mut events:Vec<Entry<'_>>=vec![];
+    let mut seen=HashMap::<String,usize>::new();
+    for (event,source) in items {
+        let key=entry_key(event);
+        if let Some(&index)=seen.get(&key) {
+            let entry=&mut events[index];
+            if !entry.sources.contains(&source){entry.sources.push(source);}
+        }else{seen.insert(key,events.len());events.push(Entry{event,sources:vec![source]});}
+    }
+    events.sort_by(|a,b|(!a.event.all_day,a.event.start,&a.event.title,&a.event.uid).cmp(&(!b.event.all_day,b.event.start,&b.event.title,&b.event.uid)));
+    events
+}
+
+fn entry_key(event:&mail::Meeting)->String {
+    if event.uid.is_empty(){format!("{}|{}",event.start,event.title.trim())}else{calendar::dedupe_key(event)}
+}
+pub(crate) fn has_ended(event:&mail::Meeting,now:i64)->bool {
+    let end=event.end.or_else(||event.all_day.then(||event_day(event)?.succ_opt()?.and_hms_opt(0,0,0)?.and_local_timezone(chrono::Local).earliest().map(|at|at.timestamp())).flatten());
+    end.unwrap_or(event.start.saturating_add(60))<=now
+}
+
+fn draw_calendar_annotation(c:&Card,lunar:&crate::lunar_calendar::LunarDate) {
+    let label=crate::tr!("农历{label}", "Lunar {label}", "Âm lịch {label}"; label=lunar.label);
+    c.centered_text(34.0,75.0,&label,8.5,W::Regular,Color32::from_rgb(168,168,178),H::Left);
+    if let Some(term)=lunar.solar_term {
+        let x=39.0+c.text_w(&label,8.5,W::Regular);
+        let font_size=7.6*((140.0-x).max(8.0)/c.text_w(term,7.6,W::Semibold)).min(1.0);
+        let width=c.text_w(term,font_size,W::Semibold)+10.0;
+        c.fill(x,69.5,width,11.0,5.5,Color32::from_rgb(27,45,63));
+        c.centered_text(x+width/2.0,75.0,term,font_size,W::Semibold,theme::WHITE,H::Center);
+    }
+}
+
+fn calendar_today(env: &Env) -> NaiveDate {
+    NaiveDate::parse_from_str(&env.today,"%Y-%m-%d").unwrap_or_else(|_|chrono::Local::now().date_naive())
+}
+
+fn event_time(event: &mail::Meeting, day: NaiveDate) -> String {
+    if event.all_day {crate::tr!("全天", "All day", "Cả ngày").into()}
+    else if event_day(event)!=Some(day) {crate::tr!("跨天", "Multi-day", "Nhiều ngày").into()}
+    else {chrono::DateTime::from_timestamp(event.start,0).unwrap().with_timezone(&chrono::Local).format("%H:%M").to_string()}
+}
+
+fn calendar_now(env:&Env)->i64{
+    chrono::NaiveDateTime::parse_from_str(&format!("{} {}",env.today,env.clock),"%Y-%m-%d %H:%M:%S").ok()
+            .and_then(|at|at.and_local_timezone(chrono::Local).earliest()).map(|at|at.timestamp()).unwrap_or_else(||chrono::Local::now().timestamp())
+}
+
+fn featured_index(events:&[Entry<'_>],focus:Option<&str>,now:i64)->Option<usize> {
+    let eligible=|event:&mail::Meeting|!event.all_day && !has_ended(event,now);
+    events.iter().position(|entry|eligible(entry.event) && focus==Some(entry_key(entry.event).as_str()))
+        .or_else(||events.iter().enumerate().filter(|(_,entry)|eligible(entry.event)).min_by_key(|(_,entry)|(entry.event.start>now,entry.event.start)).map(|(i,_)|i))
+}
+
+fn event_status(event:&mail::Meeting,now:i64,today:NaiveDate)->String {
+    let left=event.start-now;
+    if left>0 {
+        if event_day(event)!=Some(today){crate::tr!("待开始", "Upcoming", "Sắp tới").into()}
+        else if left<60{crate::tr!("即将开始", "Starting soon", "Sắp bắt đầu").into()}
+        else if left<3600{crate::tr!("{minutes} 分钟后", "In {minutes} min", "Sau {minutes} phút"; minutes=(left+59)/60)}
+        else{crate::tr!("{hours} 小时后", "In {hours} hr", "Sau {hours} giờ"; hours=(left+3599)/3600)}
+    }else if event.end.is_some_and(|end|end<=now){crate::tr!("已结束", "Ended", "Đã kết thúc").into()}
+    else if event.end.is_some(){crate::tr!("进行中", "In progress", "Đang thực hiện").into()}
+    else{crate::tr!("已开始", "Started", "Đã bắt đầu").into()}
+}
+pub(crate) fn source_icon(c:&Card,source:Source<'_>,x:f32,y:f32,size:f32) {
+    let rect=c.rect(x,y,size,size);
+    let ding=matches!(source,Source::Calendar(Some(calendar::Provider::DingTalk)));
+    let rect=if ding{
+        c.fill(x,y,size,size,size*5.0/24.0,Color32::from_rgb(0,127,255));
+        rect.shrink(rect.width()*0.1)
+    }else{rect};
+    let icon=match source {
+        Source::Calendar(Some(calendar::Provider::DingTalk))=>egui::include_image!("../assets/calendar/dingtalk.svg"),
+        Source::Calendar(Some(calendar::Provider::WeCom))=>egui::include_image!("../assets/calendar/wecom.svg"),
+        Source::Mail(_)=>egui::include_image!("../assets/calendar/mail.svg"),
+        Source::Calendar(Some(calendar::Provider::Feishu))=>egui::include_image!("../assets/calendar/feishu.svg"),
+        _=>egui::include_image!("../assets/settings-icons/calendar-days.svg"),
+    };
+    let egui::ImageSource::Bytes{uri,bytes}=icon else{return};
+    let pixels=(rect.width()*c.ui.ctx().pixels_per_point()).ceil() as u32;
+    let icon=egui::Image::from_bytes(format!("{uri}/{pixels}.svg"),bytes);
+    if let Ok(egui::load::TexturePoll::Ready{texture})=icon.fit_to_exact_size(rect.size()).load_for_size(c.ui.ctx(),rect.size()) {
+        let tint=if matches!(source,Source::Calendar(None|Some(calendar::Provider::ICloud|calendar::Provider::Custom|calendar::Provider::Exchange))|Source::Local){source.color()}else{Color32::WHITE};
+        c.painter.image(texture.id,rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),tint);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn featured_calendar_excludes_ended_and_all_day_events() {
+        let make=|uid:&str,start,end,all_day|mail::Meeting{uid:uid.into(),title:uid.into(),start,end:Some(end),all_day,at:String::new()};
+        let events=[make("全天",0,86400,true),make("已结束",10,20,false),make("下一场",200,300,false),make("进行中",80,150,false)];
+        let entries:Vec<_>=events.iter().map(|event|Entry{event,sources:vec![Source::Local]}).collect();
+        assert_eq!(featured_index(&entries,None,100),Some(3));
+        assert_eq!(featured_index(&entries,None,160),Some(2));
+        assert_eq!(featured_index(&entries,Some(entry_key(&events[0]).as_str()),160),Some(2));
+        assert_eq!(featured_index(&entries,None,400),None);
+        assert!(has_ended(&events[1],20));
+    }
+    #[test]
+    fn source_svg_rasterizes_at_notification_size_and_screen_scale() {
+        for source in [Source::Mail("test"),Source::Calendar(Some(calendar::Provider::Feishu)),Source::Calendar(Some(calendar::Provider::WeCom))] {
+        let ctx=egui::Context::default();egui_extras::install_image_loaders(&ctx);
+        let raw=egui::RawInput{viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(2.0),..Default::default()})).collect(),..Default::default()};
+        let output=ctx.run(raw,|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                let c=Card::new(ui,egui::Pos2::ZERO,ui.clip_rect());
+                source_icon(&c,source,0.0,0.0,13.0);
+                source_icon(&c,source,40.0,0.0,28.0);
+            });
+        });
+        assert!(output.textures_delta.set.iter().any(|(_,delta)|delta.image.size()==[56,56]),"放大的通知图标必须按屏幕像素重新栅格化，不能拉伸小图：{:?}",output.textures_delta.set.iter().map(|(_,d)|d.image.size()).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn dingtalk_logo_rasterizes_at_screen_size_and_reuses_textures(){
+        let ctx=egui::Context::default();egui_extras::install_image_loaders(&ctx);
+        let frame=|ctx:&egui::Context|ctx.run(egui::RawInput{
+            viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(2.0),..Default::default()})).collect(),..Default::default()
+        },|ctx|{egui::CentralPanel::default().show(ctx,|ui|{
+            let c=Card::new(ui,egui::Pos2::ZERO,ui.clip_rect());
+            source_icon(&c,Source::Calendar(Some(calendar::Provider::DingTalk)),0.0,0.0,20.0);
+            source_icon(&c.scaled(50.0,0.0,1.5),Source::Calendar(Some(calendar::Provider::DingTalk)),50.0,0.0,20.0);
+        });});
+        let first=frame(&ctx);let sizes=first.textures_delta.set.iter().map(|(_,delta)|delta.image.size()).collect::<Vec<_>>();
+        assert!(sizes.contains(&[32,32]) && sizes.contains(&[48,48]),"图标应按实际物理像素过滤，而非直接缩小原始大图：{sizes:?}");
+        let logo=first.textures_delta.set.iter().find_map(|(_,delta)|match &delta.image{egui::ImageData::Color(image) if image.size==[32,32]=>Some(image),_=>None}).unwrap();
+        let rows=(0..32).filter(|y|logo.pixels[y*32..(y+1)*32].iter().any(|pixel|pixel.a()>=128)).collect::<Vec<_>>();
+        assert!(rows.last().unwrap()-rows.first().unwrap()+1>=30,"钉钉标记不能因重复留白而缩小到丢失翅膀和闪电细节");
+        let next=frame(&ctx);
+        assert!(!next.textures_delta.set.iter().any(|(_,delta)|matches!(delta.image.size(),[32,32]|[48,48])),"不同显示尺寸应各自复用贴图，不能每帧重新上传");
+    }
+    #[test]
+    fn date_markers_merge_repeat_sources_and_show_at_most_three_colors() {
+        let feishu=Source::Calendar(Some(calendar::Provider::Feishu));
+        let mail=Source::Mail("work@example.com");
+        assert_eq!(marker_colors(&[feishu,mail,Source::Mail("other@example.com"),feishu]),vec![feishu.color(),mail.color()]);
+        let colors=marker_colors(&[feishu,Source::Calendar(Some(calendar::Provider::DingTalk)),Source::Calendar(Some(calendar::Provider::WeCom)),mail]);
+        assert_eq!(colors.len(),3);
+        assert!(colors.iter().enumerate().all(|(i,color)|!colors[..i].contains(color)));
+    }
+}
+
+impl App {
+    pub(crate) fn calendar_scroll(&mut self,cursor:egui::Pos2,env:&Env)->Option<(&mut usize,usize)>{
+        let left=if self.calendar.agenda {34.0}else{163.0};
+        if !egui::Rect::from_min_max(egui::pos2(left,52.0),egui::pos2(378.0,208.0)).contains(cursor) {
+            return None;
+        }
+        if self.calendar.agenda {
+            let max=self.agenda_entries(calendar_today(env)).len().saturating_sub(AGENDA_ROWS);
+            return Some((&mut self.calendar.agenda_first,max));
+        }
+        let now=calendar_now(env);
+        let events:Vec<_>=self.calendar_entries(self.calendar.view.day).into_iter()
+            .filter(|entry|self.calendar.view.show_ended || !has_ended(entry.event,now)).collect();
+        let featured=featured_index(&events,self.calendar.view.focus.as_deref(),now).is_some();
+        let upcoming=self.calendar_upcoming_entries(self.calendar.view.day,calendar_today(env),now);
+        let max=(events.len()+upcoming.len()).saturating_sub(usize::from(featured)+DAY_ROWS);
+        Some((&mut self.calendar.view.first,max))
+    }
+
+    pub(crate) fn mail_event_ignored(&self,event:&mail::Meeting)->bool {
+        self.settings.ignored_mail_events.contains(&calendar::dedupe_key(event))
+    }
+    pub(crate) fn toggle_mail_event(&mut self,event:&mail::Meeting) {
+        let key=calendar::dedupe_key(event);
+        if self.mail_event_ignored(event){self.settings.ignored_mail_events.retain(|k|k!=&key);}
+        else{self.settings.ignored_mail_events.push(key);}
+        self.settings.save();
+    }
+
+    pub fn open_calendar(&mut self, meeting:Option<mail::Meeting>) {
+        if !self.module_on(CALENDAR_PAGE) {self.show_page(CALENDAR_PAGE);return;}
+        if let Some(meeting)=meeting {
+            self.calendar.agenda=false;
+            if let Some(day)=event_day(&meeting){self.select_calendar_day(day);}
+            self.calendar.view.show_ended=has_ended(&meeting,chrono::Local::now().timestamp());
+            self.calendar.view.focus=Some(entry_key(&meeting));
+            self.calendar.view.scroll_to_focus=true;
+        }
+        self.show_page(CALENDAR_PAGE);
+        self.request_calendar_month(false);
+    }
+
+    pub(crate) fn select_calendar_day(&mut self, day:NaiveDate) {
+        self.calendar.view.day=day;
+        self.calendar.view.show_ended=day<chrono::Local::now().date_naive();
+        self.calendar.view.focus=None;
+        self.calendar.view.scroll_to_focus=false;
+        self.calendar.view.first=0;
+        self.select_calendar_month(calendar::month_start(day));
+    }
+
+    fn select_calendar_month(&mut self, month: NaiveDate) {
+        let view=&mut self.calendar.view;
+        let changed=month!=view.month;
+        if changed {
+            view.month=month;
+            view.loading=false;
+            view.error.clear();
+            view.warning.clear();
+            for feed in &mut self.calendar.feeds {
+                feed.month.loading=false;
+                feed.month.error.clear();
+            }
+        }
+        self.request_calendar_month(changed);
+    }
+
+    pub(crate) fn request_calendar_month(&mut self, force:bool) {
+        if !self.module_on(CALENDAR_PAGE) {return;}
+        let has_accounts=!self.calendar_configs().is_empty();
+        let view=&mut self.calendar.view;
+        if !has_accounts || !force && (view.loaded==Some(view.month) || view.loading || !view.error.is_empty()){return;}
+        view.loading=true;view.error.clear();view.warning.clear();
+        for feed in &mut self.calendar.feeds {feed.month.loading=true;feed.month.error.clear();feed.month.warning.clear();}
+        self.pending.push(Cmd::CalendarMonth(view.month));
+    }
+
+    pub(crate) fn calendar_work_events(&self, month:Option<NaiveDate>)->Vec<(&mail::Meeting,Option<calendar::Provider>)> {
+        if self.calendar.feeds.is_empty() {
+            let events=if month.is_some() && self.calendar.view.loaded==month {&self.calendar.view.events}else{&self.calendar.events};
+            return events.iter().map(|event|(event,self.calendar.config.as_ref().map(|cfg|cfg.provider))).collect();
+        }
+        self.calendar.feeds.iter().flat_map(|feed|{
+            let events=if month.is_some() && feed.month.loaded==month {&feed.month.events}else{&feed.events};
+            events.iter().map(move |event|(event,Some(feed.config.provider)))
+        }).collect()
+    }
+
+    fn calendar_sources(&self, month: NaiveDate) -> impl Iterator<Item=(&mail::Meeting, Source<'_>)> {
+        let work=self.calendar_work_events(Some(month)).into_iter().map(|(event,provider)|(event,Source::Calendar(provider)));
+        let mail=self.mail.recent.iter().filter_map(|item|item.meeting.as_ref().filter(|event|!self.mail_event_ignored(event)).map(|event|(event,Source::Mail(item.account.as_str()))));
+        let local=self.calendar.local.iter().map(|entry|(&entry.event,Source::Local));
+        work.chain(mail).chain(local)
+    }
+
+    pub(crate) fn calendar_entries(&self, day:NaiveDate)->Vec<Entry<'_>> {
+        merge_entries(self.calendar_sources(calendar::month_start(day)).filter(|(event,_)|occurs_on(event,day)))
+    }
+
+    fn calendar_upcoming_entries(&self, day:NaiveDate, today:NaiveDate, now:i64)->Vec<(NaiveDate, Entry<'_>)> {
+        let month=calendar::month_start(day);
+        // 月末也可以用已有的日常同步结果补上次月日程。
+        let cached=self.calendar_work_events(None).into_iter()
+            .filter(|(event,_)|event_day(event).is_some_and(|date|calendar::month_start(date)!=month))
+            .map(|(event,provider)|(event,Source::Calendar(provider)));
+        let entries=merge_entries(self.calendar_sources(month).chain(cached).filter(|(event,_)|
+            !has_ended(event,now) && event_day(event).is_some_and(|date|date>day && date>=today)));
+        let mut upcoming:Vec<_>=entries.into_iter().filter_map(|entry|Some((event_day(entry.event)?,entry))).collect();
+        upcoming.sort_by_key(|(_,entry)|entry.event.start);
+        upcoming
+    }
+
+    fn agenda_entries(&self, today: NaiveDate) -> Vec<(NaiveDate, Entry<'_>)> {
+        let month=self.calendar.view.month;
+        let first=month.max(today);
+        let last=month.checked_add_months(chrono::Months::new(1)).and_then(|date|date.pred_opt()).unwrap_or(NaiveDate::MAX);
+        let mut days=BTreeMap::<NaiveDate,Vec<_>>::new();
+        for (event,source) in self.calendar_sources(month) {
+            let Some((start,end))=event_days(event) else{continue;};
+            for day in start.max(first).iter_days().take_while(|day| *day<=end.min(last)) {
+                days.entry(day).or_default().push((event,source));
+            }
+        }
+        days.into_iter().flat_map(|(day,items)|merge_entries(items).into_iter().map(move |entry|(day,entry))).collect()
+    }
+
+    fn show_calendar_agenda(&mut self, month: NaiveDate) {
+        self.calendar.agenda=true;
+        self.calendar.agenda_first=0;
+        self.select_calendar_month(month);
+    }
+
+    fn draw_calendar_sync(&mut self, c: &Card, muted: Color32) {
+        let status=if self.calendar.view.loading{crate::tr!("同步中", "Syncing", "Đang đồng bộ").to_string()}else if !self.calendar.view.error.is_empty(){crate::tr!("重试同步", "Retry sync", "Thử đồng bộ lại").to_string()}else if !self.calendar.view.warning.is_empty(){crate::tr!("部分同步", "Partial sync", "Đồng bộ một phần").to_string()}else {let at=self.calendar.feeds.iter().map(|feed|feed.last_sync.as_str()).max().unwrap_or(&self.calendar.last_sync);if at.is_empty(){"".into()}else{crate::tr!("{time} 更新", "Updated {time}", "Đã cập nhật {time}"; time=at.split_whitespace().last().unwrap_or(""))}};
+        c.text(376.0,44.0,&status,7.4,W::Regular,muted,H::Right);
+        let sync_hint=if !self.calendar.view.error.is_empty(){self.calendar.view.error.as_str()}else if !self.calendar.view.warning.is_empty(){self.calendar.view.warning.as_str()}else{crate::tr!("同步这个月份", "Sync this month", "Đồng bộ tháng này")};
+        if !self.calendar_configs().is_empty() && !self.calendar.view.loading && c.hit(326.0,33.0,52.0,15.0,"calendar-sync").on_hover_text(sync_hint).clicked(){self.request_calendar_month(true);}
+    }
+
+    pub(crate) fn page_calendar(&mut self,c:&Card,header:&Card,env:&Env) {
+        let accent=Color32::from_rgb(82,162,255);
+        let muted=Color32::from_rgb(142,142,150);
+        let today=calendar_today(env);
+        let current_month=calendar::month_start(today);
+        let now=calendar_now(env);
+        header.fill(37.0,9.0,54.0,18.0,8.0,Color32::from_rgb(30,30,33));
+        source_icon(header,Source::Calendar(None),43.0,13.0,10.0);
+        header.centered_text(69.0,18.0,crate::tr!("日程", "Events", "Sự kiện"),if crate::locale::is_english(){9.0}else{10.0},W::Semibold,theme::WHITE,H::Center);
+        if header.hit(37.0,9.0,54.0,18.0,"calendar-today").on_hover_text(crate::tr!("回到今天", "Go to today", "Về hôm nay")).clicked() {
+            if self.calendar.agenda {self.show_calendar_agenda(current_month);}
+            else {self.select_calendar_day(today);}
+        }
+        let (add,b)=paint::material_capsule(header,101.0,9.0,46.0,18.0,"calendar-add-local",theme::BTN,theme::BTN_HOVER,
+            self.glassy().then_some((self.glass_controls_ready(),0.16,0.42)),
+            #[cfg(all(windows, feature = "sdk-material"))] ControlRole::CalAdd);
+        b.centered_text(124.0,18.0,crate::tr!("＋ 新增", "+ Add", "+ Thêm"),9.0,W::Regular,theme::WHITE,H::Center);
+        if add.clicked(){self.open_calendar_editor(None);return;}
+
+        c.fill(34.0,33.0,92.0,18.0,9.0,theme::CARD);
+        for (agenda,label,x) in [(false,crate::tr!("日历", "Calendar", "Lịch"),36.0),(true,crate::tr!("列表", "List", "Danh sách"),80.0)] {
+            let active=self.calendar.agenda==agenda;
+            let tab=c.hit(x,33.0,44.0,18.0,("calendar-view",agenda));
+            if active || tab.hovered() {
+                c.fill(x,35.0,44.0,14.0,7.0,if active {theme::BTN_HOVER}else{theme::BTN});
+            }
+            c.centered_text(x+22.0,42.0,label,9.5,W::Semibold,if active{theme::WHITE}else{theme::GRAY},H::Center);
+            if tab.clicked() && !active {
+                if agenda {self.show_calendar_agenda(current_month);}
+                else {
+                    self.calendar.agenda=false;
+                    self.select_calendar_month(calendar::month_start(self.calendar.view.day));
+                }
+            }
+        }
+        self.draw_calendar_sync(c,muted);
+        if self.calendar.agenda {
+            if c.live && self.calendar.view.month<current_month {self.show_calendar_agenda(current_month);}
+            self.draw_calendar_agenda(c,today,now,accent,muted);
+            return;
+        }
+
+        c.seg((155.0,36.0),(155.0,208.0),0.6,Color32::from_gray(38));
+        let day=self.calendar.view.day;
+        let weekday=if crate::locale::is_english() { short_weekday(day) } else {
+            ["星期一","星期二","星期三","星期四","星期五","星期六","星期日"][day.weekday().num_days_from_monday() as usize]
+        };
+        let date_width=c.text(34.0,65.0,&day.format(crate::tr!("%-m月%-d日", "%b %-d", "%-d %b")).to_string(),13.0,W::Semibold,theme::WHITE,H::Left);
+        c.text(40.0+date_width,65.0,weekday,8.0,W::Regular,accent,H::Left);
+        if let Some(lunar)=crate::lunar_calendar::for_date(day) {
+            draw_calendar_annotation(c,&lunar);
+        }
+        let month_y=89.0;
+        let weekday_y=103.0;
+        let grid_y=117.0;
+        let row_h=16.0;
+        let month=self.calendar.view.month;
+        c.centered_text(45.0,month_y,"‹",14.0,W::Regular,muted,H::Center);
+        c.centered_text(87.0,month_y,&month.format(crate::tr!("%Y年%-m月", "%b %Y", "%b %Y")).to_string(),9.5,W::Regular,theme::GRAY,H::Center);
+        c.centered_text(129.0,month_y,"›",14.0,W::Regular,muted,H::Center);
+        for (x,next) in [(38.0,false),(122.0,true)] {
+            if c.hit(x,month_y-8.0,14.0,16.0,("calendar-month",next)).clicked(){
+                let date=if next{month.checked_add_months(chrono::Months::new(1))}else{month.checked_sub_months(chrono::Months::new(1))};
+                if let Some(date)=date{self.select_calendar_day(date);}
+            }
+        }
+        let column_width=17.0;
+        let column_x=|i:usize|43.0+i as f32*column_width;
+        let week_labels=if crate::locale::is_vietnamese() {["2","3","4","5","6","7","CN"]} else if crate::locale::is_english() {["M","T","W","T","F","S","S"]} else {["一","二","三","四","五","六","日"]};
+        for (i,label) in week_labels.iter().enumerate(){c.centered_text(column_x(i),weekday_y,label,9.0,W::Regular,muted,H::Center);}
+        let grid=calendar::month_grid(self.calendar.view.month);
+        let mut dots=HashMap::<NaiveDate,Vec<Source<'_>>>::new();
+        for (event,source) in self.calendar_sources(self.calendar.view.month) {
+            let Some((start,last))=event_days(event) else{continue;};
+            if last<grid[0] || start>grid[41]{continue;}
+            for date in grid.iter().filter(|date|start<=**date && **date<=last) {
+                dots.entry(*date).or_default().push(source);
+            }
+        }
+        let dots:std::collections::HashMap<_,_>=dots.into_iter().map(|(date,sources)|(date,marker_colors(&sources))).collect();
+        for (i,date) in grid.iter().enumerate() {
+            let x=column_x(i%7);let y=grid_y+(i/7) as f32*row_h;
+            let selected=*date==self.calendar.view.day;
+            let hit=c.hit(x-column_width/2.0,y-7.0,column_width,row_h,("calendar-day",date));
+            if selected || hit.hovered(){c.circle(x,y-0.6,6.3,if selected{accent}else{Color32::from_gray(36)});}
+            if *date==today && !selected{c.ring(x,y-0.6,6.3,0.8,accent);}
+            let color=if selected{theme::WHITE}else if date.month()!=self.calendar.view.month.month(){Color32::from_gray(82)}else{Color32::from_gray(219)};
+            c.centered_text(x,y,&date.day().to_string(),10.2,W::Regular,color,H::Center);
+            if let Some(colors)=dots.get(date){for (i,color) in colors.iter().enumerate(){c.circle(x+(i as f32-(colors.len()-1) as f32/2.0)*2.8,y+8.6,0.9,*color);}}
+            if hit.on_hover_text(date.format(crate::tr!("%Y年%m月%d日", "%b %-d, %Y", "%-d %b, %Y")).to_string()).clicked(){self.select_calendar_day(*date);}
+        }
+        let day=self.calendar.view.day;
+        let label=if day==today {crate::tr!("今天", "Today", "Hôm nay")} else {short_weekday(day)};
+        let heading=format!("{label} · {}",day.format(crate::tr!("%-m月%-d日", "%b %-d", "%-d %b")));
+        c.text(167.0,44.0,&heading,8.8,W::Semibold,accent,H::Left);
+        #[cfg(feature="sdk-js")]
+        if let Some(marker)=self.plugins.calendar_annotation(&env.today).filter(|_|day==today) {
+            let label=marker.lines().next().unwrap_or_default().trim();
+            let text=c.fit(label,8.5,W::Regular,52.0);
+            c.centered_text(376.0,44.0,&text,8.5,W::Regular,muted,H::Right);
+        }
+        let focus=self.calendar.view.focus.clone();
+        let scroll_to_focus=if c.live{std::mem::take(&mut self.calendar.view.scroll_to_focus)}else{false};
+        let mut first=self.calendar.view.first;
+        let all_events=self.calendar_entries(day);
+        let ended_count=all_events.iter().filter(|entry|has_ended(entry.event,now)).count();
+        let show_ended=self.calendar.view.show_ended;
+        let mut events:Vec<_>=all_events.into_iter().filter(|entry|show_ended || !has_ended(entry.event,now)).collect();
+        events.sort_by_key(|entry|(has_ended(entry.event,now),!entry.event.all_day,entry.event.start));
+        let mut connect=false;let mut add_local=false;let mut toggle_ended=false;
+        let featured_index=featured_index(&events,focus.as_deref(),now);
+        let upcoming=self.calendar_upcoming_entries(day,today,now);
+        let remaining_count=events.len()+upcoming.len()-usize::from(featured_index.is_some());
+        let max=remaining_count.saturating_sub(DAY_ROWS);
+        if scroll_to_focus {
+            first=events.iter().enumerate().filter(|(index,_)|Some(*index)!=featured_index)
+                .position(|(_,entry)|focus.as_deref()==Some(entry_key(entry.event).as_str())).unwrap_or(0);
+        }
+        first=first.min(max);
+        if featured_index.is_none() {
+            let message=if self.calendar.view.loading && events.is_empty(){crate::tr!("正在获取日程…", "Loading events…", "Đang tải sự kiện…")}else if !self.calendar.view.error.is_empty() && events.is_empty(){crate::tr!("暂时无法获取日程", "Couldn't load events", "Không thể tải sự kiện")}else if !self.calendar.view.warning.is_empty() && events.is_empty(){crate::tr!("部分日程未同步", "Some events haven't synced", "Một số sự kiện chưa đồng bộ")}else if ended_count>0 && events.is_empty(){crate::tr!("当天日程已结束", "Today's events have ended", "Các sự kiện hôm nay đã kết thúc")}else if events.is_empty(){crate::tr!("当天暂无日程", "No events today", "Hôm nay không có sự kiện")}else{crate::tr!("暂无待开始的定时日程", "No upcoming timed events", "Không có sự kiện có giờ sắp tới")};
+            c.centered_text(271.0,76.0,message,11.0,W::Regular,theme::GRAY,H::Center);
+            if events.is_empty(){
+                let (button,b)=paint::capsule(c,214.0,93.0,70.0,20.0,"calendar-empty-add",theme::BTN,theme::BTN_HOVER);
+                b.centered_text(249.0,103.0,crate::tr!("＋ 添加日程", "+ Add event", "+ Thêm sự kiện"),9.0,W::Regular,theme::WHITE,H::Center);
+                if button.clicked(){add_local=true;}
+                if self.calendar_configs().is_empty(){
+                    c.centered_text(326.0,103.0,crate::tr!("连接日历", "Connect", "Kết nối"),9.0,W::Regular,muted,H::Center);
+                    if c.hit(290.0,93.0,72.0,20.0,"calendar-connect").clicked(){connect=true;}
+                }
+                if !upcoming.is_empty(){
+                    c.text(169.0,123.0,crate::tr!("后续日程", "Upcoming events", "Sự kiện sắp tới"),8.5,W::Semibold,accent,H::Left);
+                }
+            }
+        }
+        if ended_count>0 {
+            c.centered_text(248.0,44.0,&crate::tr!("{sign} 已结束 {ended_count}", "{sign} Ended {ended_count}", "{sign} Đã kết thúc {ended_count}"; sign=if show_ended{"-"}else{"+"}),8.0,W::Regular,muted,H::Left);
+            if c.hit(242.0,34.0,76.0,18.0,"calendar-toggle-ended").clicked(){toggle_ended=true;}
+        }
+        let mut clicked=None;let mut ignored=None;let mut edit_local=None;
+        let featured=featured_index.and_then(|i|events.get(i)).into_iter().map(|entry|(day,entry,true));
+        let remaining=events.iter().enumerate().filter(|(index,_)|Some(*index)!=featured_index).map(|(_,entry)|(day,entry,false))
+            .chain(upcoming.iter().map(|(date,entry)|(*date,entry,false))).skip(first).take(DAY_ROWS);
+        for (i,(date,entry,featured)) in featured.chain(remaining).enumerate() {
+            let event=entry.event;
+            let (y,height,cy,size,mut x,icon_size)=if featured{(52.0,68.0,93.0,14.0,168.0,16.0)}else{let y=130.0+(i-usize::from(featured_index.is_some())) as f32*18.8;(y,18.8,y+8.0,10.2,204.0,13.0)};
+            let key=entry_key(event);
+            let selected=focus.as_deref()==Some(key.as_str());
+            let hit=c.hit(164.0,y,214.0,height,("calendar-event",&key));
+            if selected || hit.hovered(){c.fill(164.0,y,214.0,height,5.0,Color32::from_gray(if selected{29}else{20}));}
+            let time=event_time(event,date);
+            if featured {
+                c.centered_text(167.0,68.0,&time,23.0,W::Semibold,theme::WHITE,H::Left);
+                let status=event_status(event,now,today);
+                let width=(c.text_w(&status,7.5,W::Semibold)+14.0).max(46.0);
+                let ended=event.end.is_some_and(|end|end<=now);
+                c.fill(366.0-width,60.0,width,14.0,7.0,if ended{theme::BTN}else{Color32::from_rgb(28,48,68)});
+                c.centered_text(366.0-width/2.0,67.0,&status,7.5,W::Semibold,if ended{muted}else{accent},H::Center);
+                if let Some(end)=event.end.and_then(|end|chrono::DateTime::from_timestamp(end,0)).map(|end|end.with_timezone(&chrono::Local)) {
+                    let label=if event.all_day {crate::tr!("截至 {date}", "Through {date}", "Đến {date}"; date=(end-chrono::Duration::seconds(1)).format(crate::tr!("%m-%d", "%b %-d", "%-d %b")))}else{crate::tr!("{date} 结束", "Ends {date}", "Kết thúc {date}"; date=end.format(if end.date_naive()==day{"%H:%M"}else{crate::tr!("%m-%d %H:%M", "%b %-d %H:%M", "%-d %b %H:%M")}))};
+                    c.centered_text(168.0,110.0,&label,8.4,W::Regular,muted,H::Left);
+                }
+                c.seg((167.0,121.0),(376.0,121.0),0.6,Color32::from_gray(39));
+            }else{
+                let time_x=if date==day {169.0}else{
+                    c.centered_text(169.0,cy,&date.format("%m/%d").to_string(),8.7,W::Semibold,accent,H::Left);
+                    x=236.0;
+                    201.0
+                };
+                c.centered_text(time_x,cy,&c.fit(&time,8.7,W::Regular,33.0),8.7,W::Regular,if selected{accent}else{muted},H::Left);
+            }
+            let sources=entry.sources.iter().map(|source|source.label()).collect::<Vec<_>>().join(" · ");
+            let mut kinds=Vec::new();
+            for source in &entry.sources {
+                let key=source.icon_key();
+                if kinds.contains(&key){continue;}
+                kinds.push(key);
+                source_icon(c,*source,x,cy-icon_size/2.0,icon_size);
+                x+=icon_size+if featured{5.0}else{2.0};
+            }
+            let can_ignore=entry.sources.iter().any(|source|matches!(source,Source::Mail(_)));
+            let is_local=entry.sources.contains(&Source::Local);
+            let title_right=if can_ignore || is_local{352.0}else{371.0};
+            c.centered_text(x+2.0,cy,&c.fit(&event.title,size,W::Semibold,title_right-x-2.0),size,W::Semibold,if has_ended(event,now){muted}else{theme::WHITE},H::Left);
+            if is_local {
+                c.centered_text(365.0,cy,crate::tr!("编辑", "Edit", "Sửa"),7.5,W::Regular,accent,H::Center);
+                if c.hit(354.0,cy-8.0,23.0,16.0,("calendar-edit-local",event.uid.as_str())).clicked(){edit_local=Some(event.uid.clone());}
+            }
+            if can_ignore {
+                let button=c.hit(357.0,cy-8.0,18.0,16.0,("calendar-ignore-mail",entry_key(event))).on_hover_text(crate::tr!("忽略此邮件日程；可在邮件详情恢复", "Ignore this event. Restore it in the email details.", "Bỏ qua sự kiện này. Khôi phục trong chi tiết email."));
+                paint::close(c,366.0,cy,3.0,if button.hovered(){theme::WHITE}else{muted});
+                if button.clicked(){ignored=Some(event.clone());}
+            }
+            if hit.on_hover_text(format!("{}\n{}\n{}",event.title,event.at,sources)).clicked(){clicked=Some((date,key));}
+        }
+        if remaining_count>DAY_ROWS {c.text(376.0,208.0,&crate::tr!("列表 {start}–{end} / {remaining_count}", "List {start}–{end} / {remaining_count}", "Danh sách {start}–{end} / {remaining_count}"; start=first+1,end=(first+DAY_ROWS).min(remaining_count)),7.0,W::Regular,muted,H::Right);}
+        self.calendar.view.first=first;
+        if toggle_ended{self.calendar.view.show_ended=!show_ended;self.calendar.view.first=0;}
+        if let Some((date,key))=clicked{
+            if date!=day {
+                self.select_calendar_day(date);
+                self.calendar.view.scroll_to_focus=true;
+            }
+            self.calendar.view.focus=Some(key);
+        }
+        if let Some(uid)=edit_local{self.open_calendar_editor(Some(&uid));}
+        if add_local{self.open_calendar_editor(None);}
+        if let Some(event)=ignored{self.toggle_mail_event(&event);}
+        // 从日程窗口「连接日历」进来：直接打开设置页的添加日历弹窗。
+        if connect {self.settings_tab=8;self.calendar.form.show_add_dialog();self.open_settings();}
+    }
+
+    fn draw_calendar_agenda(&mut self,c:&Card,today:NaiveDate,now:i64,accent:Color32,muted:Color32) {
+        let month=self.calendar.view.month;
+        let one_month=chrono::Months::new(1);
+        let previous=month.checked_sub_months(one_month).filter(|date|*date>=calendar::month_start(today));
+        c.centered_text(220.0,42.0,&month.format(crate::tr!("%Y年%-m月", "%b %Y", "%b %Y")).to_string(),9.5,W::Regular,theme::GRAY,H::Center);
+        for (date,x,label,hint) in [
+            (previous,171.0,"‹",crate::tr!("上个月", "Previous month", "Tháng trước")),
+            (month.checked_add_months(one_month),269.0,"›",crate::tr!("下个月", "Next month", "Tháng sau")),
+        ] {
+            let color=if let Some(date)=date {
+                let button=c.hit(x-11.0,33.0,22.0,18.0,("agenda-month",label)).on_hover_text(hint);
+                if button.clicked(){self.show_calendar_agenda(date);return;}
+                if button.hovered(){theme::WHITE}else{theme::GRAY}
+            }else{Color32::from_gray(70)};
+            c.centered_text(x,42.0,label,15.0,W::Regular,color,H::Center);
+        }
+        c.seg((34.0,52.0),(378.0,52.0),0.6,Color32::from_gray(38));
+
+        let entries=self.agenda_entries(today);
+        let max=entries.len().saturating_sub(AGENDA_ROWS);
+        let first=self.calendar.agenda_first.min(max);
+        if entries.is_empty() {
+            let message=if self.calendar.view.loading {crate::tr!("正在获取日程…", "Loading events…", "Đang tải sự kiện…")}
+                else if !self.calendar.view.error.is_empty() {crate::tr!("暂时无法获取日程", "Couldn't load events", "Không thể tải sự kiện")}
+                else if !self.calendar.view.warning.is_empty() {crate::tr!("部分日程未同步", "Some events haven't synced", "Một số sự kiện chưa đồng bộ")}
+                else {crate::tr!("这个月暂无日程", "No events this month", "Không có sự kiện trong tháng này")};
+            c.centered_text(210.0,118.0,message,11.0,W::Regular,theme::GRAY,H::Center);
+        }
+        let mut previous_day=None;
+        let mut selected=None;
+        for (index,(day,entry)) in entries.iter().skip(first).take(AGENDA_ROWS).enumerate() {
+            let event=entry.event;
+            let y=AGENDA_TOP+index as f32*AGENDA_ROW_H;
+            let cy=y+AGENDA_ROW_H/2.0;
+            let key=entry_key(event);
+            let row=c.hit(34.0,y,338.0,AGENDA_ROW_H,("agenda-event",day,&key));
+            if row.hovered(){c.fill(34.0,y,338.0,AGENDA_ROW_H,5.0,theme::CARD);}
+            let new_day=previous_day!=Some(*day);
+            if index>0 {
+                c.seg((if new_day{36.0}else{134.0},y),(369.0,y),0.6,Color32::from_gray(if new_day{43}else{34}));
+            }
+            if new_day {
+                let weekday=short_weekday(*day);
+                let label=if *day==today{crate::tr!("今天", "Today", "Hôm nay")}else{weekday};
+                c.centered_text(41.0,cy,&day.format(crate::tr!("%-m月%-d日", "%b %-d", "%-d %b")).to_string(),10.3,W::Semibold,theme::WHITE,H::Left);
+                c.centered_text(102.0,cy,label,8.6,W::Regular,if *day==today{accent}else{muted},H::Left);
+            }
+            previous_day=Some(*day);
+            let ended=has_ended(event,now);
+            c.centered_text(134.0,cy,&event_time(event,*day),9.2,W::Regular,muted,H::Left);
+            source_icon(c,entry.sources[0],174.0,cy-6.5,13.0);
+            c.centered_text(194.0,cy,&c.fit(&event.title,10.5,W::Semibold,172.0),10.5,W::Semibold,if ended{muted}else{theme::WHITE},H::Left);
+            let sources=entry.sources.iter().map(|source|source.label()).collect::<Vec<_>>().join(" · ");
+            if row.on_hover_text(format!("{}\n{}\n{}",event.title,event.at,sources)).clicked(){
+                selected=Some((*day,key,ended));
+            }
+        }
+        if max>0 {
+            let height=AGENDA_ROWS as f32*AGENDA_ROW_H;
+            let thumb=(height*AGENDA_ROWS as f32/entries.len() as f32).max(16.0);
+            let y=AGENDA_TOP+(height-thumb)*first as f32/max as f32;
+            c.fill(376.0,y,2.0,thumb,1.0,theme::BTN_HOVER);
+        }
+        self.calendar.agenda_first=first;
+        if let Some((day,key,ended))=selected {
+            self.calendar.agenda=false;
+            self.select_calendar_day(day);
+            self.calendar.view.show_ended=ended;
+            self.calendar.view.focus=Some(key);
+            self.calendar.view.scroll_to_focus=true;
+        }
+    }
+}

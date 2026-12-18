@@ -1,0 +1,25 @@
+[package]
+name = "punibot-pet"
+version.workspace = true
+edition.workspace = true
+description = "DX12 DirectComposition zero-border transparent Desktop Pet overlay for PUNI"
+
+[dependencies]
+punibot-mascot = { path = "../punibot-mascot" }
+serde.workspace = true
+serde_json.workspace = true
+raw-window-handle = "0.6"
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "direct-composition", "default_fonts"] }
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

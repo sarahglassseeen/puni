@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html id="XF" lang="en-US" class="has-no-js template-thread_view">
+<head>
+<meta charset="utf-8" />
+<title>NAS wakes up every night | Home Server Forum</title>
+</head>
+<body data-template="thread_view">
+<div class="p-pageWrapper" id="top">
+<header class="p-header"><div class="p-header-logo"><a href="https://forum.example/"><img src="/logo.png" alt="Home Server Forum" width="220" height="40" /></a></div></header>
+<div class="p-navSticky"><nav class="p-nav"><ul class="p-nav-list"><li><a href="/">Forums</a></li><li><a href="/whats-new/">What's new</a></li><li><a href="/members/">Members</a></li></ul></nav></div>
+<div class="p-body"><div class="p-body-inner">
+<ul class="p-breadcrumbs"><li><a href="/"><span>Home</span></a></li><li><a href="/forums/nas/"><span>NAS</span></a></li></ul>
+<div class="p-body-header"><div class="p-title"><h1 class="p-title-value"><span class="label label--primary">Solved</span><span class="label-append">&nbsp;</span>NAS wakes up every night</h1></div>
+<div class="p-description"><ul class="listInline"><li>Thread starter <a href="/members/tuan.12/" class="username">tuan_hn</a></li><li>Start date <time class="u-dt" datetime="2026-10-03T21:14:05+0200" title="Oct 3, 2026 at 9:14 PM">Oct 3, 2026</time></li></ul></div></div>
+<div class="p-body-main p-body-main--withSidebar"><div class="p-body-content"><div class="p-body-pageContent">
+<div class="block block--messages"><div class="block-container lbContainer"><div class="block-body js-replyNewMessageContainer">
+<article class="message message--post js-post" data-author="tuan_hn" data-content="post-101" id="js-post-101">
+<div class="message-inner"><div class="message-cell message-cell--user"><section class="message-user"><div class="message-avatar"><a href="/members/tuan.12/" class="avatar"><img src="/avatars/12.jpg" alt="tuan_hn" width="96" height="96" /></a></div><div class="message-userDetails"><h4 class="message-name"><a href="/members/tuan.12/" class="username"><span itemprop="name">tuan_hn</span></a></h4><h5 class="userTitle message-userTitle">New member</h5></div></section></div>
+<div class="message-cell message-cell--main"><div class="message-main"><header class="message-attribution message-attribution--split"><ul class="message-attribution-main listInline"><li><time class="u-dt" datetime="2026-10-03T21:14:05+0200">Oct 3, 2026</time></li></ul><ul class="message-attribution-opposite"><li><a href="/threads/nas.55/post-101" class="message-attribution-gadget" data-xf-init="share-tooltip"><i class="fa--xf" aria-hidden="true"></i></a></li><li><a href="/threads/nas.55/post-101" rel="nofollow">#1</a></li></ul></header>
+<div class="message-content"><div class="message-userContent"><article class="message-body"><div class="bbWrapper">My NAS wakes at 3 am although no job is planned. The log shows:<br />
+<div class="bbCodeBlock bbCodeBlock--screenLimited bbCodeBlock--code"><div class="bbCodeBlock-title">Code:</div><div class="bbCodeBlock-content" dir="ltr"><pre class="bbCodeCode" dir="ltr" data-xf-init="code-block" data-lang=""><code>03:00:01 kernel: r8169: eth0: link up
+03:00:04 smbd[812]:   connect from 192.168.1.23</code></pre></div></div>What can it be?</div></article></div></div>
+<footer class="message-footer"><div class="reactionsBar"><a href="/posts/101/reactions">mira likes this</a></div></footer></div></div></div>
+</article>
+<article class="message message--post js-post" data-author="mira" data-content="post-102" id="js-post-102">
+<div class="message-inner"><div class="message-cell message-cell--user"><section class="message-user"><div class="message-userDetails"><h4 class="message-name"><a href="/members/mira.7/" class="username"><span itemprop="name">mira</span></a></h4></div></section></div>
+<div class="message-cell message-cell--main"><div class="message-main"><header class="message-attribution"><ul class="message-attribution-main listInline"><li><time datetime="2026-10-04T08:02:00+0200">Oct 4, 2026</time></li></ul></header>
+<div class="message-content"><article class="message-body"><div class="bbWrapper"><blockquote class="bbCodeBlock bbCodeBlock--quote"><div class="bbCodeBlock-title"><a href="/goto/post?id=101" class="bbCodeBlock-sourceJump">tuan_hn said:</a></div><div class="bbCodeBlock-content"><div class="bbCodeBlock-expandContent">connect from 192.168.1.23</div></div></blockquote>That is a PC on your network. Windows looks for network drives at night; turn off <b>Wake on LAN</b> for &quot;magic packet and pattern&quot;:<br /><br />Device Manager &gt; network card &gt; Power Management.</div></article></div></div></div></div>
+</article>
+<article class="message message--post js-post" data-author="tuan_hn" data-content="post-103" id="js-post-103">
+<div class="message-inner"><div class="message-cell message-cell--user"><section class="message-user"><h4 class="message-name"><a href="/members/tuan.12/" class="username">tuan_hn</a></h4></section></div>
+<div class="message-cell message-cell--main"><div class="message-content"><article class="message-body"><div class="bbWrapper">That was it, thanks!</div></article></div></div></div>
+</article>
+</div></div></div>
+<div class="block"><div class="block-container"><h3 class="block-header">Similar threads</h3><div class="block-body related-threads"><ul><li><a href="/threads/1">NAS does not sleep</a></li><li><a href="/threads/2">Disk spins up at night</a></li><li><a href="/threads/3">Which UPS for a NAS?</a></li><li><a href="/threads/4">SMB slow after update</a></li></ul></div></div></div>
+</div></div>
+<div class="p-body-sidebar"><div class="block"><h3>Members online</h3><ul><li><a href="/members/1">anna</a></li><li><a href="/members/2">bob</a></li><li><a href="/members/3">chen</a></li></ul></div></div>
+</div></div></div>
+<footer class="p-footer" id="footer"><div class="p-footer-inner"><a href="/help/">Help</a><a href="/misc/terms/">Terms</a></div></footer>
+</div>
+</body>
+</html>

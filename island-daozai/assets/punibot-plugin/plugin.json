@@ -1,0 +1,21 @@
+{
+  "id": "punibot.island",
+  "name": "PUNI",
+  "author": "PUNI",
+  "version": "1.1.0",
+  "api": 1,
+  "runtime": "js",
+  "entry": "main.js",
+  "cover": "cover.png",
+  "owner": "status",
+  "capabilities": ["status.page", "status.canvas", "action", "timer", "storage", "island.pinned"],
+  "refreshSeconds": 5,
+  "dataVersion": 1,
+  "permissions": {"source.read": "loopback"},
+  "settings": [],
+  "statusLayout": {
+    "components": [{"type": "canvas"}],
+    "canvasFields": [{"key": "prompt", "rect": [22, 209, 316, 22], "placeholder": "Hỏi PUNI…", "action": "ask"}],
+    "style": {"accent": "#EF8E30", "surface": "plain"}
+  }
+}

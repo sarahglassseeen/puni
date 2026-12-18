@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" data-color-mode="auto">
+<head>
+<meta charset="utf-8">
+<title>Wide characters overlap the border · Issue #87 · lintel-rs/lintel · GitHub</title>
+<script type="application/json" data-target="react-app.embeddedData">{"payload":{"preloadedQueries":[{"queryName":"IssueViewerViewQuery","result":{"data":{"repository":{"issue":{"body":"<b>x</b>"}}}}}]}}</script>
+</head>
+<body class="logged-out env-production page-responsive">
+<div data-turbo-body><a href="#start-of-content" class="js-skip-to-content">Skip to content</a>
+<header class="HeaderMktg" role="banner"><a href="/login">Sign in</a></header>
+<div class="application-main"><main><react-app app-name="issues-react" data-ssr="true"><div data-target="react-app.reactRoot">
+<div data-testid="issue-viewer-container"><div class="IssueViewer-module__mainContainer">
+<div data-testid="issue-header" class="HeaderViewer-module__header"><div class="prc-PageHeader"><h1 data-component="PH_Title" class="prc-PageHeader-Title"><bdi class="markdown-title" data-testid="issue-title">Wide characters overlap the border</bdi><span class="f1-light">#87</span></h1><div class="prc-PageHeader-Actions"><button type="button">New issue</button><button type="button" aria-label="Copy link"><svg aria-hidden="true"></svg></button></div></div><div class="HeaderMetadata-module__metadata"><span data-testid="header-state" class="prc-StateLabel">Open</span></div></div>
+<div class="Box-sc-mainContent"><div data-testid="issue-body"><h2 class="sr-only">Description</h2>
+<div data-testid="issue-body-viewer" class="IssueBodyViewer-module__box"><div data-testid="issue-body-header" class="IssueBodyHeader-module__header"><a data-testid="issue-body-header-avatar" href="https://github.com/kimlee" aria-label="@kimlee's profile"><img src="https://avatars.githubusercontent.com/u/1?v=4&amp;size=80" alt="@kimlee" width="40" height="40"></a><div class="IssueBodyHeader-module__details"><a data-testid="issue-body-header-author" href="https://github.com/kimlee">kimlee</a><span> opened </span><a data-testid="issue-body-header-link" href="https://github.com/lintel-rs/lintel/issues/87#issue-3001"><relative-time datetime="2026-11-28T09:30:00.000Z"><template shadowrootmode="open">on Nov 28, 2026</template></relative-time></a></div></div>
+<div class="markdown-body NewMarkdownViewer-module__safe-html-box" data-testid="markdown-body" data-team-hovercards-enabled="true"><p dir="auto">With CJK text the right border moves by one cell per character:</p>
+<div class="highlight highlight-text-shell-session notranslate"><pre>┌──────┐
+│ 日本語│
+└──────┘</pre></div>
+<p dir="auto">Expected: the border stays. Version <code class="notranslate">0.4.0</code>, Windows Terminal, see <a class="issue-link js-issue-link" data-hovercard-type="pull_request" href="https://github.com/lintel-rs/lintel/pull/80">#80</a>.</p></div></div></div>
+<div data-testid="issue-timeline-container"><h2 class="sr-only">Activity</h2>
+<div data-wrapper-timeline-id="c1" class="LayoutHelpers-module__timelineElement"><div data-testid="comment-viewer-outer-box-IC_1"><div class="react-issue-comment"><div data-testid="comment-header"><a data-testid="avatar-link" href="https://github.com/orsolya"><img alt="@orsolya" width="24" height="24" src="https://avatars.githubusercontent.com/u/2"></a><a data-testid="avatar-link" href="https://github.com/orsolya">orsolya</a> <a href="#issuecomment-1">on <relative-time datetime="2026-11-29T12:00:00.000Z">Nov 29, 2026</relative-time></a><span class="Label">Member</span></div><div class="markdown-body" data-testid="markdown-body"><p dir="auto">Thanks. <code class="notranslate">width()</code> counts characters, not cells. A fix is in <a href="https://github.com/lintel-rs/lintel/pull/88">#88</a>; can you try <strong>main</strong>?</p></div></div></div></div>
+</div></div>
+<div data-testid="issue-viewer-metadata-container"><div data-testid="issue-viewer-metadata-pane" class="MetadataSidebar"><h2 class="sr-only">Metadata</h2><div><h3>Assignees</h3><span>No one assigned</span></div><div><h3>Labels</h3><a href="/lintel-rs/lintel/issues?q=label%3Abug">bug</a></div></div></div>
+</div></div></div></react-app></main></div>
+<footer class="footer" role="contentinfo"><a href="https://docs.github.com/">Docs</a></footer></div>
+</body>
+</html>

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en" data-color-mode="auto" data-light-theme="light" data-dark-theme="dark" data-a11y-animated-images="system">
+<head>
+<meta charset="utf-8">
+<title>GitHub - lintel-rs/lintel: A small layout engine for terminal apps · GitHub</title>
+<meta name="description" content="A small layout engine for terminal apps. Contribute to lintel-rs/lintel development by creating an account on GitHub.">
+<meta name="route-pattern" content="/:user_id/:repository" data-turbo-transient>
+<script crossorigin="anonymous" type="application/javascript" src="https://github.githubassets.com/assets/environment-4ae2.js" defer="defer"></script>
+</head>
+<body class="logged-out env-production page-responsive" style="word-wrap: break-word;">
+<div class="position-relative header-wrapper js-header-wrapper"><a href="#start-of-content" data-skip-target-assigned="false" class="px-2 py-4 color-bg-accent-emphasis color-fg-on-emphasis show-on-focus js-skip-to-content">Skip to content</a>
+<header class="HeaderMktg header-logged-out js-details-container" role="banner"><h2 class="sr-only">Navigation Menu</h2><div class="d-flex"><a href="/login" class="HeaderMktg-link">Sign in</a><nav aria-label="Global"><ul><li><button type="button" aria-expanded="false">Platform</button></li><li><a href="/pricing">Pricing</a></li></ul></nav></div></header></div>
+<div id="start-of-content" class="show-on-focus"></div>
+<div class="application-main" data-commit-hovercards-enabled><div itemscope itemtype="http://schema.org/SoftwareSourceCode"><main id="js-repo-pjax-container">
+<div id="repository-container-header" class="pt-3 hide-full-screen"><div class="d-flex"><strong itemprop="name" class="mr-2 flex-self-stretch"><a href="/lintel-rs/lintel">lintel</a></strong><span class="Label Label--secondary v-align-middle mr-1">Public</span></div><nav data-pjax="#js-repo-pjax-container" aria-label="Repository" class="js-repo-nav UnderlineNav"><ul class="UnderlineNav-body list-style-none"><li><a href="/lintel-rs/lintel"><span>Code</span></a></li><li><a href="/lintel-rs/lintel/issues"><span>Issues</span><span class="Counter">12</span></a></li><li><a href="/lintel-rs/lintel/pulls"><span>Pull requests</span></a></li></ul></nav></div>
+<turbo-frame id="repo-content-turbo-frame" target="_top"><div id="repo-content-pjax-container" class="repository-content"><h1 class="sr-only">lintel-rs/lintel</h1>
+<table aria-labelledby="folders-and-files" class="Table-module__Box"><thead><tr><th>Name</th><th>Last commit message</th><th>Last commit date</th></tr></thead><tbody><tr><td><a href="/lintel-rs/lintel/tree/main/src">src</a></td><td><a href="/lintel-rs/lintel/commit/1a2b">Fix wrapping of wide characters</a></td><td><relative-time datetime="2026-12-01T10:00:00Z"></relative-time></td></tr><tr><td><a href="/lintel-rs/lintel/blob/main/Cargo.toml">Cargo.toml</a></td><td><a href="/lintel-rs/lintel/commit/3c4d">Release 0.4.1</a></td><td><relative-time datetime="2026-11-20T10:00:00Z"></relative-time></td></tr></tbody></table>
+<div id="readme" class="Box md js-code-block-container"><div class="js-snippet-clipboard-copy-unpositioned"><article class="markdown-body entry-content container-lg" itemprop="text">
+<div class="markdown-heading" dir="auto"><h1 tabindex="-1" class="heading-element" dir="auto">lintel</h1><a id="user-content-lintel" class="anchor" aria-label="Permalink: lintel" href="#lintel"><svg class="octicon octicon-link" viewBox="0 0 16 16" version="1.1" width="16" height="16" aria-hidden="true"><path d="m7.775 3.275"></path></svg></a></div>
+<p dir="auto"><a href="https://crates.io/crates/lintel" rel="nofollow"><img src="https://camo.githubusercontent.com/4f9a/68747470733a2f2f696d672e736869656c64732e696f2f6372617465732f762f6c696e74656c" alt="Crates.io" data-canonical-src="https://img.shields.io/crates/v/lintel" style="max-width: 100%;"></a> <a href="https://github.com/lintel-rs/lintel/actions"><img src="https://github.com/lintel-rs/lintel/actions/workflows/ci.yml/badge.svg" alt="CI" style="max-width: 100%;"></a></p>
+<p dir="auto">Lintel places boxes, rows and columns in a terminal. It has <strong>no dependencies</strong> and works on Windows, Linux and macOS. <g-emoji class="g-emoji" alias="rocket">🚀</g-emoji></p>
+<div class="markdown-heading" dir="auto"><h2 tabindex="-1" class="heading-element" dir="auto">Usage</h2><a id="user-content-usage" class="anchor" aria-label="Permalink: Usage" href="#usage"><svg class="octicon octicon-link" width="16" height="16" aria-hidden="true"><path d="m7.775"></path></svg></a></div>
+<div class="highlight highlight-source-toml notranslate position-relative overflow-auto" dir="auto" data-snippet-clipboard-copy-content="[dependencies]
+lintel = &quot;0.4&quot;"><pre>[<span class="pl-en">dependencies</span>]
+<span class="pl-smi">lintel</span> = <span class="pl-s"><span class="pl-pds">"</span>0.4<span class="pl-pds">"</span></span></pre><div class="zeroclipboard-container"><clipboard-copy aria-label="Copy" class="ClipboardButton btn btn-invisible" value="[dependencies]" tabindex="0" role="button"><svg aria-hidden="true" class="octicon octicon-copy"></svg></clipboard-copy></div></div>
+<div class="highlight highlight-source-rust notranslate position-relative overflow-auto" dir="auto"><pre><span class="pl-k">use</span> lintel<span class="pl-kos">::</span><span class="pl-kos">{</span><span class="pl-v">Row</span><span class="pl-kos">,</span> <span class="pl-v">Text</span><span class="pl-kos">}</span><span class="pl-kos">;</span>
+
+<span class="pl-k">fn</span> <span class="pl-en">main</span><span class="pl-kos">(</span><span class="pl-kos">)</span> <span class="pl-kos">{</span>
+    <span class="pl-k">let</span> row = <span class="pl-smi">Row</span><span class="pl-kos">::</span><span class="pl-en">new</span><span class="pl-kos">(</span><span class="pl-kos">)</span><span class="pl-kos">.</span><span class="pl-en">push</span><span class="pl-kos">(</span><span class="pl-v">Text</span><span class="pl-kos">(</span><span class="pl-s">"a &lt; b"</span><span class="pl-kos">)</span><span class="pl-kos">)</span><span class="pl-kos">;</span>
+<span class="pl-kos">}</span></pre></div>
+<p dir="auto">See <a href="/lintel-rs/lintel/blob/main/docs/layout.md">the layout guide</a> and <a href="https://docs.rs/lintel" rel="nofollow">docs.rs/lintel</a>.</p>
+<ul class="contains-task-list"><li class="task-list-item"><input type="checkbox" id="" disabled="" class="task-list-item-checkbox" checked=""> Wrapping</li><li class="task-list-item"><input type="checkbox" id="" disabled="" class="task-list-item-checkbox"> Right-to-left text</li></ul>
+<p dir="auto">The project began as part of a file manager; it became a crate of its own when a second program needed it, and it is kept small on purpose: no widgets, no input handling, no colours. Those belong into the programs that use it.</p>
+<div class="markdown-heading" dir="auto"><h2 tabindex="-1" class="heading-element" dir="auto">License</h2><a id="user-content-license" class="anchor" aria-label="Permalink: License" href="#license"><svg aria-hidden="true"></svg></a></div>
+<p dir="auto">MIT or Apache-2.0, at your option.</p>
+</article></div></div>
+<div class="Layout-sidebar"><div class="BorderGrid about-margin"><h2 class="mb-3 h4">About</h2><p class="f4 my-3">A small layout engine for terminal apps</p><h3 class="sr-only">Topics</h3><div class="f6"><a href="/topics/rust" class="topic-tag">rust</a> <a href="/topics/tui" class="topic-tag">tui</a></div></div></div>
+</div></turbo-frame></main></div></div>
+<footer class="footer pt-8 pb-6 f6 color-fg-muted p-responsive" role="contentinfo"><h2 class="sr-only">Footer</h2><ul><li><a href="https://docs.github.com/site-policy/github-terms/github-terms-of-service">Terms</a></li><li><a href="https://docs.github.com/">Docs</a></li></ul></footer>
+</body>
+</html>

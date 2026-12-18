@@ -1,0 +1,208 @@
+# PUNI
+
+Trợ lý AI cho máy tính Windows, viết hoàn toàn bằng Rust: một file `PUNI.exe`, giao diện gốc (egui), Dynamic Island, linh vật cáo trên màn hình, nói chuyện bằng giọng nói và trò chuyện qua nhiều kênh chat. Không Python, không WebView.
+
+**Phát triển bởi CTY GILOTEX VN — <https://gilotex.pro.vn/>**
+
+---
+
+## PUNI làm được gì
+
+- **Chat với nhiều nhà cung cấp model** (OpenAI, Anthropic, DeepSeek, OpenRouter, Gemini, Groq, Ollama, LM Studio, Azure, Bedrock, Copilot, Codex… hơn 30). Chọn model của từng nhà cung cấp ngay dưới khung soạn tin; mỗi model có thông số riêng (token tối đa, cửa sổ ngữ cảnh, temperature, mức suy luận, hỗ trợ ảnh) trong Cài đặt → Nhà cung cấp.
+- **Agent làm việc trên máy**: đọc/sửa file, chạy lệnh (PowerShell, cmd, Git Bash), tìm web, MCP, skills, agent con (có thể chạy model khác khi người dùng yêu cầu), lập kế hoạch, mục tiêu, tác vụ theo lịch.
+- **Trợ lý lập trình**: kiểm tra sau mỗi lần sửa, chạy test liên quan, LSP, tìm mã, điểm khôi phục (`/rewind`), và chạy Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode… khi cần.
+- **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng ElevenLabs.
+- **Linh vật cáo** trên màn hình; cảm xúc và cử chỉ do chính model đang trả lời quyết định.
+- **Dynamic Island** phía trên màn hình (dựa trên 岛仔 / Daozai).
+- **Kênh chat**: Telegram, Discord, Slack, Email, Matrix, Mattermost, Signal, Feishu, DingTalk, WeCom, QQ, WeChat, WhatsApp, Microsoft Teams, Linear…
+- **Dán ảnh bằng Ctrl+V**, kéo thả file, đọc PDF/DOCX/XLSX/PPTX.
+- **Máy chủ API cục bộ** nói giao thức OpenAI / Claude / Gemini, chạy qua Gemini Web.
+
+## Build
+
+Yêu cầu: Windows 10/11, Rust stable (toolchain MSVC).
+
+```powershell
+cargo build --release -p punibot      # -> target/release/PUNI.exe
+cargo run -p punibot                  # bản debug, có cửa sổ console để xem log
+cargo test --workspace                # toàn bộ test
+```
+
+Thử app mà không đụng dữ liệu thật: đặt biến môi trường `PUNIBOT_HOME` trỏ tới một thư mục tạm trước khi chạy.
+
+## Cấu trúc thư mục
+
+| Thư mục | Nội dung |
+|---|---|
+| `crates/punibot-core` | Lõi: cấu hình, nhà cung cấp model, vòng lặp agent, tool, bộ nhớ, MCP, skill, lịch, kênh chat, giọng nói (ElevenLabs), Gemini Web |
+| `crates/punibot-channels` | Driver cho từng nền tảng chat |
+| `crates/punibot-app` | App `PUNI.exe`: giao diện egui, khay hệ thống, micro, "Hey PUNI", trang cài đặt |
+| `crates/punibot-mascot`, `crates/punibot-pet` | Linh vật cáo: khung xương, vật lý, cử chỉ; cửa sổ linh vật trên desktop |
+| `island-daozai/` | Dynamic Island (bản chép và vá của 岛仔 / Daozai) |
+| `vendor/` | Crate chép vào và vá (`egui_commonmark_backend`) |
+| `assets/` | Prompt mẫu, agent, skill có sẵn, icon, font icon, hình linh vật |
+| `scripts/mascot/` | Script đóng gói hình linh vật |
+| `THIRD_PARTY_LICENSES/` | Nguyên văn giấy phép của các dự án có mã được chép hoặc chuyển thể |
+
+---
+
+## Nguồn gốc: fork, mã lấy về và ý tưởng
+
+PUNI bắt đầu là bản viết lại bằng Rust của **nanobot**, rồi lấy thêm mã và ý tưởng từ các dự án dưới đây. Mỗi mục ghi rõ: của ai, dự án gì, trang web, giấy phép, PUNI lấy gì và nằm ở đâu. Danh sách gốc bằng tiếng Anh ở [`NOTICE.md`](NOTICE.md).
+
+### 1. Dự án gốc và mã chép nguyên vào (fork / vendored)
+
+| Dự án | Tác giả | Trang web | Giấy phép | PUNI lấy gì | Ở đâu |
+|---|---|---|---|---|---|
+| **nanobot** | Xubin Ren và cộng sự (HKUDS) | <https://github.com/HKUDS/nanobot> · <https://nanobot.wiki> | MIT | Dự án gốc mà PUNI port sang Rust: bảng nhà cung cấp model (`registry.py`), định dạng `config.json`, schema các tool, prompt và skill đầu tiên, phần lớn kênh chat (Email, Feishu, Linear, Matrix, Mochat, MS Teams, WeChat iLink, WhatsApp agent…), Agent Plugins, client tạo ảnh và chép lời. Prompt và hầu hết skill đã được viết lại. | `crates/punibot-core/src/registry.rs`, `config.rs`, `media_ai.rs`, `plugins.rs`, `crates/punibot-channels/src/*`, `assets/` |
+| **岛仔 / Daozai (xiaotang-daozai)** | 小唐的Token (Renly1994) và cộng sự Daozai | <https://github.com/Renly1994/xiaotang-daozai> | MIT | Toàn bộ Dynamic Island, chép ở commit `5cf28e3` rồi vá: chạy trong `PUNI.exe island`, trang trạng thái PUNI, nhúng trang cài đặt vào PUNI, thêm tiếng Việt, giao diện theo PUNI | `island-daozai/` (giấy phép: `island-daozai/LICENSE`) |
+| **egui_commonmark** | lampsitter | <https://github.com/lampsitter/egui_commonmark> | MIT OR Apache-2.0 | Bản chép crate `egui_commonmark_backend` 0.27.0, vá để có chữ đậm và giãn dòng | `vendor/egui_commonmark_backend/` |
+| **egui / eframe** | Emil Ernerfeldt và cộng sự | <https://github.com/emilk/egui> · <https://www.egui.rs> | MIT OR Apache-2.0 | Bản 0.31.1 của `eframe`, `egui`, `egui-wgpu`, `egui-winit` chép vào và vá cho Dynamic Island (PUNI dùng egui 0.38 từ crates.io) | `island-daozai/vendor/` |
+| **wgpu** | gfx-rs | <https://github.com/gfx-rs/wgpu> · <https://wgpu.rs> | MIT OR Apache-2.0 | `wgpu-hal` 24.0.4 chép vào và vá | `island-daozai/vendor/wgpu-hal` |
+| **rust-imap** | Jon Gjengset và cộng sự | <https://github.com/jonhoo/rust-imap> | MIT OR Apache-2.0 | `imap` 2.4.1 chép vào và vá | `island-daozai/vendor/imap` |
+| **tokio-imap** | Dirkjan Ochtman và cộng sự | <https://github.com/djc/imap-proto> | MIT OR Apache-2.0 | `imap-proto` 0.10.2 chép vào và vá | `island-daozai/vendor/imap-proto` |
+| **ureq** | Martin Algesten và cộng sự | <https://github.com/algesten/ureq> | MIT OR Apache-2.0 | `ureq` 2.12.1 chép vào và vá | `island-daozai/vendor/ureq` |
+| **HaloBattery** | HeyOkay và cộng sự | <https://github.com/HeyOkay/HaloBattery> | MIT (bản đã chép, xem `upstream/LICENSE`) | Đọc pin chuột, tai nghe không dây cho Dynamic Island | `island-daozai/vendor/halo-battery` |
+
+Dynamic Island còn dùng icon thương hiệu, cách làm và mã tham khảo của nhiều dự án khác (fly-island, lobe-icons, CodexBar, ai-usagebar…). Danh sách đầy đủ kèm giấy phép do Daozai ghi trong [`island-daozai/THIRD_PARTY_NOTICES.txt`](island-daozai/THIRD_PARTY_NOTICES.txt).
+
+### 2. Mã chuyển thể (viết lại theo mã của dự án khác)
+
+| Dự án | Tác giả | Trang web | Giấy phép | PUNI lấy gì | Ở đâu |
+|---|---|---|---|---|---|
+| **aizen** | Aizen authors (talmetis-labs) | <https://github.com/talmetis-labs/aizen> · <https://aizen.talmetis.com> | Apache-2.0 | Đọc ở release 0.7.13 và 0.7.14 rồi viết lại cho PUNI: cổng kiểm tra sau khi sửa, phát hiện lặp, lệnh slash tuỳ biến, đọc file hướng dẫn dự án, nhập hội thoại Claude Code / Codex, chế độ duyệt và luật lệnh chỉ đọc, tìm mã BM25, bộ tool LSP, hook, làm mới token đăng nhập, ghép nối cổng Aizen, gấp tool cũ cục bộ, không gửi lại ảnh trùng. "Aizen" là nhãn hiệu của Aizen authors; PUNI không phải Aizen. | `crates/punibot-core/src/coding/*`, `oauth.rs`, `oauth_aizen.rs`, `context_condense.rs`, `context.rs` (giấy phép và NOTICE: `THIRD_PARTY_LICENSES/aizen-*`) |
+| **gemini-web-to-api** | Nguyễn Tuấn Thành (ntthanh2603) | <https://github.com/ntthanh2603/gemini-web-to-api> | MIT | Port sang Rust: client Gemini Web dùng cookie trình duyệt (chat, ảnh, nhạc, video, canvas) và máy chủ API nói giao thức OpenAI / Claude / Gemini | `crates/punibot-core/src/gemini_web/`, `gemini_api/` |
+| **Phosphor Icons** | Helena Zhang, Tobias Fried (Phosphor Icons) | <https://phosphoricons.com> · <https://github.com/phosphor-icons/core> | MIT | Font icon `Phosphor.ttf` dùng cho mọi icon trong app; bảng mã ký tự lấy theo crate **egui-phosphor** của amPerl (<https://github.com/amPerl/egui-phosphor>, MIT OR Apache-2.0) | `assets/fonts/Phosphor.ttf`, `crates/punibot-app/src/icons.rs` |
+
+### 3. Ý tưởng tham khảo (không chép mã)
+
+Ngày 16/12/2026, vòng lặp agent, tool, skill, bộ nhớ và cách hỏi người dùng được làm lại sau khi đọc mã nguồn hoặc tài liệu công khai của khoảng bốn mươi agent. Mã và câu chữ là của PUNI; ý tưởng và con số lấy từ:
+
+| Dự án | Của ai / trang web | Giấy phép | Ý tưởng PUNI dùng |
+|---|---|---|---|
+| Codex | OpenAI — <https://github.com/openai/codex> | Apache-2.0 | Định dạng patch và cách khớp đoạn (`tools/patch.rs`), phiên exec, nội dung checkpoint hội thoại, khoá prompt cache, giao diện "Đã làm …" cuối lượt |
+| Every Code | just-every — <https://github.com/just-every/code> | Apache-2.0 | Lệnh chạy nền tự báo khi xong |
+| Gemini CLI, Qwen Code | Google — <https://github.com/google-gemini/gemini-cli>; Qwen — <https://github.com/QwenLM/qwen-code> | Apache-2.0 | Thoát vòng lặp, che output tool cũ, chế độ lập kế hoạch có file kế hoạch, câu hỏi có lựa chọn |
+| goose | Block — <https://github.com/aaif-goose/goose> | Apache-2.0 | Kiểm tra lặp, đánh giá tool chỉ đọc, kiểm tra cuối của mục tiêu |
+| forge | Antinomy — <https://github.com/tailcallhq/forgecode> | Apache-2.0 | Sửa tham số tool, nhắc khi lặp vô ích |
+| Mistral Vibe | Mistral AI — <https://github.com/mistralai/mistral-vibe> | Apache-2.0 | Hỏi lại một lần xem đã xong hết chưa |
+| Kimi CLI, Cline, Letta Code, vtcode | Moonshot AI, Cline, Letta, vinhnx — <https://github.com/MoonshotAI/kimi-cli> · <https://github.com/cline/cline> · <https://github.com/letta-ai/letta-code> · <https://github.com/vinhnx/VTCode> | Apache-2.0 | Ngân sách ngữ cảnh, đọc trước khi ghi, khối bộ nhớ, xem lại một cuộc chat đã lắng |
+| OpenCode, Kilo Code | SST / Anomaly — <https://opencode.ai>; Kilo — <https://github.com/Kilo-Org/kilocode> | MIT | Sửa file chịu được khoảng trắng sai, giữ output trong file, cắt tỉa, quyền theo agent |
+| Hermes Agent | Nous Research — <https://github.com/NousResearch/hermes-agent> | MIT | Hình dạng và giới hạn của tool `memory`, xem lại chat bằng tín hiệu rẻ, đặt tiêu đề, tìm toàn văn, tác vụ theo lịch chạy im lặng |
+| OpenClaw | <https://github.com/openclaw/openclaw> | MIT | Phát hiện chữ stream bị lặp, sửa transcript, danh sách skill vừa ngân sách |
+| oh-my-pi, pi-mono | can1357, badlogic — <https://github.com/can1357/oh-my-pi> · <https://github.com/earendil-works/pi> | MIT | Báo luật khi đụng tới file của nó, che bí mật |
+| OpenHands, gptme, mini-swe-agent, trae-agent, plandex | <https://github.com/OpenHands> · <https://github.com/gptme/gptme> · <https://github.com/SWE-agent/mini-swe-agent> · <https://github.com/bytedance/trae-agent> · <https://github.com/plandex-ai/plandex> | MIT | Phát hiện kẹt, điều kiện dừng, kiểm tra sau khi sửa |
+| superpowers | obra — <https://github.com/obra/superpowers> | MIT | Bố cục một lần review và một lần debug (skill có sẵn) |
+| Aider | Paul Gauthier — <https://github.com/Aider-AI/aider> · <https://aider.chat> | Apache-2.0 | Báo lỗi ngay sau khi sửa, chỉ lỗi mới |
+
+Claude Code, Copilot CLI, Cursor, Amp, Droid, Warp chỉ được tham khảo qua tài liệu công khai. Crush (FSL) và phần `engine/`, `proxy/` của rtk (BUSL) có được xem qua nhưng không lấy gì.
+
+Ngày 18/12/2026, khung chat và chuyển động được làm lại sau khi đọc mã hoặc ghi chú thiết kế của:
+
+| Dự án | Trang web | Ý tưởng PUNI dùng |
+|---|---|---|
+| AffectUI (flohoeller, MIT) | <https://www.affectui.com> · <https://github.com/flohoeller/affectui> | Mỗi vùng chỉ một chuyển động, nhóm bước tool nói việc đã làm, thời gian gập/mở |
+| Motion, anime.js, ola, shifty | <https://github.com/motiondivision/motion> · <https://github.com/juliangarnier/anime> · <https://github.com/franciscop/ola> · <https://github.com/jeremyckahn/shifty> | Đường cong ease-out, giảm chuyển động nhưng giữ đổi màu |
+| assistant-ui, Vercel AI SDK, streamdown | <https://github.com/assistant-ui/assistant-ui> · <https://github.com/vercel/ai> · <https://github.com/vercel/streamdown> | Chữ stream đều tốc độ, giữ lại markdown viết dở (`md_tail.rs`) |
+| OpenCode, Cherry Studio, Cline, Jan, Chatbox, LibreChat | <https://opencode.ai> · <https://github.com/CherryHQ/cherry-studio> · <https://github.com/janhq/jan> · <https://github.com/chatboxai/chatbox> · <https://github.com/LibreChat-AI/LibreChat> | Hiệu ứng ánh sáng chạy đều, không báo chờ dưới nửa giây, diff vẽ như review |
+| use-stick-to-bottom, LobeHub | <https://github.com/stackblitz-labs/use-stick-to-bottom> · <https://github.com/lobehub/lobehub> | Bám cuối hội thoại cho tới khi người dùng cuộn lên, nút "xuống mới nhất" có số đếm |
+| ZCode (ghi chú thiết kế), Zed, goose | <https://github.com/zai-org> · <https://github.com/zed-industries/zed> · <https://github.com/aaif-goose/goose> | Nhóm bước kể bước đang chạy rồi tóm tắt theo loại, trạng thái nằm trên icon của bước |
+| Emil Kowalski, Rauno Freiberg, Vercel Web Interface Guidelines, Apple HIG, Material 3, Fluent | <https://emilkowal.ski> · <https://rauno.me> · <https://vercel.com/design/guidelines> | Thời lượng theo tần suất dùng, không animate khi bấm phím, góc bo đồng tâm, bóng nhiều lớp, độ tương phản |
+
+### 4. Tài nguyên và công cụ
+
+| Thứ | Của ai / trang web | Ghi chú |
+|---|---|---|
+| Hình linh vật cáo | CTY GILOTEX VN | Vẽ bằng Nano Banana (Google) trên Google Flow, qua công cụ **gflow-cli** của ffroliva (<https://github.com/ffroliva/gflow-cli> · <https://ffroliva.github.io/gflow-cli/>, MIT); tách lớp và đóng gói bằng `scripts/mascot/` |
+| Earshot (phát hiện giọng nói) | pykeio — <https://github.com/pykeio/earshot> | MIT OR Apache-2.0, dùng qua crates.io |
+| Font chữ | Microsoft (Segoe UI, Cascadia Mono), Google Fonts (DM Sans) | Lấy từ Windows lúc chạy, không kèm trong repo |
+| Windows API | Microsoft | SAPI (nhận "Hey PUNI" khi chưa dạy giọng), GDI+ (đọc ảnh), waveIn/waveOut, DirectComposition, Job Object |
+
+### 5. Dịch vụ và công cụ bên ngoài PUNI kết nối tới (không có mã của họ trong repo)
+
+- **ElevenLabs** (<https://elevenlabs.io>): đọc câu trả lời và chép lời nói (Scribe).
+- **Nhà cung cấp model**: OpenAI, Anthropic, Google, DeepSeek, OpenRouter, Groq, Mistral, xAI, Moonshot, Zhipu, Qwen, Ollama, LM Studio, vLLM… (bảng đầy đủ ở `crates/punibot-core/src/registry.rs`).
+- **Gemini** trên web (<https://gemini.google.com>) bằng cookie của người dùng.
+- **CLI lập trình** do người dùng tự cài, PUNI chỉ gọi: Claude Code (Anthropic), Codex (OpenAI), Gemini CLI (Google), Qwen Code, OpenCode, GitHub Copilot CLI, Cursor, aizen, Antigravity, Kiro, Kimi, Droid.
+- **signal-cli** (AsamK — <https://github.com/AsamK/signal-cli>, GPL-3.0) chạy như tiến trình riêng cho kênh Signal; **NapCat / OneBot v11** cho QQ.
+- **Máy chủ MCP** trong danh mục cài nhanh (`assets/mcp_presets.json`): mỗi mục trỏ về repo của chính tác giả.
+
+### 6. Thư viện Rust dùng trực tiếp (crates.io)
+
+Các crate dưới đây được tải qua Cargo, không chép vào repo; phiên bản chính xác nằm trong `Cargo.lock`.
+
+| Crate | Phiên bản | Giấy phép | Trang |
+|---|---|---|---|
+| `ab_glyph` | 0.2.32 | Apache-2.0 | <https://github.com/alexheretic/ab-glyph> |
+| `aes` | 0.9.4 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/block-ciphers> |
+| `async-trait` | 0.1.92 | MIT OR Apache-2.0 | <https://github.com/dtolnay/async-trait> |
+| `base64` | 0.23.1 | MIT OR Apache-2.0 | <https://github.com/marshallpierce/rust-base64> |
+| `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT | <https://github.com/Lokathor/bytemuck> |
+| `chrono` | 0.4.45 | MIT OR Apache-2.0 | <https://github.com/chronotope/chrono> |
+| `chrono-tz` | 0.10.4 | MIT OR Apache-2.0 | <https://github.com/chronotope/chrono-tz> |
+| `clipboard-win` | 5.4.3 | BSL-1.0 | <https://github.com/DoumanAsh/clipboard-win> |
+| `cron` | 0.15.0 | MIT OR Apache-2.0 | <https://github.com/zslayton/cron> |
+| `digest_auth` | 0.3.1 | MIT | <https://git.ondrovo.com/packages/digest_auth_rs> |
+| `dirs` | 5.0.1 | MIT OR Apache-2.0 | <https://github.com/soc/dirs-rs> |
+| `earshot` | 2.0.0 | MIT OR Apache-2.0 | <https://github.com/pykeio/earshot> |
+| `eframe` | 0.38.0 | MIT OR Apache-2.0 | <https://github.com/emilk/egui/tree/main/crates/eframe> |
+| `egui-wgpu` | 0.31.1 | MIT OR Apache-2.0 | <https://github.com/emilk/egui/tree/master/crates/egui-wgpu> |
+| `egui_commonmark` | 0.27.0 | MIT OR Apache-2.0 | <https://github.com/lampsitter/egui_commonmark> |
+| `egui_extras` | 0.38.0 | MIT OR Apache-2.0 | <https://github.com/emilk/egui> |
+| `flate2` | 1.1.11 | MIT OR Apache-2.0 | <https://github.com/rust-lang/flate2-rs> |
+| `futures-util` | 0.3.34 | MIT OR Apache-2.0 | <https://github.com/rust-lang/futures-rs> |
+| `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 | <https://github.com/strawlab/iana-time-zone> |
+| `image` | 0.25.10 | MIT OR Apache-2.0 | <https://github.com/image-rs/image> |
+| `imap` | 2.4.1 | Apache-2.0/MIT | <https://github.com/jonhoo/rust-imap> |
+| `imap-proto` | 0.10.2 | MIT/Apache-2.0 | <https://github.com/djc/tokio-imap> |
+| `keyring` | 3.6.3 | MIT OR Apache-2.0 | <https://github.com/hwchen/keyring-rs> |
+| `libsqlite3-sys` | 0.30.1 | MIT | <https://github.com/rusqlite/rusqlite> |
+| `lopdf` | 0.47.0 | MIT | <https://github.com/J-F-Liu/lopdf> |
+| `mailparse` | 0.18.0 | 0BSD | <https://github.com/staktrace/mailparse> |
+| `memmap2` | 0.9.12 | MIT OR Apache-2.0 | <https://github.com/RazrFalcon/memmap2-rs> |
+| `minijinja` | 2.24.0 | Apache-2.0 | <https://github.com/mitsuhiko/minijinja> |
+| `native-tls` | 0.2.18 | MIT OR Apache-2.0 | <https://github.com/rust-native-tls/rust-native-tls> |
+| `pollster` | 0.4.0 | Apache-2.0/MIT | <https://github.com/zesterer/pollster> |
+| `qrcode` | 0.14.1 | MIT OR Apache-2.0 | <https://github.com/kennytm/qrcode-rust> |
+| `quick-xml` | 0.41.0 | MIT | <https://github.com/tafia/quick-xml> |
+| `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib | <https://github.com/rust-windowing/raw-window-handle> |
+| `regex` | 1.13.2 | MIT OR Apache-2.0 | <https://github.com/rust-lang/regex> |
+| `reqwest` | 0.12.28 | MIT OR Apache-2.0 | <https://github.com/seanmonstar/reqwest> |
+| `rfd` | 0.18.0 | MIT | <https://github.com/PolyMeilex/rfd> |
+| `ring` | 0.17.14 | Apache-2.0 AND ISC | <https://github.com/briansmith/ring> |
+| `roxmltree` | 0.19.0 | MIT OR Apache-2.0 | <https://github.com/RazrFalcon/roxmltree> |
+| `rquickjs` | 0.8.1 | MIT | <https://github.com/DelSkayn/rquickjs> |
+| `rrule` | 0.14.0 | MIT OR Apache-2.0 | <https://github.com/fmeringdal/rust-rrule> |
+| `rusqlite` | 0.32.1 | MIT | <https://github.com/rusqlite/rusqlite> |
+| `rust-embed` | 8.14.0 | MIT | <https://pyrossh.dev/repos/rust-embed> |
+| `serde` | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
+| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
+| `svgtypes` | 0.13.0 | MIT/Apache-2.0 | <https://github.com/RazrFalcon/svgtypes> |
+| `tokio` | 1.54.1 | MIT | <https://github.com/tokio-rs/tokio> |
+| `tokio-rustls` | 0.26.6 | MIT OR Apache-2.0 | <https://github.com/rustls/tokio-rustls> |
+| `tokio-tungstenite` | 0.29.0 | MIT | <https://github.com/snapview/tokio-tungstenite> |
+| `tray-icon` | 0.27.0 | MIT OR Apache-2.0 | <https://github.com/tauri-apps/tray-icon> |
+| `tungstenite` | 0.29.0 | MIT OR Apache-2.0 | <https://github.com/snapview/tungstenite-rs> |
+| `ureq` | 2.12.1 | MIT OR Apache-2.0 | <https://github.com/algesten/ureq> |
+| `url` | 2.5.9 | MIT OR Apache-2.0 | <https://github.com/servo/rust-url> |
+| `urlencoding` | 2.1.3 | MIT | <https://github.com/kornelski/rust_urlencoding> |
+| `uuid` | 1.29.3 | Apache-2.0 OR MIT | <https://github.com/uuid-rs/uuid> |
+| `walkdir` | 2.5.1 | Unlicense/MIT | <https://github.com/BurntSushi/walkdir> |
+| `wasmi` | 0.46.0 | MIT OR Apache-2.0 | <https://github.com/wasmi-labs/wasmi> |
+| `webpki-roots` | 1.0.12 | CDLA-Permissive-2.0 | <https://github.com/rustls/webpki-roots> |
+| `wgpu` | 24.0.5 | MIT OR Apache-2.0 | <https://github.com/gfx-rs/wgpu> |
+| `windows` | 0.58.0 | MIT OR Apache-2.0 | <https://github.com/microsoft/windows-rs> |
+| `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | <https://github.com/microsoft/windows-rs> |
+| `winresource` | 0.1.34 | MIT | <https://github.com/BenjaminRi/winresource> |
+| `zip` | 9.9.0 | MIT | <https://github.com/zip-rs/zip2> |
+| `zstd` | 0.13.6 | BSD-3-Clause | <https://github.com/gyscos/zstd-rs> |
+
+---
+
+## Giấy phép
+
+- Phần mã riêng của PUNI: © 2026 CTY GILOTEX VN — <https://gilotex.pro.vn/>.
+- Mọi phần của bên thứ ba giữ giấy phép gốc của họ: xem [`NOTICE.md`](NOTICE.md), [`THIRD_PARTY_LICENSES/`](THIRD_PARTY_LICENSES), [`island-daozai/LICENSE`](island-daozai/LICENSE), [`island-daozai/THIRD_PARTY_NOTICES.txt`](island-daozai/THIRD_PARTY_NOTICES.txt) và các file `LICENSE*` trong `vendor/`, `island-daozai/vendor/`, `assets/fonts/`.
+- Tên và logo của các sản phẩm được nhắc tới thuộc về chủ sở hữu của chúng.
+
+**CTY GILOTEX VN** · <https://gilotex.pro.vn/>

@@ -1,0 +1,392 @@
+//! A local HTTP API in front of Gemini Web, the Rust counterpart of
+//! gemini-web-to-api's server: OpenAI (`/openai/v1`, also bare `/v1`),
+//! Claude (`/claude/v1`, bare `/v1/messages`) and Gemini (`/gemini/v1beta`,
+//! bare `/v1beta`) protocols, image, music and video generation, deep
+//! research, and `/admin/cookies` for pushing fresh cookies.
+//!
+//! It uses the `gemini_web` provider's settings (cookie, account slot,
+//! proxy). Its own settings live in `config.json` under `geminiApi`
+//! ([`Settings`]); [`sync`] starts, restarts or stops it after a change.
+//! Unlike the Go server, an `apiKey` may be required on every route.
+
+pub mod http;
+mod claude;
+mod common;
+mod gemini;
+mod jobs;
+mod openai;
+mod research;
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::gemini_web as gw;
+use crate::state::AppState;
+use http::{Reply, Request};
+
+pub const DEFAULT_PORT: u16 = 4981;
+/// Bodies over this are refused (base64 images and files fit).
+const MAX_BODY: usize = 32 << 20;
+
+/// `geminiApi` in config.json.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    /// Required on every route when set (Bearer, `x-api-key`, `x-goog-api-key` or `?key=`).
+    pub api_key: String,
+    /// Enables `/admin/cookies` (Bearer).
+    pub admin_key: String,
+    /// Requests per minute per client address; 0 = no limit.
+    pub rate_limit: u32,
+    pub video_timeout_minutes: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { enabled: false, host: "127.0.0.1".into(), port: DEFAULT_PORT, api_key: String::new(), admin_key: String::new(), rate_limit: 0, video_timeout_minutes: 10 }
+    }
+}
+
+impl Settings {
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        let d = Self::default();
+        let Some(v) = cfg.extra.get("geminiApi").filter(|v| v.is_object()) else { return d };
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(|s| s.trim().to_string());
+        let n = |k: &str| v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.trim().parse().ok())));
+        Self {
+            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            host: s("host").filter(|h| !h.is_empty()).unwrap_or(d.host),
+            // 0: any free port (tests).
+            port: n("port").filter(|p| *p <= 65535).map(|p| p as u16).unwrap_or(d.port),
+            api_key: s("apiKey").unwrap_or_default(),
+            admin_key: s("adminKey").unwrap_or_default(),
+            rate_limit: n("rateLimitPerMinute").unwrap_or(0) as u32,
+            video_timeout_minutes: n("videoTimeoutMinutes").filter(|m| *m > 0).unwrap_or(10).min(60),
+        }
+    }
+
+    /// Store into `cfg.extra["geminiApi"]`, keeping keys this build does not know.
+    pub fn write(&self, cfg: &mut crate::config::Config) {
+        let mut o = cfg.extra.get("geminiApi").and_then(Value::as_object).cloned().unwrap_or_default();
+        o.insert("enabled".into(), json!(self.enabled));
+        o.insert("host".into(), json!(self.host));
+        o.insert("port".into(), json!(self.port));
+        o.insert("apiKey".into(), json!(self.api_key));
+        o.insert("adminKey".into(), json!(self.admin_key));
+        o.insert("rateLimitPerMinute".into(), json!(self.rate_limit));
+        o.insert("videoTimeoutMinutes".into(), json!(self.video_timeout_minutes));
+        cfg.extra.insert("geminiApi".into(), Value::Object(o));
+    }
+
+    /// The address clients use.
+    pub fn base_url(&self) -> String {
+        let host = if self.host == "0.0.0.0" || self.host == "::" { "127.0.0.1" } else { self.host.as_str() };
+        format!("http://{host}:{}", self.port)
+    }
+}
+
+/// A random key for the API or admin routes.
+pub fn new_key() -> String {
+    let mut b = [0u8; 20];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b);
+    format!("pk-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+}
+
+/// What the Settings page shows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Status {
+    /// The listening address while running.
+    pub running: Option<String>,
+    pub error: Option<String>,
+}
+
+struct Running {
+    settings: Settings,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+static SERVER: LazyLock<tokio::sync::Mutex<Option<Running>>> = LazyLock::new(Default::default);
+static STATUS: LazyLock<std::sync::Mutex<Status>> = LazyLock::new(Default::default);
+
+pub fn status() -> Status {
+    STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+fn set_status(s: Status) {
+    if let Ok(mut g) = STATUS.lock() {
+        *g = s;
+    }
+}
+
+/// Start, restart or stop the server to match the config.
+pub async fn sync(state: &Arc<AppState>) {
+    let settings = Settings::from_config(&*state.config.read().await);
+    let mut server = SERVER.lock().await;
+    if server.as_ref().is_some_and(|r| r.settings == settings) {
+        return;
+    }
+    if let Some(old) = server.take() {
+        let _ = old.stop.send(());
+        // Let the listener close before binding the port again.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    if !settings.enabled {
+        set_status(Status::default());
+        return;
+    }
+    let listener = match http::bind(&settings.host, settings.port).await {
+        Ok(l) => l,
+        Err(e) => {
+            set_status(Status { running: None, error: Some(e) });
+            return;
+        }
+    };
+    let addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| format!("{}:{}", settings.host, settings.port));
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let api = Arc::new(Api { state: state.clone(), settings: settings.clone(), limiter: std::sync::Mutex::new(HashMap::new()), client: tokio::sync::Mutex::new(None) });
+    tokio::spawn(http::serve(
+        listener,
+        MAX_BODY,
+        move |req: Request| {
+            let api = api.clone();
+            async move { api.handle(req).await }
+        },
+        async {
+            let _ = stop_rx.await;
+        },
+    ));
+    set_status(Status { running: Some(addr), error: None });
+    *server = Some(Running { settings, stop });
+}
+
+/// One running server's shared state.
+pub(crate) struct Api {
+    pub state: Arc<AppState>,
+    pub settings: Settings,
+    limiter: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
+    /// The Gemini Web client, rebuilt when the provider's settings change.
+    client: tokio::sync::Mutex<Option<(String, gw::Client)>>,
+}
+
+/// Which protocol a route speaks (for its error format).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proto {
+    OpenAi,
+    Claude,
+    Gemini,
+}
+
+/// An error in the protocol's shape.
+pub(crate) fn error(proto: Proto, status: u16, kind: &str, message: &str) -> Reply {
+    match proto {
+        Proto::Claude => Reply::json(status, &json!({ "type": "error", "error": { "type": kind, "message": message } })),
+        _ => Reply::json(status, &json!({ "error": { "message": message, "type": kind } })),
+    }
+}
+
+/// A provider error as (status, type).
+pub(crate) fn provider_status(e: &crate::providers::ProviderError, proto: Proto) -> (u16, &'static str) {
+    use crate::providers::ErrorKind as K;
+    let claude = proto == Proto::Claude;
+    match e.kind {
+        K::BadRequest | K::Overflow | K::OutputCap | K::Refused => (400, "invalid_request_error"),
+        K::TooLarge => (413, "invalid_request_error"),
+        K::NoModel => (404, if claude { "not_found_error" } else { "invalid_request_error" }),
+        K::NoApiKey | K::Auth => (503, if claude { "overloaded_error" } else { "service_unavailable" }),
+        K::RateLimited | K::Quota => (429, "rate_limit_error"),
+        K::Timeout => (504, "api_error"),
+        K::Cancelled => (499, "api_error"),
+        K::Network | K::Server => (502, "api_error"),
+        K::Other => (500, "api_error"),
+    }
+}
+
+pub(crate) fn provider_error(proto: Proto, e: &crate::providers::ProviderError) -> Reply {
+    let (status, kind) = provider_status(e, proto);
+    error(proto, status, kind, &e.message)
+}
+
+fn constant_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn bearer(req: &Request) -> Option<String> {
+    let h = req.header("authorization")?.trim();
+    let (scheme, token) = h.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_string())
+}
+
+impl Api {
+    /// The Gemini Web client for the current provider settings.
+    pub async fn client(&self) -> Result<gw::Client, crate::providers::ProviderError> {
+        let rt = crate::config::gemini_web_runtime(&*self.state.config.read().await);
+        let key = format!("{}|{:?}|{}|{:?}", rt.api_key, rt.account, rt.api_base, rt.proxy);
+        let mut slot = self.client.lock().await;
+        if let Some((k, c)) = slot.as_ref() {
+            if *k == key {
+                return Ok(c.clone());
+            }
+        }
+        let c = gw::Client::new(&self.state.http, &rt)?;
+        *slot = Some((key, c.clone()));
+        Ok(c)
+    }
+
+    fn authorized(&self, req: &Request) -> bool {
+        let want = self.settings.api_key.as_str();
+        if want.is_empty() {
+            return true;
+        }
+        let given = bearer(req)
+            .or_else(|| req.header("x-api-key").map(str::to_string))
+            .or_else(|| req.header("x-goog-api-key").map(str::to_string))
+            .or_else(|| req.query_param("key"))
+            .unwrap_or_default();
+        constant_eq(given.trim(), want)
+    }
+
+    /// `Err(retry_after_secs)` when the client is over its limit.
+    fn rate_limited(&self, peer: &str) -> Result<(), u64> {
+        let max = self.settings.rate_limit;
+        if max == 0 {
+            return Ok(());
+        }
+        let mut map = self.limiter.lock().unwrap();
+        let now = Instant::now();
+        map.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+        let entry = map.entry(peer.to_string()).or_insert((now, 0));
+        entry.1 += 1;
+        if entry.1 > max {
+            return Err(60u64.saturating_sub(now.duration_since(entry.0).as_secs()).max(1));
+        }
+        Ok(())
+    }
+
+    async fn handle(self: Arc<Self>, req: Request) -> Reply {
+        let path = req.path.trim_end_matches('/').to_string();
+        let path = if path.is_empty() { "/".to_string() } else { path };
+        if path == "/health" {
+            return Reply::json(200, &json!({ "status": "ok", "service": "punibot-gemini-web-api" }));
+        }
+        if let Err(wait) = self.rate_limited(&req.peer) {
+            return Reply::text(429, "Too Many Requests").with_header("Retry-After", &wait.to_string());
+        }
+        if path == "/admin/cookies" {
+            return self.admin(&req).await;
+        }
+        // Route: protocol and the path under its version prefix.
+        let anthropic = req.header("anthropic-version").is_some();
+        let (proto, rest) = if let Some(r) = path.strip_prefix("/openai/v1") {
+            (Proto::OpenAi, r)
+        } else if let Some(r) = path.strip_prefix("/claude/v1") {
+            (Proto::Claude, r)
+        } else if let Some(r) = path.strip_prefix("/gemini/v1beta").or_else(|| path.strip_prefix("/v1beta")) {
+            (Proto::Gemini, r)
+        } else if let Some(r) = path.strip_prefix("/v1") {
+            if r.starts_with("/messages") || (anthropic && r.starts_with("/models")) {
+                (Proto::Claude, r)
+            } else {
+                (Proto::OpenAi, r)
+            }
+        } else if path == "/" {
+            return self.index();
+        } else {
+            return Reply::json(404, &json!({ "status": 404, "error": "Not Found", "message": format!("Cannot {} {}", req.method, req.path) }));
+        };
+        if !self.authorized(&req) {
+            return error(proto, 401, if proto == Proto::Claude { "authentication_error" } else { "invalid_api_key" }, "missing or wrong API key");
+        }
+        let rest = rest.to_string();
+        let reply = match proto {
+            Proto::OpenAi => openai::route(&self, &req, &rest).await,
+            Proto::Claude => claude::route(&self, &req, &rest).await,
+            Proto::Gemini => gemini::route(&self, &req, &rest).await,
+        };
+        reply.unwrap_or_else(|| error(proto, 404, if proto == Proto::Claude { "not_found_error" } else { "not_found" }, &format!("Cannot {} {}", req.method, req.path)))
+    }
+
+    fn index(&self) -> Reply {
+        let base = self.settings.base_url();
+        Reply::json(
+            200,
+            &json!({
+                "service": "punibot Gemini Web API",
+                "openai": format!("{base}/v1 (or {base}/openai/v1)"),
+                "claude": format!("{base}/v1/messages (or {base}/claude/v1)"),
+                "gemini": format!("{base}/v1beta (or {base}/gemini/v1beta)"),
+                "routes": [
+                    "GET /v1/models", "POST /v1/chat/completions", "POST /v1/images/generations", "POST /v1/audio/speech",
+                    "POST|GET /v1/videos", "GET|DELETE /v1/videos/{id}", "GET /v1/videos/{id}/content",
+                    "POST /v1/messages", "POST /v1/messages/count_tokens",
+                    "GET /v1beta/models", "POST /v1beta/models/{model}:generateContent", "POST /v1beta/models/{model}:streamGenerateContent",
+                    "POST /v1beta/models/{model}:predictLongRunning", "GET /v1beta/models/{model}/operations/{id}", "GET /v1beta/files/{id}:download",
+                    "POST /gemini/v1beta/deepresearch", "POST /gemini/v1beta/deepresearch/stream", "POST /gemini/v1beta/interactions", "GET /gemini/v1beta/interactions/{id}",
+                    "GET|POST /admin/cookies", "GET /health"
+                ],
+                "models": "suffix a model with -canvas for canvas documents or -music for music"
+            }),
+        )
+    }
+
+    /// `/admin/cookies`: push a fresh Cookie header (saved as the provider's key) or read the session.
+    async fn admin(&self, req: &Request) -> Reply {
+        let key = self.settings.admin_key.as_str();
+        if key.is_empty() {
+            return Reply::json(404, &json!({ "status": 404, "error": "Not Found", "message": format!("Cannot {} {}", req.method, req.path) }));
+        }
+        if !bearer(req).is_some_and(|t| constant_eq(&t, key)) {
+            return Reply::json(401, &json!({ "error": "unauthorized" }));
+        }
+        let rt = crate::config::gemini_web_runtime(&*self.state.config.read().await);
+        match req.method.as_str() {
+            "GET" => match gw::cookie_status(&rt).await {
+                None => Reply::json(503, &json!({ "error": "no active Gemini session" })),
+                Some((fp, age, info)) => Reply::json(
+                    200,
+                    &json!({
+                        "psid_fingerprint": fp,
+                        "cache_age_seconds": age,
+                        "updated_at": info.updated_at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default(),
+                        "source": info.source,
+                    }),
+                ),
+            },
+            "POST" => {
+                let body = match req.json() {
+                    Ok(v) => v,
+                    Err(_) => return Reply::json(400, &json!({ "error": "invalid JSON body: expected {\"cookies\": \"<Cookie header>\"}" })),
+                };
+                let Some(header) = body.get("cookies").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty()).map(str::to_string) else {
+                    return Reply::json(400, &json!({ "error": "cookies is required" }));
+                };
+                match gw::push_cookies(&self.state.http, &rt, &header).await {
+                    Ok(changed) => {
+                        if changed {
+                            // Keep it: the provider's key is the configured cookie.
+                            let mut cfg = self.state.config.write().await;
+                            cfg.providers.entry("gemini_web".into()).or_default().api_key = Some(header.clone());
+                            let _ = crate::config::save_config(&cfg);
+                        }
+                        let info = gw::cookie_status(&crate::config::gemini_web_runtime(&*self.state.config.read().await)).await.map(|s| s.2).unwrap_or_default();
+                        Reply::json(
+                            200,
+                            &json!({
+                                "status": if changed { "updated" } else { "noop" },
+                                "source": if info.source.is_empty() { "config".to_string() } else { info.source },
+                                "updated_at": info.updated_at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default(),
+                            }),
+                        )
+                    }
+                    Err(e) if e.bad => Reply::json(400, &json!({ "error": e.message })),
+                    Err(e) => Reply::json(502, &json!({ "error": e.message })),
+                }
+            }
+            _ => Reply::json(405, &json!({ "error": "method not allowed" })),
+        }
+    }
+}

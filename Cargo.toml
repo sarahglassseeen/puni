@@ -1,0 +1,77 @@
+[workspace]
+resolver = "2"
+members = ["crates/punibot-core", "crates/punibot-channels", "crates/punibot-mascot", "crates/punibot-pet", "crates/punibot-app", "island-daozai"]
+# Daozai's patched copies of its dependencies (used only through the patches below).
+exclude = ["island-daozai/vendor", "vendor"]
+
+# Daozai (the island, crate `daozai`) pins patched eframe/egui 0.31 and a few
+# other crates; these patches only match those versions, so punibot's own
+# eframe/egui 0.38 still come from crates.io.
+[patch.crates-io]
+imap = { path = "island-daozai/vendor/imap" }
+imap-proto = { path = "island-daozai/vendor/imap-proto" }
+eframe = { path = "island-daozai/vendor/eframe" }
+egui = { path = "island-daozai/vendor/egui" }
+egui-wgpu = { path = "island-daozai/vendor/egui-wgpu" }
+egui-winit = { path = "island-daozai/vendor/egui-winit" }
+wgpu-hal = { path = "island-daozai/vendor/wgpu-hal" }
+ureq = { path = "island-daozai/vendor/ureq" }
+# Bold and headings in Markdown use PUNI's semibold face (vendor/egui_commonmark_backend/src/misc.rs).
+egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
+
+[workspace.package]
+version = "0.5.0"
+edition = "2021"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "io-util", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart", "socks"] }
+futures-util = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The island draws and animates every frame: keep its own code fast.
+[profile.release.package.daozai]
+opt-level = 3
+
+[profile.release.package.punibot-pet]
+opt-level = 3
+
+# Changing the mascot's outfit decodes ~50 pictures while she waits.
+[profile.release.package.punibot-mascot]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+debug = false
+
+# The voice detector runs on every bit of sound.
+[profile.dev.package.earshot]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+debug = false
+
+# Debug/test builds keep only line tables for our crates and no debug info
+# for dependencies, so target/ stays a few GB instead of tens of GB.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

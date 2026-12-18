@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" dir="ltr" class="docs-wrapper plugin-docs" data-has-hydrated="false">
+<head>
+<meta charset="UTF-8">
+<title data-rh="true">Retrying requests | Kestrel</title>
+<meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1">
+<meta data-rh="true" property="og:title" content="Retrying requests | Kestrel">
+<meta data-rh="true" name="description" content="How the Kestrel client retries failed requests.">
+<link rel="alternate" type="application/rss+xml" href="/blog/rss.xml" title="Kestrel Blog RSS Feed">
+<link rel="stylesheet" href="/assets/css/styles.8f1c.css">
+<style>.menu > li{display:block}</style>
+<script>(function(){var t="dark>light";document.documentElement.setAttribute("data-theme",t)})()</script>
+</head>
+<body class="navigation-with-keyboard">
+<div role="region" aria-label="Skip to main content"><a class="skipToContent_fXgn" href="#__docusaurus_skipToContent_fallback">Skip to main content</a></div>
+<div id="cookie-consent-banner" class="bannerRoot"><p>We use cookies to improve this site. Read our <a href="/privacy">privacy policy</a>.</p><button>Accept all</button><button>Reject</button></div>
+<nav aria-label="Main" class="navbar navbar--fixed-top"><div class="navbar__inner"><a class="navbar__brand" href="/"><b class="navbar__title">Kestrel</b></a><a class="navbar__item navbar__link" href="/docs">Docs</a><a class="navbar__item navbar__link" href="/api">API</a><a href="https://github.com/kestrel-http/kestrel" class="navbar__item">GitHub</a></div></nav>
+<div id="__docusaurus_skipToContent_fallback" class="main-wrapper mainWrapper_z2l0">
+<div class="docsWrapper_hBAB">
+<aside class="theme-doc-sidebar-container docSidebarContainer_YfHR"><div class="sidebarViewport_aRkj"><nav aria-label="Docs sidebar" class="menu thin-scrollbar"><ul class="theme-doc-sidebar-menu menu__list"><li><a class="menu__link" href="/docs/install">Installation</a></li><li><a class="menu__link" href="/docs/quickstart">Quick start</a></li><li><a class="menu__link menu__link--active" aria-current="page" href="/docs/retries">Retrying requests</a></li></ul></nav></div></aside>
+<main class="docMainContainer_TBSr"><div class="container padding-top--md"><div class="row"><div class="col docItemCol_VOVn"><div class="docItemContainer_Djhp">
+<article>
+<nav class="theme-doc-breadcrumbs" aria-label="Breadcrumbs"><ul class="breadcrumbs"><li class="breadcrumbs__item"><a aria-label="Home page" class="breadcrumbs__link" href="/"><svg viewBox="0 0 24 24"><path d="M10 19v-5h4v5" fill="currentColor"></path></svg></a></li><li class="breadcrumbs__item"><span class="breadcrumbs__link">Guides</span></li></ul></nav>
+<div class="theme-doc-markdown markdown">
+<header><h1>Retrying requests</h1></header>
+<p>A request that fails with a <strong>transient</strong> error is sent again. The wait before try <em>n</em> is <code>base * 2^n</code>, at most 10<sup>4</sup>&nbsp;ms.</p>
+<div class="theme-admonition theme-admonition-warning alert alert--warning"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 16 16"><path d="M8.893"></path></svg></span>warning</div><div class="admonitionContent_BuS1"><p>Only <code>GET</code> and <code>HEAD</code> are retried unless you opt in.</p></div></div>
+<h2 class="anchor anchorWithStickyNavbar_LWe7" id="options">Options<a href="#options" class="hash-link" aria-label="Direct link to Options" title="Direct link to Options">&#8203;</a></h2>
+<table><thead><tr><th>Option</th><th>Type</th><th style="text-align:right">Default</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>retries</code></td><td><code>number | false</code></td><td style="text-align:right">3</td><td>How often to try again.<br>0 turns it off.</td></tr>
+<tr><td><code>on</code></td><td><code>number[]</code></td><td style="text-align:right"><code>[429, 503]</code></td><td>Status codes, see <a href="./errors#codes">Errors</a></td></tr>
+</tbody></table>
+<h2 class="anchor anchorWithStickyNavbar_LWe7" id="example">Example<a href="#example" class="hash-link" title="Direct link to Example">&#8203;</a></h2>
+<div class="theme-tabs-container tabs-container"><ul role="tablist" aria-orientation="horizontal" class="tabs"><li role="tab" tabindex="0" aria-selected="true" class="tabs__item tabs__item--active">TypeScript</li><li role="tab" tabindex="-1" aria-selected="false" class="tabs__item">Python</li></ul><div class="margin-top--md">
+<div role="tabpanel" class="tabItem_Ymn6"><div class="language-ts codeBlockContainer_Ckt0 theme-code-block" style="--prism-color:#393A34"><div class="codeBlockTitle_OeMC">client.ts</div><div class="codeBlockContent_QJqH"><pre tabindex="0" class="prism-code language-ts codeBlock_bY9V thin-scrollbar"><code class="codeBlockLines_e6Vv"><span class="token-line" style="color:#393A34"><span class="token keyword">import</span><span class="token plain"> </span><span class="token punctuation">{</span><span class="token plain"> Client </span><span class="token punctuation">}</span><span class="token plain"> </span><span class="token keyword">from</span><span class="token plain"> </span><span class="token string">"kestrel"</span><span class="token punctuation">;</span><br></span><span class="token-line" style="color:#393A34"><span class="token plain" style="display:inline-block"></span><br></span><span class="token-line" style="color:#393A34"><span class="token keyword">const</span><span class="token plain"> client </span><span class="token operator">=</span><span class="token plain"> </span><span class="token keyword">new</span><span class="token plain"> Client</span><span class="token punctuation">(</span><span class="token punctuation">{</span><br></span><span class="token-line" style="color:#393A34"><span class="token plain">  retries</span><span class="token operator">:</span><span class="token plain"> </span><span class="token number">5</span><span class="token punctuation">,</span><br></span><span class="token-line" style="color:#393A34"><span class="token plain">  when</span><span class="token operator">:</span><span class="token plain"> r </span><span class="token operator">=&gt;</span><span class="token plain"> r</span><span class="token punctuation">.</span><span class="token plain">status </span><span class="token operator">&gt;=</span><span class="token plain"> </span><span class="token number">500</span><span class="token plain"> </span><span class="token operator">&amp;&amp;</span><span class="token plain"> r</span><span class="token punctuation">.</span><span class="token plain">method </span><span class="token operator">!==</span><span class="token plain"> </span><span class="token string">"POST"</span><span class="token punctuation">,</span><br></span><span class="token-line" style="color:#393A34"><span class="token punctuation">}</span><span class="token punctuation">)</span><span class="token punctuation">;</span><br></span></code></pre><div class="buttonGroup__atx"><button type="button" aria-label="Copy code to clipboard" title="Copy" class="clean-btn">Copy</button></div></div></div></div>
+<div role="tabpanel" class="tabItem_Ymn6" hidden=""><div class="language-python codeBlockContainer_Ckt0 theme-code-block"><pre class="prism-code language-python"><code><span class="token-line">client = kestrel.Client(<br></span><span class="token-line">    retries=5,<br></span><span class="token-line">)<br></span></code></pre></div></div>
+</div></div>
+<h3 class="anchor" id="steps">What happens<a href="#steps" class="hash-link" title="Direct link to What happens">&#8203;</a></h3>
+<ol><li>The response is read.</li><li>If it can be retried:<ul><li>the <a href="/docs/backoff?utm_source=docs&amp;utm_medium=link&amp;v=2">backoff</a> decides the wait</li><li>the request is sent again</li></ul></li><li><p>Otherwise the error is thrown.</p><pre><code class="language-bash">kestrel --retries 5 \
+  --verbose</code></pre></li></ol>
+</div>
+<footer class="theme-doc-footer docusaurus-mt-lg"><div class="row margin-top--sm theme-doc-footer-edit-meta-row"><a href="https://github.com/kestrel-http/kestrel/edit/main/docs/retries.md" target="_blank" class="theme-edit-this-page">Edit this page</a></div></footer>
+</article>
+<nav class="pagination-nav docusaurus-mt-lg" aria-label="Docs pages"><a class="pagination-nav__link pagination-nav__link--prev" href="/docs/quickstart"><div class="pagination-nav__sublabel">Previous</div><div class="pagination-nav__label">Quick start</div></a></nav>
+</div></div>
+<div class="col col--3"><div class="tableOfContents_bqdL thin-scrollbar theme-doc-toc-desktop"><ul class="table-of-contents table-of-contents__left-border"><li><a href="#options" class="table-of-contents__link toc-highlight">Options</a></li><li><a href="#example" class="table-of-contents__link toc-highlight">Example</a><ul><li><a href="#steps" class="table-of-contents__link toc-highlight">What happens</a></li></ul></li></ul></div></div>
+</div></div></main></div></div>
+<footer class="theme-layout-footer footer footer--dark"><div class="container container-fluid"><div class="footer__bottom text--center"><div class="footer__copyright">Copyright © 2026 Kestrel contributors.</div></div></div></footer>
+<script src="/assets/js/runtime~main.5d1c.js" defer="defer"></script>
+</body>
+</html>

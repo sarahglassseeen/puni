@@ -1,0 +1,696 @@
+//! Coding helpers in the agent loop, against a scripted fake OpenAI server:
+//! the verify gate, the loop guard, the task list, custom slash commands and
+//! project instructions.
+
+use punibot_core::commands::{self, Submitted, UserInput};
+use punibot_core::config::{Config, ProviderConfig};
+use punibot_core::db::DbStore;
+use punibot_core::events::{local_session_key, AgentEvent, BusEvent};
+use punibot_core::sessions;
+use punibot_core::state::AppState;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+
+struct Reply {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: String,
+    delay_ms: u64,
+}
+
+fn sse(chunks: &[Value]) -> Reply {
+    let mut body = String::new();
+    for c in chunks {
+        body.push_str(&format!("data: {c}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    Reply { status: 200, headers: vec![("content-type", "text/event-stream".into())], body, delay_ms: 0 }
+}
+
+fn text(t: &str) -> Reply {
+    sse(&[
+        json!({"choices": [{"delta": {"content": t}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+    ])
+}
+
+fn tool_call(id: &str, name: &str, args: Value) -> Reply {
+    sse(&[
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": id, "function": {"name": name, "arguments": args.to_string()}}]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+}
+
+type Script = Arc<dyn Fn(usize, &Value) -> Reply + Send + Sync>;
+
+/// Serves `/v1/chat/completions` from `script`; records every request body.
+async fn fake_server(script: Script, log: Arc<Mutex<Vec<Value>>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let script = script.clone();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let body_start;
+                let len;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        body_start = pos + 4;
+                        while buf.len() < body_start + len {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        break;
+                    }
+                }
+                let req: Value = serde_json::from_slice(&buf[body_start..body_start + len]).unwrap_or(Value::Null);
+                let idx = {
+                    let mut l = log.lock().unwrap();
+                    l.push(req.clone());
+                    l.len() - 1
+                };
+                let reply = script(idx, &req);
+                if reply.delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(reply.delay_ms)).await;
+                }
+                let mut head = format!("HTTP/1.1 {} X\r\ncontent-length: {}\r\nconnection: close\r\n", reply.status, reply.body.len());
+                for (k, v) in &reply.headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                let _ = sock.write_all(format!("{head}\r\n{}", reply.body).as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+fn test_state(api_base: &str) -> (Arc<AppState>, std::path::PathBuf) {
+    punibot_core::island::set_lang("en");
+    // Checkpoints, user commands and tokens go to a scratch data folder, never ~/.punibot.
+    static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| {
+        let h = std::env::temp_dir().join(format!("punibot-coding-home-{}", std::process::id()));
+        std::fs::create_dir_all(&h).unwrap();
+        std::env::set_var("PUNIBOT_HOME", &h);
+        h
+    });
+    assert_eq!(std::env::var("PUNIBOT_HOME").ok().as_deref(), home.to_str());
+    let root = std::env::temp_dir().join(format!("punibot-rec-{}", uuid::Uuid::new_v4().simple()));
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("hello.txt"), "hi").unwrap();
+    let mut cfg = Config::default();
+    cfg.agents.defaults.auto_title = false;
+    cfg.agents.defaults.workspace = ws.to_string_lossy().to_string();
+    cfg.agents.defaults.model = "fake-model".to_string();
+    cfg.agents.defaults.provider = "custom".to_string();
+    cfg.providers.insert(
+        "custom".to_string(),
+        ProviderConfig { api_base: Some(api_base.to_string()), api_key: Some("test".to_string()), ..Default::default() },
+    );
+    let db = DbStore::open(&root.join("sessions.sqlite3")).unwrap();
+    (AppState::new(cfg, db), root)
+}
+
+async fn send(state: &Arc<AppState>, chat_id: &str, text: &str) -> Submitted {
+    commands::submit(state, UserInput { chat_id: chat_id.into(), text: text.into(), attachments: vec![], model_preset: None, voice: false }).await
+}
+
+/// Collects this chat's events until its turn ends.
+async fn until_turn_end(bus: &mut broadcast::Receiver<BusEvent>, chat_id: &str) -> (Vec<AgentEvent>, String) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut seen = Vec::new();
+    loop {
+        let ev = tokio::time::timeout_at(deadline, bus.recv()).await.expect("turn timed out").unwrap();
+        if ev.chat_id.as_deref() != Some(chat_id) {
+            continue;
+        }
+        let parsed = ev.parsed();
+        if let AgentEvent::TurnEnd { outcome, .. } = &parsed {
+            let o = outcome.clone();
+            seen.push(parsed);
+            return (seen, o);
+        }
+        seen.push(parsed);
+    }
+}
+
+fn notices(events: &[AgentEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Message { kind: Some(k), text, .. } if k == "notice" => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn final_text(events: &[AgentEvent]) -> String {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            AgentEvent::StreamEnd { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+
+fn last_user(req: &Value) -> String {
+    req["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").map(|m| m["content"].to_string()).unwrap_or_default()
+}
+
+fn system(req: &Value) -> String {
+    req["messages"][0]["content"].as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_gate_sends_failures_back_for_a_fix() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c1", "write_file", json!({ "path": "a.txt", "content": "x" })),
+        1 => text("done"),
+        2 => tool_call("c2", "write_file", json!({ "path": "ok.txt", "content": "fixed" })),
+        _ => text("fixed it"),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    state.config.write().await.tools.coding.verify_command =
+        "if (Test-Path ok.txt) { 'all good' } else { Write-Output 'error: ok.txt is missing'; exit 1 }".into();
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "make the check pass").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    assert_eq!(final_text(&events), "fixed it");
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 4, "a fix round follows the failed check");
+    let fix = last_user(&log[2]);
+    assert!(fix.contains("[PUNI] After your edits the project check") && fix.contains("ok.txt is missing"), "{fix}");
+    let verify_steps: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Message { kind: Some(k), tool_events, .. } if k == "tool_hint" && tool_events.first().is_some_and(|t| t.name == "verify") => Some(tool_events[0].status.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(verify_steps, ["running", "error", "running", "done"]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// "All tests pass" is only believed when tests ran after the last change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_without_a_run_is_questioned_once() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c1", "write_file", json!({ "path": "a.txt", "content": "x" })),
+        1 => text("Done, all tests pass."),
+        _ => text("I did not run any tests."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "change a.txt").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", "I did not run any tests."));
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    assert!(last_user(&log[2]).contains("[PUNI]") && last_user(&log[2]).contains("test"), "{}", last_user(&log[2]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// After larger work the request is gone through once more. "OK" is not shown:
+/// the answer given before stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn larger_work_is_looked_over_before_it_ends() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0..=5 => tool_call(&format!("c{i}"), "write_file", json!({ "path": format!("f{i}.txt"), "content": "x" })),
+        6 => text("Six files are written."),
+        _ => text("OK"),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "write f0 to f5").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", "Six files are written."));
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 8);
+        assert!(last_user(&log[7]).contains("write f0 to f5") && last_user(&log[7]).contains("single word OK"));
+    }
+    let stored = state.db.lock().unwrap().get_messages(&local_session_key(&chat)).unwrap();
+    assert!(stored.last().unwrap().content.contains("Six files"), "{:?}", stored.last());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_in_circles_is_noticed_and_ended() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| if i < 8 { tool_call(&format!("c{i}"), "list_dir", json!({ "path": "." })) } else { text("I am stuck") });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "read it").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    assert_eq!(final_text(&events), "I am stuck");
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 9);
+    assert!(!last_user(&log[2]).contains("same result"), "twice can have a reason");
+    assert!(last_user(&log[3]).contains("3 times and got the same result"), "{}", last_user(&log[3]));
+    assert_eq!(log[8]["tool_choice"], "none", "the last call may not use tools");
+    assert_eq!(log[8]["tools"], log[0]["tools"], "but they stay in the request, for the cache");
+    assert!(notices(&events).iter().any(|n| n.contains("going in circles")), "{:?}", notices(&events));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_list_is_published_and_open_items_get_one_reminder() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c1", "todo_write", json!({ "todos": [{ "content": "Step A", "status": "in_progress" }, { "content": "Step B", "status": "pending" }] })),
+        1 => text("done"),
+        2 => tool_call("c2", "todo_write", json!({ "todos": [{ "content": "Step A", "status": "completed" }, { "content": "Step B", "status": "completed" }] })),
+        _ => text("all done"),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "do A and B").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    assert_eq!(final_text(&events), "all done");
+    let lists: Vec<usize> = events.iter().filter_map(|e| if let AgentEvent::Todos { todos } = e { Some(todos.len()) } else { None }).collect();
+    assert_eq!(lists, [2, 2]);
+    let log = log.lock().unwrap();
+    assert!(last_user(&log[2]).contains("[PUNI] Your task list") && last_user(&log[2]).contains("Step B"));
+    assert_eq!(log.len(), 4);
+    let stored = punibot_core::coding::todo::read(&state, &local_session_key(&chat));
+    assert!(stored.iter().all(|t| t.status == "completed"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_commands_and_project_instructions_reach_the_model() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, _| text("bonjour"));
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/dev\n").unwrap();
+    std::fs::write(ws.join("CLAUDE.md"), "Always answer in French.").unwrap();
+    std::fs::create_dir_all(ws.join(".punibot/commands")).unwrap();
+    std::fs::write(ws.join(".punibot/commands/greet.md"), "---\ndescription: Greet someone\n---\nSay hello to $1 and read @hello.txt").unwrap();
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "/greet Bob").await;
+    let (_events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    let log = log.lock().unwrap();
+    let user = last_user(&log[0]);
+    assert!(user.contains("Say hello to Bob") && user.contains("Contents of `hello.txt`"), "{user}");
+    let sys = system(&log[0]);
+    assert!(sys.contains("# Project instructions") && sys.contains("## CLAUDE.md") && sys.contains("Always answer in French."), "{sys}");
+    assert!(sys.contains("branch `dev`") && sys.contains("# Code\n"));
+    let tools: Vec<String> = log[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect();
+    assert!(tools.contains(&"git".to_string()) && tools.contains(&"todo_write".to_string()), "{tools:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_are_switched_by_their_whole_name() {
+    let (state, root) = test_state("http://127.0.0.1:9/v1");
+    for (dir, name) in [("pdf", "PDF Processing"), ("shared", "Shared")] {
+        let dir = root.join("workspace").join("skills").join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: x\n---\nDo it.")).unwrap();
+    }
+    let mut bus = state.subscribe();
+    let mut say = async |text: &str| {
+        assert_eq!(send(&state, "skills", text).await, Submitted::Command);
+        let reply = bus.recv().await.unwrap().payload["text"].as_str().unwrap().to_string();
+        (reply, state.config.read().await.agents.defaults.disabled_skills.clone())
+    };
+    assert_eq!(say("/skill disable PDF Processing").await, ("Skill `PDF Processing` disabled.".into(), vec!["PDF Processing".to_string()]));
+    let (list, _) = say("/skill").await;
+    assert!(list.contains("✗ `PDF Processing`") && list.contains("✓ `Shared`"), "{list}");
+    // Twice is once, whatever its capitals are.
+    assert_eq!(say("/skill disable pdf processing").await.1, ["PDF Processing"]);
+    assert_eq!(say("/skill enable `pdf processing`").await, ("Skill `PDF Processing` enabled.".into(), vec![]));
+    state.config.write().await.agents.defaults.disabled_skills = vec!["SHARED".into(), "Of another project".into()];
+    assert_eq!(say("/skill enable shared").await.1, ["Of another project"]);
+    assert!(say("/skill enable of another project").await.1.is_empty());
+    assert_eq!(say("/skill disable PDF").await, ("There is no skill `PDF`. `/skill` lists them.".into(), vec![]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imports_a_claude_code_conversation_as_a_chat() {
+    let (state, root) = test_state("http://127.0.0.1:9/v1");
+    let home = root.join("home");
+    let proj = root.join("workspace");
+    let dir = home.join(".claude").join("projects").join("C--proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cwd = proj.to_string_lossy().to_string();
+    let lines = [
+        json!({"type":"user","uuid":"u1","cwd":cwd,"message":{"role":"user","content":"add a README"}}),
+        json!({"type":"assistant","uuid":"a1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"README.md"}}]}}),
+        json!({"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+        json!({"type":"assistant","uuid":"a2","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"Added README.md."}]}}),
+    ];
+    std::fs::write(dir.join("s1.jsonl"), lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n")).unwrap();
+    std::env::set_var("PUNIBOT_FOREIGN_HOME", &home);
+    let found = punibot_core::coding::foreign::list(Some(&cwd), 10);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].title, "add a README");
+    let chat = punibot_core::coding::foreign::import(&state, &found[0]).await.unwrap();
+    let key = local_session_key(&chat);
+    let db = state.db.lock().unwrap();
+    let roles: Vec<String> = db.get_messages(&key).unwrap().iter().map(|m| m.role.clone()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+    let (events, _, _) = db.get_thread_events(&key, 1000).unwrap();
+    let kinds: Vec<String> = events.iter().filter_map(|e| e["event"].as_str().map(str::to_string)).collect();
+    assert_eq!(kinds, ["user_message", "message", "stream_end", "turn_end"]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hooks_block_and_annotate_tool_calls() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c1", "write_file", json!({ "path": "secret.env", "content": "x" })),
+        1 => tool_call("c2", "read_file", json!({ "path": "hello.txt" })),
+        _ => text("ok"),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    {
+        let mut cfg = state.config.write().await;
+        cfg.tools.coding.verify = false;
+        cfg.tools.coding.hooks = serde_json::from_value(json!({
+            "preTool": [{ "match": "write_file", "run": "$i = [Console]::In.ReadToEnd() | ConvertFrom-Json; if ($i.args.path -like '*.env') { [Console]::Error.Write('no .env files'); exit 2 }", "timeoutSecs": 60 }],
+            "postTool": [{ "match": "read_*", "run": "'{\"context\": \"checked by hook\"}'", "timeoutSecs": 60 }]
+        }))
+        .unwrap();
+    }
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "go").await;
+    let (_events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    assert!(!root.join("workspace").join("secret.env").exists(), "the hook blocked the write");
+    let log = log.lock().unwrap();
+    let tool_text = |req: &Value| req["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").map(|m| m["content"].to_string()).unwrap_or_default();
+    assert!(tool_text(&log[1]).contains("blocked by hook") && tool_text(&log[1]).contains("no .env files"), "{}", tool_text(&log[1]));
+    assert!(tool_text(&log[2]).contains("checked by hook"), "{}", tool_text(&log[2]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Real run through an installed OpenCode with one of its free models
+/// (network; `cargo test -p punibot-core --test coding -- --ignored --nocapture`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn live_coding_agent_with_opencode_free_model() {
+    use punibot_core::coding::cli_agents;
+    let agent = cli_agents::find_agent("opencode").unwrap();
+    if cli_agents::executable(agent).is_none() {
+        eprintln!("opencode is not installed; skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("punibot-live-oc-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = std::env::var("PUNIBOT_LIVE_OPENCODE_MODEL").unwrap_or_else(|_| "opencode/deepseek-v4.1-flash-free".into());
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let s2 = steps.clone();
+    let out = cli_agents::run_task(
+        agent,
+        &dir,
+        "Create a file named hello.txt in the current folder containing exactly the text: hi from opencode. Then reply with the single word DONE.",
+        false,
+        false,
+        None,
+        Some(&model),
+        Duration::from_secs(300),
+        None,
+        move |p| s2.lock().unwrap().push(p.to_string()),
+    )
+    .await
+    .unwrap();
+    eprintln!("session={} error={} steps={:?}\ntext={}", out.session_id, out.is_error, steps.lock().unwrap(), out.text);
+    assert!(!out.is_error, "{}", out.text);
+    assert!(!out.text.trim().is_empty());
+    let written = std::fs::read_to_string(dir.join("hello.txt")).unwrap_or_default();
+    assert!(written.contains("hi from opencode"), "file: {written:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_puts_edited_files_back() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        // Not read yet: refused, so nothing is lost by mistake.
+        0 => tool_call("c0", "write_file", json!({ "path": "hello.txt", "content": "blind" })),
+        1 => tool_call("c1", "read_file", json!({ "path": "hello.txt" })),
+        2 => tool_call("c2", "write_file", json!({ "path": "hello.txt", "content": "changed" })),
+        3 => tool_call("c3", "write_file", json!({ "path": "new.txt", "content": "fresh" })),
+        _ => text("edited"),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    state.config.write().await.tools.coding.verify = false;
+    let ws = root.join("workspace");
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "change the files").await;
+    let (_e, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    let refused = log.lock().unwrap()[1]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(refused.contains("have not read it"), "{refused}");
+    assert_eq!(std::fs::read_to_string(ws.join("hello.txt")).unwrap(), "changed");
+    assert!(ws.join("new.txt").exists());
+    let cps = punibot_core::coding::checkpoint::list(&local_session_key(&chat));
+    assert_eq!(cps.len(), 1);
+    assert_eq!(cps[0].manifest.files.len(), 2);
+    assert_eq!(send(&state, &chat, "/rewind 1").await, Submitted::Command);
+    assert_eq!(std::fs::read_to_string(ws.join("hello.txt")).unwrap(), "hi");
+    assert!(!ws.join("new.txt").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_mode_asks_and_remembers_for_the_chat() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c1", "exec", json!({ "command": "Write-Output first-run", "yield_time_ms": 60000 })),
+        1 => tool_call("c2", "exec", json!({ "command": "Write-Output second-run", "yield_time_ms": 60000 })),
+        2 => tool_call("c3", "read_file", json!({ "path": "hello.txt" })),
+        _ => text("done"),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    {
+        let mut cfg = state.config.write().await;
+        cfg.tools.coding.approval = "ask".into();
+        cfg.tools.coding.verify = false;
+    }
+    // A stand-in for the GUI: answer "allow for this chat" to every question.
+    let mut gui = state.subscribe();
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let asked2 = asked.clone();
+    tokio::spawn(async move {
+        while let Ok(ev) = gui.recv().await {
+            if ev.payload["event"] == "approval_request" {
+                asked2.lock().unwrap().push(ev.payload["summary"].as_str().unwrap_or("").to_string());
+                let id = ev.payload["id"].as_str().unwrap().to_string();
+                assert_eq!(punibot_core::coding::approval::pending(ev.chat_id.as_deref().unwrap()).len(), 1);
+                punibot_core::coding::approval::answer(&id, punibot_core::coding::approval::Answer::Session);
+            }
+        }
+    });
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "run things").await;
+    let (_e, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    assert_eq!(*asked.lock().unwrap(), ["Write-Output first-run"], "asked once, then allowed for the chat; reads never ask");
+    let log = log.lock().unwrap();
+    let tool_text = |req: &Value| req["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").map(|m| m["content"].to_string()).unwrap_or_default();
+    assert!(tool_text(&log[1]).contains("first-run") && tool_text(&log[2]).contains("second-run"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_denied_reaches_the_model() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| if i == 0 { tool_call("c1", "write_file", json!({ "path": "x.txt", "content": "x" })) } else { text("ok") });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    state.config.write().await.tools.coding.approval = "ask".into();
+    let mut gui = state.subscribe();
+    tokio::spawn(async move {
+        while let Ok(ev) = gui.recv().await {
+            if ev.payload["event"] == "approval_request" {
+                punibot_core::coding::approval::answer(ev.payload["id"].as_str().unwrap(), punibot_core::coding::approval::Answer::Deny);
+            }
+        }
+    });
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "write").await;
+    let (_e, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    assert!(!root.join("workspace").join("x.txt").exists());
+    let log = log.lock().unwrap();
+    let last = log[1]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].to_string();
+    assert!(last.contains("did not allow"), "{last}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `code_search` over this repository (prints the ranking; `-- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn live_code_search_on_this_repo() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let root = std::fs::canonicalize(root).unwrap();
+    let started = std::time::Instant::now();
+    for q in ["refresh the chatgpt token once at a time", "where does the verify gate send errors back", "pairing code approval for channels"] {
+        let hits = punibot_core::coding::code_search::search(&root, None, q, 3);
+        eprintln!("{q}:");
+        for h in &hits {
+            eprintln!("  {}:{}-{} [{} {}] {:.2}", h.path.display(), h.start, h.end, h.kind, h.name, h.score);
+        }
+        assert!(!hits.is_empty());
+    }
+    eprintln!("{:?}", started.elapsed());
+}
+
+/// The `lsp` tool against installed pyright and rust-analyzer (`-- --ignored --nocapture`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn live_lsp_python_and_rust() {
+    use punibot_core::coding::lsp;
+    use punibot_core::state::WorkspaceScope;
+    let tmp = std::env::temp_dir().join(format!("punibot-lsp-{}", uuid::Uuid::new_v4().simple()));
+    // Python
+    let py = tmp.join("py");
+    std::fs::create_dir_all(&py).unwrap();
+    std::fs::write(py.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    std::fs::write(py.join("a.py"), "def greet(name: str) -> str:\n    return 'hi ' + name\n").unwrap();
+    std::fs::write(py.join("b.py"), "from a import greet\nprint(greet('x'))\nprint(undefined_var)\n").unwrap();
+    let scope = WorkspaceScope::new(&py.to_string_lossy(), true);
+    if punibot_core::coding::cli_agents::which("pyright-langserver").is_some() {
+        let d = lsp::tool(&scope, &json!({ "action": "diagnostics", "path": "b.py" })).await.unwrap();
+        eprintln!("python diagnostics:\n{d}");
+        assert!(d.contains("undefined_var"), "{d}");
+        let def = lsp::tool(&scope, &json!({ "action": "definition", "path": "b.py", "line": 2, "symbol": "greet" })).await.unwrap();
+        eprintln!("python definition:\n{def}");
+        assert!(def.contains("a.py:1"), "{def}");
+        let sy = lsp::tool(&scope, &json!({ "action": "symbols", "path": "a.py" })).await.unwrap();
+        assert!(sy.contains("greet"), "{sy}");
+    }
+    // Rust
+    let rs = tmp.join("rs");
+    std::fs::create_dir_all(rs.join("src")).unwrap();
+    std::fs::write(rs.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::write(rs.join("src/main.rs"), "fn helper(x: u32) -> u32 {\n    x + 1\n}\n\nfn main() {\n    println!(\"{}\", helper(1));\n    println!(\"{}\", helper(2));\n}\n").unwrap();
+    let scope = WorkspaceScope::new(&rs.to_string_lossy(), true);
+    if punibot_core::coding::cli_agents::which("rust-analyzer").is_some() {
+        let started = std::time::Instant::now();
+        let refs = match lsp::tool(&scope, &json!({ "action": "references", "symbol": "helper", "path": "src/main.rs" })).await {
+            Ok(r) => r,
+            Err(e) if e.contains("rustup component add rust-analyzer") => {
+                eprintln!("rust skipped: {e}");
+                let _ = std::fs::remove_dir_all(&tmp);
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        eprintln!("rust references ({:?}):\n{refs}", started.elapsed());
+        assert!(refs.contains("3 reference(s)") || refs.matches("main.rs").count() >= 3, "{refs}");
+        let hover = lsp::tool(&scope, &json!({ "action": "hover", "path": "src/main.rs", "line": 6, "symbol": "helper" })).await.unwrap();
+        eprintln!("rust hover:\n{hover}");
+        assert!(hover.contains("fn helper"), "{hover}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// What a running rust-analyzer and pyright say right after an edit, and how
+/// long it takes (`-- --ignored --nocapture`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn live_look_after_an_edit() {
+    use punibot_core::coding::{after_edit, lsp};
+    use punibot_core::state::WorkspaceScope;
+    let dir = std::env::temp_dir().join(format!("punibot-look-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn add(a: i32) -> i32 { a }\n\npub fn two() -> i32 { add(2) }\n").unwrap();
+    let scope = WorkspaceScope::new(&dir.to_string_lossy(), true);
+    let edit = |text: &'static str| {
+        let (dir, scope) = (dir.clone(), scope.clone());
+        async move {
+            let path = std::fs::canonicalize(dir.join("src/lib.rs")).unwrap();
+            let before = after_edit::before(vec![path.clone()]).await;
+            std::fs::write(&path, text).unwrap();
+            let at = std::time::Instant::now();
+            let said = after_edit::look(&scope, &[path], &before).await;
+            eprintln!("{:?}: {}", at.elapsed(), said.as_deref().unwrap_or("(nothing)"));
+            said
+        }
+    };
+    assert_eq!(edit("pub fn add(a: i32) -> i32 { a }\n\npub fn two() -> i32 { add(1) }\n").await, None, "no server is started for it");
+    match lsp::tool(&scope, &json!({ "action": "symbols", "path": "src/lib.rs" })).await {
+        Ok(s) => eprintln!("{s}"),
+        Err(e) => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(edit("pub fn add(a: i32) -> i32 { a }\n\npub fn two() -> i32 { add(3) }\n").await, None);
+    let said = edit("pub fn add(a: i32) -> i32 { a }\n\npub fn two() -> i32 { add(3, 4) }\npub fn three() -> i32 { nothing }\n").await;
+    assert!(said.unwrap().contains("src/lib.rs:"));
+    edit("pub fn add(a: i32) -> i32 { a }\n\npub fn two() -> i32 { add(3 }\n").await;
+    edit("pub fn add(a: i32) -> i32 { a }\n").await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first, anonymous step of the device sign-ins against the real
+/// servers (no account is used; the codes expire unapproved).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn live_signin_start_endpoints() {
+    let http = reqwest::Client::new();
+    match punibot_core::oauth::codex_device_start(&http).await {
+        Ok(dc) => eprintln!("codex device: user code {} at {}", dc.user_code.len(), dc.verification_uri),
+        Err(e) => panic!("codex device start: {e}"),
+    }
+    let p = punibot_core::oauth_aizen::start(&http).await.expect("aizen pairing start");
+    eprintln!("aizen pairing: code of {} chars, link host {}", p.user_code.len(), p.link.split('/').nth(2).unwrap_or(""));
+    assert!(!p.user_code.is_empty() && p.link.starts_with("https://"));
+    let dc = punibot_core::oauth::copilot_device_start(&http).await.expect("copilot device start");
+    assert!(!dc.user_code.is_empty());
+    eprintln!("copilot device: {}", dc.verification_uri);
+}

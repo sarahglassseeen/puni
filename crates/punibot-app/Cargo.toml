@@ -1,0 +1,63 @@
+[package]
+name = "punibot"
+version.workspace = true
+edition.workspace = true
+description = "PUNI desktop AI assistant with its Dynamic Island (native Rust GUI, no web view)"
+
+[[bin]]
+name = "PUNI"
+path = "src/main.rs"
+
+[features]
+default = ["voice"]
+# Microphone input in the composer (Win32 waveIn, transcribed with the configured provider).
+voice = ["windows-sys/Win32_Media", "windows-sys/Win32_Media_Audio"]
+
+[dependencies]
+punibot-core = { path = "../punibot-core" }
+punibot-channels = { path = "../punibot-channels" }
+punibot-mascot = { path = "../punibot-mascot" }
+punibot-pet = { path = "../punibot-pet" }
+# The island: Daozai, run by `PUNI.exe island` as a child process.
+daozai = { path = "../../island-daozai", default-features = false, features = ["sdk-js", "sdk-material"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "links"] }
+egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark"] }
+tray-icon = { version = "0.27", default-features = false }
+rfd = { version = "0.18", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+qrcode = { version = "0.14", default-features = false }
+raw-window-handle = "0.6"
+earshot = { version = "2", default-features = false, features = ["std"] }
+
+[dependencies.memmap2]
+version = "0.9.12"
+
+[target.'cfg(windows)'.dependencies]
+# For the Start menu shortcut (IShellLinkW) and Windows' speech recognizer (SAPI); the island already links this version.
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_Media_Speech", "Win32_Media_Audio"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Diagnostics_ToolHelp",
+    # Spoken replies (waveOut).
+    "Win32_Media",
+    "Win32_Media_Audio",
+    # Audio files in a chat (mciSendString).
+    "Win32_Media_Multimedia",
+] }
+
+[build-dependencies]
+winresource = "0.1"

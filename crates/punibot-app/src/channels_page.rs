@@ -1,0 +1,385 @@
+//! Settings → Channels: per-channel settings from the manifests, status,
+//! credential check, and pairing requests.
+//!
+//! Saving a channel writes `channels.<name>` to the live config and
+//! restarts only that channel.
+
+use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
+use punibot_core::channels::settings::{self as chs, ChannelManifest};
+use punibot_core::channels::{self, ChannelState, ChannelStatus};
+use punibot_core::config::{save_config, Config};
+use punibot_core::runtime::Runtime;
+use punibot_core::state::AppState;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::i18n::Tr;
+use crate::platform;
+use crate::style;
+
+/// Form state of one channel: field path → text (bools as "true"/"false").
+#[derive(Default)]
+struct Form {
+    values: HashMap<String, String>,
+    enabled: bool,
+}
+
+#[derive(Default)]
+pub struct ChannelsPage {
+    forms: HashMap<String, Form>,
+    statuses: HashMap<String, ChannelStatus>,
+    statuses_at: Option<Instant>,
+    pairing: Value,
+    approved: Vec<(String, String)>,
+    /// channel → result line of the last check/save (written by tasks).
+    notes: Arc<Mutex<HashMap<String, String>>>,
+    /// channel → text typed for a sign-in code prompt.
+    codes: HashMap<String, String>,
+}
+
+/// Draw `data` as a QR code (dark modules on a light quiet zone, so phones
+/// can read it in dark mode too).
+fn qr_code(ui: &mut egui::Ui, data: &str) {
+    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
+        ui.label(data);
+        return;
+    };
+    let n = code.width();
+    let colors = code.to_colors();
+    let quiet = 4;
+    let cell = (220.0 / (n + 2 * quiet) as f32).floor().max(2.0);
+    let side = cell * (n + 2 * quiet) as f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, Color32::WHITE);
+    for y in 0..n {
+        for x in 0..n {
+            if colors[y * n + x] == qrcode::Color::Dark {
+                let min = rect.min + egui::vec2((x + quiet) as f32 * cell, (y + quiet) as f32 * cell);
+                painter.rect_filled(egui::Rect::from_min_size(min, egui::vec2(cell, cell)), 0.0, Color32::BLACK);
+            }
+        }
+    }
+}
+
+/// The current step of a channel's interactive sign-in.
+fn login_view(ui: &mut egui::Ui, t: &Tr, state: &Arc<AppState>, name: &str, step: &channels::LoginStep, code: &mut String, p: &style::Palette) {
+    use channels::LoginStep;
+    egui::Frame::new()
+        .fill(p.secondary)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(8)
+        .inner_margin(12)
+        .show(ui, |ui| {
+        match step {
+            LoginStep::Working(msg) => {
+                ui.horizontal(|ui| {
+                    crate::style::spinner(ui, 14.0);
+                    ui.label(msg);
+                });
+            }
+            LoginStep::Qr { data, hint } => {
+                ui.label(hint);
+                qr_code(ui, data);
+            }
+            LoginStep::OpenUrl { url, hint } => {
+                ui.label(hint);
+                if ui.button(t.ch_open_link).clicked() {
+                    platform::open(url);
+                }
+                ui.add(egui::Label::new(RichText::new(url).small().weak()).selectable(true));
+            }
+            LoginStep::AskCode(prompt) => {
+                ui.label(prompt);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(crate::style::line_edit(code).desired_width(200.0));
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button(t.ch_submit).clicked() || enter) && !code.trim().is_empty() {
+                        state.channels.login_answer(name, code);
+                        code.clear();
+                    }
+                });
+            }
+            LoginStep::Done(msg) => {
+                ui.label(RichText::new(msg).color(p.ok));
+            }
+            LoginStep::Failed(msg) => {
+                ui.add(egui::Label::new(RichText::new(msg).color(p.danger)).selectable(true));
+            }
+        }
+        let finished = matches!(step, LoginStep::Done(_) | LoginStep::Failed(_));
+        if ui.button(if finished { t.close } else { t.cancel }).clicked() {
+            state.channels.login_cancel(name);
+        }
+    });
+}
+
+fn state_color(p: &style::Palette, s: ChannelState) -> Color32 {
+    match s {
+        ChannelState::Running => p.ok,
+        ChannelState::Starting => p.warn,
+        ChannelState::Failed | ChannelState::Unsupported => p.danger,
+        ChannelState::Stopped => p.muted_fg,
+    }
+}
+
+fn state_text<'a>(t: &'a Tr, s: ChannelState) -> &'a str {
+    match s {
+        ChannelState::Running => t.ch_running,
+        ChannelState::Starting => t.ch_starting,
+        ChannelState::Failed => t.ch_failed,
+        ChannelState::Stopped => t.ch_stopped,
+        ChannelState::Unsupported => t.ch_unsupported,
+    }
+}
+
+fn section(cfg: &Config, name: &str) -> Map<String, Value> {
+    cfg.channels.get(name).and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
+impl ChannelsPage {
+    fn refresh(&mut self, state: &Arc<AppState>, names: &[String]) {
+        if self.statuses_at.is_some_and(|t| t.elapsed() < Duration::from_millis(800)) {
+            return;
+        }
+        for n in names {
+            if let Some(s) = state.channels.try_status(n) {
+                self.statuses.insert(n.clone(), s);
+            }
+        }
+        self.pairing = punibot_core::pairing::list_payload();
+        self.approved = punibot_core::pairing::approved_list();
+        self.statuses_at = Some(Instant::now());
+    }
+
+    fn form_for(&mut self, cfg: &Config, m: &ChannelManifest) -> &mut Form {
+        self.forms.entry(m.name.clone()).or_insert_with(|| {
+            let sec = section(cfg, &m.name);
+            Form {
+                values: m.fields.iter().map(|f| (f.field.clone(), chs::field_text(&sec, f))).collect(),
+                enabled: sec.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            }
+        })
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, t: &Tr, rt: &Runtime, state: &Arc<AppState>, cfg: &mut Config) {
+        let supported: Vec<String> = channels::supported_channels().into_iter().map(str::to_string).collect();
+        let manifests: Vec<ChannelManifest> = chs::all_channel_manifests().into_iter().filter(|m| supported.contains(&m.name)).collect();
+        self.refresh(state, &supported);
+        let starting = self.statuses.values().any(|s| s.state == ChannelState::Starting);
+        let repaint = if starting { Duration::from_millis(800) } else { Duration::from_secs(4) };
+        ui.ctx().request_repaint_after(repaint);
+        let p = style::palette(ui);
+
+        style::section(ui, t.channels_options, None, Some(t.channels_help), |_| {}, |ui| self.global_flags(ui, t, rt, state, cfg));
+        self.pairing_section(ui, t, state);
+        ui.add_space(8.0);
+        for m in &manifests {
+            self.channel_row(ui, t, rt, state, cfg, m, p);
+        }
+        if manifests.is_empty() {
+            style::empty_state(ui, crate::icons::Icon::MESSAGE, t.ch_unsupported);
+        }
+    }
+
+    fn global_flags(&mut self, ui: &mut egui::Ui, t: &Tr, rt: &Runtime, state: &Arc<AppState>, cfg: &mut Config) {
+        let mut changed = false;
+        let mut progress = cfg.channels.get("sendProgress").and_then(Value::as_bool).unwrap_or(true);
+        let mut hints = cfg.channels.get("sendToolHints").and_then(Value::as_bool).unwrap_or(true);
+        changed |= crate::style::toggle_row(ui, &mut progress, t.send_progress).changed();
+        changed |= crate::style::toggle_row(ui, &mut hints, t.send_tool_hints).changed();
+        if changed {
+            let res = rt.block_on(async {
+                let mut c = state.config.write().await;
+                c.channels.insert("sendProgress".into(), json!(progress));
+                c.channels.insert("sendToolHints".into(), json!(hints));
+                save_config(&c).map(|_| c.channels.clone()).map_err(|e| e.to_string())
+            });
+            if let Ok(ch) = res {
+                cfg.channels = ch;
+            }
+        }
+    }
+
+    fn pairing_section(&mut self, ui: &mut egui::Ui, t: &Tr, state: &Arc<AppState>) {
+        let requests = self.pairing.get("requests").and_then(Value::as_array).cloned().unwrap_or_default();
+        let title = if requests.is_empty() { t.pairing.to_string() } else { format!("{} ({})", t.pairing, requests.len()) };
+        crate::style::card(ui, |ui| crate::style::collapsing(RichText::new(title).family(crate::style::sb())).id_salt("pairing").default_open(!requests.is_empty()).show(ui, |ui| {
+            ui.label(RichText::new(t.pairing_help).small().weak());
+            if requests.is_empty() {
+                ui.label(RichText::new(t.no_pending).weak());
+            }
+            let mut changed = false;
+            for r in &requests {
+                let code = r.get("code").and_then(Value::as_str).unwrap_or("");
+                let ch = r.get("channel").and_then(Value::as_str).unwrap_or("");
+                let who = r.get("sender_id").and_then(Value::as_str).unwrap_or("");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(code).monospace().strong());
+                    ui.label(format!("{ch} · {who}"));
+                    if ui.button(t.approve).clicked() {
+                        let _ = punibot_core::pairing::approve_code(code);
+                        changed = true;
+                    }
+                    if ui.button(t.deny).clicked() {
+                        let _ = punibot_core::pairing::deny_code(code);
+                        changed = true;
+                    }
+                });
+            }
+            if !self.approved.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t.approved).small().family(crate::style::sb()));
+                for (ch, id) in self.approved.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{ch} · {id}"));
+                        if ui.button(t.revoke).clicked() {
+                            punibot_core::pairing::revoke(&ch, &id);
+                            changed = true;
+                        }
+                    });
+                }
+            }
+            if changed {
+                self.statuses_at = None;
+                let _ = state.events.send(punibot_core::events::BusEvent { chat_id: None, payload: json!({ "event": "pairing_changed" }) });
+            }
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn channel_row(&mut self, ui: &mut egui::Ui, t: &Tr, rt: &Runtime, state: &Arc<AppState>, cfg: &mut Config, m: &ChannelManifest, p: &style::Palette) {
+        let status = self.statuses.get(&m.name).cloned().unwrap_or_default();
+        let mut job = LayoutJob::default();
+        let fmt = |c: Color32| TextFormat { color: c, font_id: FontId::proportional(14.0), ..Default::default() };
+        job.append(&m.display_name, 0.0, fmt(p.fg));
+        // The state in words, coloured by itself: no dot in front of the name.
+        let small = |c: Color32| TextFormat { color: c, font_id: FontId::proportional(12.5), valign: egui::Align::Center, ..Default::default() };
+        job.append(&format!("   {}", state_text(t, status.state)), 0.0, small(state_color(p, status.state)));
+        if let Some(d) = status.detail.as_ref().filter(|_| status.state == ChannelState::Running) {
+            job.append(&format!(" · {d}"), 0.0, small(p.muted_fg));
+        }
+
+        let name = m.name.clone();
+        let notes = self.notes.clone();
+        let mut refresh = false;
+        let mut code_input = std::mem::take(self.codes.entry(name.clone()).or_default());
+        crate::style::card(ui, |ui| crate::style::collapsing(job).id_salt(("channel", &name)).show(ui, |ui| {
+            if let Some(err) = status.error.as_ref().filter(|_| matches!(status.state, ChannelState::Failed | ChannelState::Starting | ChannelState::Unsupported)) {
+                ui.add(egui::Label::new(RichText::new(err).small().color(p.danger)).selectable(true));
+            }
+            let form = self.form_for(cfg, m);
+            crate::style::check(ui, &mut form.enabled, t.enable);
+            ui.add_space(4.0);
+            egui::Grid::new(("ch-grid", &name)).num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                for f in &m.fields {
+                    let v = form.values.entry(f.field.clone()).or_default();
+                    ui.label(RichText::new(crate::style::humanize_key(&f.field)).size(13.0).color(p.muted_fg)).on_hover_text(&f.key);
+                    match f.kind.as_str() {
+                        "bool" => {
+                            let mut on = if v.is_empty() { f.default_text() == "true" } else { v == "true" };
+                            if crate::style::check(ui, &mut on, "").changed() {
+                                *v = on.to_string();
+                            }
+                        }
+                        "enum" => {
+                            let shown = if v.is_empty() { format!("({})", f.default_text()) } else { v.clone() };
+                            crate::style::combo(("ch-enum", &name, &f.field)).selected_text(shown).show_ui(ui, |ui| {
+                                crate::style::menu_value(ui, v, String::new(), format!("({})", f.default_text()));
+                                for c in &f.choices {
+                                    crate::style::menu_value(ui, v, c.clone(), c);
+                                }
+                            });
+                        }
+                        "json" => {
+                            ui.add(egui::TextEdit::multiline(v).code_editor().desired_rows(2).desired_width(320.0).hint_text(f.default_text()));
+                        }
+                        kind => {
+                            ui.add(crate::style::line_edit(v).password(kind == "secret").desired_width(320.0).hint_text(f.default_text()));
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            // Values the form would save.
+            let mut sec = section(cfg, &name);
+            let mut parse_error = None;
+            for f in &m.fields {
+                let text = form.values.get(&f.field).cloned().unwrap_or_default();
+                match chs::parse_field(&f.kind, &text) {
+                    Ok(v) => chs::set_field(&mut sec, &f.field, v),
+                    Err(e) => parse_error = Some(format!("{}: {e}", f.field)),
+                }
+            }
+            sec.insert("enabled".into(), json!(form.enabled));
+            let sec_for_login = sec.clone();
+            let missing = chs::missing_requirements(m, &sec);
+            if !missing.is_empty() {
+                ui.label(RichText::new(t.ch_missing.replace("{x}", &missing.join(", "))).small().color(p.warn));
+            }
+            if let Some(e) = &parse_error {
+                ui.label(RichText::new(e).small().color(p.danger));
+            }
+            ui.horizontal(|ui| {
+                let can_save = parse_error.is_none() && (missing.is_empty() || !form.enabled);
+                if ui.add_enabled(can_save, egui::Button::new(RichText::new(t.save_apply).family(crate::style::sb()).color(p.primary_fg)).fill(p.primary).stroke(egui::Stroke::NONE).corner_radius(8)).clicked() {
+                    let sec2 = sec.clone();
+                    let n = name.clone();
+                    let res = rt.block_on(async {
+                        let mut c = state.config.write().await;
+                        c.channels.insert(n.clone(), Value::Object(sec2));
+                        save_config(&c).map(|_| c.clone()).map_err(|e| e.to_string())
+                    });
+                    match res {
+                        Ok(live) => {
+                            cfg.channels = live.channels.clone();
+                            let st = state.clone();
+                            rt.spawn(async move { st.channels.sync_channel(&st, &live, &n).await });
+                            notes.lock().unwrap().insert(name.clone(), t.saved.to_string());
+                            refresh = true;
+                        }
+                        Err(e) => {
+                            notes.lock().unwrap().insert(name.clone(), format!("{}: {e}", t.error));
+                        }
+                    }
+                }
+                if ui.add_enabled(parse_error.is_none() && missing.is_empty(), egui::Button::new(t.check)).clicked() {
+                    notes.lock().unwrap().insert(name.clone(), t.checking.to_string());
+                    let (st, n, nt, ctx) = (state.clone(), name.clone(), notes.clone(), ui.ctx().clone());
+                    let (ok, failed) = (t.check_ok.to_string(), t.error.to_string());
+                    rt.spawn(async move {
+                        let line = match chs::verify(&st, &n, sec).await {
+                            Ok(d) => format!("{ok}: {d}"),
+                            Err(e) => format!("{failed}: {e}"),
+                        };
+                        nt.lock().unwrap().insert(n, line);
+                        ctx.request_repaint();
+                    });
+                }
+                if channels::driver(&name).is_some_and(|f| f.supports_login()) && ui.button(t.ch_sign_in).clicked() {
+                    let st = state.clone();
+                    let (n, sec2) = (name.clone(), sec_for_login.clone());
+                    if let Err(e) = rt.block_on(async move { st.channels.start_login(&st, &n, sec2) }) {
+                        notes.lock().unwrap().insert(name.clone(), format!("{}: {e}", t.error));
+                    }
+                }
+                if !m.official_url.is_empty() && ui.link(t.docs).clicked() {
+                    platform::open(&m.official_url);
+                }
+            });
+            if let Some(n) = notes.lock().unwrap().get(&name) {
+                ui.add(egui::Label::new(RichText::new(n).small()).selectable(true));
+            }
+            if let Some(step) = state.channels.login_step(&name) {
+                login_view(ui, t, state, &name, &step, &mut code_input, p);
+            }
+            ui.add_space(4.0);
+        }));
+        self.codes.insert(name.clone(), code_input);
+        if refresh {
+            self.statuses_at = None;
+        }
+    }
+}

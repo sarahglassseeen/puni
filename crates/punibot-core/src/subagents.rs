@@ -1,0 +1,526 @@
+//! Subagents: helpers with a conversation of their own. They do a part of the
+//! work (a search through many files, a review, a side job) without filling
+//! the main conversation, and hand back one report.
+//!
+//! A subagent runs on the same loop as the main agent (`agent::run_sub`), with
+//! another prompt, fewer tools and no way to start helpers itself. It belongs
+//! to the chat that asked for it: that chat's approvals, checkpoints and
+//! folder count for it. The `spawn` tool waits for the report; when the user
+//! writes in between, or the model asked for it, the helper goes on in the
+//! background and its report arrives as a message. A finished helper can be
+//! asked more (`resume`): its conversation is kept for a while.
+
+use chrono::Utc;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{watch, Notify, RwLock};
+
+use crate::agent::{InputOrigin, TurnInput};
+use crate::agent_defs::{self, AgentDef};
+use crate::state::{AppState, TemporaryChat, WorkspaceScope};
+
+/// Finished helpers that can still be asked more.
+const KEEP_FINISHED: usize = 24;
+/// Longest wait of one `spawn` call; after that the helper goes on in the background.
+const LONGEST_WAIT: Duration = Duration::from_secs(1800);
+
+/// What a helper is and whom it works for.
+#[derive(Debug, Clone)]
+pub struct Brief {
+    pub task_id: String,
+    pub agent: AgentDef,
+    /// The chat that asked: its approvals, checkpoints and settings count.
+    pub session_key: String,
+    pub chat_id: String,
+    pub turn_id: String,
+    /// The user is there to answer a question about a risky step.
+    pub can_ask: bool,
+    /// Plan mode of the chat binds this helper (not one of scheduled work).
+    pub plans: bool,
+    /// Preset to run on; the chat's own when empty.
+    pub model: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Task {
+    pub brief: Brief,
+    pub label: String,
+    pub task_description: String,
+    /// "queued" | "running" | "stopping" | "done" | "error" | "cancelled"
+    pub state: String,
+    /// What it is doing: "thinking", "tool:grep".
+    pub phase: String,
+    pub revision: u64,
+    pub iteration: u32,
+    pub created_at: f64,
+    pub completed_at: Option<f64>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub tool_events: Vec<Value>,
+    pub usage: Option<Value>,
+    pub thread_events: Vec<Value>,
+    /// Files it changed, until the main agent's checks have taken them over.
+    pub edited: Vec<PathBuf>,
+    /// A `spawn` call is waiting for the report.
+    waited_for: bool,
+    cancel: watch::Sender<bool>,
+}
+
+fn now_s() -> f64 {
+    Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+impl Task {
+    pub fn live(&self) -> bool {
+        matches!(self.state.as_str(), "queued" | "running" | "stopping")
+    }
+
+    pub fn elapsed_seconds(&self) -> f64 {
+        (self.completed_at.unwrap_or_else(now_s) - self.created_at).max(0.0)
+    }
+
+    pub fn to_snapshot(&self) -> Value {
+        json!({
+            "task_id": self.brief.task_id,
+            "agent": self.brief.agent.name,
+            "revision": self.revision,
+            "label": self.label,
+            "task_description": self.task_description,
+            "phase": self.phase,
+            "state": self.state,
+            "elapsed_seconds": self.elapsed_seconds(),
+            "iteration": self.iteration,
+            "created_at": self.created_at,
+            "completed_at": self.completed_at,
+            "origin_turn_id": self.brief.turn_id,
+            "result": self.result,
+            "error": self.error,
+            "tool_events": self.tool_events,
+            "usage": self.usage,
+        })
+    }
+
+    /// The report as the result of the `spawn` call, or as a message.
+    fn report(&self) -> String {
+        let head = format!("[{} agent \"{}\", {} steps, {:.0} s, id {}]", self.brief.agent.name, self.label, self.iteration, self.elapsed_seconds(), self.brief.task_id);
+        match (&self.result, &self.error) {
+            (Some(r), _) => format!("{head}\n\n{r}\n\n(To ask this agent more, call spawn with resume \"{}\".)", self.brief.task_id),
+            (None, Some(e)) => format!("{head}\n\nIt failed: {e}"),
+            (None, None) => format!("{head}\n\nIt was stopped before it had a result."),
+        }
+    }
+}
+
+/// A `spawn` call.
+pub struct Spawn<'a> {
+    pub session_key: &'a str,
+    pub chat_id: &'a str,
+    pub turn_id: &'a str,
+    pub scope: &'a WorkspaceScope,
+    pub can_ask: bool,
+    /// Plan mode is on: only helpers that look may work.
+    pub planning: bool,
+    /// Plan mode counts for the turn that asks, now or later.
+    pub plans: bool,
+    pub cancel: Option<&'a watch::Receiver<bool>>,
+    pub args: &'a Value,
+}
+
+#[derive(Default)]
+pub struct SubagentManager {
+    pub tasks: RwLock<HashMap<String, Task>>,
+    /// Something about a task changed (it ended, a place became free).
+    changed: Notify,
+}
+
+/// The models a helper may run on, for the `spawn` tool: "name (Provider)".
+fn model_roster(cfg: &crate::config::Config) -> String {
+    let choices = crate::config::model_choices(cfg);
+    let mut out: Vec<String> = choices.iter().take(24).map(|c| format!("{} ({})", c.name, crate::config::provider_label(&c.provider))).collect();
+    if choices.len() > 24 {
+        out.push(format!("… {} more", choices.len() - 24));
+    }
+    out.join(", ")
+}
+
+/// Definition of the `spawn` tool, with the agents and models there are.
+pub fn tool_definition(scope: &WorkspaceScope, cfg: &crate::config::Config) -> Value {
+    let defs = agent_defs::all(std::path::Path::new(&scope.project_path), &crate::config::data_dir());
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    let roster = model_roster(cfg);
+    let model_help = if crate::config::model_choices(cfg).len() > 1 {
+        format!(
+            "Only when the user asked for another model, or asked you to pick fitting models for the helpers: one of {roster}. \
+             Without it the agent runs on this chat's model."
+        )
+    } else {
+        "Leave out: the agent runs on this chat's model.".to_string()
+    };
+    json!({ "type": "function", "function": {
+        "name": "spawn",
+        "description": format!(
+            "Give a part of the work to an agent with a conversation of its own and get its report. Worth it for searches through many files, for reviews of finished work, and for side jobs that do not need this conversation; \
+             not for one file or one command, which are faster done directly. Several calls in one reply run at the same time: independent questions, or changes in different files. \
+             The agent knows nothing of this conversation: write down the goal, the paths, what is known already and what the report must contain. Only you see the report.\n\nAgents:\n{}",
+            agent_defs::roster(&defs, 2_500)
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task": { "type": "string", "description": "The whole assignment, self-contained" },
+                "agent": { "type": "string", "enum": names, "description": "Which agent (default: general)" },
+                "label": { "type": "string", "description": "2 to 5 words for the user" },
+                "background": { "type": "boolean", "description": "Do not wait: go on with other work, the report comes as a message" },
+                "resume": { "type": "string", "description": "Id of an agent that has finished, to ask it more or let it go on" },
+                "model": { "type": "string", "description": model_help }
+            },
+            "required": ["task"]
+        }
+    } })
+}
+
+impl SubagentManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The `spawn` tool: starts or resumes a helper and waits for its report.
+    pub async fn spawn(&self, state: &Arc<AppState>, c: Spawn<'_>) -> Result<String, String> {
+        let s = |k: &str| c.args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let task = s("task");
+        if task.is_empty() {
+            return Err("missing 'task'".into());
+        }
+        if task.chars().count() < 16 {
+            return Err("the task is too short for somebody who knows nothing of this conversation: write down the goal, the paths and what the report must contain".into());
+        }
+        let label = Some(s("label")).filter(|l| !l.is_empty()).unwrap_or_else(|| task.chars().take(48).collect());
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let resume = s("resume");
+        let task_id = if resume.is_empty() {
+            let defs = agent_defs::all(std::path::Path::new(&c.scope.project_path), &crate::config::data_dir());
+            let wanted = Some(s("agent")).filter(|a| !a.is_empty()).unwrap_or_else(|| "general".into());
+            let agent = agent_defs::find(&defs, &wanted).cloned().ok_or_else(|| format!("there is no agent '{wanted}'. Agents: {}", defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+            if c.planning && !agent.read_only {
+                return Err(format!("not done, because plan mode is on and the agent '{}' could change something. Start one that only looks (explore, plan).", agent.name));
+            }
+            // The model asked for (by preset name, model id or "provider/model"),
+            // else the agent file's, else the chat's own.
+            let cfg = state.config.read().await.clone();
+            let asked = s("model");
+            let model = match crate::config::find_model_choice(&cfg, &asked) {
+                Some(m) => m.name,
+                None if !asked.is_empty() && !asked.eq_ignore_ascii_case("default") => {
+                    return Err(format!("there is no model '{asked}'. Models: {}. Leave 'model' out for this chat's model.", model_roster(&cfg)));
+                }
+                None => agent.model.as_deref().and_then(|m| crate::config::find_model_choice(&cfg, m)).map(|m| m.name).unwrap_or_default(),
+            };
+            let task_id = format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            state.temporary_chats.write().await.insert(
+                task_id.clone(),
+                TemporaryChat { scope: c.scope.clone(), model_messages: Vec::new(), archive: Default::default(), thread_events: Vec::new() },
+            );
+            let brief = Brief {
+                task_id: task_id.clone(),
+                agent,
+                session_key: c.session_key.to_string(),
+                chat_id: c.chat_id.to_string(),
+                turn_id: c.turn_id.to_string(),
+                can_ask: c.can_ask,
+                plans: c.plans,
+                model,
+            };
+            self.tasks.write().await.insert(task_id.clone(), Task {
+                brief,
+                label,
+                task_description: task.clone(),
+                state: "queued".into(),
+                phase: "queued".into(),
+                revision: 1,
+                iteration: 0,
+                created_at: now_s(),
+                completed_at: None,
+                result: None,
+                error: None,
+                tool_events: Vec::new(),
+                usage: None,
+                thread_events: Vec::new(),
+                edited: Vec::new(),
+                waited_for: false,
+                cancel: cancel_tx,
+            });
+            task_id
+        } else {
+            let mut tasks = self.tasks.write().await;
+            let Some(t) = tasks.get_mut(&resume).filter(|t| t.brief.session_key == c.session_key) else {
+                return Err(format!("there is no agent with the id '{resume}' any more: start a new one"));
+            };
+            if t.live() {
+                return Err(format!("the agent {resume} is still at work; its report will come"));
+            }
+            if c.planning && !t.brief.agent.read_only {
+                return Err(format!("not done, because plan mode is on and the agent {resume} could change something. Start one that only looks (explore, plan)."));
+            }
+            t.brief.turn_id = c.turn_id.to_string();
+            t.brief.can_ask = c.can_ask;
+            t.brief.plans = c.plans;
+            (t.state, t.phase, t.cancel) = ("queued".into(), "queued".into(), cancel_tx);
+            (t.result, t.error, t.completed_at) = (None, None, None);
+            t.created_at = now_s();
+            t.revision += 1;
+            resume
+        };
+        self.show(state, &task_id).await;
+        let background = c.args.get("background").and_then(Value::as_bool).unwrap_or(false);
+        if !background {
+            if let Some(t) = self.tasks.write().await.get_mut(&task_id) {
+                t.waited_for = true;
+            }
+        }
+        tokio::spawn(worker(state.clone(), task_id.clone(), task, cancel_rx));
+        if background {
+            return Ok(format!("The agent {task_id} is at work. Its report will come as a message: do not wait for it or ask about it; go on with other work, or end your reply."));
+        }
+        self.wait(state, &c, &task_id).await
+    }
+
+    /// Waits for a report. A message from the user, Stop or a very long time
+    /// ends the wait; the helper then reports on its own.
+    async fn wait(&self, state: &AppState, c: &Spawn<'_>, task_id: &str) -> Result<String, String> {
+        let deadline = tokio::time::Instant::now() + LONGEST_WAIT;
+        loop {
+            let changed = self.changed.notified();
+            let news = state.pending_notify.notified();
+            {
+                let mut tasks = self.tasks.write().await;
+                let Some(t) = tasks.get_mut(task_id) else { return Err("the agent is gone".into()) };
+                if !t.live() {
+                    t.waited_for = false;
+                    return if t.error.is_some() { Err(t.report()) } else { Ok(t.report()) };
+                }
+                let stopped = c.cancel.is_some_and(|c| *c.borrow());
+                let user_waits = state.pending.lock().unwrap().get(c.chat_id).is_some_and(|v| v.iter().any(|i| i.origin == InputOrigin::User));
+                if stopped {
+                    t.waited_for = false;
+                    let _ = t.cancel.send(true);
+                    return Err(crate::context::INTERRUPTED_TOOL_RESULT.into());
+                }
+                if user_waits || tokio::time::Instant::now() >= deadline {
+                    t.waited_for = false;
+                    return Ok(format!("{} The agent {task_id} goes on in the background; its report will come as a message.", if user_waits { "The user sent a message, so the wait ended early." } else { "It is taking very long." }));
+                }
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = news => {}
+                // Stop has no notification of its own.
+                _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+            }
+        }
+    }
+
+    /// Waits until fewer than the allowed number of helpers run. False when
+    /// the helper was stopped while it waited.
+    async fn take_place(&self, state: &AppState, task_id: &str, cancel: &watch::Receiver<bool>) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            let most = state.config.read().await.agents.defaults.max_concurrent_subagents.max(1) as usize;
+            {
+                let mut tasks = self.tasks.write().await;
+                let running = tasks.values().filter(|t| matches!(t.state.as_str(), "running" | "stopping") && t.brief.task_id != task_id).count();
+                if *cancel.borrow() {
+                    return false;
+                }
+                if running < most {
+                    if let Some(t) = tasks.get_mut(task_id) {
+                        (t.state, t.phase) = ("running".into(), "starting".into());
+                    }
+                    return true;
+                }
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    }
+
+    /// What happens inside a helper: kept for its thread, summed up for the chat.
+    pub(crate) async fn event(&self, state: &AppState, task_id: &str, event: &Value, keep: bool) {
+        let mut show = false;
+        if let Some(t) = self.tasks.write().await.get_mut(task_id) {
+            if event.get("phase").and_then(Value::as_str) == Some("started") && event.get("event").and_then(Value::as_str) == Some("model_request") {
+                t.iteration += 1;
+                t.phase = "thinking".into();
+                show = true;
+            }
+            if let Some(te) = event.pointer("/tool_events/0") {
+                let (id, status) = (te.get("id").and_then(Value::as_str).unwrap_or(""), te.get("status").and_then(Value::as_str).unwrap_or(""));
+                if status == "running" {
+                    t.phase = format!("tool:{}", te.get("name").and_then(Value::as_str).unwrap_or(""));
+                    t.tool_events.push(te.clone());
+                } else if let Some(row) = t.tool_events.iter_mut().rev().find(|r| r.get("id").and_then(Value::as_str) == Some(id)) {
+                    row["status"] = json!(status);
+                }
+                let extra = t.tool_events.len().saturating_sub(200);
+                t.tool_events.drain(..extra);
+                show = true;
+            }
+            for p in event.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|e| e.get("path").and_then(Value::as_str)) {
+                let p = PathBuf::from(p);
+                if !t.edited.contains(&p) {
+                    t.edited.push(p);
+                }
+            }
+            if keep {
+                t.thread_events.push(event.clone());
+                let extra = t.thread_events.len().saturating_sub(2_000);
+                t.thread_events.drain(..extra);
+            }
+            t.revision += 1;
+        }
+        if show {
+            self.show(state, task_id).await;
+        }
+    }
+
+    /// Files helpers of this chat have changed since the last call.
+    pub async fn take_edits(&self, session_key: &str) -> Vec<PathBuf> {
+        // Half-done work is not checked: it is taken over with the report.
+        self.tasks.write().await.values_mut().filter(|t| t.brief.session_key == session_key && !t.live()).flat_map(|t| std::mem::take(&mut t.edited)).collect()
+    }
+
+    async fn show(&self, state: &AppState, task_id: &str) {
+        let payload = self.tasks.read().await.get(task_id).map(|t| (t.brief.chat_id.clone(), t.brief.session_key.clone(), t.to_snapshot()));
+        if let Some((chat_id, session_key, snap)) = payload {
+            state.send_to_chat(&chat_id, &json!({ "event": "subagent_task", "session_key": session_key, "task": snap })).await;
+        }
+    }
+
+    /// Helpers of a session that have not finished yet.
+    /// Edits of the main agent that were left unchecked because a helper still
+    /// changes files: they come back with its report.
+    pub async fn leave_edits(&self, session_key: &str, files: Vec<PathBuf>) {
+        if let Some(t) = self.tasks.write().await.values_mut().find(|t| t.brief.session_key == session_key && t.live() && !t.brief.agent.read_only) {
+            t.edited.extend(files);
+        }
+    }
+
+    /// A helper that may change files is at work for this session.
+    pub async fn writing_for(&self, session_key: &str) -> bool {
+        self.tasks.read().await.values().any(|t| t.brief.session_key == session_key && t.live() && !t.brief.agent.read_only)
+    }
+
+    pub async fn running_for_session(&self, session_key: &str) -> usize {
+        self.tasks.read().await.values().filter(|t| t.brief.session_key == session_key && t.live()).count()
+    }
+
+    pub async fn list_for_session(&self, session_key: &str) -> Vec<Value> {
+        let guard = self.tasks.read().await;
+        let mut items: Vec<&Task> = guard.values().filter(|t| t.brief.session_key == session_key).collect();
+        items.sort_by(|a, b| a.created_at.total_cmp(&b.created_at));
+        items.into_iter().map(Task::to_snapshot).collect()
+    }
+
+    pub async fn thread_payload(&self, session_key: &str, task_id: &str) -> Option<Value> {
+        let guard = self.tasks.read().await;
+        let t = guard.get(task_id).filter(|t| t.brief.session_key == session_key)?;
+        Some(json!({ "task": t.to_snapshot(), "events": t.thread_events, "revision": t.revision }))
+    }
+
+    pub async fn cancel_task(&self, state: &AppState, task_id: &str) -> Result<Value, String> {
+        let snap = {
+            let mut guard = self.tasks.write().await;
+            let t = guard.get_mut(task_id).ok_or_else(|| format!("Unknown subagent task '{task_id}'"))?;
+            let _ = t.cancel.send(true);
+            if matches!(t.state.as_str(), "queued" | "running") {
+                (t.state, t.phase) = ("stopping".into(), "stopping".into());
+                t.revision += 1;
+            }
+            t.to_snapshot()
+        };
+        self.changed.notify_waiters();
+        self.show(state, task_id).await;
+        Ok(json!({ "ok": true, "task": snap }))
+    }
+
+    /// Stop in a chat stops its helpers too.
+    pub async fn cancel_session(&self, state: &AppState, session_key: &str) {
+        let live: Vec<String> = self.tasks.read().await.values().filter(|t| t.brief.session_key == session_key && t.live()).map(|t| t.brief.task_id.clone()).collect();
+        for id in live {
+            let _ = self.cancel_task(state, &id).await;
+        }
+    }
+
+    /// Forgets the oldest finished helpers with their conversations.
+    async fn prune(&self, state: &AppState) {
+        let gone: Vec<String> = {
+            let mut tasks = self.tasks.write().await;
+            let mut done: Vec<(f64, String)> = tasks.values().filter(|t| !t.live() && !t.waited_for).map(|t| (t.completed_at.unwrap_or(0.0), t.brief.task_id.clone())).collect();
+            done.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let gone: Vec<String> = done.into_iter().skip(KEEP_FINISHED).map(|(_, id)| id).collect();
+            gone.iter().for_each(|id| {
+                tasks.remove(id);
+            });
+            gone
+        };
+        for id in gone {
+            state.temporary_chats.write().await.remove(&id);
+            crate::tools::file_state::forget(&id);
+        }
+    }
+}
+
+/// Runs one helper to its end and sees to it that the report arrives.
+async fn worker(state: Arc<AppState>, task_id: String, task: String, cancel: watch::Receiver<bool>) {
+    let m = &state.subagents;
+    let end = if m.take_place(&state, &task_id, &cancel).await {
+        m.show(&state, &task_id).await;
+        let brief = m.tasks.read().await.get(&task_id).map(|t| t.brief.clone());
+        match brief {
+            Some(b) => Some(crate::agent::run_sub(state.clone(), b, task, cancel.clone()).await),
+            None => return,
+        }
+    } else {
+        None
+    };
+    let report = {
+        let mut tasks = m.tasks.write().await;
+        let Some(t) = tasks.get_mut(&task_id) else { return };
+        t.completed_at = Some(now_s());
+        t.revision += 1;
+        match end {
+            Some((r, usage)) => {
+                t.usage = Some(usage);
+                match r.outcome.as_str() {
+                    "completed" => {
+                        (t.state, t.phase) = ("done".into(), "complete".into());
+                        t.result = Some(r.text);
+                    }
+                    "cancelled" => (t.state, t.phase) = ("cancelled".into(), "cancelled".into()),
+                    _ => {
+                        (t.state, t.phase) = ("error".into(), "error".into());
+                        t.error = Some(r.failure.unwrap_or_else(|| "unknown error".into()));
+                    }
+                }
+            }
+            None => (t.state, t.phase) = ("cancelled".into(), "cancelled".into()),
+        }
+        // Nobody waits for it: it is told. Stopped helpers have nothing to say.
+        (!t.waited_for && t.state != "cancelled").then(|| (t.brief.session_key.clone(), t.label.clone(), t.state == "done", t.report()))
+    };
+    m.changed.notify_waiters();
+    m.show(&state, &task_id).await;
+    m.prune(&state).await;
+    if let Some((session_key, label, ok, text)) = report {
+        let shown = if ok { say!("Background task finished: {label}", "Việc chạy nền đã xong: {label}") } else { say!("Background task failed: {label}", "Việc chạy nền bị lỗi: {label}") };
+        let text = format!("[Report of a background agent. This is an automatic message, not the user.]\n{text}\n\nTell the user what matters in it, in your own words, if they are waiting for it; check what it claims before you build on it.");
+        let input = TurnInput::background(InputOrigin::Subagent, shown, text);
+        tokio::spawn(async move {
+            crate::agent::deliver_background(&state, &session_key, input).await;
+        });
+    }
+}
