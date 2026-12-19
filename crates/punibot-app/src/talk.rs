@@ -391,7 +391,7 @@ impl Talk {
     pub fn reload_config(&mut self, state: &AppState) {
         if let Ok(c) = state.config.try_read() {
             self.cfg = c.tts.clone();
-            self.can_hear = punibot_core::media_ai::transcription_key_set(&c) || tts::has_stt_credentials(&c.tts);
+            self.can_hear = punibot_core::media_ai::transcription_key_set(&c) || tts::has_credentials(&c.tts);
             self.wake_failed = None;
             self.wake_fails = 0;
         }
@@ -1018,7 +1018,7 @@ impl Talk {
             return;
         }
         self.hush();
-        let keep_tags = tts::supports_tags_for(&self.cfg);
+        let keep_tags = tts::supports_tags(&tts::model_id(&self.cfg));
         let splitter = tts::Splitter::new(self.cfg.max_chars.max(40) as usize, keep_tags).stop_at_blocks();
         self.reading.insert(chat_id.to_string(), Reading { splitter, worked: false, finished: false, streamed: false });
     }
@@ -1061,7 +1061,7 @@ impl Talk {
             }
             if r.worked && !r.finished {
                 r.finished = true;
-                let keep_tags = tts::supports_tags_for(&self.cfg);
+                let keep_tags = tts::supports_tags(&tts::model_id(&self.cfg));
                 let summary = tts::spoken_summary(text, SUMMARY_CHARS.min(self.cfg.max_chars.max(40) as usize), keep_tags);
                 if !summary.trim().is_empty() {
                     self.speaker.say(&summary, Some(summary.clone()));
@@ -1097,7 +1097,7 @@ impl Talk {
             return;
         }
         self.hush();
-        let keep_tags = tts::supports_tags_for(&self.cfg);
+        let keep_tags = tts::supports_tags(&tts::model_id(&self.cfg));
         let mut sp = tts::Splitter::new(self.cfg.max_chars.max(40) as usize * 4, keep_tags);
         let mut chunks = sp.push(text);
         chunks.extend(sp.finish());

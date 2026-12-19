@@ -1765,8 +1765,11 @@ impl PunibotApp {
             .take(3)
             .cloned()
             .collect();
-        let cols = if width >= 640.0 { 4 } else { 2 };
-        let content_h = 330.0 + 114.0 * (4 / cols) as f32 + if recent.is_empty() { 0.0 } else { 44.0 + 40.0 * recent.len() as f32 };
+        let cols = if width >= 500.0 { 2 } else { 1 };
+        let gap = 10.0;
+        let ch = 64.0;
+        let rows = (4 + cols - 1) / cols;
+        let content_h = 330.0 + (ch + gap) * rows as f32 + if recent.is_empty() { 0.0 } else { 44.0 + 40.0 * recent.len() as f32 };
         let top_pad = ((full.height() - content_h) * 0.42).max(16.0);
         let mut open: Option<SessionSummary> = None;
         egui::ScrollArea::vertical().id_salt("home").auto_shrink([false, false]).show(ui, |ui| {
@@ -1789,17 +1792,34 @@ impl PunibotApp {
                     self.composer(ui);
                 });
 
-                // Starter cards: an icon, what it does, and the prompt it fills in.
+                // Starter cards: a 2×2 grid of horizontal action tiles.
                 ui.add_space(14.0);
+                let dark = ui.visuals().dark_mode;
                 let prompts = [
-                    (Icon::FOLDER, t.prompt_1_label, t.prompt_1_text),
-                    (Icon::TERMINAL, t.prompt_2_label, t.prompt_2_text),
-                    (Icon::WEB_SEARCH, t.prompt_3_label, t.prompt_3_text),
-                    (Icon::CLOCK, t.prompt_4_label, t.prompt_4_text),
+                    (Icon::FOLDER, t.prompt_1_label, t.prompt_1_text, p.accent, p.accent_soft),
+                    (
+                        Icon::TERMINAL,
+                        t.prompt_2_label,
+                        t.prompt_2_text,
+                        if dark { Color32::from_rgb(0xA5, 0xB4, 0xFC) } else { Color32::from_rgb(0x4F, 0x46, 0xE5) },
+                        if dark { Color32::from_rgb(0x28, 0x26, 0x42) } else { Color32::from_rgb(0xEE, 0xF2, 0xFF) },
+                    ),
+                    (
+                        Icon::WEB_SEARCH,
+                        t.prompt_3_label,
+                        t.prompt_3_text,
+                        if dark { Color32::from_rgb(0x5E, 0xEA, 0xD4) } else { Color32::from_rgb(0x0D, 0x94, 0x88) },
+                        if dark { Color32::from_rgb(0x1D, 0x35, 0x33) } else { Color32::from_rgb(0xE6, 0xF7, 0xF5) },
+                    ),
+                    (
+                        Icon::CLOCK,
+                        t.prompt_4_label,
+                        t.prompt_4_text,
+                        if dark { Color32::from_rgb(0xFC, 0xD3, 0x4D) } else { Color32::from_rgb(0xD9, 0x77, 0x06) },
+                        if dark { Color32::from_rgb(0x3B, 0x2F, 0x1A) } else { Color32::from_rgb(0xFE, 0xF3, 0xE2) },
+                    ),
                 ];
-                let gap = 10.0;
                 let cw = ((width - gap * (cols - 1) as f32) / cols as f32).floor();
-                let ch = 104.0;
                 let mut picked: Option<&'static str> = None;
                 // The cards arrive one after another (65 ms apart, each in 260 ms,
                 // 8 points from above), once per visit of the home screen; not
@@ -1809,29 +1829,52 @@ impl PunibotApp {
                 let since = *self.home_since.get_or_insert(if by_key || !style::motion() { now - 10.0 } else { now });
                 for (r, row) in prompts.chunks(cols).enumerate() {
                     let (line, _) = ui.allocate_exact_size(egui::vec2(width, ch), egui::Sense::hover());
-                    for (i, (ic, label, text)) in row.iter().enumerate() {
+                    for (i, (ic, label, text, icon_fg, badge_bg)) in row.iter().enumerate() {
                         let spot = egui::Rect::from_min_size(egui::pos2(line.left() + (cw + gap) * i as f32, line.top()), egui::vec2(cw, ch));
-                        let resp = ui.interact(spot, ui.make_persistent_id(("starter", r, i)), egui::Sense::click());
+                        let resp = ui.interact(spot, ui.make_persistent_id(("starter", r, i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                         let ht = style::hover_t(ui, &resp);
                         let k = (((now - since) as f32 - 0.08 - (r * cols + i) as f32 * 0.065) / 0.26).clamp(0.0, 1.0);
                         let e = egui::emath::easing::cubic_out(k);
                         if k < 1.0 {
                             ui.ctx().request_repaint();
                         }
-                        let rect = spot.translate(egui::vec2(0.0, -8.0 * (1.0 - e)));
+                        let lift = if style::motion() { -1.5 * ht } else { 0.0 };
+                        let rect = spot.translate(egui::vec2(0.0, -8.0 * (1.0 - e) + lift));
                         let mut painter = ui.painter().clone();
                         painter.set_opacity(e);
-                        painter.rect_filled(rect, 14.0, style::mix(p.card, p.sidebar, ht));
-                        painter.rect_stroke(rect, 14.0, Stroke::new(1.0, style::mix(p.border, p.border_strong, ht)), egui::StrokeKind::Inside);
-                        icons::paint(&painter, egui::Rect::from_min_size(rect.min + egui::vec2(14.0, 14.0), egui::vec2(18.0, 18.0)), *ic, p.accent);
+                        if !dark {
+                            painter.rect_filled(
+                                rect.translate(egui::vec2(0.0, 1.5 + ht)),
+                                14.0,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, (7.0 + 9.0 * ht) as u8),
+                            );
+                        }
+                        let fill = if dark {
+                            style::mix(style::mix(p.sidebar, p.card, 0.55), style::mix(p.card, p.secondary, 0.5), ht)
+                        } else {
+                            style::mix(style::mix(p.card, p.sidebar, 0.35), p.card, ht)
+                        };
+                        painter.rect_filled(rect, 14.0, fill);
+                        painter.rect_stroke(
+                            rect,
+                            14.0,
+                            Stroke::new(1.0, style::mix(p.border, style::mix(p.border_strong, p.accent, 0.45), ht)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let badge = egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0 + 18.0, rect.center().y), egui::vec2(36.0, 36.0));
+                        painter.rect_filled(badge, 10.0, style::mix(*badge_bg, *icon_fg, ht * 0.08));
+                        icons::paint(&painter, egui::Rect::from_center_size(badge.center(), egui::vec2(18.0, 18.0)), *ic, *icon_fg);
+                        let tx = rect.left() + 62.0;
+                        let text_w = (cw - 92.0).max(40.0);
                         let mut title = egui::text::LayoutJob::simple_singleline((*label).to_string(), egui::FontId::new(13.5, style::sb()), p.fg);
-                        title.wrap = egui::text::TextWrapping { max_width: cw - 28.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                        title.wrap = egui::text::TextWrapping { max_width: text_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                         let tg = painter.layout_job(title);
-                        painter.galley(rect.min + egui::vec2(14.0, 42.0), tg, p.fg);
-                        let mut desc = egui::text::LayoutJob::simple((*text).to_string(), egui::FontId::proportional(12.0), p.muted_fg, cw - 28.0);
-                        desc.wrap = egui::text::TextWrapping { max_width: cw - 28.0, max_rows: 2, break_anywhere: false, overflow_character: Some('…') };
+                        painter.galley(egui::pos2(tx, rect.top() + 13.0), tg, p.fg);
+                        let mut desc = egui::text::LayoutJob::simple_singleline((*text).to_string(), egui::FontId::proportional(12.0), p.muted_fg);
+                        desc.wrap = egui::text::TextWrapping { max_width: text_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                         let dg = painter.layout_job(desc);
-                        painter.galley(rect.min + egui::vec2(14.0, 63.0), dg, p.muted_fg);
+                        painter.galley(egui::pos2(tx, rect.top() + 34.0), dg, p.muted_fg);
+                        style::paint_chevron(&painter, egui::pos2(rect.right() - 16.0 + 2.0 * ht, rect.center().y), 13.0, 0.0, style::mix(p.border_strong, p.accent, ht));
                         if resp.clicked() {
                             picked = Some(*text);
                         }

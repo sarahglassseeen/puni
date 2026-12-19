@@ -605,14 +605,7 @@ fn error_chain(e: &reqwest::Error) -> String {
     s
 }
 
-pub use crate::tts_free::{free_status, free_voices, FreeStatus};
-
-/// Whether `cfg.provider` selects the free AIDO / Edge TTS provider.
-pub fn is_free(cfg: &TtsConfig) -> bool {
-    matches!(cfg.provider.trim().to_ascii_lowercase().as_str(), "free" | "aido" | "edge")
-}
-
-/// Whether an ElevenLabs sign-in or API key is configured (kept for backward compatibility).
+/// Whether an ElevenLabs sign-in or key is there (for speech to text too).
 pub fn has_credentials(cfg: &TtsConfig) -> bool {
     if is_web(cfg) {
         web_signed_in()
@@ -621,24 +614,15 @@ pub fn has_credentials(cfg: &TtsConfig) -> bool {
     }
 }
 
-/// Whether ElevenLabs Scribe STT credentials are available (independent of TTS provider).
-pub fn has_stt_credentials(cfg: &TtsConfig) -> bool {
-    web_signed_in() || cfg.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
-}
-
-/// Whether spoken replies can work with this config (switched on, with free provider,
-/// free fallback, or ElevenLabs credentials).
+/// Whether spoken replies can work with this config (switched on, with credentials).
 pub fn ready(cfg: &TtsConfig) -> bool {
-    cfg.enabled && (is_free(cfg) || cfg.fallback_free || has_credentials(cfg))
+    cfg.enabled && has_credentials(cfg)
 }
 
 /// How many chunks may be synthesized at once: ElevenLabs allows 2 requests at
 /// a time per free account for v3/v4 models and 4 for Flash/Turbo (more on paid
 /// plans); several web sessions add up. At most 4: playback is one at a time.
 pub fn max_parallel(cfg: &TtsConfig) -> usize {
-    if is_free(cfg) {
-        return 2;
-    }
     let m = model_id(cfg).to_ascii_lowercase();
     let per = if m.contains("flash") || m.contains("turbo") { 4 } else { 2 };
     let accounts = if is_web(cfg) {
@@ -686,12 +670,8 @@ async fn transcribe_with(http: &reqwest::Client, cfg: &TtsConfig, model: &str, a
     Ok(v.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string())
 }
 
-/// The voice to use: free voice when using the free provider, else config.json,
-/// else the imported script's, else [`DEFAULT_VOICE`].
+/// The voice to use: config.json, else the imported script's, else [`DEFAULT_VOICE`].
 pub fn voice_id(cfg: &TtsConfig) -> String {
-    if is_free(cfg) {
-        return crate::tts_free::effective_voice(cfg);
-    }
     if !cfg.voice_id.trim().is_empty() {
         return cfg.voice_id.trim().to_string();
     }
@@ -703,12 +683,8 @@ pub fn voice_id(cfg: &TtsConfig) -> String {
     DEFAULT_VOICE.to_string()
 }
 
-/// The model to use: `"free"` for the free provider, else config.json, else the
-/// imported script's, else a default.
+/// The model to use: config.json, else the imported script's, else a default.
 pub fn model_id(cfg: &TtsConfig) -> String {
-    if is_free(cfg) {
-        return "free".to_string();
-    }
     if !cfg.model_id.trim().is_empty() {
         return cfg.model_id.trim().to_string();
     }
@@ -725,11 +701,6 @@ pub fn model_id(cfg: &TtsConfig) -> String {
 pub fn supports_tags(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     m.contains("_v3") || m.contains("_v4") || m.contains("_v5")
-}
-
-/// Whether the active TTS provider and model understand inline audio tags.
-pub fn supports_tags_for(cfg: &TtsConfig) -> bool {
-    !is_free(cfg) && supports_tags(&model_id(cfg))
 }
 
 fn http_error(status: u16, body: &str) -> String {
@@ -760,17 +731,11 @@ where
     if text.is_empty() {
         return Ok(0);
     }
-    if is_free(cfg) {
-        return crate::tts_free::synthesize(http, cfg, text, format, on_data).await;
-    }
-    if cfg.fallback_free && !has_credentials(cfg) {
-        return crate::tts_free::synthesize(http, cfg, text, format, on_data).await;
-    }
     let voice = voice_id(cfg);
     let model = model_id(cfg);
     let base = api_base(cfg);
     let web = is_web(cfg);
-    let resp = match send_pooled(http, cfg, || {
+    let resp = send_pooled(http, cfg, || {
         let req = if web {
             http.post(format!("{base}/v1/text-to-dialogue/stream"))
                 .query(&[("output_format", format.query())])
@@ -792,28 +757,11 @@ where
         };
         Ok(req.timeout(std::time::Duration::from_secs(120)))
     })
-    .await
-    {
-        Ok(r) => r,
-        Err(e) if cfg.fallback_free => {
-            return crate::tts_free::synthesize(http, cfg, text, format, on_data).await.map_err(|fe| format!("{e} | {fe}"));
-        }
-        Err(e) => return Err(e),
-    };
+    .await?;
     let mut total = 0usize;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(c) => c,
-            Err(e) => {
-                if cfg.fallback_free && total == 0 {
-                    return crate::tts_free::synthesize(http, cfg, text, format, on_data)
-                        .await
-                        .map_err(|fe| format!("ElevenLabs: {} | {fe}", error_chain(&e)));
-                }
-                return Err(format!("ElevenLabs: {}", error_chain(&e)));
-            }
-        };
+        let chunk = chunk.map_err(|e| format!("ElevenLabs: {}", error_chain(&e)))?;
         total += chunk.len();
         if !on_data(&chunk) {
             break;
@@ -847,11 +795,8 @@ pub struct Voice {
 }
 
 /// The account's voices (`GET /v1/voices`), plus the chosen voice when it comes
-/// from the voice library; curated AIDO/Edge voices when using the free provider.
+/// from the voice library.
 pub async fn list_voices(http: &reqwest::Client, cfg: &TtsConfig) -> Result<Vec<Voice>, String> {
-    if is_free(cfg) {
-        return Ok(free_voices());
-    }
     let url = format!("{}/v1/voices", api_base(cfg));
     let resp = send_pooled(http, cfg, || Ok(http.get(&url))).await?;
     let text = resp.text().await.unwrap_or_default();
@@ -975,16 +920,7 @@ fn fnv64(parts: &[&str]) -> u64 {
 
 /// Where the PCM audio of a fixed line is cached for this voice and model.
 pub fn cache_file(cfg: &TtsConfig, text: &str) -> PathBuf {
-    let key = if is_free(cfg) {
-        fnv64(&[
-            "free",
-            &crate::tts_free::effective_voice(cfg),
-            &format!("{:.2}", crate::tts_free::effective_speed(cfg)),
-            text.trim(),
-        ])
-    } else {
-        fnv64(&[&voice_id(cfg), &model_id(cfg), &format!("{:.2}/{:.2}", cfg.stability, cfg.similarity), text.trim()])
-    };
+    let key = fnv64(&[&voice_id(cfg), &model_id(cfg), &format!("{:.2}/{:.2}", cfg.stability, cfg.similarity), text.trim()]);
     data_dir().join("cache").join("tts").join(format!("{key:016x}.pcm"))
 }
 
@@ -996,7 +932,7 @@ pub async fn cached_pcm(http: &reqwest::Client, cfg: &TtsConfig, text: &str) -> 
             return Ok(b);
         }
     }
-    let bytes = synthesize_bytes(http, cfg, &speakable(text, supports_tags_for(cfg)), Format::Pcm).await?;
+    let bytes = synthesize_bytes(http, cfg, &speakable(text, supports_tags(&model_id(cfg))), Format::Pcm).await?;
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1059,7 +995,7 @@ pub fn voice_note(cfg: &TtsConfig) -> String {
          answer with a short, warm goodbye in their language and put [bye] at the very end: the conversation closes once it is said. \
          Never use [bye] while they still want something.",
     );
-    if cfg.audio_tags && supports_tags_for(cfg) {
+    if cfg.audio_tags && supports_tags(&model_id(cfg)) {
         note.push_str(
             " Voice tags in square brackets act with your voice where they fit: [laughs], [giggles], [whispers], \
              [sighs], [excited], [curious], [sings]. At most two in an ordinary answer; as many as it needs when you perform.",
@@ -1423,12 +1359,12 @@ pub fn tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "text_to_speech",
-            "description": "Save spoken text as an MP3 file, with the user's configured voice (ElevenLabs or free AIDO/Edge). Only for a user who asks for an audio file or a recording to keep or pass on. Not for being heard: what you write in a spoken conversation is heard anyway, and a reply beginning with [speak] is read aloud. Eleven v3/v4 voices understand audio tags in square brackets such as [laughs], [whispers], [sighs], [excited]. Returns the file path.",
+            "description": "Save spoken text as an MP3 file, with the user's ElevenLabs voice. Only for a user who asks for an audio file or a recording to keep or pass on. Not for being heard: what you write in a spoken conversation is heard anyway, and a reply beginning with [speak] is read aloud. Eleven v3/v4 voices understand audio tags in square brackets such as [laughs], [whispers], [sighs], [excited]. Returns the file path.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "description": "What to say (up to 5000 characters)." },
-                    "voice_id": { "type": "string", "description": "A voice id for the active provider; omit for the user's chosen voice." },
+                    "voice_id": { "type": "string", "description": "An ElevenLabs voice id; omit for the user's chosen voice." },
                     "path": { "type": "string", "description": "Where to save the MP3, relative to the working folder; omit to save it in PUNI's media folder." }
                 },
                 "required": ["text"]
@@ -1447,12 +1383,7 @@ pub async fn tool(http: &reqwest::Client, cfg: &Config, scope: &WorkspaceScope, 
     }
     let mut tts = cfg.tts.clone();
     if let Some(v) = args.get("voice_id").and_then(Value::as_str).filter(|v| !v.trim().is_empty()) {
-        let v = v.trim().to_string();
-        if is_free(&tts) {
-            tts.free_voice = v;
-        } else {
-            tts.voice_id = v;
-        }
+        tts.voice_id = v.trim().to_string();
     }
     let dest = match args.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()) {
         Some(p) => {

@@ -21,7 +21,7 @@ Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 - **Agent làm việc trên máy**: đọc/sửa file, chạy lệnh (PowerShell, cmd, Git Bash), tìm web, MCP, skills, agent con (có thể chạy model khác khi người dùng yêu cầu), lập kế hoạch, mục tiêu, tác vụ theo lịch.
 - **Trợ lý lập trình**: kiểm tra sau mỗi lần sửa, chạy test liên quan, LSP, tìm mã, điểm khôi phục (`/rewind`), và chạy Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode… khi cần.
 - **Nhập và đồng bộ hội thoại từ CLI khác**: Claude Code, Codex, MiniMax, Aizen, pi, Qoder, OpenCode, Kilo, Grok CLI, WorkBuddy, CodeBuddy, Qwen Code, Gemini CLI, Antigravity (Cài đặt → Lập trình hoặc `/import`). Chat đã nhập được cập nhật khi mở lại; bật "Tự đồng bộ" cho một CLI thì hội thoại mới của nó tự thành chat.
-- **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng giọng **miễn phí (AIDO / Microsoft Edge Neural TTS, không cần tài khoản)** hoặc **ElevenLabs** (có tuỳ chọn tự động dự phòng sang giọng miễn phí khi hết hạn mức).
+- **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng ElevenLabs (xem [hướng dẫn lấy token bằng F12](#hướng-dẫn-bật-giọng-nói-elevenlabs-lấy-token-bằng-f12) bên dưới).
 - **Linh vật cáo** trên màn hình; cảm xúc và cử chỉ do chính model đang trả lời quyết định.
 - **Dynamic Island** phía trên màn hình (dựa trên 岛仔 / Daozai).
 - **Kênh chat**: Telegram, Discord, Slack, Email, Matrix, Mattermost, Signal, Feishu, DingTalk, WeCom, QQ, WeChat, WhatsApp, Microsoft Teams, Linear…
@@ -45,16 +45,119 @@ Thử app mà không đụng dữ liệu thật: đặt biến môi trường `P
 
 | Thư mục | Nội dung |
 |---|---|
-| `crates/punibot-core` | Lõi: cấu hình, nhà cung cấp model, vòng lặp agent, tool, bộ nhớ, MCP, skill, lịch, kênh chat, giọng nói (Free AIDO/Edge & ElevenLabs), Gemini Web |
+| `crates/punibot-core` | Lõi: cấu hình, nhà cung cấp model, vòng lặp agent, tool, bộ nhớ, MCP, skill, lịch, kênh chat, giọng nói (ElevenLabs), Gemini Web |
 | `crates/punibot-channels` | Driver cho từng nền tảng chat |
 | `crates/punibot-app` | App `PUNI.exe`: giao diện egui, khay hệ thống, micro, "Hey PUNI", trang cài đặt |
 | `crates/punibot-mascot`, `crates/punibot-pet` | Linh vật cáo: khung xương, vật lý, cử chỉ; cửa sổ linh vật trên desktop |
 | `island-daozai/` | Dynamic Island (bản chép và vá của 岛仔 / Daozai) |
 | `vendor/` | Crate chép vào và vá (`egui_commonmark_backend`) |
 | `assets/` | Prompt mẫu, agent, skill có sẵn, icon, font icon, hình linh vật |
+| `scripts/elevenlabs-get-token.js` | Script lấy ElevenLabs refresh token trên Console trình duyệt (F12) |
 | `scripts/mascot/` | Script đóng gói hình linh vật |
 | `installer/` | Bộ cài Inno Setup: `puni.iss`, tiếng Việt cho bộ cài (`Vietnamese.isl`), `build.ps1` |
 | `THIRD_PARTY_LICENSES/` | Nguyên văn giấy phép của các dự án có mã được chép hoặc chuyển thể |
+
+## Hướng dẫn bật giọng nói ElevenLabs (lấy token bằng F12)
+
+PUNI dùng tài khoản ElevenLabs để đọc câu trả lời và chép lời nói (Scribe). Bạn có thể lấy refresh token trực tiếp trên trình duyệt — không cần API key:
+
+1. Mở **<https://elevenlabs.io/app/>** và đăng nhập tài khoản ElevenLabs.
+2. Bấm **F12** → chuyển sang tab **Console** (lần đầu trình duyệt có thể chặn dán: gõ `allow pasting` rồi bấm **Enter**).
+3. Sao chép đoạn script bên dưới (hoặc lấy trực tiếp từ [`scripts/elevenlabs-get-token.js`](scripts/elevenlabs-get-token.js)), dán vào **Console** rồi bấm **Enter**.
+4. Sao chép chuỗi token (bắt đầu bằng `AMf-...`) hiện ra trong Console (script cũng tự thử sao chép vào clipboard).
+5. Mở PUNI → **Cài đặt → Giọng nói → Dán refresh token → Lưu token**.
+
+> **Dùng nhiều tài khoản:** đăng nhập từng tài khoản ở một hồ sơ trình duyệt hoặc cửa sổ ẩn danh riêng rồi lặp lại các bước trên. PUNI sẽ đọc song song nhiều đoạn cùng lúc và tự động chuyển sang tài khoản khác khi một tài khoản hết hạn mức ký tự.
+
+File nguồn: [`scripts/elevenlabs-get-token.js`](scripts/elevenlabs-get-token.js)
+
+```js
+// Lấy ElevenLabs refresh token cho PUNI (không cần API key).
+// Cách dùng:
+//   1. Mở https://elevenlabs.io/app/ và đăng nhập tài khoản ElevenLabs.
+//   2. Bấm F12 → mở tab Console (nếu trình duyệt chặn dán, gõ: allow pasting rồi Enter).
+//   3. Dán toàn bộ script này vào Console và bấm Enter.
+//   4. Sao chép chuỗi token (bắt đầu bằng AMf-…) hiện ra rồi dán vào:
+//      PUNI → Cài đặt → Giọng nói → Dán refresh token → Lưu token.
+//
+// Get an ElevenLabs refresh token for PUNI (no API key needed).
+// How to use:
+//   1. Open https://elevenlabs.io/app/ and sign in to your ElevenLabs account.
+//   2. Press F12 → open the Console tab (if prompted, type: allow pasting and press Enter).
+//   3. Paste this entire script into the Console and press Enter.
+//   4. Copy the AMf-… token into:
+//      PUNI → Settings → Voice → Or paste a refresh token → Save token.
+
+(async () => {
+  const authKey = Object.keys(localStorage).find((k) => {
+    if (!k.startsWith('firebase:authUser:')) return false;
+    try {
+      const data = JSON.parse(localStorage.getItem(k) || 'null');
+      return Boolean(data && data.stsTokenManager && data.stsTokenManager.refreshToken);
+    } catch {
+      return false;
+    }
+  });
+  if (!authKey) {
+    throw new Error('Không tìm thấy phiên đăng nhập Firebase (firebase:authUser:*). Hãy mở https://elevenlabs.io/app/ và đăng nhập trước.');
+  }
+
+  const user = JSON.parse(localStorage.getItem(authKey) || '{}');
+  const apiKey = user.apiKey || ('AIzaSyBSsRE_' + '1Os04-bxpd5JTLIniy3UK4OqKys');
+  const refreshToken = user.stsTokenManager && user.stsTokenManager.refreshToken;
+  const email = user.email || '(không rõ)';
+  if (!refreshToken) {
+    throw new Error('Không tìm thấy refreshToken trong phiên đăng nhập hiện tại.');
+  }
+
+  const res = await fetch(`https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Làm mới token thất bại (HTTP ${res.status}): ${errText}`);
+  }
+
+  const tok = await res.json();
+  const refreshTokenNew = tok.refresh_token || refreshToken;
+  if (!refreshTokenNew) {
+    throw new Error('Phản hồi không chứa refresh_token hợp lệ.');
+  }
+
+  if (tok.refresh_token && tok.refresh_token !== refreshToken) {
+    user.stsTokenManager.refreshToken = tok.refresh_token;
+    if (tok.id_token) {
+      user.stsTokenManager.accessToken = tok.id_token;
+    }
+    if (tok.expires_in) {
+      user.stsTokenManager.expirationTime = Date.now() + Number(tok.expires_in) * 1000;
+    }
+    localStorage.setItem(authKey, JSON.stringify(user));
+  }
+
+  let copied = false;
+  if (typeof copy === 'function') {
+    try { copy(refreshTokenNew); copied = true; } catch (e) {}
+  }
+
+  console.log([
+    '===== ELEVENLABS TOKEN (PUNI) =====',
+    `Email: ${email}`,
+    refreshTokenNew,
+    copied
+      ? 'Đã tự động sao chép token. Dán vào: PUNI → Cài đặt → Giọng nói → Dán refresh token → Lưu token'
+      : 'Hãy sao chép token (AMf-…) ở trên rồi dán vào: PUNI → Cài đặt → Giọng nói → Dán refresh token → Lưu token',
+    '===================================',
+  ].join('\n'));
+
+  return refreshTokenNew;
+})();
+```
 
 ---
 
@@ -148,7 +251,6 @@ Cũng ngày 18/12/2026, trang **Quy tắc** (Cài đặt → Quy tắc, `rules.r
 ### 5. Dịch vụ và công cụ bên ngoài PUNI kết nối tới (không có mã của họ trong repo)
 
 - **ElevenLabs** (<https://elevenlabs.io>): đọc câu trả lời và chép lời nói (Scribe).
-- **Microsoft Edge Neural TTS & AIDO Voice**: đọc câu trả lời miễn phí không cần tài khoản ElevenLabs (ưu tiên máy chủ AIDO cục bộ / AIDO Desktop trên máy, tự động dự phòng Edge Neural TTS trực tiếp).
 - **Nhà cung cấp model**: OpenAI, Anthropic, Google, DeepSeek, OpenRouter, Groq, Mistral, xAI, Moonshot, Zhipu, Qwen, Ollama, LM Studio, vLLM… (bảng đầy đủ ở `crates/punibot-core/src/registry.rs`).
 - **Gemini** trên web (<https://gemini.google.com>) bằng cookie của người dùng.
 - **CLI lập trình** do người dùng tự cài, PUNI chỉ gọi: Claude Code (Anthropic), Codex (OpenAI), Gemini CLI (Google), Qwen Code, OpenCode, GitHub Copilot CLI, Cursor, aizen, Antigravity, Kiro, Kimi, Droid.
@@ -189,7 +291,6 @@ Các crate dưới đây được tải qua Cargo, không chép vào repo; phiê
 | `mailparse` | 0.18.0 | 0BSD | <https://github.com/staktrace/mailparse> |
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 | <https://github.com/RazrFalcon/memmap2-rs> |
 | `minijinja` | 2.24.0 | Apache-2.0 | <https://github.com/mitsuhiko/minijinja> |
-| `nanomp3-core` | 0.2.0 | MIT OR Apache-2.0 | <https://github.com/robbie01/nanomp3> |
 | `native-tls` | 0.2.18 | MIT OR Apache-2.0 | <https://github.com/rust-native-tls/rust-native-tls> |
 | `pollster` | 0.4.0 | Apache-2.0/MIT | <https://github.com/zesterer/pollster> |
 | `qrcode` | 0.14.1 | MIT OR Apache-2.0 | <https://github.com/kennytm/qrcode-rust> |
