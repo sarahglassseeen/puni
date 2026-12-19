@@ -2688,6 +2688,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanomp3-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
+
+[[package]]
 name = "native-tls"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3425,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "punibot"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "daozai",
@@ -3452,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-channels"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -3475,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3486,6 +3492,7 @@ dependencies = [
  "iana-time-zone",
  "lopdf",
  "minijinja",
+ "nanomp3-core",
  "quick-xml 0.37.5",
  "regex",
  "reqwest",
@@ -3506,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-mascot"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "image",
  "serde",
@@ -3515,7 +3522,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-pet"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "eframe 0.31.1",
  "log",

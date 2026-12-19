@@ -658,7 +658,7 @@ mod tests {
         let s = |v: &str| Some(v.to_string());
         assert_eq!(
             effort(&model_chain_for(&cfg, None, Some("xhigh"))),
-            [("gpt-5.2".into(), s("xhigh"), true), ("gpt-4.1".into(), None, false), ("claude-opus-4.6".into(), s("high"), true)],
+            [("gpt-5.2".into(), s("xhigh"), true), ("gpt-4.1".into(), None, false), ("claude-opus-4.6".into(), s("xhigh"), true)],
             "each model thinks at the nearest level it takes; one that takes none as it would"
         );
         assert_eq!(effort(&model_chain_for(&cfg, None, None)), effort(&model_chain(&cfg, None)));

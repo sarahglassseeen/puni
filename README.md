@@ -17,11 +17,11 @@ Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 
 ## PUNI làm được gì
 
-- **Chat với nhiều nhà cung cấp model** (OpenAI, Anthropic, DeepSeek, OpenRouter, Gemini, Groq, Ollama, LM Studio, Azure, Bedrock, Copilot, Codex… hơn 30). Chọn model của từng nhà cung cấp ngay dưới khung soạn tin; mỗi model có thông số riêng (token tối đa, cửa sổ ngữ cảnh, temperature, mức suy luận, hỗ trợ ảnh) trong Cài đặt → Nhà cung cấp. Mức suy luận của từng chat chỉnh ngay cạnh tên model (nút "Suy luận" hoặc lệnh `/effort`), chỉ hiện các mức model đó nhận.
+- **Chat với nhiều nhà cung cấp model** (OpenAI, Anthropic, DeepSeek, OpenRouter, Gemini, Groq, Ollama, LM Studio, Azure, Bedrock, Copilot, Codex… hơn 30). Chọn model của từng nhà cung cấp ngay dưới khung soạn tin; mỗi model có thông số riêng (token tối đa, cửa sổ ngữ cảnh, temperature, mức suy luận, hỗ trợ ảnh) trong Cài đặt → Nhà cung cấp. Mức suy luận của từng chat chỉnh ngay cạnh tên model (nút "Suy luận" hoặc lệnh `/effort`), hiển thị đầy đủ 7 mức: `tắt`, `tối thiểu`, `thấp`, `trung bình`, `cao`, `rất cao`, `tối đa`.
 - **Agent làm việc trên máy**: đọc/sửa file, chạy lệnh (PowerShell, cmd, Git Bash), tìm web, MCP, skills, agent con (có thể chạy model khác khi người dùng yêu cầu), lập kế hoạch, mục tiêu, tác vụ theo lịch.
 - **Trợ lý lập trình**: kiểm tra sau mỗi lần sửa, chạy test liên quan, LSP, tìm mã, điểm khôi phục (`/rewind`), và chạy Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode… khi cần.
 - **Nhập và đồng bộ hội thoại từ CLI khác**: Claude Code, Codex, MiniMax, Aizen, pi, Qoder, OpenCode, Kilo, Grok CLI, WorkBuddy, CodeBuddy, Qwen Code, Gemini CLI, Antigravity (Cài đặt → Lập trình hoặc `/import`). Chat đã nhập được cập nhật khi mở lại; bật "Tự đồng bộ" cho một CLI thì hội thoại mới của nó tự thành chat.
-- **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng ElevenLabs.
+- **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng giọng **miễn phí (AIDO / Microsoft Edge Neural TTS, không cần tài khoản)** hoặc **ElevenLabs** (có tuỳ chọn tự động dự phòng sang giọng miễn phí khi hết hạn mức).
 - **Linh vật cáo** trên màn hình; cảm xúc và cử chỉ do chính model đang trả lời quyết định.
 - **Dynamic Island** phía trên màn hình (dựa trên 岛仔 / Daozai).
 - **Kênh chat**: Telegram, Discord, Slack, Email, Matrix, Mattermost, Signal, Feishu, DingTalk, WeCom, QQ, WeChat, WhatsApp, Microsoft Teams, Linear…
@@ -45,7 +45,7 @@ Thử app mà không đụng dữ liệu thật: đặt biến môi trường `P
 
 | Thư mục | Nội dung |
 |---|---|
-| `crates/punibot-core` | Lõi: cấu hình, nhà cung cấp model, vòng lặp agent, tool, bộ nhớ, MCP, skill, lịch, kênh chat, giọng nói (ElevenLabs), Gemini Web |
+| `crates/punibot-core` | Lõi: cấu hình, nhà cung cấp model, vòng lặp agent, tool, bộ nhớ, MCP, skill, lịch, kênh chat, giọng nói (Free AIDO/Edge & ElevenLabs), Gemini Web |
 | `crates/punibot-channels` | Driver cho từng nền tảng chat |
 | `crates/punibot-app` | App `PUNI.exe`: giao diện egui, khay hệ thống, micro, "Hey PUNI", trang cài đặt |
 | `crates/punibot-mascot`, `crates/punibot-pet` | Linh vật cáo: khung xương, vật lý, cử chỉ; cửa sổ linh vật trên desktop |
@@ -148,6 +148,7 @@ Cũng ngày 18/12/2026, trang **Quy tắc** (Cài đặt → Quy tắc, `rules.r
 ### 5. Dịch vụ và công cụ bên ngoài PUNI kết nối tới (không có mã của họ trong repo)
 
 - **ElevenLabs** (<https://elevenlabs.io>): đọc câu trả lời và chép lời nói (Scribe).
+- **Microsoft Edge Neural TTS & AIDO Voice**: đọc câu trả lời miễn phí không cần tài khoản ElevenLabs (ưu tiên máy chủ AIDO cục bộ / AIDO Desktop trên máy, tự động dự phòng Edge Neural TTS trực tiếp).
 - **Nhà cung cấp model**: OpenAI, Anthropic, Google, DeepSeek, OpenRouter, Groq, Mistral, xAI, Moonshot, Zhipu, Qwen, Ollama, LM Studio, vLLM… (bảng đầy đủ ở `crates/punibot-core/src/registry.rs`).
 - **Gemini** trên web (<https://gemini.google.com>) bằng cookie của người dùng.
 - **CLI lập trình** do người dùng tự cài, PUNI chỉ gọi: Claude Code (Anthropic), Codex (OpenAI), Gemini CLI (Google), Qwen Code, OpenCode, GitHub Copilot CLI, Cursor, aizen, Antigravity, Kiro, Kimi, Droid.
@@ -188,6 +189,7 @@ Các crate dưới đây được tải qua Cargo, không chép vào repo; phiê
 | `mailparse` | 0.18.0 | 0BSD | <https://github.com/staktrace/mailparse> |
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 | <https://github.com/RazrFalcon/memmap2-rs> |
 | `minijinja` | 2.24.0 | Apache-2.0 | <https://github.com/mitsuhiko/minijinja> |
+| `nanomp3-core` | 0.2.0 | MIT OR Apache-2.0 | <https://github.com/robbie01/nanomp3> |
 | `native-tls` | 0.2.18 | MIT OR Apache-2.0 | <https://github.com/rust-native-tls/rust-native-tls> |
 | `pollster` | 0.4.0 | Apache-2.0/MIT | <https://github.com/zesterer/pollster> |
 | `qrcode` | 0.14.1 | MIT OR Apache-2.0 | <https://github.com/kennytm/qrcode-rust> |

@@ -114,11 +114,37 @@ pub fn label(level: &str, vi: bool) -> &str {
         "none" => "tắt",
         "minimal" | "minimum" => "tối thiểu",
         "low" => "thấp",
-        "medium" => "vừa",
+        "medium" => "trung bình",
         "high" => "cao",
         "xhigh" => "rất cao",
         "max" => "tối đa",
         l => l,
+    }
+}
+
+/// A level for display inside the composer menu popup.
+pub fn menu_label(level: &str, vi: bool) -> &str {
+    if !vi {
+        return match level {
+            "none" => "Off (none)",
+            "minimal" => "Minimal",
+            "low" => "Low",
+            "medium" => "Medium",
+            "high" => "High",
+            "xhigh" => "Extra high (xhigh)",
+            "max" => "Max",
+            l => label(l, false),
+        };
+    }
+    match level {
+        "none" => "Tắt (off)",
+        "minimal" => "Tối thiểu (minimal)",
+        "low" => "Thấp (low)",
+        "medium" => "Trung bình (medium)",
+        "high" => "Cao (high)",
+        "xhigh" => "Rất cao (xhigh)",
+        "max" => "Tối đa (max)",
+        l => label(l, true),
     }
 }
 
@@ -146,7 +172,7 @@ pub fn status_line(levels: &[&'static str], preset: Option<&str>, chosen: Option
 }
 
 const USAGE_EN: &str = "`/effort <level>` sets it for this chat: auto, none, minimal, low, medium, high, xhigh or max.";
-const USAGE_VI: &str = "`/effort <mức>` đặt mức cho chat này: tự chọn (auto), tắt, tối thiểu, thấp, vừa, cao, rất cao, tối đa.";
+const USAGE_VI: &str = "`/effort <mức>` đặt mức cho chat này: tự chọn (auto), tắt, tối thiểu, thấp, trung bình, cao, rất cao, tối đa.";
 
 /// `/effort` without a level: the chat's level, the model's own and what it takes.
 fn overview(vi: bool, model: &str, levels: &[&'static str], preset: Option<&str>, chosen: Option<&str>) -> String {
@@ -283,6 +309,39 @@ mod tests {
             assert_eq!(normalize(l), Ok(Some(*l)));
             assert!(!label(l, true).is_empty() && !label(l, false).is_empty());
         }
+    }
+
+    #[test]
+    fn menu_labels_cover_all_levels_in_both_languages() {
+        assert_eq!(label("medium", true), "trung bình");
+        let expected_vi = [
+            ("none", "Tắt (off)"),
+            ("minimal", "Tối thiểu (minimal)"),
+            ("low", "Thấp (low)"),
+            ("medium", "Trung bình (medium)"),
+            ("high", "Cao (high)"),
+            ("xhigh", "Rất cao (xhigh)"),
+            ("max", "Tối đa (max)"),
+        ];
+        let expected_en = [
+            ("none", "Off (none)"),
+            ("minimal", "Minimal"),
+            ("low", "Low"),
+            ("medium", "Medium"),
+            ("high", "High"),
+            ("xhigh", "Extra high (xhigh)"),
+            ("max", "Max"),
+        ];
+        for (l, want) in expected_vi {
+            assert!(LEVELS.contains(&l));
+            assert_eq!(menu_label(l, true), want, "vi {l}");
+        }
+        for (l, want) in expected_en {
+            assert!(LEVELS.contains(&l));
+            assert_eq!(menu_label(l, false), want, "en {l}");
+        }
+        assert_eq!(menu_label("custom", true), "custom");
+        assert_eq!(menu_label("custom", false), "custom");
     }
 
     #[test]

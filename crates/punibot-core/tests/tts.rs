@@ -349,6 +349,14 @@ async fn elevenlabs_against_a_fake_server() {
     assert!(tts::web_sign_out());
     assert!(!tts::web_signed_in());
     assert!(!tts::ready(&cfg));
+    // Free provider is ready with no ElevenLabs creds, while STT still requires ElevenLabs creds.
+    let mut free = TtsConfig { provider: "free".into(), auth: "apiKey".into(), api_key: None, ..Default::default() };
+    assert!(tts::ready(&free));
+    assert!(!tts::has_credentials(&free));
+    assert!(!tts::has_stt_credentials(&free));
+    assert!(!tts::supports_tags_for(&free));
+    free.enabled = false;
+    assert!(!tts::ready(&free));
 }
 
 /// A spoken message reaches the model with the voice note; the chat shows only what was said.
@@ -596,4 +604,163 @@ async fn asked_to_tell_something_it_speaks() {
     assert_eq!([file_tool(0), file_tool(1), file_tool(2)], [false, true, true]);
     assert!(calls[2]["messages"][0]["content"].to_string().contains("# Your voice"));
     assert!(tts::wants_file("Thu âm câu này giúp mình") && !tts::wants_file("Tôi muốn nghe chị cười"));
+}
+
+/// Minimal valid MPEG-2 Layer III stream (48 kbps, 24 kHz, mono, 8 frames).
+fn sample_mp3() -> Vec<u8> {
+    let mut mp3 = Vec::new();
+    for _ in 0..8 {
+        let mut frame = vec![0u8; 144];
+        frame[0] = 0xFF;
+        frame[1] = 0xF3;
+        frame[2] = 0x64;
+        frame[3] = 0xC4;
+        mp3.extend_from_slice(&frame);
+    }
+    mp3
+}
+
+#[tokio::test]
+async fn free_provider_pcm_and_mp3_against_fake_aido() {
+    let _home = scratch_home();
+    let expected_pcm = tone();
+    let expected_pcm_srv = expected_pcm.clone();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let base = fake_server(
+        Arc::new(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/api/health") => (200, "application/json", br#"{"ok":true}"#.to_vec()),
+            ("POST", "/api/tts/stream") => {
+                let text = r.json()["text"].as_str().unwrap_or("").to_string();
+                if text.contains("mp3") {
+                    (200, "audio/mpeg", sample_mp3())
+                } else {
+                    (200, "audio/pcm; rate=24000; channels=1; bits=16", expected_pcm_srv.clone())
+                }
+            }
+            _ => (404, "text/plain", b"not found".to_vec()),
+        }),
+        log.clone(),
+    )
+    .await;
+
+    let mut cfg = TtsConfig {
+        provider: "free".into(),
+        auth: "apiKey".into(),
+        api_key: None,
+        aido_url: base,
+        free_voice: "aido:deepgram:female".into(),
+        free_speed: 1.05,
+        ..Default::default()
+    };
+    cfg.extra.insert("freeSkipCloud".into(), json!(true));
+    assert!(tts::is_free(&cfg));
+    assert!(tts::ready(&cfg));
+    assert!(!tts::has_credentials(&cfg));
+    assert!(!tts::supports_tags_for(&cfg));
+
+    let http = reqwest::Client::new();
+    let status = tts::free_status(&http, &cfg).await;
+    assert!(status.local_server && status.edge_ready);
+
+    let voices = tts::list_voices(&http, &cfg).await.unwrap();
+    assert!(voices.iter().any(|v| v.id == "aido:deepgram:female"));
+    assert!(voices.iter().any(|v| v.id == "vi-VN-HoaiMyNeural"));
+
+    let pcm = tts::synthesize_bytes(&http, &cfg, "Xin chào bạn.", tts::Format::Pcm).await.unwrap();
+    assert_eq!(pcm, expected_pcm);
+
+    let decoded = tts::synthesize_bytes(&http, &cfg, "test mp3 decode", tts::Format::Pcm).await.unwrap();
+    assert!(decoded.len() >= 576 * 2 * 4, "decoded MP3 PCM too short: {}", decoded.len());
+
+    let mp3_out = tts::synthesize_bytes(&http, &cfg, "test mp3 raw", tts::Format::Mp3).await.unwrap();
+    assert_eq!(mp3_out, sample_mp3());
+
+    let reqs = log.lock().unwrap();
+    let tts_req = reqs.iter().find(|r| r.path == "/api/tts/stream").unwrap();
+    let body = tts_req.json();
+    assert_eq!(body["provider"], "deepgram");
+    assert_eq!(body["voiceGender"], "female");
+    assert_eq!(body["lang"], "vi");
+}
+
+#[tokio::test]
+async fn elevenlabs_falls_back_to_fake_aido_on_quota_error() {
+    let _home = scratch_home();
+    let expected_pcm = tone();
+    let expected_pcm_srv = expected_pcm.clone();
+    let eleven_log = Arc::new(Mutex::new(Vec::new()));
+    let eleven_base = fake_server(
+        Arc::new(|_r: &Req| {
+            (401, "application/json", br#"{"detail":{"status":"quota_exceeded","message":"quota exhausted"}}"#.to_vec())
+        }),
+        eleven_log.clone(),
+    )
+    .await;
+    let aido_log = Arc::new(Mutex::new(Vec::new()));
+    let aido_base = fake_server(
+        Arc::new(move |r: &Req| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/api/tts/stream") => (200, "audio/pcm; rate=24000; channels=1; bits=16", expected_pcm_srv.clone()),
+            _ => (404, "text/plain", Vec::new()),
+        }),
+        aido_log.clone(),
+    )
+    .await;
+
+    let mut cfg = TtsConfig {
+        provider: "elevenlabs".into(),
+        auth: "apiKey".into(),
+        api_key: Some("xi-test".into()),
+        fallback_free: true,
+        aido_url: aido_base,
+        free_voice: "aido:deepgram:female".into(),
+        ..Default::default()
+    };
+    cfg.extra.insert("apiBase".into(), json!(eleven_base));
+    cfg.extra.insert("freeSkipCloud".into(), json!(true));
+
+    let http = reqwest::Client::new();
+    let pcm = tts::synthesize_bytes(&http, &cfg, "Xin chào fallback.", tts::Format::Pcm).await.unwrap();
+    assert_eq!(pcm, expected_pcm);
+    assert_eq!(eleven_log.lock().unwrap().len(), 1);
+    assert_eq!(aido_log.lock().unwrap().len(), 1);
+}
+
+/// Live smoke test for both local AIDO server (http://127.0.0.1:8765) and direct pure-Rust Edge TTS.
+/// Run with: `cargo test -p punibot-core --test tts free_voice_live_smoke -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn free_voice_live_smoke() {
+    let http = reqwest::Client::new();
+
+    // 1. Local AIDO server
+    let local_cfg = TtsConfig {
+        provider: "free".into(),
+        free_voice: "aido:deepgram:female".into(),
+        aido_url: "http://127.0.0.1:8765".into(),
+        ..Default::default()
+    };
+    let status = tts::free_status(&http, &local_cfg).await;
+    println!("free_status: {status:?}");
+    let local_pcm = tts::synthesize_bytes(&http, &local_cfg, "Xin chào, đây là kiểm tra giọng nói miễn phí.", tts::Format::Pcm)
+        .await
+        .expect("local AIDO synthesis failed");
+    println!("local AIDO PCM: {} bytes ({:.2}s)", local_pcm.len(), local_pcm.len() as f32 / 48_000.0);
+    assert!(local_pcm.len() > 10_000, "local AIDO PCM too short: {}", local_pcm.len());
+    assert_eq!(local_pcm.len() % 2, 0);
+
+    // 2. Direct pure-Rust Microsoft Edge Neural TTS
+    let mut edge_cfg = TtsConfig {
+        provider: "free".into(),
+        free_voice: "vi-VN-HoaiMyNeural".into(),
+        aido_url: String::new(),
+        ..Default::default()
+    };
+    edge_cfg.extra.insert("freeSkipLocal".into(), json!(true));
+    edge_cfg.extra.insert("freeSkipCloud".into(), json!(true));
+    let edge_pcm = tts::synthesize_bytes(&http, &edge_cfg, "Xin chào, mình là giọng Hoài My chạy thuần bằng Rust.", tts::Format::Pcm)
+        .await
+        .expect("direct Edge TTS synthesis failed");
+    println!("direct Edge PCM: {} bytes ({:.2}s)", edge_pcm.len(), edge_pcm.len() as f32 / 48_000.0);
+    assert!(edge_pcm.len() > 10_000, "direct Edge PCM too short: {}", edge_pcm.len());
+    assert_eq!(edge_pcm.len() % 2, 0);
 }

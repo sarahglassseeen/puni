@@ -71,6 +71,7 @@ pub mod templates;
 pub mod titles;
 pub mod tools;
 pub mod tts;
+pub mod tts_free;
 pub mod turn_tools;
 pub mod utility;
 pub mod workspaces;

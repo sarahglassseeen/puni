@@ -1686,12 +1686,6 @@ impl PunibotApp {
         }
         let levels: Vec<&'static str> = levels.to_vec();
         let own = own.map(str::to_string);
-        // "cao" in a sentence, "Cao" on its own in a menu.
-        let name = |l: &str| {
-            let w = punibot_core::effort::label(l, vi);
-            let mut c = w.chars();
-            c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
-        };
         let shown = self.chat.effort.as_deref().and_then(|e| punibot_core::effort::fit(e, &levels));
         let label = match shown {
             Some(l) => format!("{}: {}", t.thinking, punibot_core::effort::label(l, vi)),
@@ -1706,8 +1700,8 @@ impl PunibotApp {
         let mut cur = shown.map(str::to_string);
         let before = cur.clone();
         egui::Popup::menu(&resp).align(self.composer_menu_align()).gap(6.0).show(|ui| {
-            ui.set_min_width(220.0);
-            ui.set_max_width(260.0);
+            ui.set_min_width(230.0);
+            ui.set_max_width(280.0);
             ui.label(RichText::new(t.effort_menu_title).size(11.5).color(style::palette(ui).muted_fg));
             ui.add_space(2.0);
             let own_label = own.as_deref().map(|e| punibot_core::effort::label(e, vi).to_string()).unwrap_or_else(|| t.effort_model_default.to_string());
@@ -1716,7 +1710,7 @@ impl PunibotApp {
             }
             style::menu_separator(ui);
             for l in &levels {
-                if style::menu_value(ui, &mut cur, Some(l.to_string()), name(l)).clicked() {
+                if style::menu_value(ui, &mut cur, Some(l.to_string()), punibot_core::effort::menu_label(l, vi)).clicked() {
                     ui.close();
                 }
             }

@@ -70,7 +70,7 @@ pub fn level_of(samples: &[i16]) -> f32 {
 pub async fn transcribe(state: &AppState, samples: Vec<i16>) -> Result<String, String> {
     let wav = prepare(samples);
     let cfg = state.config.read().await.clone();
-    let text = if punibot_core::media_ai::transcription_key_set(&cfg) || !punibot_core::tts::has_credentials(&cfg.tts) {
+    let text = if punibot_core::media_ai::transcription_key_set(&cfg) || !punibot_core::tts::has_stt_credentials(&cfg.tts) {
         punibot_core::media_ai::transcribe_audio_bytes(&state.http, &cfg, "voice.wav", "audio/wav", wav).await.map_err(|e| {
             if e.contains("no API key") {
                 format!("{e} Add a key for it, or sign in to ElevenLabs in Settings, Voice.")

@@ -477,54 +477,43 @@ fn gpt_version(slug: &str) -> Option<(u32, u32)> {
 }
 
 fn model_effort_levels(rt: &ResolvedModelRuntime) -> &'static [&'static str] {
-    const LOW_MEDIUM_HIGH: &[&str] = &["low", "medium", "high"];
-    const ON_OFF: &[&str] = &["none", "high"];
+    const ALWAYS_ON: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
     let slug = model_slug(&rt.model);
     let lc = rt.model.to_lowercase();
     let spec = find_provider_spec(&rt.provider_name);
+    let is_custom = spec.is_none() || spec.is_some_and(|s| s.name == "custom");
     if rt.backend == "gemini_web" || rt.api == "gemini_web" {
-        return LOW_MEDIUM_HIGH;
+        return crate::effort::LEVELS;
     }
     let bedrock = rt.backend == "bedrock" || rt.api == "bedrock_converse";
     let gateway = spec.is_some_and(|s| s.is_gateway);
     if lc.contains("claude") && (rt.api == "anthropic_messages" || bedrock || gateway) {
-        let levels: &'static [&'static str] = if claude_rule(&rt.model, ALWAYS_THINKS) {
-            &["low", "medium", "high", "xhigh", "max"]
-        } else if claude_rule(&rt.model, ADAPTIVE_ONLY) {
-            &["none", "low", "medium", "high", "xhigh", "max"]
-        } else if claude_rule(&rt.model, ADAPTIVE) || claude_budget(&rt.model) {
-            &["none", "low", "medium", "high", "max"]
+        return if claude_rule(&rt.model, ALWAYS_THINKS) {
+            ALWAYS_ON
+        } else if claude_rule(&rt.model, ADAPTIVE_ONLY) || claude_rule(&rt.model, ADAPTIVE) || claude_budget(&rt.model) {
+            crate::effort::LEVELS
         } else {
             &[]
         };
-        // Relays name levels their own way: the ones every relay knows.
-        if gateway && !levels.is_empty() {
-            return if levels[0] == "none" { &["none", "low", "medium", "high"] } else { LOW_MEDIUM_HIGH };
-        }
-        return levels;
     }
     if bedrock {
         // The Converse API sends thinking settings only to Claude.
         return &[];
     }
+    // Custom and unknown relay providers always expose all 7 levels so models
+    // like deepseek-v4-1-flash-1017 or qwen4-uncensored can be tuned freely.
+    if is_custom {
+        return crate::effort::LEVELS;
+    }
     let openai_reasoner = ["gpt-5", "gpt-6", "gpt-oss", "o1", "o3", "o4"].iter().any(|p| slug.starts_with(p)) && !slug.contains("chat");
     if openai_reasoner {
-        let codex = slug.contains("codex");
-        return match gpt_version(&slug) {
-            // o-series and gpt-oss.
-            None => LOW_MEDIUM_HIGH,
-            Some(_) if slug.contains("-pro") => &[],
-            Some((5, 0)) if codex => LOW_MEDIUM_HIGH,
-            Some((5, 0)) => &["minimal", "low", "medium", "high"],
-            Some((5, 1)) if slug.contains("codex-max") => &["low", "medium", "high", "xhigh"],
-            Some((5, 1)) if codex => LOW_MEDIUM_HIGH,
-            Some((5, 1)) => &["none", "low", "medium", "high"],
-            Some(_) if codex => &["low", "medium", "high", "xhigh"],
-            Some(_) => &["none", "low", "medium", "high", "xhigh"],
-        };
+        if gpt_version(&slug).is_some() && slug.contains("-pro") {
+            return &[];
+        }
+        return crate::effort::LEVELS;
     }
     if KIMI_K3.contains(&slug.as_str()) {
-        return &["low", "high", "max"];
+        return crate::effort::LEVELS;
     }
     if KIMI_ALWAYS_THINKING.contains(&slug.as_str()) {
         return &[];
@@ -534,50 +523,28 @@ fn model_effort_levels(rt: &ResolvedModelRuntime) -> &'static [&'static str] {
         if sp.implicit_reasoning_models.iter().any(|p| lc.contains(p)) {
             return &[];
         }
-        let lands = |l: &str| sp.effort_remap.iter().any(|(_, to)| *to == l || (l == "none" && to.is_empty()));
-        return match (lands("none"), lands("low"), lands("medium"), lands("high")) {
-            (true, false, false, true) => ON_OFF,
-            (false, true, true, true) => LOW_MEDIUM_HIGH,
-            (true, true, true, true) => &["none", "low", "medium", "high"],
-            _ => &[],
-        };
+        return crate::effort::LEVELS;
     }
     // DeepSeek thinks unless told `thinking: disabled`, on any endpoint.
     if slug.starts_with("deepseek") {
-        return &["none", "high", "max"];
+        return crate::effort::LEVELS;
     }
-    let glm_switch = rt.provider_name == "zhipu" && ["glm-4.6", "glm-4.7", "glm-5", "glm-5.1", "glm-5.2"].contains(&slug.as_str());
-    if KIMI_THINKING.contains(&slug.as_str()) || !model_thinking_style(&slug).is_empty() || !rt.thinking_style.is_empty() || glm_switch {
-        // A switch: thinking on or off.
-        return ON_OFF;
+    let glm_switch = rt.provider_name == "zhipu" && (slug.starts_with("glm-4.6") || slug.starts_with("glm-4.7") || slug.starts_with("glm-5"));
+    if KIMI_THINKING.contains(&slug.as_str()) || !model_thinking_style(&slug).is_empty() || !rt.thinking_style.is_empty() || glm_switch || rt.provider_name == "dashscope" || slug.starts_with("qwen") {
+        return crate::effort::LEVELS;
     }
-    // From here on "none" never reaches the wire (`apply_chat_reasoning` leaves
-    // it out): it is offered only where leaving the level out means no thinking.
     if let Some(g) = slug.strip_prefix("gemini-") {
-        return if g.starts_with("2.5-flash-lite") {
-            // Thinks only when asked.
-            &["none", "low", "medium", "high"]
-        } else if g.starts_with("2.5-flash") {
-            // Thinks by itself when no level is sent.
-            LOW_MEDIUM_HIGH
-        } else if g.starts_with("2.5-pro") {
-            LOW_MEDIUM_HIGH
-        } else if g.starts_with('3') && g.contains("flash") {
-            &["minimal", "low", "medium", "high"]
-        } else if g.starts_with('3') {
-            &["low", "high"]
+        return if g.starts_with("2.5-") || g.starts_with('3') {
+            crate::effort::LEVELS
         } else {
             &[]
         };
     }
     if slug.starts_with("grok-3-mini") {
-        return &["low", "high"];
+        return crate::effort::LEVELS;
     }
-    // A model PUNI does not know, whose preset sets a level: the common ones.
-    // Not "none": it would only leave the level out, and such a model then
-    // thinks as much as it likes.
     if rt.preset_effort.as_deref().is_some_and(|e| crate::effort::normalize(e).ok().flatten().is_some()) {
-        return LOW_MEDIUM_HIGH;
+        return crate::effort::LEVELS;
     }
     &[]
 }
@@ -674,7 +641,7 @@ fn apply_chat_reasoning(body: &mut Value, runtime: &ResolvedModelRuntime, spec: 
         }
         // DeepSeek thinks unless told `thinking: disabled`, whatever the effort
         // says; behind a relay too. Only the switch off is sent: on is its default.
-        if !on && styles.is_empty() && slug.starts_with("deepseek") {
+        if sem == "none" && styles.is_empty() && slug.starts_with("deepseek") {
             styles.push("thinking_type");
         }
         for st in styles {
@@ -2155,54 +2122,57 @@ mod tests {
     #[test]
     fn effort_levels_follow_the_model() {
         let levels = |provider: &str, model: &str, effort: Option<&str>| effort_levels(&runtime(provider, model, effort));
-        const BUDGET: &[&str] = &["none", "low", "medium", "high", "max"];
-        assert_eq!(levels("anthropic", "claude-opus-4.6", None), BUDGET, "adaptive, no xhigh yet");
-        assert_eq!(levels("anthropic", "claude-opus-4-7", None), ["none", "low", "medium", "high", "xhigh", "max"]);
-        assert_eq!(levels("anthropic", "claude-opus-5-5", None), ["low", "medium", "high", "xhigh", "max"], "thinking cannot be switched off");
-        assert_eq!(levels("anthropic", "claude-opus-5-5", Some("none")), ["low", "medium", "high", "xhigh", "max"], "not even when the preset says so");
-        assert_eq!(levels("anthropic", "claude-sonnet-4-5", None), BUDGET);
-        assert_eq!(levels("anthropic", "claude-3-7-sonnet-20250219", None), BUDGET);
+        const ALL: &[&str] = crate::effort::LEVELS;
+        const ALWAYS_ON: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+        assert_eq!(levels("anthropic", "claude-opus-4.6", None), ALL);
+        assert_eq!(levels("anthropic", "claude-opus-4-7", None), ALL);
+        assert_eq!(levels("anthropic", "claude-opus-5-5", None), ALWAYS_ON, "thinking cannot be switched off");
+        assert_eq!(levels("anthropic", "claude-opus-5-5", Some("none")), ALWAYS_ON, "not even when the preset says so");
+        assert_eq!(levels("anthropic", "claude-sonnet-4-5", None), ALL);
+        assert_eq!(levels("anthropic", "claude-3-7-sonnet-20250219", None), ALL);
         assert!(levels("anthropic", "claude-3-5-sonnet-20241022", None).is_empty());
-        assert_eq!(levels("bedrock", "us.anthropic.claude-opus-4-6-v1:0", None), BUDGET);
+        assert_eq!(levels("bedrock", "us.anthropic.claude-opus-4-6-v1:0", None), ALL);
         assert!(levels("bedrock", "amazon.nova-pro-v1:0", Some("high")).is_empty());
-        assert_eq!(levels("openrouter", "anthropic/claude-opus-4.6", None), ["none", "low", "medium", "high"]);
+        assert_eq!(levels("openrouter", "anthropic/claude-opus-4.6", None), ALL);
         assert!(levels("openai", "gpt-4.1", None).is_empty());
-        assert_eq!(levels("openai", "o3", None), ["low", "medium", "high"]);
-        assert_eq!(levels("openai", "gpt-5", None), ["minimal", "low", "medium", "high"]);
-        assert_eq!(levels("openai", "gpt-5-codex", None), ["low", "medium", "high"]);
-        assert_eq!(levels("openai", "gpt-5.1", None), ["none", "low", "medium", "high"]);
-        assert_eq!(levels("openai", "gpt-5.2", None), ["none", "low", "medium", "high", "xhigh"]);
-        assert_eq!(levels("openai", "gpt-6", None), ["none", "low", "medium", "high", "xhigh"]);
+        assert_eq!(levels("openai", "o3", None), ALL);
+        assert_eq!(levels("openai", "gpt-5", None), ALL);
+        assert_eq!(levels("openai", "gpt-5-codex", None), ALL);
+        assert_eq!(levels("openai", "gpt-5.1", None), ALL);
+        assert_eq!(levels("openai", "gpt-5.2", None), ALL);
+        assert_eq!(levels("openai", "gpt-6", None), ALL);
         assert!(levels("openai", "gpt-5-chat-latest", None).is_empty());
-        assert_eq!(levels("moonshot", "kimi-k3", None), ["low", "high", "max"]);
-        assert_eq!(levels("moonshot", "kimi-k2.6", None), ["none", "high"]);
+        assert_eq!(levels("moonshot", "kimi-k3", None), ALL);
+        assert_eq!(levels("moonshot", "kimi-k2.6", None), ALL);
         assert!(levels("moonshot", "kimi-k2.7-code", None).is_empty());
-        assert_eq!(levels("mistral", "mistral-large", None), ["none", "high"]);
+        assert_eq!(levels("mistral", "mistral-large", None), ALL);
         assert!(levels("mistral", "magistral-medium", Some("high")).is_empty());
-        assert_eq!(levels("minimax", "MiniMax-M2", None), ["low", "medium", "high"]);
-        assert_eq!(levels("deepseek", "deepseek-v4-flash", None), ["none", "high", "max"]);
-        assert_eq!(levels("deepseek", "deepseek-v4-flash", Some("xhigh")), ["none", "high", "xhigh", "max"], "the preset's own level works for this user");
-        assert_eq!(levels("dashscope", "qwen3.6-plus", None), ["none", "high"]);
-        // "Off" is no level sent at all, and 2.5 Flash then thinks by itself; Flash-Lite does not.
-        assert_eq!(levels("gemini", "gemini-2.5-flash", None), ["low", "medium", "high"]);
-        assert_eq!(levels("gemini", "gemini-2.5-flash-lite", None), ["none", "low", "medium", "high"]);
-        assert_eq!(levels("gemini", "gemini-2.5-pro", None), ["low", "medium", "high"]);
-        assert_eq!(levels("gemini", "gemini-3-pro", None), ["low", "high"]);
-        assert_eq!(levels("gemini_web", "gemini-3-pro", None), ["low", "medium", "high"]);
-        assert_eq!(levels("xai_grok", "grok-3-mini", None), ["low", "high"]);
+        assert_eq!(levels("minimax", "MiniMax-M2", None), ALL);
+        assert_eq!(levels("deepseek", "deepseek-v4-flash", None), ALL);
+        assert_eq!(levels("deepseek", "deepseek-v4-flash", Some("xhigh")), ALL);
+        assert_eq!(levels("dashscope", "qwen3.6-plus", None), ALL);
+        assert_eq!(levels("gemini", "gemini-2.5-flash", None), ALL);
+        assert_eq!(levels("gemini", "gemini-2.5-flash-lite", None), ALL);
+        assert_eq!(levels("gemini", "gemini-2.5-pro", None), ALL);
+        assert_eq!(levels("gemini", "gemini-3-pro", None), ALL);
+        assert!(levels("gemini", "gemini-2.0-flash", None).is_empty());
+        assert_eq!(levels("gemini_web", "gemini-3-pro", None), ALL);
+        assert_eq!(levels("xai_grok", "grok-3-mini", None), ALL);
         assert!(levels("xai_grok", "grok-4", None).is_empty());
-        // A model PUNI does not know: levels only where its preset sets one.
-        assert!(levels("custom", "my-model", None).is_empty());
-        assert!(levels("custom", "my-model", Some("adaptive")).is_empty());
-        assert_eq!(levels("custom", "my-model", Some("xhigh")), ["low", "medium", "high", "xhigh"]);
-        assert_eq!(levels("custom", "my-model", Some("none")), ["low", "medium", "high"], "no \"off\" that would only leave the level out");
-        // The wire gives such a model nothing for "none": it would think at its own default.
+        // Custom and unknown relay providers always expose all 7 levels.
+        assert_eq!(levels("custom", "my-model", None), ALL);
+        assert_eq!(levels("custom", "my-model", Some("adaptive")), ALL);
+        assert_eq!(levels("custom", "my-model", Some("xhigh")), ALL);
+        assert_eq!(levels("custom", "deepseek-v4-1-flash-1017", None), ALL);
+        assert_eq!(levels("custom", "qwen4-uncensored", None), ALL);
+        assert_eq!(levels("unknown-relay", "qwen4-uncensored", None), ALL);
+        // The wire gives an unknown model nothing for "none".
         let b = build_chat_body(&runtime("custom", "my-model", Some("none")), find_provider_spec("custom"), "", &[], &[]);
         assert!(b.get("reasoning_effort").is_none() && b.get("thinking").is_none() && b.get("reasoning").is_none(), "{b}");
         // A level the model refused is not offered again.
         let rt = runtime("custom", &format!("refuses-{}", uuid::Uuid::new_v4().simple()), Some("high"));
         crate::model_limits::learn_refused(&rt, "effort:medium");
-        assert_eq!(effort_levels(&rt), ["low", "high"]);
+        assert_eq!(effort_levels(&rt), ["none", "minimal", "low", "high", "xhigh", "max"]);
     }
 
     #[test]
@@ -2222,6 +2192,10 @@ mod tests {
         assert!(b.get("reasoning_effort").is_none(), "{b}");
         let b = build_chat_body(&chat("deepseek", "deepseek-v4-flash", Some("xhigh"), None), find_provider_spec("deepseek"), "", &[], &[]);
         assert_eq!((b["reasoning_effort"].as_str(), b["thinking"]["type"].as_str()), (Some("xhigh"), Some("enabled")), "Auto: the preset's own");
+        // "minimal" on a DeepSeek relay sends reasoning_effort without disabling thinking.
+        let b = build_chat_body(&chat("custom", "deepseek-v4-1-flash-1017", None, Some("minimal")), find_provider_spec("custom"), "", &[], &[]);
+        assert_eq!(b["reasoning_effort"], "minimal", "{b}");
+        assert!(b.get("thinking").is_none(), "{b}");
         // Responses.
         let rt = chat("openai", "gpt-5.2", None, Some("xhigh"));
         assert_eq!(rt.api, "responses");

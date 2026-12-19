@@ -633,7 +633,7 @@ pub struct NetworkConfig {
 pub struct TtsConfig {
     /// Master switch for spoken replies and the mascot's voice.
     pub enabled: bool,
-    /// "elevenlabs" (the only provider so far).
+    /// "elevenlabs" (default) or "free" (aliases "aido" / "edge").
     pub provider: String,
     /// "web" (the elevenlabs.io sign-in, imported from eleven_tts.py) or "apiKey".
     pub auth: String,
@@ -668,6 +668,14 @@ pub struct TtsConfig {
     /// ElevenLabs speech-to-text model, used for the microphone when
     /// `tools.transcription` has no key ("" = scribe_v2).
     pub stt_model: String,
+    /// Selected voice for the free provider (e.g. "aido:deepgram:female" or "vi-VN-HoaiMyNeural").
+    pub free_voice: String,
+    /// Playback speed multiplier for the free provider (e.g. 1.05).
+    pub free_speed: f32,
+    /// Local AIDO voice server URL (Tier 1 for the free provider).
+    pub aido_url: String,
+    /// Fall back to the free TTS provider when ElevenLabs fails or has no credentials.
+    pub fallback_free: bool,
     /// Keys punibot does not know (kept so saving never drops them).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -696,6 +704,10 @@ impl Default for TtsConfig {
             wake_sensitivity: "normal".into(),
             volume: 1.0,
             stt_model: String::new(),
+            free_voice: "aido:deepgram:female".into(),
+            free_speed: 1.05,
+            aido_url: "http://127.0.0.1:8765".into(),
+            fallback_free: false,
             extra: Default::default(),
         }
     }
@@ -1720,7 +1732,7 @@ mod model_choice_tests {
         assert_eq!(seen("big", Some("low")), (Some("low".into()), true, Some("high".into())));
         assert_eq!(seen("big", None), (Some("high".into()), false, Some("high".into())), "Auto is the preset's own");
         assert_eq!(seen("big", Some("cao")), (Some("high".into()), false, Some("high".into())), "the preset's own level is no choice of the chat's");
-        assert_eq!(seen("big", Some("max")).0.as_deref(), Some("xhigh"), "the nearest level the model takes");
+        assert_eq!(seen("big", Some("max")).0.as_deref(), Some("max"), "gpt-5.2 takes all 7 effort levels including max");
         // A model that does not think stays as it is, and on its API.
         let rt = resolve_for_chat(&c, Some("plain"), Some("high"));
         assert_eq!((rt.reasoning_effort.as_deref(), rt.chat_effort, rt.api.as_str()), (None, false, "chat_completions"));
