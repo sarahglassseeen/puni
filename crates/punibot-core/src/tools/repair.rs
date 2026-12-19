@@ -543,6 +543,13 @@ fn special_cases(name: &str, args: &mut Map<String, Value>) {
             }
         }
         "exec" => {
+            // A blank `command` beside a `cmd` would leave the shell running
+            // `cmd` while every check read the blank one: one name only.
+            for real in ["command", "working_dir"] {
+                if args.get(real).and_then(Value::as_str).is_some_and(|v| v.trim().is_empty()) {
+                    args.remove(real);
+                }
+            }
             for (alias, real) in [("cmd", "command"), ("workdir", "working_dir"), ("max_output_tokens", "max_output_chars")] {
                 if !args.contains_key(real) {
                     if let Some(v) = args.remove(alias) {

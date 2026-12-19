@@ -74,7 +74,7 @@ pub fn session_handle(state: &AppState, key: &str) -> Option<String> {
     Some(handle)
 }
 
-fn resolve_handle(state: &AppState, raw: &str) -> Result<String, String> {
+pub(crate) fn resolve_handle(state: &AppState, raw: &str) -> Result<String, String> {
     let h = raw.trim().trim_start_matches('@').to_lowercase();
     if !valid_handle(&h) {
         return Err("session handle is invalid".into());
@@ -352,7 +352,7 @@ pub async fn send_session_message(state: &Arc<AppState>, cfg: &Config, current: 
 static SCRATCHPAD: Mutex<Option<Map<String, Value>>> = Mutex::new(None);
 
 const SENSITIVE: &[&str] = &["api_key", "apikey", "secret", "password", "token", "credential", "private_key", "access_token", "refresh_token", "auth", "authorization"];
-const READ_ONLY: &[&str] = &["version", "tool_names", "exec_config", "web_config", "model_presets", "workspace_sandbox", "request", "workspace", "provider_retry_mode", "max_tool_result_chars"];
+const READ_ONLY: &[&str] = &["version", "tool_names", "exec_config", "web_config", "model_presets", "workspace_sandbox", "request", "workspace", "provider_retry_mode", "max_tool_result_chars", "reasoning_effort"];
 
 fn sensitive(part: &str) -> bool {
     let p = part.to_lowercase();
@@ -397,14 +397,17 @@ async fn snapshot(state: &AppState, cfg: &Config, session_key: &str, tool_names:
     let session_preset = state.db.lock().ok().and_then(|db| db.get_metadata(session_key).get("model_preset").and_then(Value::as_str).map(str::to_string));
     let preset = session_preset.or_else(|| d.model_preset.clone());
     let model = preset.as_ref().and_then(|p| d.model_presets.get(p)).map(|p| p.model.clone()).unwrap_or_else(|| d.model.clone());
-    // The window in force: the config may leave it to the model (0).
-    let ctx = crate::config::resolve_model_runtime(cfg, preset.as_deref()).context_window_tokens;
+    // The window in force: the config may leave it to the model (0). The
+    // thinking level is the chat's own where it chose one.
+    let rt = crate::config::resolve_for_chat(cfg, preset.as_deref(), crate::effort::of_chat(state, session_key).as_deref());
+    let ctx = rt.context_window_tokens;
     let mut m = Map::new();
     m.insert("version".into(), json!(crate::config::APP_VERSION));
     m.insert("max_iterations".into(), json!(d.max_tool_iterations));
     m.insert("context_window_tokens".into(), json!(ctx));
     m.insert("model".into(), json!(model));
     m.insert("model_preset".into(), json!(preset));
+    m.insert("reasoning_effort".into(), json!(rt.reasoning_effort));
     m.insert("model_presets".into(), json!(d.model_presets.keys().collect::<Vec<_>>()));
     m.insert("workspace".into(), json!(d.workspace));
     m.insert("workspace_sandbox".into(), json!({"restrict_to_workspace": cfg.tools.restrict_to_workspace}));
@@ -655,6 +658,46 @@ pub async fn tool_search(state: &AppState, args: &Value) -> ToolExecutionResult 
     let mut out = json!({"tools": tools, "other_matches": others});
     if ranked.is_empty() {
         out["hint"] = json!("Try the MCP server name, an operation, or a parameter name.");
+    }
+    ok(out.to_string())
+}
+
+/// `tool_search` of a turn: the tools it holds back (`tools::offer`) and the
+/// tools of MCP servers. "select:a,b" gives exactly those.
+pub async fn tool_search_in(state: &AppState, deferred: &[Value], args: &Value) -> ToolExecutionResult {
+    let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if q.is_empty() {
+        return err("query must not be empty");
+    }
+    let mut defs: Vec<Value> = deferred.to_vec();
+    let mcp = state.mcp.openai_tool_definitions().await;
+    if !super::mcp_tools_listed(&mcp) {
+        let name = |d: &Value| d.pointer("/function/name").and_then(Value::as_str).map(str::to_string);
+        let have: Vec<Option<String>> = defs.iter().map(name).collect();
+        defs.extend(mcp.into_iter().filter(|d| !have.contains(&name(d))));
+    }
+    let name_of = |d: &Value| d.pointer("/function/name").and_then(Value::as_str).unwrap_or("").to_string();
+    let schema = |d: &Value| {
+        let f = &d["function"];
+        json!({"name": f["name"], "description": f["description"], "parameters": f["parameters"]})
+    };
+    if let Some(list) = q.strip_prefix("select:") {
+        let wanted: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+        let found: Vec<Value> = defs.iter().filter(|d| wanted.contains(&name_of(d).as_str())).map(schema).collect();
+        let missing: Vec<&str> = wanted.iter().copied().filter(|w| !defs.iter().any(|d| name_of(d) == *w)).collect();
+        let mut out = json!({ "tools": found, "how": "Run one with call_tool: {\"name\": its name, \"arguments\": {…its parameters}}." });
+        if !missing.is_empty() {
+            out["not_found"] = json!(missing);
+        }
+        return ok(out.to_string());
+    }
+    let ranked = rank_tools(&defs, &q);
+    let tools: Vec<Value> = ranked.iter().take(5).map(|&i| schema(&defs[i])).collect();
+    let others: Vec<Value> = ranked.iter().skip(5).map(|&i| defs[i]["function"]["name"].clone()).collect();
+    let mut out = json!({"tools": tools, "other_matches": others, "how": "Run one with call_tool: {\"name\": its name, \"arguments\": {…its parameters}}."});
+    if ranked.is_empty() {
+        let all: Vec<String> = defs.iter().map(name_of).collect();
+        out["hint"] = json!(format!("Nothing matched. Tools there are: {}.", all.join(", ")));
     }
     ok(out.to_string())
 }

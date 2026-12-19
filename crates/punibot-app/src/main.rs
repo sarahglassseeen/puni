@@ -20,6 +20,7 @@ mod model_menu;
 mod notify;
 mod platform;
 mod prefs;
+mod rules_page;
 mod settings;
 mod skills_page;
 mod speech;

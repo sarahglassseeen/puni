@@ -116,6 +116,9 @@ struct Reading {
     worked: bool,
     /// The final answer was handed over (`on_final_answer`).
     finished: bool,
+    /// Words of the answer came in pieces. An answer checked against the
+    /// owner's rules comes whole (`punibot_core::rules`).
+    streamed: bool,
 }
 
 /// A mood and the gesture that goes with it, by name.
@@ -1017,7 +1020,7 @@ impl Talk {
         self.hush();
         let keep_tags = tts::supports_tags(&tts::model_id(&self.cfg));
         let splitter = tts::Splitter::new(self.cfg.max_chars.max(40) as usize, keep_tags).stop_at_blocks();
-        self.reading.insert(chat_id.to_string(), Reading { splitter, worked: false, finished: false });
+        self.reading.insert(chat_id.to_string(), Reading { splitter, worked: false, finished: false, streamed: false });
     }
 
     /// This reply is to be heard (the model says so in its first words).
@@ -1029,6 +1032,7 @@ impl Talk {
 
     pub fn on_delta(&mut self, chat_id: &str, text: &str) {
         if let Some(r) = self.reading.get_mut(chat_id) {
+            r.streamed = true;
             if !r.worked {
                 let chunks = r.splitter.push(text);
                 self.say_chunks(chunks);
@@ -1047,6 +1051,14 @@ impl Talk {
     /// The final answer of a turn, whole.
     pub fn on_final_answer(&mut self, chat_id: &str, text: &str) {
         if let Some(r) = self.reading.get_mut(chat_id) {
+            // Nothing came in pieces: the whole answer is read as if streamed
+            // (the rest when the turn ends).
+            if !r.worked && !r.streamed && !r.finished {
+                r.finished = true;
+                let chunks = r.splitter.push(text);
+                self.say_chunks(chunks);
+                return;
+            }
             if r.worked && !r.finished {
                 r.finished = true;
                 let keep_tags = tts::supports_tags(&tts::model_id(&self.cfg));

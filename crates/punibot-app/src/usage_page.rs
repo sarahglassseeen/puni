@@ -56,6 +56,10 @@ crate::tr_table! {
         src_subagent: "Trợ lý phụ", "Subagents";
         src_heartbeat: "Heartbeat", "Heartbeat";
         src_system: "Lệnh phụ", "Auxiliary calls";
+        src_title: "Đặt tên chat", "Chat titles";
+        src_rules: "Kiểm tra quy tắc", "Rules checks";
+        src_judge: "Chấm mục tiêu", "Goal reviews";
+        src_compact: "Tóm tắt hội thoại", "Conversation summaries";
         src_api: "API", "API";
         empty: "Chưa có yêu cầu nào tới model trong {n} ngày qua.", "No model requests in the last {n} days.";
         load_error: "Không đọc được thống kê: {e}", "Cannot read usage: {e}";
@@ -642,6 +646,10 @@ fn source_label(t: &UsageTr, source: &str) -> String {
         "subagent" => t.src_subagent,
         "heartbeat" => t.src_heartbeat,
         "system" => t.src_system,
+        "title" => t.src_title,
+        "rules" => t.src_rules,
+        "judge" => t.src_judge,
+        "compact" => t.src_compact,
         "api" => t.src_api,
         other => return other.to_string(),
     }

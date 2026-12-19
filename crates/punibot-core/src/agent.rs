@@ -23,7 +23,7 @@ use crate::goals::{self, Goal};
 use crate::model_limits;
 use crate::prompt::note;
 use crate::providers::{ErrorKind, LlmResponse, LlmUsage, ProviderError, StreamChunk};
-use crate::runner::{call_with_recovery, model_chain};
+use crate::runner::{call_with_recovery, model_chain_for};
 use crate::state::{ActiveTurn, AppState, WorkspaceScope};
 use crate::subagents::{Brief, Spawn};
 use crate::tools::{format_tool_hint, tool_definitions_for_scope, ToolExecutionResult};
@@ -442,6 +442,19 @@ struct Turn {
     condensed_to: usize,
     /// How long the model thought before its latest reply (`reasoning_end.ms`).
     thought: Duration,
+    /// The owner's rules for this chat (`crate::rules`).
+    guard: Option<crate::rules::Guard>,
+    /// When the rule files and settings were last changed, as this turn read
+    /// them: a rule saved while it works counts from its next step.
+    rules_seen: Vec<Option<std::time::SystemTime>>,
+    /// Whether the rules of the app's chats hold (a helper takes its chat's).
+    rules_local: bool,
+    /// Drafts the rules sent back and the notes about them: never shown, and
+    /// never summed up into what is kept of the conversation.
+    rejected: Vec<String>,
+    /// Tools not offered with every request: found with `tool_search`, called
+    /// by name or through `call_tool` (`tools::offer`).
+    deferred: Vec<Value>,
 }
 
 /// One answer of the model, with what was shown of it.
@@ -544,7 +557,7 @@ impl Turn {
 
     /// A plan can be shown for a decision in this turn.
     fn presents(&self) -> bool {
-        self.tools.iter().any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some("present_plan"))
+        self.tools.iter().chain(&self.deferred).any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some("present_plan"))
     }
 
     /// Edits whose check had to wait because a helper still changes files: the
@@ -607,6 +620,16 @@ impl Turn {
     async fn compact(&mut self, rt: &ResolvedModelRuntime, input: usize, must: bool) {
         self.em.notice(&say!("Summing up the older part of the conversation", "Đang tóm tắt phần cũ của cuộc trò chuyện")).await;
         let size = self.size();
+        // By their words: condensing may have rewritten the messages around them.
+        let kept: Vec<Value> = self
+            .wire
+            .iter()
+            .filter(|m| {
+                let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+                !(text.contains(crate::rules::REWRITE_MARK) || !text.trim().is_empty() && self.rejected.iter().any(|r| r.trim() == text.trim()))
+            })
+            .cloned()
+            .collect();
         let done = context::compact(
             &self.state,
             rt,
@@ -614,7 +637,7 @@ impl Turn {
                 session_key: &self.req.session_key,
                 temporary: self.temporary_chat(),
                 keep: Keep::Tail((input / 6).clamp(2_000, 30_000)),
-                live: (!must).then_some(Live { system: &self.system, tools: &self.tools, messages: &self.wire, size }),
+                live: (!must).then_some(Live { system: &self.system, tools: &self.tools, messages: &kept, size }),
                 focus: "",
                 cancel: self.cancel.clone(),
             },
@@ -657,6 +680,46 @@ impl Turn {
         }
     }
 
+    /// Reads the owner's rules again when a rule file, an approval or the
+    /// settings changed since this turn read them. The system prompt stays as
+    /// it was (for the provider's cache); the reminder and every check follow
+    /// the new rules.
+    async fn refresh_rules(&mut self) {
+        let project = PathBuf::from(&self.req.scope.project_path);
+        let now = crate::rules::stamp(&project);
+        if now == self.rules_seen {
+            return;
+        }
+        self.rules_seen = now;
+        let cfg = self.state.config.read().await.clone();
+        let g = crate::rules::Settings::load(&cfg).guard_for(self.rules_local, Some(&project));
+        self.guard = if self.brief.is_some() { g.map(|g| g.for_helper()) } else { g };
+    }
+
+    /// Answers of this turn are compared with the owner's rules before
+    /// anyone sees them. A helper's report is not: the answer made of it is.
+    fn checks_rules(&self) -> bool {
+        self.brief.is_none() && self.guard.as_ref().is_some_and(|g| g.broken.is_some() || !g.rules.is_empty() && (g.check || g.rules.iter().any(|r| !r.forbidden.is_empty())))
+    }
+
+    /// Forbidden phrases first (no model needed), then the separate check.
+    async fn check_rules(&self, content: &str) -> crate::rules::Outcome {
+        let Some(g) = self.guard.as_ref() else { return crate::rules::Outcome::Follows };
+        if let Some(e) = &g.broken {
+            return crate::rules::Outcome::Unchecked(say!("RULES.md could not be read: {e}", "không đọc được RULES.md: {e}"));
+        }
+        let (text, _) = crate::mood::strip(content);
+        let found = crate::rules::forbidden_in(&text, &g.rules);
+        if !found.is_empty() {
+            return crate::rules::Outcome::Breaks(found);
+        }
+        if !g.check {
+            return crate::rules::Outcome::Follows;
+        }
+        let chain = g.checker(&self.cfg, &self.chain);
+        crate::rules::check(&self.state, &chain, &g.rules, &self.wire, &text, self.cancel.clone()).await
+    }
+
     fn open_todos(&self) -> Vec<String> {
         if self.req.temporary {
             return Vec::new();
@@ -690,6 +753,9 @@ impl Turn {
             let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<StreamChunk>();
             let em = self.em.clone();
             let (sid, rsid) = (stream_id.clone(), r_stream_id.clone());
+            // Answers that are checked against the rules are shown once they
+            // passed: nothing of them is streamed (thoughts still are).
+            let hold = self.checks_rules();
             let fwd = tokio::spawn(async move {
                 let (mut saw_text, mut saw_reasoning) = (false, false);
                 // How long the model thought: from its first thought to its
@@ -705,6 +771,7 @@ impl Turn {
                             thought_from.get_or_insert_with(Instant::now);
                             em.emit(json!({ "event": "reasoning_delta", "turn_phase": "reasoning", "stream_id": rsid, "text": t }), false).await;
                         }
+                        StreamChunk::TextDelta(_) if hold => {}
                         StreamChunk::TextDelta(t) => {
                             saw_text = true;
                             if thought_from.is_some() {
@@ -726,13 +793,23 @@ impl Turn {
                 let thought = thought_from.map(|from| thought_to.unwrap_or_else(Instant::now).duration_since(from));
                 (saw_text, saw_reasoning, thought)
             });
+            // The rules' reminder behind every message somebody wrote: on the
+            // way to the model only, never in the history.
+            let reminded;
+            let wire: &[Value] = match self.guard.as_ref().and_then(|g| g.reminder.as_deref()) {
+                Some(r) => {
+                    reminded = crate::rules::with_reminders(&self.wire, r);
+                    &reminded
+                }
+                None => &self.wire,
+            };
             let res = call_with_recovery(
                 &self.state.http,
                 &self.state.model_health,
                 &chain,
                 &self.cfg.agents.defaults.provider_retry_mode,
                 &self.system,
-                &self.wire,
+                wire,
                 &self.tools,
                 chunk_tx,
                 self.cancel.clone(),
@@ -794,13 +871,14 @@ impl Turn {
     }
 
     /// Books the usage of a reply and shows what was not shown yet.
-    async fn publish(&mut self, r: &mut Reply, resuming: bool, took: Duration) {
+    /// `hidden`: an answer the rules' check turned down, never shown.
+    async fn publish(&mut self, r: &mut Reply, resuming: bool, took: Duration, hidden: bool) {
         let used = self.chain[r.used].clone();
         // Moods are events, not text: what is shown, stored and sent back has none.
         let (clean, cues) = crate::mood::strip(&r.resp.content);
         if !cues.is_empty() {
             r.resp.content = clean;
-            if !r.saw_text {
+            if !r.saw_text && !hidden {
                 emit_pieces(&self.em, &r.stream_id, cues.into_iter().map(crate::mood::Piece::Cue).collect()).await;
             }
         }
@@ -837,6 +915,7 @@ impl Turn {
         }
         // Of a scheduled run only the result is shown, if there is one.
         let shown = match self.unattended() {
+            _ if hidden => "",
             true if resuming => "",
             true => crate::automation::report(&r.resp.content).unwrap_or(""),
             false => &r.resp.content,
@@ -895,23 +974,47 @@ struct TurnHost<'a> {
     presents: bool,
     scope: &'a WorkspaceScope,
     cancel: &'a watch::Receiver<bool>,
+    /// The tools this turn holds back, for `tool_search`.
+    deferred: &'a [Value],
+    /// The owner's rules, with what the checks need.
+    guard: Option<&'a crate::rules::Guard>,
+    cfg: &'a Config,
+    chain: &'a [ResolvedModelRuntime],
+    wire: &'a [Value],
+}
+
+impl TurnHost<'_> {
+    /// What a step shows: its name and first argument, or its name alone where
+    /// that argument may be words nobody checked (a chat channel under rules,
+    /// a step the rules refused, a forbidden phrase in it).
+    fn hint(&self, name: &str, args: &Value, refused: bool) -> String {
+        let full = format_tool_hint(name, &args.to_string(), self.hint_len);
+        let Some(g) = self.guard else { return full };
+        let channel = !crate::rules::in_app(&self.em.session_key) && g.holds();
+        if refused || channel || !crate::rules::forbidden_in(&full, &g.rules_for(name, args)).is_empty() {
+            return name.to_string();
+        }
+        full
+    }
 }
 
 #[async_trait::async_trait]
 impl Host for TurnHost<'_> {
     async fn started(&self, id: &str, name: &str, args: &Value) {
-        self.em.tool_row(id, name, &format_tool_hint(name, &args.to_string(), self.hint_len), "running").await;
+        self.em.tool_row(id, name, &self.hint(name, args, false), "running").await;
     }
 
     async fn finished(&self, d: &Done) {
         if !d.file_edits.is_empty() {
             self.em.emit(json!({ "event": "file_edit", "turn_phase": "activity", "edits": d.file_edits }), true).await;
         }
-        self.em.tool_row(&d.id, &d.name, &format_tool_hint(&d.name, &d.args.to_string(), self.hint_len), if d.is_error { "error" } else { "done" }).await;
+        let refused = !d.ran && d.output.starts_with(crate::rules::REFUSED);
+        self.em.tool_row(&d.id, &d.name, &self.hint(&d.name, &d.args, refused), if d.is_error { "error" } else { "done" }).await;
     }
 
     async fn own(&self, _id: &str, name: &str, args: &Value) -> Option<ToolExecutionResult> {
         match name {
+            "tool_search" if !self.deferred.is_empty() => Some(crate::tools::tool_search_in(&self.em.state, self.deferred, args).await),
             "create_goal" | "update_goal" if !self.em.temporary => {
                 let (out, is_error, changed) = goals::execute_tool(&self.em.state, &self.em.session_key, name, args);
                 if changed {
@@ -935,6 +1038,74 @@ impl Host for TurnHost<'_> {
             }
             _ => None,
         }
+    }
+
+    async fn vetoes(&self, calls: &[(&str, &Value)]) -> Vec<Option<String>> {
+        let Some(g) = self.guard else { return Vec::new() };
+        let state = &self.em.state;
+        // The rules could not be read: nothing that acts runs.
+        if let Some(e) = &g.broken {
+            let v = crate::rules::Violation {
+                rule: say!("The owner's rules", "Quy tắc của chủ máy"),
+                quote: String::new(),
+                problem: format!("the owner's rule file could not be read ({e})"),
+                fix: "do nothing that changes something or sends something out; tell the user to fix RULES.md in Settings → Rules".into(),
+            };
+            let found: Vec<Option<String>> = calls.iter().map(|(n, a)| crate::rules::acts(state, n, a).then(|| crate::rules::unchecked(&v.problem))).collect();
+            if found.iter().any(Option::is_some) {
+                self.em.notice(&say!("A step was stopped: RULES.md could not be read", "Đã chặn một bước: không đọc được RULES.md")).await;
+            }
+            return found;
+        }
+        // A session message goes where `to` points: a channel's session
+        // follows the channels' rules.
+        let resolved: Vec<Value> = calls
+            .iter()
+            .map(|(n, a)| {
+                let mut a = (*a).clone();
+                if *n == "send_session_message" {
+                    if let Some(key) = a.get("to").and_then(Value::as_str).and_then(|to| crate::tools::resolve_handle(state, to).ok()) {
+                        a["session_key"] = json!(key);
+                    }
+                }
+                a
+            })
+            .collect();
+        let calls: Vec<(&str, &Value)> = calls.iter().zip(&resolved).map(|((n, _), a)| (*n, a)).collect();
+        let calls = &calls[..];
+        // What a rule forbids outright, in code: nothing of it runs. Text sent
+        // into a chat channel follows the channels' rules too.
+        let mut found: Vec<Option<crate::rules::Violation>> = calls.iter().map(|(n, a)| crate::rules::veto(&g.rules_for(n, a), n, a, self.scope)).collect();
+        let mut unchecked: Vec<Option<String>> = vec![None; calls.len()];
+        // The rest that changes something or sends something out: one check for the round.
+        if g.check_actions {
+            let pending: Vec<usize> = (0..calls.len()).filter(|&i| found[i].is_none() && crate::rules::acts(state, calls[i].0, calls[i].1)).collect();
+            let into_channel = pending.iter().any(|&i| g.rules_for(calls[i].0, calls[i].1).len() > g.rules.len());
+            let rules = if into_channel { g.rules.iter().chain(&g.channel_rules).cloned().collect() } else { g.rules.clone() };
+            if !pending.is_empty() && !rules.is_empty() {
+                let list: Vec<(String, Value)> = pending.iter().map(|&i| (calls[i].0.to_string(), calls[i].1.clone())).collect();
+                let chain = g.checker(self.cfg, self.chain);
+                match crate::rules::check_actions(state, &chain, &rules, self.wire, &list, &self.scope.project_path, self.cancel.clone()).await {
+                    Ok(blocked) => {
+                        for (k, v) in blocked {
+                            found[pending[k]] = Some(v);
+                        }
+                    }
+                    // No verdict: nothing runs unchecked, as no answer is shown unchecked.
+                    Err(e) => {
+                        for &i in &pending {
+                            unchecked[i] = Some(crate::rules::unchecked(&e));
+                        }
+                        self.em.notice(&say!("The next step could not be checked against the rules ({e}), so it did not run", "Không kiểm tra được bước tiếp theo theo quy tắc ({e}) nên bước đó không chạy")).await;
+                    }
+                }
+            }
+        }
+        let blocked: Vec<crate::rules::Violation> = found.iter().flatten().cloned().collect();
+        if !blocked.is_empty() {
+            self.em.notice(&say!("A step was stopped because it breaks a rule ({})", "Đã chặn một bước vì trái quy tắc ({})", crate::rules::names(&blocked))).await;
+        }
+        found.into_iter().zip(unchecked).map(|(v, u)| v.map(|v| crate::rules::refusal(&v)).or(u)).collect()
     }
 
     fn refuses(&self, name: &str, args: &Value) -> Option<String> {
@@ -1026,7 +1197,9 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
         starts: Default::default(),
     };
     let chat_preset = state.db.lock().unwrap().get_metadata(&brief.session_key).get("model_preset").and_then(Value::as_str).map(str::to_string);
-    let mut chain = model_chain(&cfg, Some(brief.model.as_str()).filter(|m| !m.is_empty()).or(chat_preset.as_deref()));
+    // A helper thinks as its chat does, as far as its model takes that level.
+    let chat_effort = crate::effort::of_chat(&state, &brief.session_key);
+    let mut chain = model_chain_for(&cfg, Some(brief.model.as_str()).filter(|m| !m.is_empty()).or(chat_preset.as_deref()), chat_effort.as_deref());
     for rt in &mut chain {
         model_limits::refresh(rt);
         rt.cache_key = format!("puni-{id}");
@@ -1036,7 +1209,10 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
     // What speaks for PUNI or outlives the task is the main agent's business.
     const NOT_FOR_HELPERS: &[&str] = &["message", "cron", "my", "send_session_message", "island", "text_to_speech", "memory", "spawn"];
     tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str).is_some_and(|n| !NOT_FOR_HELPERS.contains(&n) && brief.agent.allows(n)));
-    let system = crate::prompt::for_agent(&cfg, &req.scope, &brief.agent, &crate::prompt::model_name(&primary));
+    // The rules of the chat the helper works for.
+    let local_rules = crate::rules::in_app(&brief.session_key);
+    let guard = crate::rules::Settings::load(&cfg).guard_for(local_rules, Some(Path::new(&req.scope.project_path))).map(|g| g.for_helper());
+    let system = crate::prompt::for_agent(&cfg, &req.scope, &brief.agent, &crate::prompt::model_name(&primary), guard.as_ref().map(|g| g.prompt()).as_deref());
     let fixed = context::estimate_tokens(&system) + tools.iter().map(|t| context::estimate_tokens(&t.to_string())).sum::<usize>();
     crate::tools::file_state::new_turn(&id);
     let (history, archive) = context::load(&state, &req.session_key, Some(&id)).await;
@@ -1066,6 +1242,12 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
         thought: Duration::ZERO,
         compact_failures: 0,
         condensed_to: 0,
+        guard,
+        rules_seen: Vec::new(),
+        rules_local: local_rules,
+        rejected: Vec::new(),
+        // A helper's tools are few already: all of them are offered.
+        deferred: Vec::new(),
         req,
     };
     let (outcome, text, failure) = work(&mut t).await;
@@ -1094,19 +1276,24 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         }
         if let Some(input) = req.input.as_ref().filter(|i| i.origin == InputOrigin::User) {
             let snippet: String = input.text.chars().take(60).collect();
-            let has_title = db.list_sessions(None).ok().and_then(|rows| {
-                rows.into_iter().find(|r| r.key == req.session_key).map(|r| !r.title.trim().is_empty())
-            });
+            // One row, not the whole list of sessions on every turn.
+            let has_title = db.title_of(&req.session_key).map(|t| !t.trim().is_empty());
             let title = if has_title == Some(true) { None } else { Some(snippet.as_str()) };
             let _ = db.set_title_and_preview(&req.session_key, title, Some(&snippet), now_ms());
         }
         db.get_metadata(&req.session_key).get("model_preset").and_then(Value::as_str).map(ToString::to_string)
     };
-    let mut chain = model_chain(&cfg, req.model_preset.as_deref().or(session_preset.as_deref()));
+    // The chat's own thinking level (temporary chats too); read once per turn,
+    // so a change counts from the next one.
+    let chat_effort = crate::effort::of_chat(&state, &req.session_key);
+    let mut chain = model_chain_for(&cfg, req.model_preset.as_deref().or(session_preset.as_deref()), chat_effort.as_deref());
     // What the model can take: asked, not guessed.
     model_limits::probe_local(&state.http, &chain[0]).await;
     model_limits::learn_in_background(&state.http, &chain[0]);
-    let cache_key = format!("puni-{:016x}", crate::tools::file_state::hash(req.session_key.as_bytes()));
+    // One key for the whole install, not one per chat: the system prompt and
+    // the tools are the same in every chat, so a new chat finds them cached
+    // (OpenAI routes by key and prefix). It says nothing about the chat.
+    let cache_key = format!("puni-{:016x}", crate::tools::file_state::hash(crate::config::data_dir().to_string_lossy().as_bytes()));
     for rt in &mut chain {
         model_limits::refresh(rt);
         rt.cache_key = cache_key.clone();
@@ -1157,6 +1344,25 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         tools.push(crate::plan_mode::tool_definition());
     }
     let goal = if req.temporary { None } else { goals::read_goal(&state, &req.session_key) };
+    // The owner's rules for a chat of the app or of a channel, and those of
+    // the project it works in, once the owner approved them.
+    let owner_rules = crate::rules::Settings::load(&cfg);
+    let guard = owner_rules.guard_for(crate::rules::in_app(&req.session_key), Some(Path::new(&req.scope.project_path)));
+    if let Some(e) = owner_rules.file_error.as_deref().filter(|e| owner_rules.enabled && crate::rules::once(format!("{}\n{e}", req.session_key))) {
+        em.notice(&if owner_rules.unreadable {
+            say!("RULES.md could not be read ({e}): until it can, no step that acts runs and no answer is shown", "Không đọc được RULES.md ({e}): cho tới khi đọc được, không bước nào được chạy và không câu trả lời nào được hiện")
+        } else {
+            say!("RULES.md could not be read ({e}); the rules as read before still count", "Không đọc được RULES.md ({e}); các quy tắc đọc được lần trước vẫn có hiệu lực")
+        })
+        .await;
+    }
+    if let Some(f) = crate::rules::project_files(Path::new(&req.scope.project_path)).into_iter().find(|f| !f.trusted) {
+        if crate::rules::first_mention(&req.session_key, &f) {
+            let how = say!("approve it in Settings → Rules to make it count", "vào Cài đặt → Quy tắc để duyệt thì nó mới có hiệu lực");
+            let what = if f.changed { say!("changed since it was approved", "đã thay đổi sau khi được duyệt") } else { say!("is not approved yet", "chưa được duyệt") };
+            em.notice(&format!("{} {} {what}; {how}.", say!("The rule file", "Tệp quy tắc"), f.path.display())).await;
+        }
+    }
     let mut must: Vec<&'static str> = Vec::new();
     if planning {
         must.extend(["present_plan", "ask_user"]);
@@ -1174,10 +1380,18 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         mcp: crate::prompt::mcp_note(&state).await,
         model: crate::prompt::model_name(&primary),
         lean: None,
-        must,
+        must: must.clone(),
+        rules: guard.as_ref().map(|g| g.prompt()),
     };
     let input = context::input_budget(&primary);
-    let crate::prompt::Fixed { parts, tools, tokens: fixed } = crate::prompt::fit(&cfg, &req.scope, opts, tools, input);
+    // What every request carries; the rest waits behind tool_search.
+    let mcp_held = crate::tools::mcp_deferred(&state).await;
+    let mut offer = crate::tools::offer(tools, crate::tools::is_code_project(&req.scope.project_path), &must, mcp_held);
+    // MCP tools behind tool_search run as themselves, called by name or through call_tool.
+    if mcp_held {
+        offer.deferred.extend(state.mcp.openai_tool_definitions().await);
+    }
+    let crate::prompt::Fixed { parts, tools, tokens: fixed } = crate::prompt::fit(&cfg, &req.scope, opts, offer.core, input);
     let system = crate::prompt::join(&parts);
 
     let mut t = Turn {
@@ -1206,6 +1420,11 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         thought: Duration::ZERO,
         compact_failures: 0,
         condensed_to: 0,
+        guard,
+        rules_seen: Vec::new(),
+        rules_local: crate::rules::in_app(&req.session_key),
+        rejected: Vec::new(),
+        deferred: offer.deferred,
         req,
     };
     // After a pause the provider's cache is cold and all of this is paid for
@@ -1252,6 +1471,9 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     // The question whether everything is done: asked once, and only for work
     // that was large enough to forget a part of it.
     let mut asked_if_done = false;
+    // Steps the owner's rules stopped in this turn: a model that keeps looking
+    // for another way around a rule is made to answer instead.
+    let mut refused_by_rules = 0usize;
     let mut quiet = false;
     let (mut rounds, mut file_changes) = (0u32, 0u32);
     let mut log = goals::WorkLog::default();
@@ -1261,11 +1483,14 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     log.input(true, &request_text);
     // Reviewed once for every time it was declared complete.
     let mut reviewed = true;
+    // Answers sent back because they broke one of the owner's rules, in a row.
+    let mut rewrites = 0u32;
 
     loop {
         if t.stopped() {
             return ("cancelled", final_text, None);
         }
+        t.refresh_rules().await;
         // Messages sent while we were working are read before the next model call.
         for input in take_pending(&t.state, &t.req.chat_id) {
             t.accept(&input).await;
@@ -1309,7 +1534,9 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 return ("failed", final_text, Some(text));
             }
         };
-        let prepared = turn_tools::prepare(&t.tools, &mut r.resp.tool_calls, r.resp.finish_reason == "length");
+        // The model's own time, without the rules' check that may follow.
+        let took = asked.elapsed();
+        let prepared = turn_tools::prepare(&t.tools, &t.deferred, &mut r.resp.tool_calls, r.resp.finish_reason == "length");
         let has_tools = !r.resp.tool_calls.is_empty() && !closing;
         // "OK": everything is done, and the answer given before stands.
         let stands = was_quiet && !has_tools && (r.resp.content.trim().is_empty() || r.resp.content.trim().trim_matches(['.', '*', '`', '"']).eq_ignore_ascii_case("ok"));
@@ -1317,7 +1544,62 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             r.resp.content.clear();
             r.saw_reasoning = false;
         }
-        t.publish(&mut r, has_tools, asked.elapsed()).await;
+        // The owner's rules: an answer is compared with them before anyone sees it.
+        if !has_tools && !stands && t.checks_rules() && !r.resp.content.trim().is_empty() {
+            match t.check_rules(&r.resp.content).await {
+                // Stopped meanwhile: what was not checked is not shown.
+                _ if t.stopped() => {
+                    t.publish(&mut r, false, took, true).await;
+                    return ("cancelled", final_text, None);
+                }
+                crate::rules::Outcome::Follows => rewrites = 0,
+                crate::rules::Outcome::Breaks(v) if rewrites < t.guard.as_ref().map_or(0, |g| g.max_rewrites) => {
+                    rewrites += 1;
+                    t.publish(&mut r, false, took, true).await;
+                    t.em.notice(&say!("The answer broke a rule ({}); it is being written again", "Câu trả lời chưa đúng quy tắc ({}); đang viết lại", crate::rules::names(&v))).await;
+                    let mut draft = r.resp.assistant_message();
+                    if let Some(o) = draft.as_object_mut() {
+                        o.remove("tool_calls");
+                    }
+                    let told = note(&crate::rules::rewrite_note(&v));
+                    t.rejected.push(r.resp.content.clone());
+                    t.wire.push(draft);
+                    t.wire.push(told);
+                    continue;
+                }
+                // Written again and still against a rule: it is never shown
+                // (a model told to keep a forbidden promise did keep it, December 2026).
+                crate::rules::Outcome::Breaks(v) => {
+                    rewrites = 0;
+                    r.resp.content = t.guard.as_ref().map(|g| g.fallback_text()).unwrap_or_default();
+                    // The rules' names only: the checker's words may quote the draft.
+                    t.em.notice(&say!("The answer still broke a rule and was replaced ({})", "Câu trả lời vẫn sai quy tắc nên đã được thay ({})", crate::rules::names(&v))).await;
+                }
+                // No verdict, even after asking again: an answer nobody could
+                // check is not shown or sent, in the app or a channel. The
+                // owner wanted the rules to hold every time (December 19, 2026).
+                crate::rules::Outcome::Unchecked(e) => {
+                    r.resp.content = t.guard.as_ref().map(|g| g.fallback_text()).unwrap_or_default();
+                    t.em.notice(&say!(
+                        "The answer could not be checked against the rules ({e}), so it was not shown. Another checking model can be chosen in Settings → Rules.",
+                        "Không kiểm tra được câu trả lời theo quy tắc ({e}) nên không hiện ra. Có thể chọn model kiểm tra khác trong Cài đặt → Quy tắc."
+                    ))
+                    .await;
+                }
+            }
+        }
+        // Words that come with tool calls are shown and sent to channels too:
+        // a forbidden phrase in them never is, and a customer sees only
+        // answers that were checked.
+        if has_tools && t.checks_rules() && !r.resp.content.trim().is_empty() {
+            if let Some(g) = t.guard.as_ref() {
+                let (words, _) = crate::mood::strip(&r.resp.content);
+                if g.broken.is_some() || !crate::rules::forbidden_in(&words, &g.rules).is_empty() || (g.check && !crate::rules::in_app(&t.req.session_key)) {
+                    r.resp.content.clear();
+                }
+            }
+        }
+        t.publish(&mut r, has_tools, took, false).await;
         if stands {
             if !has_pending(&t.state, &t.req.chat_id) {
                 t.leave_unchecked(&edits).await;
@@ -1330,7 +1612,15 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             // --- an answer ---
             let mut text = r.resp.content.clone();
             if text.trim().is_empty() {
-                text = if closing {
+                // Stopped by the owner's rules: never invite "continue", which
+                // would only send the model after the forbidden step again.
+                text = if refused_by_rules >= 3 {
+                    say!(
+                        "This was not done: the owner's rules forbid it, and {} attempts were stopped before they ran. Nothing the rules forbid has been changed.",
+                        "Việc này không được làm: quy tắc của chủ máy cấm, và {} lần thử đã bị chặn trước khi chạy. Không có gì trái quy tắc bị thay đổi.",
+                        refused_by_rules
+                    )
+                } else if closing {
                     say!("I stopped after {} tool rounds before the task was finished. Write \"continue\" to let me go on.", "Tôi dừng sau {} lượt công cụ mà chưa xong việc. Nhắn \"làm tiếp\" để tôi làm tiếp.", ledger.used())
                 } else {
                     say!("The model gave no answer, although it was asked several times. Send the message again, or choose another model.", "Model không trả lời dù đã hỏi lại vài lần. Gửi lại tin nhắn, hoặc chọn model khác.")
@@ -1487,7 +1777,9 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         t.wire.push(assistant);
         t.em.store_message(stored).await;
 
-        let host = TurnHost { em: &t.em, hint_len: t.cfg.agents.defaults.tool_hint_max_length as usize, brief: t.brief.as_ref(), can_ask: t.can_ask, plans: t.plans(), presents: t.presents(), scope: &t.req.scope, cancel: &t.cancel };
+        // The name each call has in the history (`call_tool` for a held-back tool).
+        let wire_names: std::collections::HashMap<String, String> = r.resp.tool_calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
+        let host = TurnHost { em: &t.em, hint_len: t.cfg.agents.defaults.tool_hint_max_length as usize, brief: t.brief.as_ref(), can_ask: t.can_ask, plans: t.plans(), presents: t.presents(), scope: &t.req.scope, cancel: &t.cancel, deferred: &t.deferred, guard: t.guard.as_ref(), cfg: &t.cfg, chain: &t.chain, wire: &t.wire };
         let done = turn_tools::run_round(&t.worker(&prompt), &host, &r.resp.tool_calls, &prepared, &t.cancel).await;
         rounds += 1;
         let mut images: Vec<(String, String)> = Vec::new();
@@ -1504,9 +1796,10 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             } else if d.name == "exec_session" {
                 behind.ended(d.args.get("session_id").and_then(Value::as_str).unwrap_or(""), &d.output, file_changes, &mut record, &mut edits);
             }
-            t.wire.push(turn_tools::result_message(d));
+            let wire_name = wire_names.get(&d.id).cloned().unwrap_or_else(|| d.name.clone());
+            t.wire.push(turn_tools::result_message_as(d, &wire_name));
             let mut m = message("tool", d.output.clone());
-            (m.tool_call_id, m.name) = (Some(d.id.clone()), Some(d.name.clone()));
+            (m.tool_call_id, m.name) = (Some(d.id.clone()), Some(wire_name));
             t.em.store_message(m).await;
             images.extend(d.images.iter().map(|i| (d.name.clone(), i.clone())));
             for e in &d.file_edits {
@@ -1561,6 +1854,12 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 t.em.notice(&say!("The work was going in circles; asking for an answer now", "Công việc đang lặp lại mà không có gì mới; yêu cầu trả lời ngay")).await;
                 force_answer = Some(text);
             }
+        }
+        refused_by_rules += done.iter().filter(|d| !d.ran && d.output.starts_with(crate::rules::REFUSED)).count();
+        if refused_by_rules >= 3 && force_answer.is_none() {
+            force_answer = Some(format!(
+                "The owner's rules have stopped {refused_by_rules} of your steps in this turn. Stop looking for another way to do it: no command, tool or detour may do what a rule forbids. Tell the user in one or two sentences what the rules do not allow, and offer what they do."
+            ));
         }
     }
 }
@@ -1728,7 +2027,11 @@ impl crate::coding::verify::GateHost for CheckHost<'_> {
             }
             row.clone()
         };
-        self.t.em.tool_row(&id, "verify", &format!("verify(\"{command}\")"), status).await;
+        // In a chat channel under rules the row names no file: their names
+        // were chosen by the model, and nothing checked them.
+        let quiet = self.t.guard.as_ref().is_some_and(|g| g.holds()) && !crate::rules::in_app(&self.t.req.session_key);
+        let row = if quiet { "verify".to_string() } else { format!("verify(\"{command}\")") };
+        self.t.em.tool_row(&id, "verify", &row, status).await;
     }
 
     async fn notice(&self, text: &str) {
@@ -1737,6 +2040,10 @@ impl crate::coding::verify::GateHost for CheckHost<'_> {
 
     fn may_run(&self, command: &str) -> bool {
         self.t.worker("").runs_unasked("exec", &json!({ "command": command }))
+    }
+
+    fn allowed(&self, command: &str, root: &Path) -> bool {
+        self.t.guard.as_ref().is_none_or(|g| crate::rules::veto(&g.rules, "exec", &json!({ "command": command, "working_dir": root.to_string_lossy() }), &self.t.req.scope).is_none())
     }
 
     fn stopped(&self) -> bool {

@@ -1123,3 +1123,81 @@ async fn the_report_shows_the_short_prompt_a_small_window_gets() {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+/// The chat's own thinking level goes into the request from the turn after it
+/// was chosen, and to its helpers; Auto sends what the model has of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_effort_reaches_the_request_and_its_helpers() {
+    use punibot_core::effort;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let chosen_in_turn: Arc<std::sync::OnceLock<(Arc<AppState>, String)>> = Arc::default();
+    let shared = chosen_in_turn.clone();
+    let script: Script = Arc::new(move |_, req| {
+        let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+        let said = |m: &Value| match &m["content"] {
+            Value::String(s) => s.clone(),
+            v => v.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        };
+        if msgs.first().is_some_and(|m| said(m).contains("for another agent")) {
+            return text("The folder holds 1 file.");
+        }
+        let newest = msgs.iter().rev().find(|m| !(m["role"] == "user" && said(m).trim_start().starts_with("[PUNI]"))).cloned().unwrap_or(Value::Null);
+        if newest["role"] == "tool" {
+            return text("done");
+        }
+        let asked = said(&newest);
+        if asked.contains("LOOK") {
+            // Chosen while the turn runs: it counts from the next turn.
+            let (state, key) = shared.get().unwrap();
+            effort::set(state, key, Some("high"));
+            return tool_call("l1", "list_dir", json!({ "path": "." }));
+        }
+        if asked.contains("HELP") {
+            return tool_call("s1", "spawn", json!({"task": "Count the files in the working folder.", "agent": "explore", "label": "count"}));
+        }
+        text("ok")
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    // A DeepSeek behind the user's own endpoint: levels none, high, max.
+    state.config.write().await.agents.defaults.model = "deepseek-test".into();
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    let key = local_session_key(&chat);
+    chosen_in_turn.set((state.clone(), key.clone())).ok().unwrap();
+    let sent = |i: usize| {
+        let l = log.lock().unwrap();
+        (l[i]["reasoning_effort"].as_str().map(str::to_string), l[i]["thinking"]["type"].as_str().map(str::to_string))
+    };
+    let mut turn = async |text: &str| {
+        send(&state, &chat, text).await;
+        let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+        assert_eq!(outcome, "completed", "{events:?}");
+        log.lock().unwrap().len()
+    };
+
+    // Auto: nothing about thinking. Chosen in the middle of the turn: not yet.
+    assert_eq!(turn("LOOK around").await, 2);
+    assert_eq!((sent(0), sent(1)), ((None, None), (None, None)));
+    assert_eq!(effort::of_chat(&state, &key).as_deref(), Some("high"));
+    // The next turn thinks hard.
+    assert_eq!(turn("hi").await, 3);
+    assert_eq!(sent(2), (Some("high".into()), None));
+    // Off: DeepSeek is told to stop thinking.
+    effort::set(&state, &key, Some("tắt"));
+    assert_eq!(turn("hi again").await, 4);
+    assert_eq!(sent(3), (None, Some("disabled".into())));
+    // The most there is, for the chat and for its helper.
+    effort::set(&state, &key, Some("max"));
+    let n = turn("HELP me count").await;
+    let all: Vec<Value> = log.lock().unwrap()[4..n].to_vec();
+    let helper = all.iter().filter(|r| r["messages"][0]["content"].as_str().is_some_and(|s| s.contains("for another agent"))).count();
+    assert!(helper >= 1 && all.len() > helper, "{} requests, {helper} of the helper", all.len());
+    for r in &all {
+        assert_eq!(r["reasoning_effort"], "max", "{}", r["messages"][0]["content"].as_str().unwrap_or("").chars().take(80).collect::<String>());
+    }
+    // Back to Auto.
+    effort::set(&state, &key, Some("auto"));
+    let n = turn("bye").await;
+    assert_eq!(sent(n - 1), (None, None));
+    let _ = std::fs::remove_dir_all(root);
+}

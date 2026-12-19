@@ -62,7 +62,9 @@ impl crate::Instance for super::Instance {
 
             match hr {
                 Err(err) => log::warn!("Unable to check for tearing support: {err}"),
-                Ok(()) => supports_allow_tearing = true,
+                // PUNI: the call can succeed and still answer FALSE (Remote Desktop,
+                // drivers without tearing): only a TRUE answer allows the flag.
+                Ok(()) => supports_allow_tearing = allow_tearing.as_bool(),
             }
         }
 

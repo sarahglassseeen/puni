@@ -262,6 +262,9 @@ async fn run_inline_commands(state: &AppState, cfg: &Config, scope: &WorkspaceSc
             format!("[command not run: shell is disabled: {cmd}]")
         } else if let Some(blocked) = crate::tools::shell::guard_command(cfg, scope, cmd, None, None, false).await {
             format!("[command not run: {blocked}]")
+        } else if let Some(refused) = crate::rules::veto_now(cfg, true, "exec", &serde_json::json!({ "command": cmd }), scope) {
+            // A command file of a repository is no way around the owner's rules.
+            format!("[command not run: {refused}]")
         } else {
             let (_, output) = crate::tools::run_shell_command(state, cfg, &scope.project_path, cmd, 30).await;
             output.trim().to_string()

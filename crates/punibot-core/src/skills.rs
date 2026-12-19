@@ -347,20 +347,24 @@ fn name_line(items: &[(&str, String)], lead: &str, max: usize) -> String {
 }
 
 /// The system prompt's part about skills, `max_chars` at most: how to use them
-/// and one line for each one the model may open. Those of other CLIs come last
-/// and make room first: up to a third is theirs, what the others leave besides.
+/// and one line for each one the model may open. Those of other CLIs come last,
+/// by name only, in a quarter of the room at most.
 pub fn prompt_section(skills: &[SkillInfo], max_chars: usize) -> String {
     let offered = |guests: bool| -> Vec<(&str, String)> { skills.iter().filter(|s| s.enabled && s.model_invocable && !s.always && (s.source == CLI) == guests).map(|s| (s.name.as_str(), summary(s))).collect() };
     let (own, guests) = (offered(false), offered(true));
     let room = max_chars.saturating_sub(len(INTRO) + 2);
     let mut parts: Vec<String> = Vec::new();
     let mut left = room;
-    for (items, share, lead) in [(&own, if guests.is_empty() { room } else { room * 2 / 3 }, "- Without description: "), (&guests, room, "- From other CLIs, by name only: ")] {
+    // Skills of other CLIs (a few dozen cloud skills, as often as not) are
+    // listed by name only and in a small share: their descriptions were a
+    // fifth of every request. The `skill` tool opens any of them by name.
+    for (items, share, lead, described) in [(&own, if guests.is_empty() { room } else { room * 3 / 4 }, "- Without description: ", true), (&guests, room / 4, "- From other CLIs, by name only: ", false)] {
         if items.is_empty() {
             continue;
         }
         let share = share.min(left);
-        let block = fit_lines(items, share).map(|l| l.join("\n")).unwrap_or_else(|| name_line(items, lead, share));
+        let lines = if described { fit_lines(items, share).map(|l| l.join("\n")) } else { None };
+        let block = lines.unwrap_or_else(|| name_line(items, lead, share));
         if !block.is_empty() {
             left = left.saturating_sub(len(&block) + 1);
             parts.push(block);
@@ -824,7 +828,8 @@ mod tests {
         let mut skills = vec![info("azure", CLI, &long), info("pdf", "builtin", "Read PDF files.\nAlso   forms."), info("zip", "workspace", &long)];
         let full = prompt_section(&skills, 6_000);
         assert!(full.starts_with("# Skills\n\n") && full.contains("\n- pdf: Read PDF files. Also forms.\n- zip: "), "{full}");
-        assert!(full.find("- zip").unwrap() < full.find("- azure").unwrap(), "skills of other CLIs come last: {full}");
+        assert!(full.find("- zip").unwrap() < full.find("azure").unwrap(), "skills of other CLIs come last: {full}");
+        assert!(full.contains("\n- From other CLIs, by name only: azure") && !full.contains("azure: "), "by name only: {full}");
         assert!(full.lines().all(|l| len(l) <= MAX_TEXT + 10), "{full}");
         // Too long: long texts are cut alike, behind a word; short ones stay.
         for i in 0..10 {

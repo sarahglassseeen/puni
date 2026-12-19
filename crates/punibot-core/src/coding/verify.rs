@@ -98,6 +98,10 @@ pub trait GateHost: Send + Sync {
     async fn notice(&self, text: &str);
     /// Whether the approval mode lets this command run without a question.
     fn may_run(&self, command: &str) -> bool;
+    /// Whether the owner's rules let it run at all (`Cấm lệnh`, `Cấm sửa`).
+    fn allowed(&self, _command: &str, _root: &Path) -> bool {
+        true
+    }
     /// The user pressed Stop.
     fn stopped(&self) -> bool;
 }
@@ -491,6 +495,12 @@ pub async fn gate(edits: &mut EditLog, cfg: &CodingToolsConfig, project: &Path, 
     // The check, then the tests; more rounds than that are not possible.
     for _ in 0..4 {
         let mut checks = edits.pending(cfg, project);
+        // What the owner's rules forbid never runs, a check neither.
+        let (allowed, forbidden): (Vec<PendingCheck>, Vec<PendingCheck>) = checks.into_iter().partition(|c| host.allowed(&c.command, &c.kind.root));
+        checks = allowed;
+        for c in &forbidden {
+            host.notice(&say(format!("Not run, the owner's rules forbid it: {}", c.command), format!("Không chạy vì quy tắc của chủ máy cấm: {}", c.command))).await;
+        }
         checks.retain(|c| !c.tests || (host.may_run(&c.command) && SLOW.lock().unwrap().get(&plain(&c.kind.root)).is_none_or(|n| *n < MAX_SLOW)));
         if checks.is_empty() {
             return None;

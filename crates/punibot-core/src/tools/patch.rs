@@ -331,6 +331,25 @@ fn named_steps(args: &Value) -> Result<Vec<Step>, String> {
     }
 }
 
+/// What each step of a call replaces and what it puts there (empty for
+/// what it only creates or appends), for the owner's forbidden phrases: a
+/// phrase counts only where a call adds it. `None` when the call cannot be
+/// read (it will be refused as it stands).
+pub fn texts(args: &Value) -> Option<Vec<(String, String)>> {
+    let steps = named_steps(args).ok()?;
+    Some(
+        steps
+            .into_iter()
+            .filter_map(|s| match s.action {
+                Action::Replace { old, new } => Some((old, new)),
+                Action::Add(t) | Action::Create(t) => Some((String::new(), t)),
+                Action::Hunks(h) => Some((h.iter().map(|x| x.old.as_str()).collect::<Vec<_>>().join("\n"), h.iter().map(|x| x.new.as_str()).collect::<Vec<_>>().join("\n"))),
+                Action::Delete | Action::Move(_) => None,
+            })
+            .collect(),
+    )
+}
+
 /// The files a call would change, for checkpoints.
 pub fn touched(args: &Value, scope: &WorkspaceScope) -> Vec<PathBuf> {
     let names: Vec<String> = match steps(args) {

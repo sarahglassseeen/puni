@@ -17,9 +17,10 @@ Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 
 ## PUNI làm được gì
 
-- **Chat với nhiều nhà cung cấp model** (OpenAI, Anthropic, DeepSeek, OpenRouter, Gemini, Groq, Ollama, LM Studio, Azure, Bedrock, Copilot, Codex… hơn 30). Chọn model của từng nhà cung cấp ngay dưới khung soạn tin; mỗi model có thông số riêng (token tối đa, cửa sổ ngữ cảnh, temperature, mức suy luận, hỗ trợ ảnh) trong Cài đặt → Nhà cung cấp.
+- **Chat với nhiều nhà cung cấp model** (OpenAI, Anthropic, DeepSeek, OpenRouter, Gemini, Groq, Ollama, LM Studio, Azure, Bedrock, Copilot, Codex… hơn 30). Chọn model của từng nhà cung cấp ngay dưới khung soạn tin; mỗi model có thông số riêng (token tối đa, cửa sổ ngữ cảnh, temperature, mức suy luận, hỗ trợ ảnh) trong Cài đặt → Nhà cung cấp. Mức suy luận của từng chat chỉnh ngay cạnh tên model (nút "Suy luận" hoặc lệnh `/effort`), chỉ hiện các mức model đó nhận.
 - **Agent làm việc trên máy**: đọc/sửa file, chạy lệnh (PowerShell, cmd, Git Bash), tìm web, MCP, skills, agent con (có thể chạy model khác khi người dùng yêu cầu), lập kế hoạch, mục tiêu, tác vụ theo lịch.
 - **Trợ lý lập trình**: kiểm tra sau mỗi lần sửa, chạy test liên quan, LSP, tìm mã, điểm khôi phục (`/rewind`), và chạy Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode… khi cần.
+- **Nhập và đồng bộ hội thoại từ CLI khác**: Claude Code, Codex, MiniMax, Aizen, pi, Qoder, OpenCode, Kilo, Grok CLI, WorkBuddy, CodeBuddy, Qwen Code, Gemini CLI, Antigravity (Cài đặt → Lập trình hoặc `/import`). Chat đã nhập được cập nhật khi mở lại; bật "Tự đồng bộ" cho một CLI thì hội thoại mới của nó tự thành chat.
 - **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng ElevenLabs.
 - **Linh vật cáo** trên màn hình; cảm xúc và cử chỉ do chính model đang trả lời quyết định.
 - **Dynamic Island** phía trên màn hình (dựa trên 岛仔 / Daozai).
@@ -106,7 +107,9 @@ Ngày 16/12/2026, vòng lặp agent, tool, skill, bộ nhớ và cách hỏi ng�
 | superpowers | obra — <https://github.com/obra/superpowers> | MIT | Bố cục một lần review và một lần debug (skill có sẵn) |
 | Aider | Paul Gauthier — <https://github.com/Aider-AI/aider> · <https://aider.chat> | Apache-2.0 | Báo lỗi ngay sau khi sửa, chỉ lỗi mới |
 
-Claude Code, Copilot CLI, Cursor, Amp, Droid, Warp chỉ được tham khảo qua tài liệu công khai. Crush (FSL) và phần `engine/`, `proxy/` của rtk (BUSL) có được xem qua nhưng không lấy gì.
+Claude Code, Copilot CLI, Cursor, Amp, Droid, Warp chỉ được tham khảo qua tài liệu công khai.
+
+Để nhập hội thoại (`coding/foreign/`), PUNI đọc định dạng lưu trữ của Claude Code, Codex, MiniMax Agent, Aizen, pi, Qoder, OpenCode, Kilo, Grok CLI, WorkBuddy/CodeBuddy, Qwen Code, Gemini CLI và Antigravity từ chính các tệp chúng ghi trên máy người dùng và tài liệu công khai (pi: `docs/session-format.md` trong gói npm). Chỉ đọc, không chép mã. Tên các sản phẩm là nhãn hiệu của chủ sở hữu. Crush (FSL) và phần `engine/`, `proxy/` của rtk (BUSL) có được xem qua nhưng không lấy gì.
 
 Ngày 18/12/2026, khung chat và chuyển động được làm lại sau khi đọc mã hoặc ghi chú thiết kế của:
 
@@ -119,6 +122,18 @@ Ngày 18/12/2026, khung chat và chuyển động được làm lại sau khi đ
 | use-stick-to-bottom, LobeHub | <https://github.com/stackblitz-labs/use-stick-to-bottom> · <https://github.com/lobehub/lobehub> | Bám cuối hội thoại cho tới khi người dùng cuộn lên, nút "xuống mới nhất" có số đếm |
 | ZCode (ghi chú thiết kế), Zed, goose | <https://github.com/zai-org> · <https://github.com/zed-industries/zed> · <https://github.com/aaif-goose/goose> | Nhóm bước kể bước đang chạy rồi tóm tắt theo loại, trạng thái nằm trên icon của bước |
 | Emil Kowalski, Rauno Freiberg, Vercel Web Interface Guidelines, Apple HIG, Material 3, Fluent | <https://emilkowal.ski> · <https://rauno.me> · <https://vercel.com/design/guidelines> | Thời lượng theo tần suất dùng, không animate khi bấm phím, góc bo đồng tâm, bóng nhiều lớp, độ tương phản |
+
+Cũng ngày 18/12/2026, trang **Quy tắc** (Cài đặt → Quy tắc, `rules.rs`) được làm theo cách các hãng và nghiên cứu dưới đây ép model theo chính sách. Chỉ lấy ý tưởng, không gọi dịch vụ nào của họ:
+
+| Nguồn | Trang web | Ý tưởng PUNI dùng |
+|---|---|---|
+| OpenAI Model Spec, "The Instruction Hierarchy", hướng dẫn prompt GPT-4.1/GPT-5 | <https://model-spec.openai.com> · <https://arxiv.org/abs/2404.13208> | Quy tắc nằm trong lời nhắc hệ thống, nói rõ thứ tự ưu tiên, nhắc lại ở cuối |
+| Anthropic (hướng dẫn prompt, Claude Code, Constitutional Classifiers) | <https://www.anthropic.com/research/next-generation-constitutional-classifiers> | Lời nhắc cạnh mỗi tin nhắn, chấm câu trả lời cùng với câu hỏi |
+| AWS Bedrock Guardrails (Automated Reasoning checks) | <https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html> | Lọc cụm từ cấm không cần model; chỉ ra quy tắc bị vi phạm để viết lại vài vòng |
+| NVIDIA NeMo Guardrails, Guardrails AI | <https://github.com/NVIDIA/NeMo-Guardrails> · <https://github.com/guardrails-ai/guardrails> | Một lượt gọi riêng kiểm tra câu trả lời trước khi hiện; viết lại, rồi cảnh báo hoặc từ chối |
+| Claude Code, OpenAI Codex, Cursor, Windsurf, Kiro, Gemini CLI; báo cáo "Rules File Backdoor" của Pillar Security | <https://code.claude.com/docs/en/hooks> · <https://developers.openai.com/codex/rules> · <https://geminicli.com/docs/hooks/reference/> | Quy tắc trong tệp RULES.md, mỗi tiêu đề một quy tắc; tệp của dự án chỉ có hiệu lực khi được duyệt; bỏ ký tự ẩn; chặn lệnh, đường dẫn và cụm từ cấm bằng mã trước khi chạy |
+| Anthropic (tool search, deferred tools), OpenAI `tool_search`, Cursor | <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool> · <https://cursor.com/blog/dynamic-context-discovery> | Hoãn công cụ ít dùng sau `tool_search` để mỗi yêu cầu nhẹ hơn |
+| Lost in the Middle, IFScale, RuLES, IFEval, nghiên cứu về tự sửa lỗi | <https://arxiv.org/abs/2307.03172> · <https://arxiv.org/abs/2507.11538> · <https://arxiv.org/abs/2311.04235> | Nhắc lại để model không trôi, quy tắc ngắn và kiểm tra được, phản hồi từ bên ngoài |
 
 ### 4. Tài nguyên và công cụ
 

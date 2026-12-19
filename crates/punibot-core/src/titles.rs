@@ -111,6 +111,31 @@ fn waiting(state: &AppState, session_key: &str) -> Option<(Vec<String>, String)>
     (said.len() <= TRIES && born_with(&title, first)).then_some((said, title))
 }
 
+/// A message with something in it to name a chat after: anything but a
+/// greeting, thanks or a word of assent ("hey", "chào bạn", "ok cảm ơn"),
+/// and more than a handful of letters ("giải thích Rust" is enough).
+fn has_matter(text: &str) -> bool {
+    const SMALL_TALK: &[&str] = &[
+        "hi", "hello", "hey", "yo", "chao", "xin", "ban", "oi", "alo", "a", "cam", "on", "thanks", "thank", "you", "ok", "oke", "okay", "vang", "da", "u", "um", "uh", "yes", "no", "khong", "co",
+        "bye", "tam", "biet", "nhe", "nha", "cu", "em", "anh", "chi", "puni", "good", "morning", "night", "chuc", "ngu", "ngon", "buoi", "sang", "toi", "the", "nao", "gi", "khoe", "how", "are", "sup", "lam", "viec",
+    ];
+    let folded = crate::session_search::fold(text);
+    let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let letters: usize = words.iter().map(|w| w.chars().count()).sum();
+    !words.is_empty() && letters >= 10 && !words.iter().all(|w| SMALL_TALK.contains(w))
+}
+
+#[cfg(test)]
+#[test]
+fn greetings_have_nothing_to_name_but_short_requests_do() {
+    for t in ["hey cu", "chào bạn", "ok cảm ơn nhé", "Làm việc", "hi"] {
+        assert!(!has_matter(t), "{t}");
+    }
+    for t in ["giải thích Rust", "kể chuyện cười", "explain quicksort", "Hôm nay là thứ mấy?"] {
+        assert!(has_matter(t), "{t}");
+    }
+}
+
 /// Chats a name is being looked for.
 static NAMING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
@@ -121,6 +146,11 @@ pub fn spawn(state: &Arc<AppState>, session_key: &str, user: &str, answer: &str)
         return;
     }
     let Some((said, old)) = waiting(state, session_key) else { return };
+    // "hey", "ok", "cảm ơn": nothing to name yet, and no call for the model to
+    // answer NONE to. A later message with a matter in it gets its turn.
+    if !said.iter().any(|t| has_matter(t)) {
+        return;
+    }
     if !NAMING.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert(session_key.to_string()) {
         return;
     }
@@ -146,11 +176,14 @@ async fn find(state: &AppState, session_key: &str, said: &[String], answer: &str
     let user: Vec<String> = said.iter().map(|t| format!("USER: {}", clip(t, 1_000))).collect();
     // The helper model may be somebody else's than the chat's.
     let text = crate::tools::redact::redact(&format!("{}\n\nASSISTANT: {}", user.join("\n\n"), clip(answer, 300)));
-    let a = crate::utility::ask(state, &rt, "system", PROMPT, &format!("<conversation>\n{text}\n</conversation>\n\nIts name:"), Duration::from_secs(60)).await.ok()?;
+    let a = crate::utility::ask(state, &rt, "title", PROMPT, &format!("<conversation>\n{text}\n</conversation>\n\nIts name:"), Duration::from_secs(60)).await.ok()?;
     if a.cut {
         return None;
     }
-    clean(&a.text)
+    let title = clean(&a.text)?;
+    // A name never carries a phrase the owner's rules forbid.
+    let rules = crate::rules::Settings::load(&cfg).guard_for(crate::rules::in_app(session_key), None).map(|g| g.rules).unwrap_or_default();
+    crate::rules::forbidden_in(&title, &rules).is_empty().then_some(title)
 }
 
 /// Sets the name, unless somebody gave the chat another one in the meantime.

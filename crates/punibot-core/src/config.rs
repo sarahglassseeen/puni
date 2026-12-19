@@ -524,6 +524,10 @@ pub struct CodingToolsConfig {
     /// "auto" (no questions), "smart" (ask for shell commands that change
     /// things, coding CLIs and MCP calls) or "ask" (also file changes).
     pub approval: String,
+    /// Coding CLIs whose conversations are kept in sync here (`foreign`):
+    /// new ones come in as chats and imported ones get what was added there.
+    /// Ids as in `coding::foreign::SOURCES` ("minimax", "claude" …).
+    pub sync_sources: Vec<String>,
     /// Keys punibot does not know (kept so saving never drops them).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -548,6 +552,7 @@ impl Default for CodingToolsConfig {
             checkpoints: true,
             double_check: true,
             approval: "auto".into(),
+            sync_sources: Vec::new(),
             extra: Default::default(),
         }
     }
@@ -1049,6 +1054,11 @@ pub struct ResolvedModelRuntime {
     pub context_window_tokens: u32,
     pub temperature: f64,
     pub reasoning_effort: Option<String>,
+    /// The preset's own thinking level: what "Auto" gives in a chat, and what a
+    /// level of the chat that the model refuses falls back to.
+    pub preset_effort: Option<String>,
+    /// `reasoning_effort` is the chat's own choice ([`crate::effort`]), not the preset's.
+    pub chat_effort: bool,
     pub extra_headers: HashMap<String, String>,
     pub extra_query: HashMap<String, String>,
     pub extra_body: Option<Value>,
@@ -1069,6 +1079,10 @@ pub struct ResolvedModelRuntime {
     pub no_tool_calls: bool,
     /// Steers requests of one chat to the same prompt cache (OpenAI). Says nothing about the chat.
     pub cache_key: String,
+    /// A call behind the scenes (a title, a check, a summary): it is never
+    /// given more room or more effort when its answer comes back empty or cut,
+    /// and is continued at most once (`runner::call_model`).
+    pub background: bool,
 }
 
 fn has_text(v: Option<&str>) -> bool {
@@ -1205,6 +1219,8 @@ pub fn gemini_web_runtime(cfg: &Config) -> ResolvedModelRuntime {
         context_window_tokens: 0,
         temperature: 1.0,
         reasoning_effort: None,
+        preset_effort: None,
+        chat_effort: false,
         extra_headers: HashMap::new(),
         extra_query: HashMap::new(),
         extra_body: None,
@@ -1218,17 +1234,27 @@ pub fn gemini_web_runtime(cfg: &Config) -> ResolvedModelRuntime {
         output_auto: false,
         no_tool_calls: false,
         cache_key: String::new(),
+        background: false,
     }
 }
 
 pub fn resolve_model_runtime(cfg: &Config, preset_override: Option<&str>) -> ResolvedModelRuntime {
+    resolve_model_runtime_with(cfg, preset_override, None)
+}
+
+/// The runtime of a preset with `effort` as its thinking level instead of the
+/// preset's own (`None` keeps that). Set before anything else is decided: the
+/// level picks the API of some providers (OpenAI's reasoning goes to the
+/// Responses API) and the automatic output limit. Use [`resolve_for_chat`]
+/// for a chat's choice, which fits it to the model first.
+pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, effort: Option<&str>) -> ResolvedModelRuntime {
     let defaults = &cfg.agents.defaults;
     let chosen = preset_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| defaults.model_preset.as_deref().filter(|s| !s.trim().is_empty()))
         .and_then(|name| defaults.model_presets.get(name).map(|p| (name, p)));
-    let (preset_name, p) = match chosen {
+    let (preset_name, mut p) = match chosen {
         Some((name, p)) => (name.to_string(), p.clone()),
         None => (
             "default".to_string(),
@@ -1248,6 +1274,11 @@ pub fn resolve_model_runtime(cfg: &Config, preset_override: Option<&str>) -> Res
             },
         ),
     };
+    let preset_effort = p.reasoning_effort.clone().filter(|e| !e.trim().is_empty());
+    let chat_effort = effort.map(str::trim).filter(|e| !e.is_empty());
+    if let Some(e) = chat_effort {
+        p.reasoning_effort = Some(e.to_string());
+    }
 
     let provider_name = resolve_provider_name(cfg, &p.provider, &p.model);
     let spec = find_provider_spec(&provider_name);
@@ -1348,6 +1379,8 @@ pub fn resolve_model_runtime(cfg: &Config, preset_override: Option<&str>) -> Res
         context_window_tokens: p.context_window_tokens,
         temperature,
         reasoning_effort: p.reasoning_effort.clone().filter(|e| !e.trim().is_empty()),
+        preset_effort,
+        chat_effort: chat_effort.is_some(),
         extra_headers: headers,
         extra_query: query,
         extra_body,
@@ -1360,9 +1393,22 @@ pub fn resolve_model_runtime(cfg: &Config, preset_override: Option<&str>) -> Res
         output_auto: false,
         no_tool_calls: false,
         cache_key: String::new(),
+        background: false,
     };
     crate::model_limits::apply(&mut rt);
     rt
+}
+
+/// The runtime of a preset in a chat that chose its own thinking level
+/// (`chat_effort`, see [`crate::effort`]; `None` is Auto). The choice is
+/// fitted to the levels the model takes; a model that takes none, or the
+/// preset's own level, leaves the preset as it is.
+pub fn resolve_for_chat(cfg: &Config, preset: Option<&str>, chat_effort: Option<&str>) -> ResolvedModelRuntime {
+    let base = resolve_model_runtime(cfg, preset);
+    match chat_effort.and_then(|e| crate::effort::fit(e, &crate::providers::effort_levels(&base))) {
+        Some(e) if base.reasoning_effort.as_deref().map(str::to_lowercase).as_deref() != Some(e) => resolve_model_runtime_with(cfg, preset, Some(e)),
+        _ => base,
+    }
 }
 
 /// Output tokens a helper call may use on the chat's own model.
@@ -1373,17 +1419,33 @@ const UTILITY_TOKENS: u32 = 1_500;
 /// think little and to answer briefly.
 pub fn utility_runtime(cfg: &Config, session_preset: Option<&str>) -> ResolvedModelRuntime {
     let name = cfg.agents.defaults.utility_model.trim();
-    if cfg.agents.defaults.model_presets.contains_key(name) {
-        return resolve_model_runtime(cfg, Some(name));
-    }
-    let mut rt = resolve_model_runtime(cfg, session_preset);
-    rt.max_tokens = if rt.max_tokens == 0 { UTILITY_TOKENS } else { rt.max_tokens.min(UTILITY_TOKENS) };
+    let rt = if cfg.agents.defaults.model_presets.contains_key(name) { resolve_model_runtime(cfg, Some(name)) } else { resolve_model_runtime(cfg, session_preset) };
+    background_runtime(&rt, UTILITY_TOKENS)
+}
+
+/// `rt` for a call behind the scenes: at most `max_tokens` of answer, and as
+/// little thinking as the model allows. Thinking models that are only told
+/// "low" (DeepSeek) still think for thousands of tokens, so they are told to
+/// stop thinking: "none" turns it off where a switch is known
+/// (`providers::apply_chat_reasoning`). OpenAI's reasoning models cannot go
+/// below "low" on every version, so they get that.
+pub fn background_runtime(rt: &ResolvedModelRuntime, max_tokens: u32) -> ResolvedModelRuntime {
+    let mut rt = rt.clone();
+    rt.background = true;
+    // The level below is not the chat's choice any more.
+    rt.chat_effort = false;
+    rt.max_tokens = if rt.max_tokens == 0 { max_tokens } else { rt.max_tokens.min(max_tokens) };
     let slug = crate::registry::model_slug(&rt.model);
+    let openai_reasoner = ["gpt-5", "gpt-6", "gpt-oss", "o1", "o3", "o4"].iter().any(|p| slug.starts_with(p)) && !slug.contains("chat");
+    let switch = crate::providers::thinking_switch(&rt);
     rt.reasoning_effort = match rt.reasoning_effort.take().map(|e| e.to_lowercase()) {
-        // Nothing was chosen: only models that reason without being asked are told.
-        None => (["gpt-5", "gpt-6", "gpt-oss", "o1", "o3", "o4"].iter().any(|p| slug.starts_with(p)) && !slug.contains("chat")).then(|| "low".to_string()),
-        Some(e) if matches!(e.as_str(), "none" | "minimal" | "minimum" | "low") => Some(e),
+        Some(e) if matches!(e.as_str(), "none" | "minimal" | "minimum") => Some(e),
+        _ if openai_reasoner => Some("low".into()),
+        // Off where the wire has a switch for it (DeepSeek thinks unless told).
+        _ if switch => Some("none".into()),
+        // Elsewhere "none" would be left out and mean the model's default.
         Some(_) => Some("low".into()),
+        None => None,
     };
     rt
 }
@@ -1641,6 +1703,40 @@ mod model_choice_tests {
         assert_eq!(main_model(&c).as_deref(), Some(a.as_str()), "the main model moves on");
         assert!(c.agents.defaults.utility_model.is_empty());
     }
+
+    #[test]
+    fn a_chat_effort_overrides_the_preset_and_auto_keeps_it() {
+        let mut c = Config::default();
+        with_key(&mut c, "openai");
+        with_key(&mut c, "deepseek");
+        let preset = |model: &str, provider: &str, effort: Option<&str>| ModelPresetConfig { model: model.into(), provider: provider.into(), reasoning_effort: effort.map(Into::into), ..Default::default() };
+        c.agents.defaults.model_presets.insert("big".into(), preset("gpt-5.2", "openai", Some("high")));
+        c.agents.defaults.model_presets.insert("plain".into(), preset("gpt-4.1", "openai", None));
+        c.agents.defaults.model_presets.insert("ds".into(), preset("deepseek-v4-flash", "deepseek", None));
+        let seen = |p: &str, chat: Option<&str>| {
+            let rt = resolve_for_chat(&c, Some(p), chat);
+            (rt.reasoning_effort, rt.chat_effort, rt.preset_effort)
+        };
+        assert_eq!(seen("big", Some("low")), (Some("low".into()), true, Some("high".into())));
+        assert_eq!(seen("big", None), (Some("high".into()), false, Some("high".into())), "Auto is the preset's own");
+        assert_eq!(seen("big", Some("cao")), (Some("high".into()), false, Some("high".into())), "the preset's own level is no choice of the chat's");
+        assert_eq!(seen("big", Some("max")).0.as_deref(), Some("xhigh"), "the nearest level the model takes");
+        // A model that does not think stays as it is, and on its API.
+        let rt = resolve_for_chat(&c, Some("plain"), Some("high"));
+        assert_eq!((rt.reasoning_effort.as_deref(), rt.chat_effort, rt.api.as_str()), (None, false, "chat_completions"));
+        // The level is set before the API is chosen: OpenAI's reasoning goes to the Responses API.
+        let forced = resolve_model_runtime_with(&c, Some("plain"), Some("high"));
+        assert_eq!((forced.api.as_str(), forced.chat_effort, forced.preset_effort.as_deref()), ("responses", true, None));
+        // More thinking, more room to answer in.
+        let (auto, max) = (resolve_for_chat(&c, Some("ds"), None), resolve_for_chat(&c, Some("ds"), Some("max")));
+        assert_eq!((auto.max_tokens, max.max_tokens), (32_000, 64_000));
+        assert_eq!((max.reasoning_effort.as_deref(), max.chat_effort), (Some("max"), true));
+        // Calls behind the scenes do not think as the chat wants.
+        let bg = background_runtime(&max, 1_000);
+        assert_eq!((bg.reasoning_effort.as_deref(), bg.chat_effort), (Some("none"), false));
+        let bg = background_runtime(&resolve_for_chat(&c, Some("big"), Some("xhigh")), 1_000);
+        assert_eq!((bg.reasoning_effort.as_deref(), bg.chat_effort), (Some("low"), false));
+    }
 }
 
 #[cfg(test)]
@@ -1698,9 +1794,18 @@ mod runtime_tests {
         assert_eq!(seen(&c, Some("auto")), ("gpt-5-mini".into(), 1_500, Some("low".into())));
         c.agents.defaults.max_tokens = 600;
         assert_eq!(seen(&c, None).1, 600);
-        // A preset of its own is used as the user set it up; a name that is gone is not.
+        // A preset of its own is used, also with little room and no thinking;
+        // a name that is gone is not.
         c.agents.defaults.utility_model = "small".into();
-        assert_eq!(seen(&c, Some("big")), ("gpt-4.1-nano".into(), 32_000, Some("medium".into())));
+        assert_eq!(seen(&c, Some("big")), ("gpt-4.1-nano".into(), 1_500, Some("low".into())));
+        assert!(utility_runtime(&c, None).background);
+        // "none" only where the wire can carry it; DeepSeek is told to stop thinking.
+        let mut g = c.clone();
+        g.agents.defaults.utility_model = String::new();
+        g.agents.defaults.model_presets.insert("gem".into(), ModelPresetConfig { model: "gemini-2.5-flash".into(), provider: "openai".into(), reasoning_effort: Some("high".into()), ..Default::default() });
+        g.agents.defaults.model_presets.insert("ds".into(), ModelPresetConfig { model: "deepseek-v4-flash".into(), provider: "openai".into(), reasoning_effort: Some("xhigh".into()), ..Default::default() });
+        assert_eq!(utility_runtime(&g, Some("gem")).reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(utility_runtime(&g, Some("ds")).reasoning_effort.as_deref(), Some("none"));
         c.agents.defaults.utility_model = "deleted".into();
         assert_eq!(seen(&c, None).0, "gpt-4.1");
         // Both keys are written and read in camelCase, and default to working.

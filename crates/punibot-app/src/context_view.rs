@@ -37,6 +37,7 @@ crate::tr_table! {
         part_active_skills: "Skill luôn bật", "Always-on skills";
         part_skills: "Danh sách skill", "Skill list";
         part_goal: "Mục tiêu", "Goal";
+        part_rules: "Quy tắc của bạn", "Your rules";
         n_messages: "{n} tin nhắn", "{n} messages";
         n_tools: "{n} công cụ", "{n} tools";
         n_skills: "{n} skill", "{n} skills";
@@ -205,6 +206,7 @@ fn part_label(t: &ContextTr, k: PartKind) -> &'static str {
         PartKind::ActiveSkills => t.part_active_skills,
         PartKind::Skills => t.part_skills,
         PartKind::Goal => t.part_goal,
+        PartKind::Rules => t.part_rules,
     }
 }
 

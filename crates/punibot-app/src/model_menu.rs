@@ -49,6 +49,9 @@ pub struct ModelMenu {
     cfg: Option<Arc<Config>>,
     /// The menu is open (its search field got the keyboard when it opened).
     open: bool,
+    /// Per model (preset name; "" for the old default model): the thinking
+    /// levels it takes and the level its own settings give.
+    efforts: HashMap<String, (Vec<&'static str>, Option<String>)>,
 }
 
 impl ModelMenu {
@@ -61,8 +64,23 @@ impl ModelMenu {
         let custom = cfg.providers.keys().filter(|k| punibot_core::registry::find_provider_spec(k).is_none()).cloned();
         self.listable = custom.chain(registry).filter(|n| config::provider_ready(cfg, n) && punibot_core::model_list::can_list(n)).collect();
         self.cfg = Some(Arc::new(cfg.clone()));
+        self.refresh_efforts();
         // A new key may make a list work that failed before.
         self.lists.lock().unwrap().retain(|_, l| matches!(l, Listed::Ready(_)));
+    }
+
+    /// The thinking levels of each model (the chip beside the model pill),
+    /// again: a level a model refused in a turn is no longer one of its own.
+    pub fn refresh_efforts(&mut self) {
+        let Some(cfg) = self.cfg.clone() else { return };
+        let levels = |name: Option<&str>| {
+            let rt = config::resolve_model_runtime(&cfg, name);
+            // "High" in the settings is the level "high".
+            let own = rt.preset_effort.as_deref().map(|e| punibot_core::effort::normalize(e).ok().flatten().map_or_else(|| e.trim().to_string(), str::to_string));
+            (punibot_core::providers::effort_levels(&rt), own)
+        };
+        self.efforts = self.choices.iter().map(|c| (c.name.clone(), levels(Some(&c.name)))).collect();
+        self.efforts.insert(String::new(), levels(None));
     }
 
     /// The menu was closed: the next opening starts with an empty search.
@@ -82,6 +100,16 @@ impl ModelMenu {
         match name.and_then(|n| self.choices.iter().find(|c| c.name == n)) {
             Some(c) => c.short().to_string(),
             None => self.fallback_label.clone().unwrap_or_else(|| t.choose_model.to_string()),
+        }
+    }
+
+    /// The thinking levels the chat's model takes (empty: it takes none) and
+    /// the level its own settings give ("Auto").
+    pub fn efforts(&self, chosen: Option<&str>) -> (&[&'static str], Option<&str>) {
+        let name = chosen.filter(|n| self.has(n)).or(self.main.as_deref()).unwrap_or("");
+        match self.efforts.get(name).or_else(|| self.efforts.get("")) {
+            Some((levels, own)) => (levels.as_slice(), own.as_deref()),
+            None => (&[], None),
         }
     }
 

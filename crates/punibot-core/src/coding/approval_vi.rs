@@ -9,6 +9,7 @@ const REASONS: &[(&str, &str)] = &[
     ("asks for administrator rights", "xin quyền quản trị viên"),
     ("changes Git's own files (hooks there run by themselves)", "sửa file riêng của Git (hook trong đó tự chạy)"),
     ("changes PUNI's own settings or sign-ins", "sửa cài đặt hoặc đăng nhập của chính PUNI"),
+    ("changes the owner's rules", "sửa quy tắc của chủ máy"),
     ("changes a file of Windows", "sửa file của Windows"),
     ("changes how Windows starts", "đổi cách Windows khởi động"),
     ("changes keys or sign-in files", "sửa khoá hoặc file đăng nhập"),

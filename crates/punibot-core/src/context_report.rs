@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::context::{self, estimate_tokens, message_tokens, wire_from};
 pub use crate::prompt::PartKind;
-use crate::runner::model_chain;
+use crate::runner::model_chain_for;
 use crate::state::AppState;
 use crate::tools::tool_definitions_for_scope;
 
@@ -149,7 +149,9 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
     };
 
     let preset = meta.get("model_preset").and_then(Value::as_str);
-    let primary = model_chain(&cfg, preset).swap_remove(0);
+    // The chat's thinking level changes the room the model may answer in.
+    let effort = crate::effort::of_chat(state, session_key);
+    let primary = model_chain_for(&cfg, preset, effort.as_deref()).swap_remove(0);
     let goal = if temporary { None } else { crate::goals::read_goal(state, session_key) };
     let local = session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
     let face = crate::mood::active() && local;
@@ -171,8 +173,19 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
         model: crate::prompt::model_name(&primary),
         lean: None,
         must: Vec::new(),
+        rules: crate::rules::Settings::load(&cfg).guard_for(crate::rules::in_app(session_key), Some(std::path::Path::new(&scope.project_path))).map(|g| g.prompt()),
     };
     let budget = context::input_budget(&primary);
+    // The same split as a turn makes (`agent::begin`): what waits behind
+    // tool_search is not sent.
+    let mut must: Vec<&str> = Vec::new();
+    if local && crate::plan_mode::is_on(state, session_key) {
+        must.extend(["present_plan", "ask_user"]);
+    }
+    if goal.as_ref().is_some_and(crate::goals::Goal::is_active) {
+        must.extend(["create_goal", "update_goal"]);
+    }
+    let tools = crate::tools::offer(tools, crate::tools::is_code_project(&scope.project_path), &must, crate::tools::mcp_deferred(state).await).core;
     let crate::prompt::Fixed { parts: segments, tools, tokens } = crate::prompt::fit(&cfg, &scope, opts, tools, budget);
     let system_tokens = estimate_tokens(&crate::prompt::join(&segments));
     let tools_tokens = tokens - system_tokens;

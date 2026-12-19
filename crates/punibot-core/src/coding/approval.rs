@@ -102,6 +102,10 @@ pub fn protected_path(path: &Path) -> Option<&'static str> {
         if rest == "config.json" || rest == "desktop.json" || rest.starts_with("auth\\") || rest.starts_with("plugin-data\\") {
             return Some("changes PUNI's own settings or sign-ins");
         }
+        // The owner's rules and which project rules they approved: changed in Settings only.
+        if rest == "rules.md" || rest == "rules-trust.json" {
+            return Some("changes the owner's rules");
+        }
     }
     let name = clean.rsplit('\\').next().unwrap_or("");
     if clean.contains("\\.git\\") {
@@ -180,6 +184,15 @@ pub fn decide(g: &Gate, tool: &str, args: &Value) -> Decision {
     if tool == "exec" {
         let s = |k: &str| args.get(k).and_then(Value::as_str);
         let command = s("command").unwrap_or("");
+        // A command that would change PUNI's settings, sign-ins or the owner's
+        // rules, as the file tools would: asked, or refused where nobody can be.
+        if !is_read_only_command(command, s("shell")) {
+            let dialect = crate::tools::shell_pick::pick(command, s("shell")).map(|p| p.dialect()).unwrap_or(command_risk::Dialect::PowerShell);
+            let cwd = s("working_dir").filter(|d| !d.trim().is_empty()).and_then(|d| crate::workspaces::resolve_scoped_path(d.trim(), g.scope).ok()).unwrap_or_else(|| std::path::PathBuf::from(&g.scope.project_path));
+            if let Some(why) = command_risk::touched_paths(command, dialect, Some(&cwd)).iter().find_map(|p| protected_path(&crate::rules::real_path(p))) {
+                return final_ask(why);
+            }
+        }
         let (risk, dialect) = crate::tools::shell::risk_of(command, s("shell"), g.scope, s("working_dir"));
         return match risk {
             // The tool itself refuses these, with the reason.

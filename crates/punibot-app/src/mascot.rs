@@ -165,6 +165,7 @@ impl Mascot {
     /// Runs every frame in `PunibotApp::logic` so the Desktop Pet stays alive even in tray.
     pub fn tick_background(
         &mut self,
+        ctx: &egui::Context,
         prefs: &mut Prefs,
         dark: bool,
         running: bool,
@@ -181,7 +182,7 @@ impl Mascot {
         }
         // Desktop Pet mode active: free In-App GPU textures if any and poll DX12 child.
         self.in_app = None;
-        self.host.poll_and_sync(prefs, dark, running, streaming, typing)
+        self.host.poll_and_sync(ctx, prefs, dark, running, streaming, typing)
     }
 
     pub fn on_user_message(&mut self) {
@@ -405,6 +406,11 @@ impl Mascot {
 
         resp.context_menu(|ui| {
             ui.set_min_width(196.0);
+            // She is here because the desktop pet failed: why, and "Try again".
+            if pet_failure_menu(ui, t, prefs) {
+                out.prefs_changed = true;
+                ui.close();
+            }
             ui.menu_button(t.mascot_outfit, |ui| {
                 for o in Outfit::ALL {
                     if ui.selectable_label(outfit == o, o.label(prefs.language != Lang::En)).clicked() {
@@ -467,6 +473,121 @@ impl Mascot {
         ctx.request_repaint_after(period);
         out
     }
+}
+
+/// Plain words for why the desktop pet went back into the app (`PetFailure::kind`).
+pub fn pet_failure_words(t: &Tr, kind: &str) -> &'static str {
+    match kind {
+        "gpu" => t.mascot_pet_err_gpu,
+        "dcomp" => t.mascot_pet_err_dcomp,
+        "driver" => t.mascot_pet_err_driver,
+        "crash" => t.mascot_pet_err_crash,
+        "spawn" => t.mascot_pet_err_spawn,
+        _ => t.mascot_pet_err_start,
+    }
+}
+
+/// "Try again": the reason goes, the pet is started afresh (the host forgot
+/// its failures when desktop mode went off).
+fn retry_desktop_pet(prefs: &mut Prefs) {
+    prefs.mascot_pet_error = None;
+    prefs.mascot_enabled = true;
+    prefs.mascot_desktop_mode = true;
+}
+
+/// Opens the pet's log in the default editor (made empty when there is none yet).
+fn open_pet_log() {
+    let path = crate::mascot_host::pet_log_path();
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+    }
+    crate::platform::open(&path.to_string_lossy());
+}
+
+/// The failure to show: only while the mascot is in the app because of it.
+fn shown_failure(prefs: &Prefs) -> Option<crate::prefs::PetFailure> {
+    prefs.mascot_pet_error.clone().filter(|_| !prefs.mascot_desktop_mode)
+}
+
+/// At the top of the mascot's right-click menu: why she is not on the
+/// desktop, "Try again" and "Open log". True when `prefs` changed (close the menu).
+pub fn pet_failure_menu(ui: &mut egui::Ui, t: &Tr, prefs: &mut Prefs) -> bool {
+    let Some(failure) = shown_failure(prefs) else { return false };
+    let p = *style::palette(ui);
+    // Left-aligned (menus justify their rows, which spreads wrapped words
+    // apart), and wrapped instead of widening the menu.
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_max_width(300.0);
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(t.mascot_pet_failed).size(12.5).color(p.warn)).wrap());
+        ui.add(egui::Label::new(RichText::new(pet_failure_words(t, &failure.kind)).size(12.5).color(p.body)).wrap());
+        ui.add_space(4.0);
+    })
+    .response
+    .on_hover_text(&failure.detail);
+    let mut changed = false;
+    if style::menu_action(ui, crate::icons::Icon::ROTATE, t.mascot_pet_retry, false).clicked() {
+        retry_desktop_pet(prefs);
+        changed = true;
+    }
+    if style::menu_action(ui, crate::icons::Icon::FILE_TEXT, t.mascot_pet_open_log, false).clicked() {
+        open_pet_log();
+        ui.close();
+    }
+    style::menu_separator(ui);
+    changed
+}
+
+/// Under the desktop-pet switch in Settings: why she went back into the app,
+/// the technical reason, "Try again" and "Open log". True when `prefs` changed.
+pub fn pet_failure_note(ui: &mut egui::Ui, t: &Tr, prefs: &mut Prefs) -> bool {
+    let Some(failure) = shown_failure(prefs) else { return false };
+    let p = *style::palette(ui);
+    let mut changed = false;
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(12)
+        .inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 10 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                crate::icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_min_size(ui.cursor().min + Vec2::new(0.0, 1.0), Vec2::splat(16.0)),
+                    crate::icons::Icon::ALERT,
+                    p.warn,
+                );
+                ui.add_space(24.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(t.mascot_pet_failed).color(p.fg));
+                    ui.label(RichText::new(pet_failure_words(t, &failure.kind)).color(p.body));
+                    if !failure.detail.is_empty() {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("{}: {}", t.mascot_pet_detail, failure.detail)).size(11.5).color(p.muted_fg))
+                                .selectable(true),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if style::primary_button(ui, Some(crate::icons::Icon::ROTATE), t.mascot_pet_retry).clicked() {
+                            retry_desktop_pet(prefs);
+                            changed = true;
+                        }
+                        if style::secondary_button(ui, Some(crate::icons::Icon::FILE_TEXT), t.mascot_pet_open_log).clicked() {
+                            open_pet_log();
+                        }
+                    });
+                });
+            });
+        });
+    ui.add_space(4.0);
+    changed
 }
 
 /// The outfits as picture cards (Settings): a click changes clothes. True when changed.

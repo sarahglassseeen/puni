@@ -860,7 +860,7 @@ fn files_in_prompt(agent_ws: &Path, room: Option<usize>) -> String {
 pub fn tool_definition() -> Value {
     json!({ "type": "function", "function": {
         "name": "memory",
-        "description": "Change what you remember across conversations (shown under # Memory in the system prompt). Give all changes to a file in one call: they are applied together or not at all, and only the result has to fit the size limit. When a file is full, make room in the same call that adds the new entry: shorten or remove what matters least, no more than it takes, and tell the user what went. Without operations the call returns the whole file, which is only needed when the prompt says that a part is not shown.",
+        "description": "Change what you remember across conversations (# Memory in the system prompt). All changes to a file go in one call and apply together; only the result has to fit. When a file is full, make room in the same call (shorten or remove what matters least) and tell the user what went. Without operations it returns the whole file.",
         "parameters": {
             "type": "object",
             "properties": {

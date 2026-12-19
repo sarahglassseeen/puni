@@ -36,6 +36,8 @@ struct Chat {
     goal: Option<Goal>,
     /// Plan mode, and asking before each change.
     modes: plan_mode::Modes,
+    /// The thinking level chosen for this chat (`None`: the model's own).
+    effort: Option<String>,
 }
 
 /// What the user picked in a message's context menu.
@@ -146,6 +148,8 @@ pub struct PunibotApp {
     subagents: Vec<serde_json::Value>,
     subagents_at: Option<std::time::Instant>,
     subagent_open: Option<String>,
+    /// The owner's rules for the helper dock, read again every few seconds.
+    dock_guard: Option<(std::time::Instant, Option<punibot_core::rules::Guard>)>,
     /// The task list card above the composer is unfolded.
     todos_open: bool,
     /// Its long list was scrolled to the item in progress once.
@@ -213,6 +217,8 @@ pub struct PunibotApp {
     /// it was closed for with Esc.
     palette_shown: bool,
     palette_dismissed: Option<String>,
+    /// Height of the composer's bottom panel in the last frame laid out.
+    composer_panel_h: f32,
     /// The chat where a call was just refused with "tell PUNI another way":
     /// its composer asks what to do instead while the turn runs.
     guiding: Option<String>,
@@ -430,6 +436,7 @@ impl PunibotApp {
                 thread: Thread::default(),
                 goal: None,
                 modes: Default::default(),
+                effort: None,
             },
             thread_cache: ThreadViewCache::default(),
             composer: String::new(),
@@ -460,6 +467,7 @@ impl PunibotApp {
             subagents: Vec::new(),
             subagents_at: None,
             subagent_open: None,
+            dock_guard: None,
             todos_open: true,
             todos_scrolled: false,
             docks: Docks::default(),
@@ -490,6 +498,7 @@ impl PunibotApp {
             focus_prev: None,
             palette_shown: false,
             palette_dismissed: None,
+            composer_panel_h: 0.0,
             follow: (0.0, 0.0),
             rt,
             ctx: ctx.clone(),
@@ -574,6 +583,7 @@ impl PunibotApp {
         // Rebuild the layout cache (the revision of a reloaded thread can repeat).
         self.thread_cache.key.clear();
         self.chat.modes = if self.chat.external { Default::default() } else { plan_mode::modes(&self.state, &self.chat.key) };
+        self.chat.effort = if self.chat.external { None } else { punibot_core::effort::of_chat(&self.state, &self.chat.key) };
         self.chat.goal = if self.chat.temporary || self.chat.external {
             None
         } else {
@@ -600,6 +610,7 @@ impl PunibotApp {
             thread: Thread::default(),
             goal: None,
             modes: Default::default(),
+            effort: None,
         };
         self.reload_thread();
         self.subagents.clear();
@@ -607,6 +618,13 @@ impl PunibotApp {
         self.subagent_open = None;
         self.attachments.clear();
         self.focus_composer = true;
+        // A chat imported from another CLI is brought up to date with it.
+        if !external && punibot_core::coding::foreign::is_imported(&self.state, &s.key) {
+            let (st, key) = (self.state.clone(), s.key.clone());
+            self.rt.spawn(async move {
+                let _ = punibot_core::coding::foreign::sync_chat(&st, &key).await;
+            });
+        }
     }
 
     fn open_chat_id(&mut self, chat_id: &str) {
@@ -645,6 +663,7 @@ impl PunibotApp {
             thread: Thread::default(),
             goal: None,
             modes: Default::default(),
+            effort: None,
         };
         self.attachments.clear();
         self.subagents.clear();
@@ -790,6 +809,10 @@ impl PunibotApp {
             if ev.payload.get("event").and_then(serde_json::Value::as_str) == Some("pairing_changed") {
                 self.pairing_dirty = true;
             }
+            // An imported chat got what was said in the other CLI since.
+            if ev.payload.get("event").and_then(serde_json::Value::as_str) == Some("thread_synced") && ev.chat_id.as_deref() == Some(self.chat.chat_id.as_str()) && !self.running.contains(&self.chat.chat_id) {
+                self.reload_thread();
+            }
             match &parsed {
                 AgentEvent::SessionsChanged => sessions_dirty = true,
                 AgentEvent::UserMessage { .. } => {
@@ -877,6 +900,8 @@ impl PunibotApp {
                             self.unread.insert(c.to_string(), outcome == "failed");
                         }
                     }
+                    // A level the model refused in that turn leaves the "Thinking" menu.
+                    self.models.refresh_efforts();
                     if ev.chat_id.as_deref() == Some(self.chat.chat_id.as_str()) {
                         self.subagents_at = None;
                         let t = tr(&self.prefs.language);
@@ -978,6 +1003,7 @@ impl PunibotApp {
                     match &parsed {
                         AgentEvent::GoalState { goal } => self.chat.goal = serde_json::from_value(goal.clone()).ok(),
                         AgentEvent::PlanMode { on, asking } => self.chat.modes = plan_mode::Modes { planning: *on, asking: *asking },
+                        AgentEvent::ChatEffort { effort } => self.chat.effort = effort.clone(),
                         AgentEvent::ApprovalRequest { .. } | AgentEvent::QuestionRequest { .. } | AgentEvent::QuestionResolved { .. } | AgentEvent::Plan { .. } => {
                             crate::fonts::ensure_for(&self.ctx, &ev.payload.to_string());
                         }
@@ -1642,6 +1668,63 @@ impl PunibotApp {
                 }
             }
             None => {}
+        }
+    }
+
+    /// How hard the chat's model thinks: a pill beside the model's, for models
+    /// that take a thinking level. "Auto" is the model's own setting; a level
+    /// picked here belongs to this chat and applies from the next message.
+    fn effort_picker(&mut self, ui: &mut egui::Ui) {
+        if self.chat.external {
+            return;
+        }
+        let t = self.t();
+        let vi = self.prefs.language != crate::i18n::Lang::En;
+        let (levels, own) = self.models.efforts(self.chat.preset.as_deref());
+        if levels.is_empty() {
+            return;
+        }
+        let levels: Vec<&'static str> = levels.to_vec();
+        let own = own.map(str::to_string);
+        // "cao" in a sentence, "Cao" on its own in a menu.
+        let name = |l: &str| {
+            let w = punibot_core::effort::label(l, vi);
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+        };
+        let shown = self.chat.effort.as_deref().and_then(|e| punibot_core::effort::fit(e, &levels));
+        let label = match shown {
+            Some(l) => format!("{}: {}", t.thinking, punibot_core::effort::label(l, vi)),
+            None => t.thinking.to_string(),
+        };
+        let label = if ui.available_width() < 300.0 { String::new() } else { label };
+        let mut tip = t.effort_tip.to_string();
+        if self.running.contains(&self.chat.chat_id) {
+            tip = format!("{tip}\n{}", t.effort_next_turn);
+        }
+        let resp = style::pill_with(ui, Some(Icon::LIGHTBULB), &label, false, true).on_hover_text(tip);
+        let mut cur = shown.map(str::to_string);
+        let before = cur.clone();
+        egui::Popup::menu(&resp).align(self.composer_menu_align()).gap(6.0).show(|ui| {
+            ui.set_min_width(220.0);
+            ui.set_max_width(260.0);
+            ui.label(RichText::new(t.effort_menu_title).size(11.5).color(style::palette(ui).muted_fg));
+            ui.add_space(2.0);
+            let own_label = own.as_deref().map(|e| punibot_core::effort::label(e, vi).to_string()).unwrap_or_else(|| t.effort_model_default.to_string());
+            if style::menu_value(ui, &mut cur, None, t.effort_auto_of.replace("{e}", &own_label)).clicked() {
+                ui.close();
+            }
+            style::menu_separator(ui);
+            for l in &levels {
+                if style::menu_value(ui, &mut cur, Some(l.to_string()), name(l)).clicked() {
+                    ui.close();
+                }
+            }
+        });
+        if cur != before {
+            punibot_core::effort::set(&self.state, &self.chat.key, cur.as_deref());
+            self.chat.effort = cur;
+            self.focus_composer = true;
         }
     }
 
@@ -2636,6 +2719,15 @@ impl PunibotApp {
     }
 
     /// Running and recent subagents of the open chat, above the composer.
+    /// The rules of the app's chats, for what the helper dock may show.
+    fn chat_guard(&mut self) -> Option<punibot_core::rules::Guard> {
+        if !self.dock_guard.as_ref().is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3)) {
+            let cfg = self.rt.block_on(async { self.state.config.read().await.clone() });
+            self.dock_guard = Some((std::time::Instant::now(), punibot_core::rules::Settings::load(&cfg).guard(true)));
+        }
+        self.dock_guard.as_ref().and_then(|(_, g)| g.clone())
+    }
+
     fn subagent_dock(&mut self, ui: &mut egui::Ui) {
         if self.chat.external || self.chat.key.is_empty() {
             return;
@@ -2671,6 +2763,7 @@ impl PunibotApp {
         let t = self.t();
         let p = style::palette(ui);
         let mut cancel: Option<String> = None;
+        let guard = self.chat_guard();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(t.subagents).size(12.5).color(p.muted_fg));
             for s in &active {
@@ -2681,7 +2774,8 @@ impl PunibotApp {
                     "completed" | "done" => Icon::CHECK,
                     _ => Icon::X,
                 };
-                let label = s["label"].as_str().filter(|l| !l.is_empty()).unwrap_or("subagent");
+                // The model chose the name: not shown when it holds a forbidden phrase.
+                let label = s["label"].as_str().filter(|l| !l.is_empty() && !guard.as_ref().is_some_and(|g| !punibot_core::rules::forbidden_in(l, &g.rules).is_empty())).unwrap_or("subagent");
                 let secs = s["elapsed_seconds"].as_f64().unwrap_or(0.0) as u64;
                 let open = self.subagent_open.as_deref() == Some(id.as_str());
                 if style::pill_with(ui, Some(icon), &format!("{label}  {}:{:02}", secs / 60, secs % 60), open, false).clicked() {
@@ -2691,10 +2785,25 @@ impl PunibotApp {
         });
         if let Some(open) = self.subagent_open.clone() {
             if let Some(s) = active.iter().find(|s| s["task_id"].as_str() == Some(open.as_str())) {
+                // A helper's words are not checked against the owner's rules
+                // (the answer made of them is): what breaks one is not shown,
+                // nor, while every answer is checked, the report itself.
+                let vi = punibot_core::island::ui_vi();
+                let hidden = if vi { "(không hiện: trái quy tắc của chủ máy)" } else { "(not shown: it breaks the owner's rules)" };
+                let breaks = |text: &str| guard.as_ref().is_some_and(|g| !punibot_core::rules::forbidden_in(text, &g.rules).is_empty());
+                let held = guard.as_ref().is_some_and(|g| g.check && g.holds());
                 egui::Frame::new().stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                    ui.label(RichText::new(s["task_description"].as_str().unwrap_or("")).size(12.5));
+                    let task = s["task_description"].as_str().unwrap_or("");
+                    ui.label(RichText::new(if breaks(task) { hidden } else { task }).size(12.5));
                     for key in ["result", "error"] {
                         if let Some(v) = s[key].as_str().filter(|v| !v.is_empty()) {
+                            let v = if key == "result" && held {
+                                if vi { "Báo cáo được kiểm tra theo quy tắc cùng câu trả lời." } else { "The report is checked against the rules with the answer." }
+                            } else if breaks(v) {
+                                hidden
+                            } else {
+                                v
+                            };
                             ui.add(egui::Label::new(RichText::new(v.chars().take(600).collect::<String>()).size(12.0).color(if key == "error" { p.danger } else { p.muted_fg })).wrap());
                         }
                     }
@@ -3078,6 +3187,7 @@ impl PunibotApp {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.add_space(6.0);
             self.model_picker(ui);
+            self.effort_picker(ui);
                 // Permission (workspace boundary).
                 let restricted = self.chat.scope.restrict_to_workspace;
                 let presp = style::pill_with(ui, Some(if restricted { Icon::LOCK } else { Icon::LOCK_OPEN }), if restricted { t.restricted } else { t.full_access }, false, !self.chat.temporary)
@@ -3144,6 +3254,12 @@ impl PunibotApp {
 
     fn mascot_context_menu(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
+        // The desktop pet failed: why, "Try again" and "Open log".
+        if crate::mascot::pet_failure_menu(ui, t, &mut self.prefs) {
+            self.prefs.save();
+            self.sync_tray_mascot();
+            ui.close();
+        }
         let desktop_label = if self.prefs.mascot_desktop_mode { t.mascot_recall_app } else { t.mascot_pop_out };
         if style::menu_action(ui, Icon::EXTERNAL, desktop_label, false).clicked() {
             self.prefs.mascot_enabled = true;
@@ -4154,6 +4270,12 @@ fn draw_item(
 }
 
 impl eframe::App for PunibotApp {
+    /// What shows where no panel painted (eframe's default is almost black):
+    /// the page's own colour, in either theme.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     /// Debug builds, for looking at a window that is not under the real
     /// mouse or keyboard: `PUNIBOT_DEV_HOVER=x,y` keeps the pointer at a
     /// point; `PUNIBOT_DEV_CLICKS="4:x,y;5.5:x,y:r"` clicks (`:r` = right
@@ -4201,7 +4323,7 @@ impl eframe::App for PunibotApp {
         });
         let mut keys = keys.lock().unwrap();
         let mut clicks = clicks.lock().unwrap();
-        let scripted = hover.is_some() || !clicks.is_empty() || std::env::var("PUNIBOT_DEV_TYPE").is_ok() || std::env::var("PUNIBOT_DEV_KEYS").is_ok();
+        let scripted = hover.is_some() || !clicks.is_empty() || ["PUNIBOT_DEV_TYPE", "PUNIBOT_DEV_KEYS", "PUNIBOT_DEV_SCROLL"].iter().any(|v| std::env::var(v).is_ok());
         if !scripted {
             return;
         }
@@ -4213,7 +4335,7 @@ impl eframe::App for PunibotApp {
                 std::env::var(var).unwrap_or_default().split(sep).filter_map(|e| e.split(':').next()?.trim().parse().ok()).collect()
             };
             let typed: f64 = std::env::var("PUNIBOT_DEV_TYPE_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0);
-            [times("PUNIBOT_DEV_CLICKS", ';'), times("PUNIBOT_DEV_KEYS", ';'), times("PUNIBOT_DEV_TYPES", '|'), vec![typed]].concat().into_iter().fold(0.0, f64::max)
+            [times("PUNIBOT_DEV_CLICKS", ';'), times("PUNIBOT_DEV_KEYS", ';'), times("PUNIBOT_DEV_TYPES", '|'), times("PUNIBOT_DEV_SCROLL", ';'), vec![typed]].concat().into_iter().fold(0.0, f64::max)
         });
         if now < last_step + 1.0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
@@ -4225,6 +4347,27 @@ impl eframe::App for PunibotApp {
             for pressed in [true, false] {
                 raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
             }
+        }
+        // "7:x,y:-400": the wheel at x,y at that second, 400 points down.
+        static WHEELS: OnceLock<Mutex<Vec<(f64, egui::Pos2, f32)>>> = OnceLock::new();
+        let wheels = WHEELS.get_or_init(|| {
+            let spec = std::env::var("PUNIBOT_DEV_SCROLL").unwrap_or_default();
+            Mutex::new(
+                spec.split(';')
+                    .filter_map(|w| {
+                        let mut parts = w.split(':');
+                        Some((parts.next()?.trim().parse().ok()?, point(parts.next()?)?, parts.next()?.trim().parse().ok()?))
+                    })
+                    .collect(),
+            )
+        });
+        let wheel = {
+            let mut w = wheels.lock().unwrap();
+            w.iter().position(|(at, _, _)| now >= *at).map(|i| w.remove(i))
+        };
+        if let Some((_, pos, dy)) = wheel {
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), modifiers: Default::default(), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown });
         }
         let mut pointer = hover;
         for (at, pos, right, stage) in clicks.iter_mut() {
@@ -4336,7 +4479,7 @@ impl eframe::App for PunibotApp {
         let typing = self.composer_focused && !self.composer.is_empty();
         // With her on screen the AI says what she feels.
         punibot_core::mood::set_active(self.prefs.mascot_enabled);
-        if self.mascot.tick_background(&mut self.prefs, dark, running, streaming, typing) {
+        if self.mascot.tick_background(ctx, &mut self.prefs, dark, running, streaming, typing) {
             self.prefs.save();
             self.sync_tray_mascot();
         }
@@ -4501,7 +4644,7 @@ impl eframe::App for PunibotApp {
             .show_separator_line(!empty)
             .show(ui, |ui| self.header(ui));
         if !self.chat.external && !empty {
-            egui::Panel::bottom("composer")
+            let shown = egui::Panel::bottom("composer")
                 .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 16, right: 16, top: 4, bottom: 8 }))
                 .show_separator_line(false)
                 .show(ui, |ui| {
@@ -4517,6 +4660,18 @@ impl eframe::App for PunibotApp {
                         });
                     });
                 });
+            // egui places a bottom panel at the height it had in the last frame
+            // and lays its contents out downward from there, so in a frame where
+            // they change height (the "/" list opens, narrows or closes, a dock
+            // comes or goes, a long message is sent) the panel is drawn wrong:
+            // shorter leaves a strip at the bottom that nothing paints (it showed
+            // as a black flash), taller pushes the composer under the window's
+            // edge. That frame is laid out again at once.
+            let h = shown.response.rect.height();
+            if (h - self.composer_panel_h).abs() > 0.5 {
+                self.composer_panel_h = h;
+                ctx.request_discard("composer panel changed height");
+            }
         }
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(16, 0))).show(ui, |ui| {

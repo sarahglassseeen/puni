@@ -26,6 +26,8 @@ enum Tab {
     Api,
     Coding,
     Voice,
+    /// The owner's rules (`punibot_core::rules`).
+    Rules,
     /// One of the island's own settings sections (`SettingsWindow::island_tab`).
     Island,
 }
@@ -164,6 +166,9 @@ pub struct SettingsWindow {
     /// The local Gemini Web API server (`geminiApi`).
     api: punibot_core::gemini_api::Settings,
     api_port: String,
+    /// The owner's rules (`rules` in config.json) and their page.
+    rules: punibot_core::rules::Settings,
+    rules_page: crate::rules_page::RulesPage,
 }
 
 #[derive(Default)]
@@ -428,6 +433,7 @@ impl SettingsWindow {
             providers.entry(name.clone()).or_insert_with(|| ProviderEdit::from(Some(p)));
         }
         let api = punibot_core::gemini_api::Settings::from_config(&cfg);
+        let rules = punibot_core::rules::Settings::from_config(&cfg);
         Self {
             open: true,
             tab: Tab::General,
@@ -451,6 +457,8 @@ impl SettingsWindow {
             channels: crate::channels_page::ChannelsPage::default(),
             api_port: api.port.to_string(),
             api,
+            rules,
+            rules_page: Default::default(),
         }
     }
 
@@ -466,6 +474,9 @@ impl SettingsWindow {
             self.api.host = "127.0.0.1".into();
         }
         let api = self.api.clone();
+        // RULES.md is written first: the rules of older versions now stand in it.
+        self.rules_page.commit(&mut self.rules)?;
+        let rules = self.rules.clone();
         let mut out = BTreeMap::new();
         for (name, edit) in &self.providers {
             let p = edit.to_config(name)?;
@@ -509,6 +520,7 @@ impl SettingsWindow {
             next.tools.coding = mine.tools.coding.clone();
             next.tts = mine.tts.clone();
             api.write(&mut next);
+            rules.write(&mut next);
             save_config(&next).map_err(|e| e.to_string())?;
             *live = next.clone();
             Ok::<_, String>(next)
@@ -547,6 +559,7 @@ impl SettingsWindow {
             "api" => Tab::Api,
             "coding" => Tab::Coding,
             "voice" => Tab::Voice,
+            "rules" => Tab::Rules,
             _ => Tab::General,
         };
     }
@@ -568,9 +581,11 @@ impl SettingsWindow {
         use crate::icons::Icon;
         let mut out = Outcome::default();
         let p = *crate::style::palette(ui);
+        let rt_tr = crate::rules_page::RulesTr::get(&prefs.language);
         let tabs = [
             (Tab::General, Icon::SLIDERS, t.general),
             (Tab::Providers, Icon::KEY, t.providers),
+            (Tab::Rules, Icon::SHIELD_CHECK, rt_tr.nav),
             (Tab::Channels, Icon::MESSAGE, t.channels),
             (Tab::Mcp, Icon::PLUG, t.mcp),
             (Tab::Plugins, Icon::PACKAGE, t.plugins_tab),
@@ -663,6 +678,7 @@ impl SettingsWindow {
                 Tab::Channels => Some(t.settings_channels_sub),
                 Tab::Mcp => Some(t.settings_mcp_sub),
                 Tab::Plugins => Some(t.settings_plugins_sub),
+                Tab::Rules => Some(rt_tr.subtitle),
                 Tab::Island => None,
             };
             ui.add_space(4.0);
@@ -683,6 +699,10 @@ impl SettingsWindow {
                         self.voice.show(ui, t, rt, state, &mut self.cfg);
                         out.speak_test = self.voice.test.take();
                         out.wake_action = self.voice.wake_action.take();
+                    }
+                    Tab::Rules => {
+                        let vi = prefs.language == Lang::Vi;
+                        self.rules_page.show(ui, rt_tr, vi, rt, state, &mut self.rules, &self.cfg);
                     }
                     Tab::Island => {}
                 }
@@ -779,6 +799,10 @@ impl SettingsWindow {
             }
             if prefs.mascot_enabled {
                 if crate::style::toggle_row(ui, &mut prefs.mascot_desktop_mode, t.mascot_desktop_mode).changed() {
+                    prefs.save();
+                }
+                // The desktop pet failed and she went back into the app: why, "Try again", "Open log".
+                if crate::mascot::pet_failure_note(ui, t, prefs) {
                     prefs.save();
                 }
                 if prefs.mascot_desktop_mode

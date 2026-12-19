@@ -3425,7 +3425,7 @@ dependencies = [
 
 [[package]]
 name = "punibot"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "daozai",
@@ -3452,7 +3452,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-channels"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -3475,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3496,6 +3496,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "unicode-normalization",
  "urlencoding",
  "uuid",
  "walkdir",
@@ -3505,7 +3506,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-mascot"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "image",
  "serde",
@@ -3514,9 +3515,10 @@ dependencies = [
 
 [[package]]
 name = "punibot-pet"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "eframe 0.31.1",
+ "log",
  "punibot-mascot",
  "raw-window-handle",
  "serde",

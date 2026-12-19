@@ -3,6 +3,18 @@
 //! Renders on an unredirected `WS_EX_NOREDIRECTIONBITMAP` + `IDCompositionVisual` swapchain
 //! statically covering the desktop work area. Dragging & zooming transform only GPU geometry —
 //! the Win32 window never moves or resizes, eliminating drag trails and top-edge frame lines.
+//!
+//! Starting is careful, because a GPU or driver that cannot do this must never
+//! leave an opaque black overlay over the desktop: the process is per-monitor
+//! DPI aware before it measures the work area, draws on the GPU that drives the
+//! primary display (low power first; `PUNIBOT_PET_GPU=low|high|warp|<name part>`
+//! overrides), asks the device for little, and refuses a window whose
+//! DirectComposition picture is not active. A start that fails before the first
+//! frame tries the next adapter (the display's, the other hardware ones, then
+//! WARP), and only then says why (`Error`) and asks the app to show her inside
+//! (`FallbackInApp`). A GPU lost later says `Error { retry: true }` and exits, so
+//! the host starts a new pet. Everything goes to stderr, which the host keeps in
+//! `<data>/logs/mascot-pet.log`; a panic is reported there and as an `Error`.
 
 #[cfg(windows)]
 mod win_overlay {
@@ -11,26 +23,31 @@ mod win_overlay {
         Stroke, TextureHandle, TextureOptions, Vec2,
     };
     use eframe::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    use eframe::wgpu;
     use punibot_mascot::{
         clamp, lerp, LoadedRigData, Mood, Move, MascotCore, MascotInput, MascotPhrases,
         Outfit, ParticleKind, BASE_HEIGHT_PT, PET_WINDOW_TITLE, SCALE_MAX, SCALE_MIN,
     };
     use serde::{Deserialize, Serialize};
     use std::io::{BufRead, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{
+        GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        MDT_EFFECTIVE_DPI,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, SetWindowPos,
         SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MA_NOACTIVATE, SPI_GETWORKAREA,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, WM_MOUSEACTIVATE,
-        WM_NCACTIVATE, WM_NCPAINT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-        WS_THICKFRAME,
+        SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT, WM_SETTINGCHANGE, WS_CAPTION, WS_EX_APPWINDOW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
 
     const SUBCLASS_ID: usize = 0x5055_4E49; // "PUNI"
@@ -56,7 +73,7 @@ mod win_overlay {
         egui::ColorImage { size, pixels }
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Clone, Deserialize)]
     #[serde(tag = "cmd", rename_all = "snake_case")]
     enum HostCmd {
         Sync {
@@ -124,6 +141,26 @@ mod win_overlay {
         },
         /// She was clicked while she spoke (be quiet) or listened (that was all, answer).
         Hush,
+        /// The first frame is on screen: what draws her.
+        Ready {
+            adapter: String,
+            backend: String,
+            device_type: String,
+            driver: String,
+            dcomp: bool,
+            /// The window in physical pixels.
+            size: [u32; 2],
+            scale: f32,
+        },
+        /// Something went wrong. `stage`: start (before the first frame), run
+        /// (after it) or panic. `kind`: adapter, device, dcomp, lost, panic or
+        /// other. `retry`: the GPU failed after she was on screen; start a new pet.
+        Error {
+            stage: &'static str,
+            kind: &'static str,
+            message: String,
+            retry: bool,
+        },
     }
 
     fn emit_event(ev: &PetEvent) {
@@ -131,6 +168,328 @@ mod win_overlay {
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{line}");
             let _ = out.flush();
+        }
+    }
+
+    // ---- Diagnostics: the log (stderr), the panic hook, wgpu's own messages ----
+
+    /// "[pet 2026-12-19 16:05:01.123]" in local time.
+    fn stamp() -> String {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!(
+            "[pet {:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}]",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+        )
+    }
+
+    static LOG_LINES: AtomicU32 = AtomicU32::new(0);
+    /// A pet that warns every frame must not fill the disk.
+    const LOG_MAX_LINES: u32 = 4000;
+
+    /// Never `eprintln!`: it panics when the log cannot be written (a full
+    /// disk), which would end the pet, and inside the panic hook abort it.
+    fn log_line(text: std::fmt::Arguments<'_>) {
+        let n = LOG_LINES.fetch_add(1, Ordering::Relaxed);
+        if n < LOG_MAX_LINES {
+            let _ = writeln!(std::io::stderr().lock(), "{} {text}", stamp());
+        } else if n == LOG_MAX_LINES {
+            let _ = writeln!(std::io::stderr().lock(), "{} (further lines of this run are dropped)", stamp());
+        }
+    }
+
+    macro_rules! plog {
+        ($($arg:tt)*) => { log_line(format_args!($($arg)*)) };
+    }
+
+    /// wgpu-hal's and eframe's warnings and errors ("SwapChain creation error",
+    /// "ResizeBuffers failed", "Exiting because of error" …) carry the HRESULTs.
+    struct PetLog;
+
+    impl log::Log for PetLog {
+        fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+            m.level() <= log::Level::Warn
+        }
+        fn log(&self, r: &log::Record<'_>) {
+            if !self.enabled(r.metadata()) {
+                return;
+            }
+            let text = r.args().to_string();
+            // wgpu repeats on every start that DX12 is not all of WebGPU: not news.
+            if r.target().starts_with("wgpu_core::instance")
+                && (text.starts_with("Missing downlevel flags") || text.starts_with("DownlevelCapabilities"))
+            {
+                return;
+            }
+            log_line(format_args!("{} {}: {}", r.level(), r.target(), tidy(&text)));
+        }
+        fn flush(&self) {}
+    }
+
+    static PET_LOG: PetLog = PetLog;
+
+    /// The first frame of this start is on screen.
+    static READY: AtomicBool = AtomicBool::new(false);
+    /// The GPU failed (device lost, or an error wgpu would have panicked on).
+    static GPU_FAILED: AtomicBool = AtomicBool::new(false);
+    static GPU_ERROR: Mutex<String> = Mutex::new(String::new());
+    /// The window came up without its DirectComposition picture (refused before painting).
+    static DCOMP_REFUSED: AtomicBool = AtomicBool::new(false);
+    /// How many adapters the selector can choose from, and the one it chose.
+    static ADAPTERS_TOTAL: AtomicUsize = AtomicUsize::new(0);
+    static CHOSEN: Mutex<Option<wgpu::AdapterInfo>> = Mutex::new(None);
+    /// The work area or the display changed: the overlay is laid over it again.
+    static WORK_AREA_DIRTY: AtomicBool = AtomicBool::new(false);
+
+    static GPU_FAILURES: AtomicU32 = AtomicU32::new(0);
+
+    fn gpu_failed(text: String) {
+        let text = text.trim().to_string();
+        // A lost device makes every later call fail too: the first few say enough.
+        match GPU_FAILURES.fetch_add(1, Ordering::Relaxed) {
+            0..=2 => plog!("GPU failure: {text}"),
+            3 => plog!("(more GPU failures follow)"),
+            _ => {}
+        }
+        if let Ok(mut e) = GPU_ERROR.lock() {
+            if e.is_empty() {
+                *e = text;
+            }
+        }
+        GPU_FAILED.store(true, Ordering::SeqCst);
+    }
+
+    fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".into());
+        match info.location() {
+            Some(l) => format!("{msg} ({}:{})", l.file(), l.line()),
+            None => msg,
+        }
+    }
+
+    /// The panic hook (it runs before `panic = "abort"` ends the process) and the logger.
+    fn install_diagnostics() {
+        std::panic::set_hook(Box::new(|info| {
+            let message = panic_text(info);
+            log_line(format_args!("panic: {message}"));
+            let lost = GPU_FAILED.load(Ordering::SeqCst);
+            emit_event(&PetEvent::Error {
+                stage: "panic",
+                kind: if lost { "lost" } else { "panic" },
+                message,
+                retry: lost && READY.load(Ordering::SeqCst),
+            });
+        }));
+        if log::set_logger(&PET_LOG).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+    }
+
+    /// "Windows build 22631.4602 (23H2)", read from the registry (GetVersionEx lies).
+    fn windows_build() -> String {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+        let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        let text = |name: PCWSTR| -> String {
+            let mut buf = [0u16; 64];
+            let mut len = std::mem::size_of_val(&buf) as u32;
+            let r = unsafe {
+                RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut len))
+            };
+            if r.is_ok() {
+                let n = (len as usize / 2).min(buf.len());
+                String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').to_string()
+            } else {
+                String::new()
+            }
+        };
+        let mut ubr = 0u32;
+        let mut n = 4u32;
+        let _ = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("UBR"), RRF_RT_REG_DWORD, None, Some((&mut ubr as *mut u32).cast()), Some(&mut n))
+        };
+        let version = text(w!("DisplayVersion"));
+        format!("Windows build {}.{ubr}{}", text(w!("CurrentBuild")), if version.is_empty() { String::new() } else { format!(" ({version})") })
+    }
+
+    /// Vendored egui-wgpu words some errors in Chinese: the log and the app show them in English.
+    fn tidy(text: &str) -> String {
+        text.replace("DirectComposition 交换链错误：", "DirectComposition: ")
+            .replace("当前适配器未使用 Direct3D 12", "the adapter does not use Direct3D 12")
+            .replace("D3D11CreateDevice 未返回设备", "D3D11CreateDevice returned no device")
+            .replace("交换链不支持预乘 alpha", "the swap chain has no premultiplied alpha")
+            .replace("无法取得 Win32 窗口句柄", "no Win32 window handle")
+            .replace('：', ": ")
+    }
+
+    fn describe(info: &wgpu::AdapterInfo) -> String {
+        format!(
+            "{} ({:?}, {:?}, vendor {:#06x}, device {:#06x}, driver {})",
+            info.name,
+            info.device_type,
+            info.backend,
+            info.vendor,
+            info.device,
+            format!("{} {}", info.driver, info.driver_info).trim()
+        )
+    }
+
+    // ---- Failure injection (debug builds) ----
+
+    /// Debug builds: `PUNIBOT_PET_FAIL=adapter|device|nodcomp[:n]` makes the first
+    /// n starts (default: every start) fail that way: no adapter, a device that
+    /// cannot be made, a window without DirectComposition. `panic|lost[:s]` panics
+    /// or destroys the GPU device s seconds (default 3) after the first frame.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fail {
+        Adapter,
+        Device,
+        NoDcomp,
+        Panic,
+        Lost,
+    }
+
+    fn dev_fail() -> Option<(Fail, u32)> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        let v = std::env::var("PUNIBOT_PET_FAIL").ok()?;
+        let (kind, n) = match v.split_once(':') {
+            Some((k, n)) => (k.trim().to_string(), n.trim().parse::<u32>().ok()),
+            None => (v.trim().to_string(), None),
+        };
+        let kind = match kind.as_str() {
+            "adapter" => Fail::Adapter,
+            "device" => Fail::Device,
+            "nodcomp" => Fail::NoDcomp,
+            "panic" => Fail::Panic,
+            "lost" => Fail::Lost,
+            _ => return None,
+        };
+        let default = if matches!(kind, Fail::Panic | Fail::Lost) { 3 } else { u32::MAX };
+        Some((kind, n.unwrap_or(default)))
+    }
+
+    /// The injected failure `kind` applies to start number `attempt` (from 0).
+    fn fails(fail: Option<(Fail, u32)>, kind: Fail, attempt: usize) -> bool {
+        matches!(fail, Some((k, n)) if k == kind && (attempt as u64) < n as u64)
+    }
+
+    // ---- DPI, the work area, the GPU ----
+
+    /// Per-monitor v2 before anything is measured: otherwise Windows hands out
+    /// scaled-down sizes at 125/150 % and the overlay is resized (its swap chain
+    /// too) on the first frame. winit asks for the same later; that second call fails harmlessly.
+    fn make_dpi_aware() {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+
+    fn primary_monitor() -> HMONITOR {
+        unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+    }
+
+    /// The primary monitor's scale (1.0 = 96 dpi).
+    fn primary_dpi_scale() -> f32 {
+        let (mut x, mut y) = (96u32, 96u32);
+        let ok = unsafe { GetDpiForMonitor(primary_monitor(), MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok();
+        if ok && x > 0 {
+            (x as f32 / 96.0).max(0.5)
+        } else {
+            1.0
+        }
+    }
+
+    /// `PUNIBOT_PET_GPU`: which adapter to try first.
+    #[derive(Clone, Debug, PartialEq)]
+    enum GpuWish {
+        /// The one that drives the primary display, low power first.
+        Auto,
+        Low,
+        High,
+        /// Windows' software renderer (Microsoft Basic Render Driver).
+        Warp,
+        /// The first adapter whose name holds these words.
+        Named(String),
+    }
+
+    fn gpu_wish() -> GpuWish {
+        let v = std::env::var("PUNIBOT_PET_GPU").unwrap_or_default().trim().to_lowercase();
+        match v.as_str() {
+            "" | "auto" => GpuWish::Auto,
+            "low" => GpuWish::Low,
+            "high" => GpuWish::High,
+            "warp" | "cpu" => GpuWish::Warp,
+            _ => GpuWish::Named(v),
+        }
+    }
+
+    /// The monitors this DX12 adapter drives (none for the render-only GPU of a hybrid laptop).
+    fn adapter_monitors(adapter: &wgpu::Adapter) -> Vec<isize> {
+        let raw = unsafe {
+            adapter.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal| hal.map(|a| a.raw_dxgi_adapter().clone()))
+        };
+        let Some(raw) = raw else { return Vec::new() };
+        (0..)
+            .map_while(|i| unsafe { raw.EnumOutputs(i) }.ok())
+            .filter_map(|output| unsafe { output.GetDesc() }.ok())
+            .filter(|desc| desc.AttachedToDesktop.as_bool())
+            .map(|desc| desc.Monitor.0 as isize)
+            .collect()
+    }
+
+    /// The adapters in the order they are tried. By default the one that drives
+    /// the primary display (rendering on another GPU and presenting across
+    /// adapters is what hybrid laptops' drivers get wrong), then any that drives
+    /// a display, integrated before discrete, and WARP last.
+    fn rank_adapters(adapters: &[wgpu::Adapter], wish: &GpuWish) -> Vec<usize> {
+        let primary = primary_monitor().0 as isize;
+        let mut keyed: Vec<(usize, [bool; 5])> = adapters
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let info = a.get_info();
+                let monitors = adapter_monitors(a);
+                let cpu = info.device_type == wgpu::DeviceType::Cpu;
+                let integrated = info.device_type == wgpu::DeviceType::IntegratedGpu;
+                let discrete = info.device_type == wgpu::DeviceType::DiscreteGpu;
+                let primary_display = monitors.contains(&primary);
+                let any_display = !monitors.is_empty();
+                let named = matches!(wish, GpuWish::Named(n) if info.name.to_lowercase().contains(n.as_str()));
+                let key = match wish {
+                    GpuWish::Warp => [cpu, primary_display, any_display, integrated, false],
+                    GpuWish::High => [!cpu, discrete, primary_display, any_display, false],
+                    GpuWish::Low => [!cpu, integrated, primary_display, any_display, false],
+                    GpuWish::Auto | GpuWish::Named(_) => [named, !cpu, primary_display, any_display, integrated],
+                };
+                (i, key)
+            })
+            .collect();
+        keyed.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        keyed.into_iter().map(|(i, _)| i).collect()
+    }
+
+    /// What the pet asks of the GPU (egui draws textured triangles): WebGPU's
+    /// downlevel limits, a swap chain and textures up to 8192 px, a small
+    /// descriptor heap. egui's defaults asked for more storage buffers than
+    /// DX12 binding tier 1 cards have, and a 61 MB descriptor heap.
+    fn small_limits(have: &wgpu::Limits) -> wgpu::Limits {
+        let low = wgpu::Limits::downlevel_defaults();
+        wgpu::Limits {
+            max_texture_dimension_2d: have.max_texture_dimension_2d.min(8192),
+            max_storage_buffers_per_shader_stage: low
+                .max_storage_buffers_per_shader_stage
+                .min(have.max_storage_buffers_per_shader_stage),
+            max_storage_textures_per_shader_stage: low
+                .max_storage_textures_per_shader_stage
+                .min(have.max_storage_textures_per_shader_stage),
+            max_non_sampler_bindings: have.max_non_sampler_bindings.min(65_536),
+            ..low
         }
     }
 
@@ -149,15 +508,6 @@ mod win_overlay {
             (rc.left, rc.top, rc.right, rc.bottom)
         } else {
             (0, 0, 1920, 1040)
-        }
-    }
-
-    fn system_dpi_scale() -> f32 {
-        let dpi = unsafe { GetDpiForSystem() };
-        if dpi > 0 {
-            (dpi as f32 / 96.0).max(1.0)
-        } else {
-            1.0
         }
     }
 
@@ -196,6 +546,16 @@ mod win_overlay {
         match msg {
             WM_NCACTIVATE => DefSubclassProc(hwnd, msg, wp, LPARAM(-1)),
             WM_NCPAINT => LRESULT(0),
+            // The taskbar moved or changed size, a display was added or set to
+            // another resolution or scale: `update` lays the overlay over the work area again.
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                WORK_AREA_DIRTY.store(true, Ordering::SeqCst);
+                DefSubclassProc(hwnd, msg, wp, lp)
+            }
+            WM_SETTINGCHANGE if wp.0 as u32 == SPI_SETWORKAREA.0 => {
+                WORK_AREA_DIRTY.store(true, Ordering::SeqCst);
+                DefSubclassProc(hwnd, msg, wp, lp)
+            }
             WM_MOUSEACTIVATE => {
                 if MENU_ALLOW_ACTIVATE.load(Ordering::Relaxed) {
                     DefSubclassProc(hwnd, msg, wp, lp)
@@ -205,6 +565,27 @@ mod win_overlay {
             }
             _ => DefSubclassProc(hwnd, msg, wp, lp),
         }
+    }
+
+    /// DWM's treatment of the overlay, set once while it is still hidden: no
+    /// non-client area, no show/hide animation, not hidden by Peek, square
+    /// corners, no border and no backdrop (Windows 11 adds the last three to
+    /// every window; Windows 10 refuses some of these, which is fine).
+    unsafe fn dwm_overlay(hwnd: HWND) {
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+            DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE,
+        };
+        let set = |attr: DWMWINDOWATTRIBUTE, value: u32| {
+            let _ = DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4);
+        };
+        set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
+        set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+        set(DWMWA_EXCLUDED_FROM_PEEK, 1);
+        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
+        set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+        set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0 as u32);
     }
 
     unsafe fn apply_overlay_styles(
@@ -245,18 +626,6 @@ mod win_overlay {
             }
         }
         let topmost = (ex & WS_EX_TOPMOST.0) != 0;
-        if frame_changed {
-            use windows::Win32::Graphics::Dwm::{
-                DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-                DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-            };
-            let ncrp = DWMNCRP_DISABLED.0 as u32;
-            let noround = DWMWCP_DONOTROUND.0 as u32;
-            let noborder = DWMWA_COLOR_NONE;
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, (&ncrp as *const u32).cast(), 4);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&noround as *const u32).cast(), 4);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&noborder as *const u32).cast(), 4);
-        }
         if frame_changed || !topmost {
             let (wl, wt, wr, wb) = work_area;
             let mut flags = SWP_NOACTIVATE;
@@ -313,6 +682,10 @@ mod win_overlay {
                     unsafe {
                         if !IsWindow(hwnd).as_bool() {
                             return;
+                        }
+                        // A lost GPU or a new work area is handled in `update`: wake it.
+                        if GPU_FAILED.load(Ordering::Relaxed) || WORK_AREA_DIRTY.load(Ordering::Relaxed) {
+                            ctx.request_repaint();
                         }
                         let mut pt = POINT::default();
                         if GetCursorPos(&mut pt).is_err() {
@@ -465,21 +838,67 @@ mod win_overlay {
         char_pos: Option<Pos2>,
         saved_pos: Option<[f32; 2]>,
         drag: Option<DragState>,
-        rx: mpsc::Receiver<HostCmd>,
+        shared: Arc<Shared>,
+        /// The newest settings from the host, given again to a pet made after a failed start.
+        replay: Option<HostCmd>,
         hwnd: isize,
         work_area: (i32, i32, i32, i32),
         hit: Arc<Mutex<HitZones>>,
         watcher_started: bool,
         meter: Option<FrameMeter>,
+        /// Frames begun (`Ready` is sent when the second begins: the first is on screen).
+        frames: u32,
+        ready_at: Option<Instant>,
+        /// The adapter that draws her.
+        gpu: Option<wgpu::AdapterInfo>,
+        /// The shortest time between frames: WARP draws on the CPU, 30 a second is plenty.
+        min_frame: Option<Duration>,
+        last_frame: Option<Instant>,
+        /// Debug builds: an injected failure after the first frame (`PUNIBOT_PET_FAIL`).
+        fail: Option<(Fail, u32)>,
+        device: Option<wgpu::Device>,
+    }
+
+    /// What every start of the pet in this process shares.
+    struct Shared {
+        /// Commands from the host (stdin).
+        rx: Mutex<mpsc::Receiver<HostCmd>>,
+        /// The newest `Sync`, given again to a pet made after a failed start.
+        last_sync: Mutex<Option<HostCmd>>,
+        /// The host said Quit (or closed stdin): no further start.
+        quit: AtomicBool,
     }
 
     impl PetOverlayApp {
         fn new(
             cc: &eframe::CreationContext<'_>,
-            rx: mpsc::Receiver<HostCmd>,
+            shared: Arc<Shared>,
             work_area: (i32, i32, i32, i32),
             outfit: Outfit,
+            fail: Option<(Fail, u32)>,
         ) -> Self {
+            let mut device = None;
+            let gpu = cc.wgpu_render_state.as_ref().map(|rs| {
+                let info = rs.adapter.get_info();
+                plog!("drawing on {}", describe(&info));
+                for a in &rs.available_adapters {
+                    plog!("  adapter present: {}", describe(&a.get_info()));
+                }
+                // Without these, wgpu panics on any error outside an error scope
+                // (a lost device among them) and the process aborts: now the next
+                // `update` closes the window and the host starts a new pet.
+                rs.device.on_uncaptured_error(Box::new(|e| gpu_failed(format!("wgpu error: {e}"))));
+                rs.device.set_device_lost_callback(|reason, msg| gpu_failed(format!("device lost ({reason:?}) {msg}")));
+                if fail.is_some() {
+                    device = Some(rs.device.clone());
+                }
+                info
+            });
+            let min_frame = gpu
+                .as_ref()
+                .filter(|i| i.device_type == wgpu::DeviceType::Cpu)
+                .map(|_| Duration::from_millis(33));
+            let replay = shared.last_sync.lock().ok().and_then(|s| s.clone());
             install_windows_fonts(&cc.egui_ctx);
             // No texture may exceed the GPU's limit (often 2048 px; the body is ~2070 px tall):
             // egui panics on a larger one.
@@ -546,12 +965,69 @@ mod win_overlay {
                 char_pos: None,
                 saved_pos: None,
                 drag: None,
-                rx,
+                shared,
+                replay,
                 hwnd: 0,
                 work_area,
                 hit,
                 watcher_started: false,
                 meter: FrameMeter::new(),
+                frames: 0,
+                ready_at: None,
+                gpu,
+                min_frame,
+                last_frame: None,
+                fail,
+                device,
+            }
+        }
+
+        /// After the first frame is on screen: `Ready` says what draws her.
+        fn report_ready(&mut self, ctx: &egui::Context) {
+            READY.store(true, Ordering::SeqCst);
+            self.ready_at = Some(Instant::now());
+            let ppp = ctx.pixels_per_point();
+            let screen = ctx.screen_rect();
+            let size = [(screen.width() * ppp).round() as u32, (screen.height() * ppp).round() as u32];
+            let dcomp = eframe::egui_wgpu::winit::direct_composition_active(self.hwnd);
+            let info = self.gpu.clone().unwrap_or_else(|| wgpu::AdapterInfo {
+                name: String::new(),
+                vendor: 0,
+                device: 0,
+                device_type: wgpu::DeviceType::Other,
+                driver: String::new(),
+                driver_info: String::new(),
+                backend: wgpu::Backend::Dx12,
+            });
+            plog!("on screen: {size:?} px at scale {ppp}, work area {:?}, DirectComposition {dcomp}", self.work_area);
+            emit_event(&PetEvent::Ready {
+                adapter: info.name.clone(),
+                backend: format!("{:?}", info.backend),
+                device_type: format!("{:?}", info.device_type),
+                driver: format!("{} {}", info.driver, info.driver_info).trim().to_string(),
+                dcomp,
+                size,
+                scale: ppp,
+            });
+        }
+
+        /// Debug builds: the failure asked for by `PUNIBOT_PET_FAIL=panic|lost[:s]`, s seconds after `Ready`.
+        fn inject_failure(&mut self) {
+            let (Some((kind, secs)), Some(at)) = (self.fail, self.ready_at) else { return };
+            if at.elapsed() < Duration::from_secs(secs as u64) {
+                return;
+            }
+            match kind {
+                Fail::Panic => panic!("PUNIBOT_PET_FAIL=panic: a panic for the test"),
+                Fail::Lost => {
+                    if let Some(device) = self.device.take() {
+                        plog!("PUNIBOT_PET_FAIL=lost: destroying the device");
+                        device.destroy();
+                        // The lost-device callback runs when wgpu next looks at the device.
+                        let _ = device.poll(wgpu::Maintain::Poll);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -687,7 +1163,16 @@ mod win_overlay {
 
         fn poll_host_commands(&mut self, ctx: &egui::Context, screen: Rect) {
             let p = self.phrases();
-            while let Ok(cmd) = self.rx.try_recv() {
+            let mut cmds: Vec<HostCmd> = self.replay.take().into_iter().collect();
+            if let Ok(rx) = self.shared.rx.lock() {
+                cmds.extend(rx.try_iter());
+            }
+            for cmd in cmds {
+                if matches!(cmd, HostCmd::Sync { .. }) {
+                    if let Ok(mut last) = self.shared.last_sync.lock() {
+                        *last = Some(cmd.clone());
+                    }
+                }
                 match cmd {
                     HostCmd::Sync {
                         lang,
@@ -907,7 +1392,36 @@ mod win_overlay {
         }
 
         fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+            // Software rendering (WARP): at most 30 frames a second.
+            if let Some(min) = self.min_frame {
+                if let Some(gap) = self.last_frame.map(|t| t.elapsed()).filter(|gap| *gap < min) {
+                    std::thread::sleep(min - gap);
+                }
+                self.last_frame = Some(Instant::now());
+            }
             let began = Instant::now();
+            // The GPU is gone (or wgpu reported an error): close; `run` tells the host.
+            if GPU_FAILED.load(Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            self.frames = self.frames.saturating_add(1);
+            if self.frames == 2 && self.ready_at.is_none() {
+                self.report_ready(ctx);
+            }
+            if cfg!(debug_assertions) {
+                self.inject_failure();
+            }
+            if self.hwnd != 0 && WORK_AREA_DIRTY.swap(false, Ordering::SeqCst) {
+                // Laid over the (new) work area: only a real change resizes the swap chain.
+                let wa = work_area_px();
+                plog!("display or work area changed: {:?} -> {wa:?} px, scale {}", self.work_area, primary_dpi_scale());
+                self.work_area = wa;
+                let (wl, wt, wr, wb) = wa;
+                unsafe {
+                    let _ = SetWindowPos(HWND(self.hwnd as *mut _), HWND_TOPMOST, wl, wt, wr - wl, wb - wt, SWP_NOACTIVATE);
+                }
+            }
             if self.hwnd == 0 {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 if let Ok(h) = frame.window_handle() {
@@ -917,6 +1431,8 @@ mod win_overlay {
                         let (wl, wt, wr, wb) = self.work_area;
                         unsafe {
                             let _ = SetWindowSubclass(hwnd, Some(overlay_subclass), SUBCLASS_ID, 0);
+                            // The window is still hidden (eframe shows it after the first frame).
+                            dwm_overlay(hwnd);
                             apply_overlay_styles(hwnd, true, self.work_area);
                             let _ = SetWindowPos(
                                 hwnd,
@@ -1251,17 +1767,29 @@ mod win_overlay {
         }
     }
 
+    /// What a start's error was, for the host: adapter, device, dcomp or other.
+    fn kind_of(e: &eframe::Error) -> &'static str {
+        use eframe::egui_wgpu::WgpuError as W;
+        match e {
+            eframe::Error::Wgpu(W::NoSuitableAdapterFound(_)) => "adapter",
+            eframe::Error::Wgpu(W::RequestDeviceError(_)) => "device",
+            eframe::Error::Wgpu(W::DirectComposition(_)) => "dcomp",
+            eframe::Error::AppCreation(_) if DCOMP_REFUSED.load(Ordering::SeqCst) => "dcomp",
+            _ => "other",
+        }
+    }
+
     pub fn run() -> i32 {
-        let wa = work_area_px();
-        let dpi = system_dpi_scale();
-        let logical_w = ((wa.2 - wa.0) as f32 / dpi).max(640.0);
-        let logical_h = ((wa.3 - wa.1) as f32 / dpi).max(480.0);
-        let logical_x = wa.0 as f32 / dpi;
-        let logical_y = wa.1 as f32 / dpi;
+        install_diagnostics();
+        make_dpi_aware();
+        let fail = dev_fail();
+        let wish = gpu_wish();
 
         // `PUNI.exe mascot <outfit>`: dressed from the first frame.
         let outfit = std::env::args().nth(2).map_or_else(Outfit::default, |id| Outfit::from_id(&id));
         let (tx, rx) = mpsc::channel::<HostCmd>();
+        let shared = Arc::new(Shared { rx: Mutex::new(rx), last_sync: Mutex::new(None), quit: AtomicBool::new(false) });
+        let reader = Arc::clone(&shared);
         let _ = std::thread::Builder::new().name("puni-pet-stdin".into()).spawn(move || {
             let stdin = std::io::stdin();
             for line in stdin.lock().lines() {
@@ -1271,6 +1799,11 @@ mod win_overlay {
                         if !t.is_empty() {
                             if let Ok(cmd) = serde_json::from_str::<HostCmd>(t) {
                                 let is_quit = matches!(cmd, HostCmd::Quit);
+                                if is_quit {
+                                    // Before the pet can see it: a start that ends because of
+                                    // it must not count as failed (and try the next adapter).
+                                    reader.quit.store(true, Ordering::SeqCst);
+                                }
                                 let _ = tx.send(cmd);
                                 if is_quit {
                                     break;
@@ -1281,8 +1814,132 @@ mod win_overlay {
                     Err(_) => break,
                 }
             }
+            reader.quit.store(true, Ordering::SeqCst);
             let _ = tx.send(HostCmd::Quit);
         });
+
+        plog!(
+            "start: PUNI {} pid {}, {}, outfit {}, GPU wish {wish:?}{}",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            windows_build(),
+            outfit.id(),
+            fail.map(|f| format!(", injected failure {f:?}")).unwrap_or_default()
+        );
+
+        // Starts that fail before the first frame try the next adapter.
+        let mut tried: Vec<String> = Vec::new();
+        let mut attempt = 0usize;
+        loop {
+            READY.store(false, Ordering::SeqCst);
+            GPU_FAILED.store(false, Ordering::SeqCst);
+            GPU_FAILURES.store(0, Ordering::Relaxed);
+            DCOMP_REFUSED.store(false, Ordering::SeqCst);
+            WORK_AREA_DIRTY.store(false, Ordering::SeqCst);
+            if let Ok(mut e) = GPU_ERROR.lock() {
+                e.clear();
+            }
+            if let Ok(mut c) = CHOSEN.lock() {
+                *c = None;
+            }
+            let _ = eframe::egui_wgpu::winit::take_direct_composition_error();
+            let wa = work_area_px();
+            let dpi = primary_dpi_scale();
+            plog!("attempt {}: work area {wa:?} px, scale {dpi}", attempt + 1);
+
+            let options = pet_options(wa, dpi, attempt, &wish, fail);
+            let s = Arc::clone(&shared);
+            let res = eframe::run_native(
+                PET_WINDOW_TITLE,
+                options,
+                Box::new(move |cc| {
+                    // Without its DirectComposition picture the window would be an
+                    // opaque black sheet over the desktop: refuse it before anything is painted.
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
+                        Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+                        _ => 0,
+                    };
+                    if !eframe::egui_wgpu::winit::direct_composition_active(hwnd) {
+                        DCOMP_REFUSED.store(true, Ordering::SeqCst);
+                        let why = eframe::egui_wgpu::winit::take_direct_composition_error()
+                            .unwrap_or_else(|| "it is not active for the window".into());
+                        return Err(format!("no DirectComposition: {}", tidy(&why)).into());
+                    }
+                    Ok(Box::new(PetOverlayApp::new(cc, s, wa, outfit, fail)))
+                }),
+            );
+            let dcomp_error = eframe::egui_wgpu::winit::take_direct_composition_error().map(|e| tidy(&e));
+            let gpu_error = GPU_FAILED
+                .load(Ordering::SeqCst)
+                .then(|| GPU_ERROR.lock().map(|e| e.clone()).unwrap_or_default());
+            let error = res.as_ref().err().map(|e| tidy(&e.to_string()));
+
+            if READY.load(Ordering::SeqCst) {
+                // She was on screen: the GPU failed since (device lost, a driver
+                // update, sleep, a display change). The host starts a new pet.
+                let kind = if gpu_error.is_some() { "lost" } else { res.as_ref().err().map_or("other", kind_of) };
+                return match gpu_error.or(error) {
+                    Some(why) => {
+                        plog!("stopped after the first frame: {why}");
+                        emit_event(&PetEvent::Error { stage: "run", kind, message: why, retry: true });
+                        3
+                    }
+                    None => {
+                        plog!("closed");
+                        0
+                    }
+                };
+            }
+            if shared.quit.load(Ordering::SeqCst) && gpu_error.is_none() {
+                plog!("told to quit while starting");
+                return 0;
+            }
+            let kind = match &res {
+                Err(e) => kind_of(e),
+                Ok(()) if gpu_error.is_some() => "device",
+                Ok(()) => "other",
+            };
+            let why = gpu_error.or(error).unwrap_or_else(|| "the window closed before its first frame".into());
+            let adapter = CHOSEN
+                .lock()
+                .ok()
+                .and_then(|c| c.clone())
+                .map(|i| format!("{} ({:?})", i.name, i.device_type))
+                .unwrap_or_else(|| "no adapter".into());
+            let mut line = format!("{adapter}: {why}");
+            if let Some(d) = dcomp_error.filter(|d| !line.contains(d.as_str())) {
+                line.push_str(&format!("; DirectComposition: {d}"));
+            }
+            plog!("attempt {} failed: {line}", attempt + 1);
+            tried.push(line);
+            let total = ADAPTERS_TOTAL.load(Ordering::SeqCst);
+            if attempt + 1 < total {
+                attempt += 1;
+                continue;
+            }
+            let message = tried.join(" | ");
+            plog!("giving up after {} attempt(s): the mascot goes back into the app", tried.len());
+            emit_event(&PetEvent::Error { stage: "start", kind, message, retry: false });
+            emit_event(&PetEvent::FallbackInApp);
+            return 1;
+        }
+    }
+
+    /// The window and the GPU setup of start number `attempt` (from 0).
+    fn pet_options(
+        wa: (i32, i32, i32, i32),
+        dpi: f32,
+        attempt: usize,
+        wish: &GpuWish,
+        fail: Option<(Fail, u32)>,
+    ) -> eframe::NativeOptions {
+        // Logical sizes that winit turns back into exactly the work area's pixels
+        // (the process is per-monitor DPI aware and `dpi` is the primary monitor's).
+        let logical_w = ((wa.2 - wa.0) as f32 / dpi).max(640.0);
+        let logical_h = ((wa.3 - wa.1) as f32 / dpi).max(480.0);
+        let logical_x = wa.0 as f32 / dpi;
+        let logical_y = wa.1 as f32 / dpi;
 
         let viewport = egui::ViewportBuilder::default()
             .with_title(PET_WINDOW_TITLE)
@@ -1301,38 +1958,44 @@ mod win_overlay {
             vsync: false,
             ..Default::default()
         };
-        options.wgpu_options.direct_composition = true;
+        options.wgpu_options.direct_composition = !fails(fail, Fail::NoDcomp, attempt);
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-            setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+            // DX12 only (`WGPU_BACKEND` is ignored): DirectComposition needs it.
+            setup.instance_descriptor.backends = wgpu::Backends::DX12;
+            setup.power_preference =
+                if *wish == GpuWish::High { wgpu::PowerPreference::HighPerformance } else { wgpu::PowerPreference::LowPower };
+            let wish = wish.clone();
+            let no_adapter = fails(fail, Fail::Adapter, attempt);
+            setup.native_adapter_selector = Some(Arc::new(move |adapters: &[wgpu::Adapter], _surface: Option<&wgpu::Surface<'_>>| {
+                let order = rank_adapters(adapters, &wish);
+                ADAPTERS_TOTAL.store(order.len(), Ordering::SeqCst);
+                if no_adapter {
+                    return Err("PUNIBOT_PET_FAIL=adapter: no adapter for the test".into());
+                }
+                let Some(&index) = order.get(attempt) else {
+                    return Err(format!("no DX12 adapter left to try ({} in all)", order.len()));
+                };
+                let adapter = adapters[index].clone();
+                if let Ok(mut c) = CHOSEN.lock() {
+                    *c = Some(adapter.get_info());
+                }
+                plog!("trying {}", describe(&adapter.get_info()));
+                Ok(adapter)
+            }));
             let base = setup.device_descriptor.clone();
+            let no_device = fails(fail, Fail::Device, attempt);
             setup.device_descriptor = Arc::new(move |adapter| {
                 let mut desc = base(adapter);
-                desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
-                desc.required_limits = eframe::wgpu::Limits {
-                    max_non_sampler_bindings: 65_536,
-                    ..desc.required_limits.clone()
-                };
+                desc.memory_hints = wgpu::MemoryHints::MemoryUsage;
+                desc.required_limits = small_limits(&adapter.limits());
+                if no_device {
+                    // More than any GPU has: request_device fails.
+                    desc.required_limits.max_texture_dimension_2d = u32::MAX;
+                }
                 desc
             });
         }
-
-        let _ = eframe::egui_wgpu::winit::take_direct_composition_error();
-        let res = eframe::run_native(
-            PET_WINDOW_TITLE,
-            options,
-            Box::new(move |cc| Ok(Box::new(PetOverlayApp::new(cc, rx, wa, outfit)))),
-        );
-        if eframe::egui_wgpu::winit::take_direct_composition_error().is_some()
-            || matches!(res, Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::DirectComposition(_))))
-        {
-            emit_event(&PetEvent::FallbackInApp);
-            return 1;
-        }
-        if res.is_err() {
-            emit_event(&PetEvent::FallbackInApp);
-            return 1;
-        }
-        0
+        options
     }
 }
 

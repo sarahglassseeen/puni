@@ -556,6 +556,11 @@ fn canonical(name: &str, dialect: Dialect) -> String {
     if dialect == Dialect::Posix || name.contains(['/', '\\']) {
         return base;
     }
+    // `sort` is Sort-Object only in PowerShell; `sort.exe` and cmd.exe's
+    // `sort` are the Windows program, whose `/o` writes a file.
+    if base == "sort" && (dialect != Dialect::PowerShell || !name.eq_ignore_ascii_case("sort")) {
+        return base;
+    }
     let full = match base.as_str() {
         "rm" | "ri" | "del" | "erase" | "rd" | "rmdir" => "remove-item",
         "ls" | "dir" | "gci" => "get-childitem",
@@ -861,7 +866,7 @@ fn inner_command(head: &str, args: &[Word]) -> Option<(String, Dialect)> {
         (!rest.is_empty()).then(|| rest.iter().map(|w| if quote && w.quoted && w.text.contains(' ') && !w.text.contains('"') { format!("\"{}\"", w.text) } else { w.text.clone() }).collect::<Vec<_>>().join(" "))
     };
     match head {
-        "powershell" | "pwsh" => after(&["-command", "-c", "-comman", "-comma", "-comm", "-com", "-co"]).map(|c| (c, Dialect::PowerShell)).or_else(|| {
+        "powershell" | "pwsh" => after(&["-command", "-c", "-comman", "-comma", "-comm", "-com", "-co"]).map(|c| (c, Dialect::PowerShell)).or_else(|| encoded(args).map(|c| (c, Dialect::PowerShell))).or_else(|| {
             let first = args.first().filter(|w| !w.text.starts_with('-'))?;
             Some((first.text.clone(), Dialect::PowerShell))
         }),
@@ -869,6 +874,20 @@ fn inner_command(head: &str, args: &[Word]) -> Option<(String, Dialect)> {
         "bash" | "sh" | "zsh" | "dash" => after(&["-c", "-lc", "-ic", "-lic"]).map(|c| (c, Dialect::Posix)),
         _ => None,
     }
+}
+
+/// The command behind PowerShell's `-EncodedCommand` (any unambiguous
+/// beginning of it, and `-ec`): Base64 of UTF-16LE.
+fn encoded(args: &[Word]) -> Option<String> {
+    use base64::Engine;
+    let i = args.iter().position(|w| {
+        let t = w.text.to_ascii_lowercase();
+        !w.quoted && (t == "-ec" || t.len() >= 2 && t.starts_with("-e") && "-encodedcommand".starts_with(&t))
+    })?;
+    let raw = args.get(i + 1)?.text.trim();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16(&units).ok().filter(|t| !t.trim().is_empty())
 }
 
 fn git_risk(args: &[Word]) -> Risk {
@@ -1188,7 +1207,9 @@ fn segment_risk(seg: &Segment, before: Option<&Segment>, dialect: Dialect, place
             let runs = args.iter().any(|w| ["--pre", "--hostname-bin"].iter().any(|f| w.text == *f || w.text.starts_with(&format!("{f}=")))) || flag(args, &["--search-zip", "-z"]);
             if runs { Risk::Normal } else { Risk::ReadOnly }
         }
-        "sort" => if bundled(args, 'o', "ktST") || args.iter().any(|w| w.text.starts_with("--output") || w.text.starts_with("--compress-program")) { Risk::Normal } else { Risk::ReadOnly },
+        "sort" => if bundled(args, 'o', "ktST") || slash(args, 'o') || args.iter().any(|w| w.text.starts_with("--output") || w.text.starts_with("--compress-program")) { Risk::Normal } else { Risk::ReadOnly },
+        // `uniq IN OUT` and `xxd IN OUT` write their second file.
+        "uniq" | "xxd" => if args.iter().filter(|w| w.text == "-" || !w.text.starts_with('-')).count() >= 2 { Risk::Normal } else { Risk::ReadOnly },
         "sed" => if bundled(args, 'i', "efl") || args.iter().any(|w| w.text.starts_with("--i")) || all.contains(" w ") || all.contains("/w ") { Risk::Normal } else { Risk::ReadOnly },
         "awk" | "gawk" => if all.contains("inplace") || all.contains("system(") || all.contains('>') || all.contains("| ") { Risk::Normal } else { Risk::ReadOnly },
         "git" => git_risk(args),
@@ -1488,6 +1509,217 @@ pub fn placed(cmd: &str, dialect: Dialect, cwd: Option<&Path>) -> (Vec<(Segment,
     (out, end.here.take().filter(|_| end.or.is_none()))
 }
 
+/// A program's name as [`Run::program`] spells it.
+pub fn program_name(name: &str) -> String {
+    canonical(name, Dialect::PowerShell)
+}
+
+/// One command a command line runs, as the owner's command rules see it.
+#[derive(Debug, Clone)]
+pub struct Run {
+    /// One spelling for every way of writing the program: no folder, no
+    /// `.exe`, aliases spelled out (`del`, `rm`, `ri` → `remove-item`).
+    pub program: String,
+    /// The program as written.
+    pub head: Word,
+    /// The program is a variable that is called (`& $tool`, `$cmd push`): it
+    /// may be anything. Not a property or a method (`$_.Length`, `$x.Count`).
+    pub dynamic: bool,
+    /// Started with the call operator `&`.
+    pub called: bool,
+    pub args: Vec<Word>,
+    /// Files written by redirection.
+    pub writes: Vec<String>,
+    /// The folder it runs in, as far as that can be told.
+    pub cwd: Option<PathBuf>,
+    pub dialect: Dialect,
+}
+
+/// A variable standing where a program does: `$cmd`, `${cmd}`, `%TOOL%`.
+fn bare_variable(t: &str) -> bool {
+    let t = t.trim();
+    (t.starts_with('$') || t.starts_with('%')) && t.len() > 1 && !t.contains(['.', ':', '(', ')', '[', ']', '{', '}'].as_slice()) || t.starts_with("${") && t.ends_with('}') && !t[2..t.len() - 1].contains(['.', ':', '('].as_slice())
+}
+
+/// Every command `cmd` runs, inner ones included (`cmd /c`, `powershell -c`
+/// and `-EncodedCommand`, `bash -c`, `iex "…"`, `Start-Process x
+/// -ArgumentList …`, behind `$x =`), each with the folder it runs in.
+pub fn runs(cmd: &str, dialect: Dialect, cwd: Option<&Path>) -> Vec<Run> {
+    let mut out = Vec::new();
+    runs_into(cmd, dialect, cwd, 0, &mut out);
+    out
+}
+
+fn runs_into(cmd: &str, dialect: Dialect, cwd: Option<&Path>, level: usize, out: &mut Vec<Run>) {
+    if level > 4 || cmd.trim().is_empty() {
+        return;
+    }
+    for (seg, here) in placed(cmd, dialect, cwd).0 {
+        let mut words: &[Word] = &seg.words;
+        if let Some((rest, _)) = behind_assignment(words) {
+            words = rest;
+        }
+        let lists: Vec<&[Word]> = behind_keyword(words, dialect).unwrap_or_else(|| vec![words]);
+        for words in lists {
+            let Some(head) = words.first() else { continue };
+            let args = &words[1..];
+            let local = canonical(&head.text, dialect);
+            let program = canonical(&head.text, Dialect::PowerShell);
+            let dynamic = head.dynamic && (seg.called || !seg.inner && bare_variable(&head.text));
+            out.push(Run { program: program.clone(), head: head.clone(), dynamic, called: seg.called, args: args.to_vec(), writes: seg.writes.clone(), cwd: here.clone(), dialect });
+            let at = here.as_deref().or(cwd);
+            if let Some((inner, d)) = inner_command(&local, args) {
+                runs_into(&inner, d, at, level + 1, out);
+            }
+            match program.as_str() {
+                "invoke-expression" | "eval" => {
+                    let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+                    runs_into(&text.join(" "), dialect, at, level + 1, out);
+                }
+                // Start-Process git -ArgumentList 'push', 'origin'
+                "start-process" => {
+                    let named = |names: &[&str]| args.iter().position(|w| names.iter().any(|n| w.text.eq_ignore_ascii_case(n)));
+                    let file = named(&["-filepath", "-file", "-path"]).and_then(|i| args.get(i + 1)).or_else(|| args.iter().find(|w| !w.text.starts_with('-')));
+                    let Some(file) = file else { continue };
+                    let mut list: Vec<Word> = Vec::new();
+                    if let Some(i) = named(&["-argumentlist", "-args", "-arguments"]) {
+                        for w in args[i + 1..].iter().take_while(|w| !w.text.starts_with('-') || w.quoted) {
+                            list.extend(w.text.split([',', ' ']).filter(|t| !t.is_empty()).map(|t| Word { text: t.trim_matches(['\'', '"']).to_string(), dynamic: w.dynamic, ..Default::default() }));
+                        }
+                    }
+                    out.push(Run { program: canonical(&file.text, Dialect::PowerShell), head: file.clone(), dynamic: file.dynamic && bare_variable(&file.text), called: true, args: list, writes: Vec::new(), cwd: here.clone(), dialect });
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `raw` made full against `base` the way the shell reads it, unless it still
+/// holds a variable nobody can know.
+fn full_path(raw: &str, dialect: Dialect, base: Option<&Path>) -> Option<PathBuf> {
+    let e = expand(raw, dialect);
+    if e.contains(['$', '%']) && !Path::new(&e).exists() {
+        return None;
+    }
+    simple_path(base, &e)
+}
+
+/// The paths a command line names, made full against the folder each of its
+/// commands runs in (`~`, `$env:X`, `%X%`, Git Bash's `/c/…`, `..` and `cd`
+/// followed). Words with a wildcard are kept as they are: the owner's rules
+/// decide what they may stand for.
+pub fn named_paths(cmd: &str, dialect: Dialect, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for r in runs(cmd, dialect, cwd) {
+        let base = r.cwd.as_deref().or(cwd);
+        let mut raw: Vec<String> = r.writes.clone();
+        // A quoted word where a command stands is an argument of a method:
+        // `[IO.File]::Delete("C:\x")`.
+        if r.head.quoted && !r.called {
+            raw.push(r.head.text.clone());
+        }
+        for w in &r.args {
+            let t = w.text.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if !w.quoted && t.starts_with('-') {
+                // -Destination:C:\x
+                if let Some((_, v)) = t.split_once(':').filter(|(_, v)| v.contains(['\\', '/', '.'])) {
+                    raw.push(v.to_string());
+                }
+                continue;
+            }
+            if !w.quoted && r.dialect != Dialect::Posix && is_slash(t) {
+                continue;
+            }
+            raw.push(t.to_string());
+        }
+        out.extend(raw.iter().filter_map(|t| full_path(t, r.dialect, base)));
+    }
+    out
+}
+
+/// The words of `args` that are not options nor values of the options in
+/// `valued` (or of PowerShell's common ones).
+fn positional<'a>(args: &'a [Word], dialect: Dialect, valued: &[&str]) -> Vec<&'a Word> {
+    let switch = |w: &Word| !w.quoted && (w.text.starts_with('-') || dialect != Dialect::Posix && is_slash(&w.text));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        i += 1;
+        if !switch(w) {
+            out.push(w);
+            continue;
+        }
+        let name = w.text.trim_start_matches(['-', '/']).split(':').next().unwrap_or("").to_ascii_lowercase();
+        let takes = !w.text.contains(':') && (valued.iter().any(|v| !name.is_empty() && (v.starts_with(&name) && dialect == Dialect::PowerShell && name.len() > 1 || *v == name)) || dialect == Dialect::PowerShell && takes_value(&w.text));
+        if takes && args.get(i).is_some_and(|v| !switch(v)) {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The paths a command line writes, changes, moves or deletes, made full as
+/// in [`named_paths`]: files of redirections, the targets of commands known to
+/// write (`Set-Content`, `Copy-Item`'s destination, `Remove-Item`, `mv`,
+/// `git rm` …), the argument of a method; for a program whose arguments are
+/// not known, every word but the values of options that only read
+/// (`ssh -i key`) and messages (`-m "…"`).
+pub fn touched_paths(cmd: &str, dialect: Dialect, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for r in runs(cmd, dialect, cwd) {
+        let base = r.cwd.as_deref().or(cwd);
+        let d = r.dialect;
+        let mut raw: Vec<String> = r.writes.clone();
+        if r.head.quoted && !r.called {
+            raw.push(r.head.text.clone());
+        }
+        let text = |ws: Vec<&Word>| ws.into_iter().map(|w| w.text.clone()).collect::<Vec<_>>();
+        let named_value = |names: &[&str]| r.args.windows(2).find(|p| names.iter().any(|n| p[0].text.eq_ignore_ascii_case(n))).map(|p| p[1].text.clone());
+        const VALUES: &[&str] = &["value", "encoding", "itemtype", "type", "message", "delimiter", "newname", "inputobject"];
+        let prog = if d == Dialect::Posix { canonical(&r.head.text, Dialect::Posix) } else { r.program.clone() };
+        match prog.as_str() {
+            // The file first; what follows is what is written into it.
+            "set-content" | "add-content" | "out-file" | "new-item" | "tee-object" | "export-csv" | "export-clixml" | "set-itemproperty" => {
+                raw.extend(named_value(&["-path", "-literalpath", "-filepath"]).into_iter().chain(text(positional(&r.args, d, VALUES)).into_iter().take(1)));
+            }
+            "remove-item" | "clear-content" | "rename-item" | "move-item" | "mv" | "move" | "ren" | "rm" | "rmdir" | "rd" | "del" | "erase" | "unlink" | "touch" | "truncate" | "mkdir" | "md" | "attrib" | "icacls" | "takeown" | "cipher" | "chmod" | "chown" | "shred" | "sed" => {
+                raw.extend(text(positional(&r.args, d, VALUES)));
+            }
+            // Only where it copies to.
+            "copy-item" | "cp" | "copy" | "xcopy" | "robocopy" | "scp" | "rsync" => {
+                let pos = text(positional(&r.args, d, &["i", "identityfile", "port", "p", "e"]));
+                match named_value(&["-destination"]) {
+                    Some(dest) => raw.push(dest),
+                    None if pos.len() >= 2 => raw.extend(if prog == "robocopy" { pos.get(1).cloned() } else { pos.last().cloned() }),
+                    None => {}
+                }
+            }
+            "git" => {
+                let pos = text(positional(&r.args, d, &["c", "git-dir", "work-tree", "namespace", "m", "message", "f", "file", "b", "branch"]));
+                if pos.first().is_some_and(|s| matches!(s.as_str(), "rm" | "mv" | "checkout" | "restore" | "apply" | "clean")) {
+                    raw.extend(pos.into_iter().skip(1));
+                }
+            }
+            "sort" => raw.extend(named_value(&["-o", "/o", "--output"])),
+            "uniq" | "xxd" => raw.extend(text(positional(&r.args, d, &[])).into_iter().nth(1)),
+            "dd" => raw.extend(r.args.iter().filter_map(|w| w.text.strip_prefix("of=").map(str::to_string))),
+            p if LOOKS.contains(&p) || matches!(p, "write-output" | "echo" | "printf" | "cd" | "set-location") => {}
+            // A program whose arguments nobody here knows: what may be a file.
+            _ => raw.extend(text(positional(&r.args, d, &["i", "identity", "identityfile", "config", "f", "m", "message", "title", "body", "value", "header", "h", "user-agent", "data", "d"])).into_iter().filter(|t| !t.contains(' ') || t.contains(['\\', '/']))),
+        }
+        for p in raw.iter().filter_map(|t| full_path(t, d, base)) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 fn classify_at(cmd: &str, dialect: Dialect, place: Option<&Place>, level: usize) -> Risk {
     let low = cmd.to_lowercase();
     if low.replace(' ', "").contains(":(){:|:&};:") {
@@ -1612,6 +1844,25 @@ pub fn remembered(cmd: &str, dialect: Dialect, allowed: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn written_paths_are_what_a_command_changes() {
+        let cwd = Path::new(r"C:\proj");
+        let t = |c: &str| touched_paths(c, Dialect::PowerShell, Some(cwd)).into_iter().map(|p| p.to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+        assert!(t(r"scp -i ~/.ssh/id_ed25519 backup.zip nas:/backups/").iter().all(|p| !p.contains(".ssh")));
+        assert_eq!(t(r"Copy-Item a.txt b.txt"), [r"c:\proj\b.txt"]);
+        assert_eq!(t(r"Set-Content -Path out.txt -Value 'x y'"), [r"c:\proj\out.txt"]);
+        assert!(t("git commit -m \"fix file.xlsx\"").is_empty() && t("git add a.xlsx").is_empty());
+        assert_eq!(t("git rm a.xlsx"), [r"c:\proj\a.xlsx"]);
+        assert_eq!(t(r"Get-Content a.txt > b.txt"), [r"c:\proj\b.txt"]);
+        assert_eq!(t(r#"[IO.File]::Delete("C:\x\y.txt")"#), [r"c:\x\y.txt"]);
+        // `sort.exe` and cmd's `sort` write with /o.
+        assert_eq!(classify(r"sort.exe a.csv /o b.csv", Dialect::PowerShell, None), Risk::Normal);
+        assert_eq!(classify(r"sort a.csv /o b.csv", Dialect::Cmd, None), Risk::Normal);
+        assert_eq!(classify("uniq a.csv b.csv", Dialect::Posix, None), Risk::Normal);
+        assert_eq!(classify("sort a.csv", Dialect::PowerShell, None), Risk::ReadOnly);
+    }
+
     use super::*;
 
     fn ps(c: &str) -> Risk {

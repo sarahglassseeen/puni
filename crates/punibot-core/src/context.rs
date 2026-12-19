@@ -641,11 +641,10 @@ fn facts_of(messages: &[StoredMessage], request_below: bool, tokens: usize) -> S
     }
     let mut files: Vec<String> = Vec::new();
     for c in messages.iter().rev().filter_map(|m| m.tool_calls.as_ref()).filter_map(Value::as_array).flatten() {
-        let name = c.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-        if !matches!(name, "write_file" | "edit_file" | "apply_patch") {
+        let (name, args) = crate::tools::stored_call(c);
+        if !matches!(name.as_str(), "write_file" | "edit_file" | "apply_patch") {
             continue;
         }
-        let args: Value = c.pointer("/function/arguments").and_then(Value::as_str).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(Value::Null);
         let paths = args.get("path").into_iter().chain(args.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|e| e.get("path")));
         for p in paths.filter_map(Value::as_str) {
             if files.len() < 40 && !files.iter().any(|f| f == p) {
@@ -687,15 +686,17 @@ pub async fn compact(state: &AppState, rt: &ResolvedModelRuntime, c: Compact<'_>
     let focus = if c.focus.trim().is_empty() { String::new() } else { format!("\n\nThe user asks to keep in particular: {}", c.focus.trim()) };
     let prompt = format!("{}{focus}", crate::templates::render("agent/consolidator_archive.md", json!({ "words": words })));
 
-    let chain = std::slice::from_ref(rt);
+    // On the chat's own model and room: a checkpoint may need its continuations.
+    let quiet = rt.clone();
+    let chain = std::slice::from_ref(&quiet);
     let mut reply = None;
     // First at the end of the running conversation: everything before the
     // question is in the provider's cache already.
     if let Some(live) = c.live.as_ref().filter(|l| l.size + 6_000 < rt.context_window_tokens as usize) {
-        let mut rt = rt.clone();
+        let mut rt = quiet.clone();
         fit_output(&mut rt, live.size + 1_000);
         let msgs = [live.messages, &[json!({ "role": "user", "content": prompt })]].concat();
-        if let Ok((r, _)) = crate::runner::ask_counted(state, std::slice::from_ref(&rt), live.system, &msgs, live.tools, c.cancel.clone()).await {
+        if let Ok((r, _)) = crate::runner::ask_counted_as(state, "compact", std::slice::from_ref(&rt), live.system, &msgs, live.tools, c.cancel.clone()).await {
             reply = unusable(&r, older).is_none().then_some(r.content);
         }
     }
@@ -711,7 +712,7 @@ pub async fn compact(state: &AppState, rt: &ResolvedModelRuntime, c: Compact<'_>
         }
         text.push_str(&transcript(&messages[from..cut], room));
         let msgs = [json!({ "role": "user", "content": format!("{text}\n=== END OF THE TRANSCRIPT ===\n\n{prompt}") })];
-        let (r, _) = crate::runner::ask_counted(state, chain, SUMMARISER, &msgs, &[], c.cancel.clone()).await.map_err(|e| e.message)?;
+        let (r, _) = crate::runner::ask_counted_as(state, "compact", chain, SUMMARISER, &msgs, &[], c.cancel.clone()).await.map_err(|e| e.message)?;
         if let Some(why) = unusable(&r, older) {
             return Err(say!("the summary cannot be used: {why}", "bản tóm tắt không dùng được: {why}"));
         }

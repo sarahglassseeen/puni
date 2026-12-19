@@ -244,9 +244,38 @@ pub async fn heartbeat_tick(state: &Arc<AppState>) -> String {
     if !evaluate_notification(state, &rt, &ws, &prompt, text).await {
         return nothing();
     }
+    // A report written in PUNI's own session follows the app's rules; into a
+    // chat channel it goes only as the channels' rules allow, else into a
+    // chat of the app.
+    let target = if crate::rules::in_app(&target) || fits_channel_rules(state, &cfg, &ws, text).await { target } else { latest_local_chat(state).unwrap_or_default() };
+    if target.is_empty() {
+        return nothing();
+    }
     let _chat = crate::cron_run::alone_in(&target).await;
     post_assistant_message(state, &target, text, "heartbeat").await;
     say!("reported", "đã báo vào chat")
+}
+
+/// Whether `text` may go into a chat channel under the owner's rules there:
+/// no forbidden phrase, and the check finds nothing (no verdict: it may not).
+async fn fits_channel_rules(state: &AppState, cfg: &Config, workspace: &std::path::Path, text: &str) -> bool {
+    let Some(g) = crate::rules::Settings::load(cfg).guard_for(false, Some(workspace)) else { return true };
+    if g.broken.is_some() || !crate::rules::forbidden_in(text, &g.rules).is_empty() {
+        return false;
+    }
+    if !g.check || g.rules.is_empty() {
+        return true;
+    }
+    let chain = g.checker(cfg, &crate::runner::model_chain(cfg, None));
+    let (_stop, cancel) = tokio::sync::watch::channel(false);
+    crate::rules::check(state, &chain, &g.rules, &[], text, cancel).await == crate::rules::Outcome::Follows
+}
+
+/// The most recently active chat of the app.
+fn latest_local_chat(state: &AppState) -> Option<String> {
+    let mut rows = state.db.lock().unwrap().list_sessions(Some(false)).ok()?;
+    rows.sort_by_key(|r| std::cmp::Reverse(r.conversation_activity_ms.unwrap_or(0)));
+    rows.into_iter().map(|r| r.key).find(|k| k.starts_with(LOCAL_SESSION_PREFIX) && !k.contains(":cron-"))
 }
 
 /// Whether the heartbeat may run now: its interval has passed since the last

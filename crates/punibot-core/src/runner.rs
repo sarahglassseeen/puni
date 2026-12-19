@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 
-use crate::config::{resolve_model_runtime, Config, ResolvedModelRuntime};
+use crate::config::{resolve_for_chat, Config, ResolvedModelRuntime};
 use crate::model_errors::Limit;
 use crate::model_limits;
 use crate::providers::{stream_chat, ErrorKind, LlmResponse, LlmUsage, ProviderError, StreamChunk};
@@ -87,27 +87,34 @@ impl ModelHealth {
 /// The models to try, in order: the chosen preset, then `fallbackModels`,
 /// then any other preset named in `modelCallOrder`.
 pub fn model_chain(cfg: &Config, preset: Option<&str>) -> Vec<ResolvedModelRuntime> {
+    model_chain_for(cfg, preset, None)
+}
+
+/// [`model_chain`] for a chat that chose its own thinking level
+/// ([`crate::effort`]; `None` is Auto): every model of the chain thinks at the
+/// level nearest to it that it takes, and one that takes none as it would.
+pub fn model_chain_for(cfg: &Config, preset: Option<&str>, effort: Option<&str>) -> Vec<ResolvedModelRuntime> {
     let defaults = &cfg.agents.defaults;
-    let mut chain = vec![resolve_model_runtime(cfg, preset)];
+    let mut chain = vec![resolve_for_chat(cfg, preset, effort)];
     let mut candidates: Vec<ResolvedModelRuntime> = Vec::new();
     for fb in &defaults.fallback_models {
         if let Some(name) = fb.as_str() {
             if defaults.model_presets.contains_key(name) {
-                candidates.push(resolve_model_runtime(cfg, Some(name)));
+                candidates.push(resolve_for_chat(cfg, Some(name), effort));
             }
         } else if let Some(model) = fb.get("model").and_then(Value::as_str) {
             let mut c = cfg.clone();
             c.agents.defaults.model_preset = None;
             c.agents.defaults.model = model.to_string();
             c.agents.defaults.provider = fb.get("provider").and_then(Value::as_str).unwrap_or("auto").to_string();
-            let mut rt = resolve_model_runtime(&c, None);
+            let mut rt = resolve_for_chat(&c, None, effort);
             rt.preset_name = format!("fallback:{model}");
             candidates.push(rt);
         }
     }
     for name in &defaults.model_call_order {
         if defaults.model_presets.contains_key(name) {
-            candidates.push(resolve_model_runtime(cfg, Some(name)));
+            candidates.push(resolve_for_chat(cfg, Some(name), effort));
         }
     }
     for c in candidates {
@@ -215,6 +222,21 @@ fn repair(call: &Call, rt: &mut ResolvedModelRuntime, messages: &mut Vec<Value>,
         ErrorKind::BadRequest | ErrorKind::Other | ErrorKind::Server if err.replay_rejected() => drop_replay(messages),
         ErrorKind::BadRequest => {
             let Some(field) = err.refused_field() else { return false };
+            // The chat's own level, not the field, is what the model does not
+            // take: back to the preset's level, and that level is not offered
+            // for this model any more (`providers::effort_levels`).
+            if rt.chat_effort && matches!(field, "reasoning_effort" | "reasoning" | "output_config" | "thinking" | "thinking.enabled" | "thinking.disabled" | "enable_thinking" | "reasoning_split") {
+                let level = rt.reasoning_effort.clone().unwrap_or_default();
+                model_limits::learn_refused(rt, &format!("effort:{level}"));
+                rt.reasoning_effort = rt.preset_effort.clone();
+                rt.chat_effort = false;
+                call.notice(say!(
+                    "{} does not take the thinking level \"{level}\": it thinks at its own setting",
+                    "{} không nhận mức suy luận \"{level}\": dùng mức của model",
+                    model_label(rt)
+                ));
+                return true;
+            }
             if !model_limits::learn_refused(rt, field) {
                 return false;
             }
@@ -360,10 +382,22 @@ fn calls_complete(r: &LlmResponse) -> bool {
     r.tool_calls.last().is_none_or(|c| c.arguments.trim().is_empty() || serde_json::from_str::<Value>(&c.arguments).is_ok())
 }
 
+/// A chat's own level that this model refused before (`repair` learned it):
+/// the preset's level from the start. A turn resolves its models once, and
+/// `repair` changes only the copy of one call, so without this every later
+/// call of the turn would be refused, repaired and told about again.
+fn drop_refused_effort(rt: &mut ResolvedModelRuntime) {
+    if rt.chat_effort && rt.reasoning_effort.as_deref().is_some_and(|l| model_limits::refused(rt).contains(&format!("effort:{l}"))) {
+        rt.reasoning_effort = rt.preset_effort.clone();
+        rt.chat_effort = false;
+    }
+}
+
 /// One model until there is a reply worth having: asks again for empty ones,
 /// with more room for cut tool calls, and puts cut texts together.
 async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, messages: &[Value], cancel_rx: &mut watch::Receiver<bool>) -> Result<LlmResponse, ProviderError> {
     let mut rt = rt.clone();
+    drop_refused_effort(&mut rt);
     let (mut empties, mut broken, mut loops) = (0u32, 0u32, 0u32);
     // For this call only: never stored, gone with the next request.
     let mut nudge: Option<&str> = None;
@@ -409,7 +443,7 @@ async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, messages: &[Valu
             // The last call is half a call. With more room it may come whole;
             // else the model is told to do it in smaller steps.
             broken += 1;
-            let roomier = if limit { model_limits::larger_output(&rt) } else { None };
+            let roomier = if limit && !rt.background { model_limits::larger_output(&rt) } else { None };
             if broken <= 2 && (r.cut || roomier.is_some()) {
                 if let Some(n) = roomier {
                     rt.max_tokens = n;
@@ -425,15 +459,23 @@ async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, messages: &[Valu
         if !r.content.trim().is_empty() {
             break r;
         }
-        // Nothing to show. Thinking may have eaten all the room.
+        // Nothing to show. Thinking may have eaten all the room. A call behind
+        // the scenes is told to stop thinking instead of being given more.
         if limit {
-            if let Some(n) = model_limits::larger_output(&rt) {
+            if rt.background && crate::providers::thinking_switch(&rt) && rt.reasoning_effort.as_deref() != Some("none") {
+                rt.reasoning_effort = Some("none".into());
+            } else if rt.background {
+                // No switch: a little more room, once, never the model's whole output.
+                if let Some(n) = model_limits::larger_output(&rt) {
+                    rt.max_tokens = n.min(rt.max_tokens.saturating_mul(4)).max(rt.max_tokens);
+                }
+            } else if let Some(n) = model_limits::larger_output(&rt) {
                 rt.max_tokens = n;
             } else if rt.reasoning_effort.as_deref() != Some("low") {
                 rt.reasoning_effort = Some("low".into());
             }
         }
-        if empties >= MAX_EMPTY_RETRIES {
+        if empties >= if rt.background { 1 } else { MAX_EMPTY_RETRIES } {
             break r;
         }
         empties += 1;
@@ -452,7 +494,8 @@ async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, messages: &[Valu
     resp.spent = spent;
 
     let mut more = 0;
-    while (resp.finish_reason == "length" || resp.cut) && resp.tool_calls.is_empty() && !resp.content.trim().is_empty() && more < MAX_LENGTH_CONTINUATIONS {
+    let continuations = if rt.background { 1 } else { MAX_LENGTH_CONTINUATIONS };
+    while (resp.finish_reason == "length" || resp.cut) && resp.tool_calls.is_empty() && !resp.content.trim().is_empty() && more < continuations {
         more += 1;
         let was_cut = resp.cut;
         let mut msgs = messages.to_vec();
@@ -554,6 +597,20 @@ pub async fn ask_counted(
     tools: &[Value],
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<(LlmResponse, usize), ProviderError> {
+    ask_counted_as(state, "system", chain, system_prompt, messages, tools, cancel_rx).await
+}
+
+/// [`ask_counted`], with the use counted under `source` ("rules", "judge",
+/// "compact" …) on the Usage page.
+pub async fn ask_counted_as(
+    state: &crate::state::AppState,
+    source: &str,
+    chain: &[ResolvedModelRuntime],
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<(LlmResponse, usize), ProviderError> {
     let started = Instant::now();
     let r = ask(&state.http, &state.model_health, chain, system_prompt, messages, tools, cancel_rx).await;
     let (mut u, at) = match &r {
@@ -564,7 +621,7 @@ pub async fn ask_counted(
         u.add(&resp.spent);
     }
     if let Some(rt) = chain.get(at) {
-        let _ = state.db.lock().unwrap().record_usage(&rt.provider_name, &rt.model, "system", u.prompt_tokens, u.completion_tokens, u.cache_read_tokens, u.cache_write_tokens, r.is_err(), started.elapsed().as_millis() as i64);
+        let _ = state.db.lock().unwrap().record_usage(&rt.provider_name, &rt.model, source, u.prompt_tokens, u.completion_tokens, u.cache_read_tokens, u.cache_write_tokens, r.is_err(), started.elapsed().as_millis() as i64);
     }
     r
 }
@@ -572,6 +629,7 @@ pub async fn ask_counted(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::resolve_model_runtime;
 
     #[test]
     fn chain_dedups_and_follows_fallbacks() {
@@ -585,6 +643,65 @@ mod tests {
         let chain = model_chain(&cfg, None);
         let models: Vec<&str> = chain.iter().map(|r| r.model.as_str()).collect();
         assert_eq!(models, vec!["m-a", "m-b", "m-c"]);
+    }
+
+    #[test]
+    fn the_chat_effort_goes_to_every_model_of_the_chain_as_far_as_it_fits() {
+        let mut cfg = Config::default();
+        let mk = |m: &str, p: &str| crate::config::ModelPresetConfig { model: m.into(), provider: p.into(), ..Default::default() };
+        cfg.agents.defaults.model_presets.insert("main".into(), mk("gpt-5.2", "openai"));
+        cfg.agents.defaults.model_presets.insert("plain".into(), mk("gpt-4.1", "openai"));
+        cfg.agents.defaults.model_presets.insert("claude".into(), mk("claude-opus-4.6", "anthropic"));
+        cfg.agents.defaults.model_preset = Some("main".into());
+        cfg.agents.defaults.fallback_models = vec![json!("plain"), json!({"model": "claude-opus-4.6", "provider": "anthropic"})];
+        let effort = |chain: &[ResolvedModelRuntime]| chain.iter().map(|r| (r.model.clone(), r.reasoning_effort.clone(), r.chat_effort)).collect::<Vec<_>>();
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(
+            effort(&model_chain_for(&cfg, None, Some("xhigh"))),
+            [("gpt-5.2".into(), s("xhigh"), true), ("gpt-4.1".into(), None, false), ("claude-opus-4.6".into(), s("high"), true)],
+            "each model thinks at the nearest level it takes; one that takes none as it would"
+        );
+        assert_eq!(effort(&model_chain_for(&cfg, None, None)), effort(&model_chain(&cfg, None)));
+        assert!(model_chain(&cfg, None).iter().all(|r| r.reasoning_effort.is_none() && !r.chat_effort));
+    }
+
+    #[test]
+    fn a_level_the_model_refuses_falls_back_to_the_preset() {
+        let mut c = Config::default();
+        c.agents.defaults.provider = "box".into();
+        c.agents.defaults.model = "gpt-5.2".into();
+        c.agents.defaults.reasoning_effort = Some("high".into());
+        // A host of its own: what is learned here stays here.
+        let base = format!("https://effort-{}.example/v1", uuid::Uuid::new_v4().simple());
+        c.providers.insert("box".into(), crate::config::ProviderConfig { api_key: Some("k".into()), api_base: Some(base), ..Default::default() });
+        let mut rt = resolve_for_chat(&c, None, Some("xhigh"));
+        assert_eq!((rt.reasoning_effort.as_deref(), rt.chat_effort), (Some("xhigh"), true));
+        // What the turn's chain holds: `repair` changes only the copy of one call.
+        let held = rt.clone();
+        let http = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let call = Call { http: &http, persistent: false, others: false, system_prompt: "", tools: &[], chunk_tx: &tx };
+        let body = json!({"error": {"message": "Unsupported value: 'reasoning_effort' does not support 'xhigh' with this model. Supported values are: 'low', 'medium', and 'high'.", "type": "invalid_request_error", "param": "reasoning_effort", "code": "unsupported_value"}}).to_string();
+        let err = ProviderError { body: body.clone(), ..ProviderError::new(ErrorKind::BadRequest, "Unsupported value") };
+        assert!(repair(&call, &mut rt, &mut Vec::new(), &err));
+        assert_eq!((rt.reasoning_effort.as_deref(), rt.chat_effort), (Some("high"), false), "the preset's own level");
+        let refused = model_limits::refused(&rt);
+        assert!(refused.contains("effort:xhigh") && !refused.contains("reasoning_effort"), "{refused:?}");
+        assert!(matches!(rx.try_recv(), Ok(StreamChunk::Notice(n)) if n.contains("xhigh")));
+        // Not offered for this model any more: the next turn asks for the nearest one.
+        assert!(!crate::providers::effort_levels(&rt).contains(&"xhigh"));
+        assert_eq!(resolve_for_chat(&c, None, Some("xhigh")).reasoning_effort.as_deref(), Some("high"));
+        // The later calls of the same turn start at the preset's level: not
+        // refused, repaired and told about once more for every call.
+        let mut later = held.clone();
+        drop_refused_effort(&mut later);
+        assert_eq!((later.reasoning_effort.as_deref(), later.chat_effort), (Some("high"), false));
+        let mut low = resolve_for_chat(&c, None, Some("low"));
+        drop_refused_effort(&mut low);
+        assert_eq!((low.reasoning_effort.as_deref(), low.chat_effort), (Some("low"), true), "a level the model takes stays");
+        // Refused again at the preset's own level: then the field goes, as before.
+        assert!(repair(&call, &mut rt, &mut Vec::new(), &err));
+        assert!(model_limits::refused(&rt).contains("reasoning_effort"));
     }
 
     #[test]

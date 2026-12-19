@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::{admit, Admission, TurnInput, TurnRequest};
-use crate::config::{load_config, resolve_model_runtime, save_config};
+use crate::config::{load_config, save_config};
 use crate::events::local_session_key;
 use crate::state::AppState;
 use crate::tools::run_shell_command;
@@ -23,6 +23,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/compact", "Summarize older messages to free up context"),
     ("/status", "Show model, context use, goal and background work"),
     ("/model", "List or switch model presets: /model <preset>"),
+    ("/effort", "Thinking effort of this chat: /effort [auto|none|low|medium|high|xhigh|max]"),
     ("/memory", "Show what PUNI remembers; /memory undo takes back the last change"),
     ("/dream", "Work the journal of past conversations into memory"),
     ("/dream-log", "List saved versions of memory"),
@@ -39,7 +40,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/rewind", "Put files the agent edited back as they were before a turn: /rewind [number]"),
     ("/commands", "List custom commands (.punibot, .claude and .gemini commands, ~/.codex/prompts)"),
     ("/agents", "Installed coding CLIs (Claude Code, Codex, Gemini CLI …) and their sign-in"),
-    ("/import", "Continue a Claude Code or Codex conversation of this project: /import [number|all]"),
+    ("/import", "Continue a conversation of another coding CLI (Claude Code, Codex, MiniMax Code, Aizen, pi, Qoder, OpenCode, Kilo, Grok, WorkBuddy, Qwen, Gemini CLI, Antigravity): /import [number|all|source|sync]"),
     ("/login", "Sign in to a subscription: /login chatgpt|codex|copilot|aizen"),
     ("/logout", "Sign out of a subscription: /logout chatgpt|codex|copilot|aizen"),
     ("/restart", "Reload config, MCP servers and channels"),
@@ -57,6 +58,7 @@ pub const COMMANDS_VI: &[(&str, &str)] = &[
     ("/compact", "Tóm tắt tin nhắn cũ để chat có thêm chỗ"),
     ("/status", "Xem model đang dùng, mức dùng ngữ cảnh, việc đang giao và việc chạy nền"),
     ("/model", "Xem hoặc đổi preset model: /model <tên preset>"),
+    ("/effort", "Mức suy luận của chat này: /effort [tự chọn|tắt|thấp|vừa|cao|rất cao|tối đa]"),
     ("/memory", "Xem những điều PUNI đã nhớ; /memory undo để bỏ lần ghi gần nhất"),
     ("/dream", "Gom nhật ký các cuộc trò chuyện vào trí nhớ"),
     ("/dream-log", "Xem các bản lưu trước của trí nhớ"),
@@ -73,7 +75,7 @@ pub const COMMANDS_VI: &[(&str, &str)] = &[
     ("/rewind", "Trả các file agent đã sửa về như trước một lượt: /rewind [số]"),
     ("/commands", "Xem lệnh tự tạo (.punibot, .claude, .gemini, ~/.codex/prompts)"),
     ("/agents", "Xem các CLI lập trình đã cài (Claude Code, Codex, Gemini CLI…) và tình trạng đăng nhập"),
-    ("/import", "Tiếp tục một cuộc trò chuyện Claude Code hoặc Codex của dự án này: /import [số|all]"),
+    ("/import", "Tiếp tục một cuộc trò chuyện của CLI lập trình khác (Claude Code, Codex, MiniMax Code, Aizen, pi, Qoder, OpenCode, Kilo, Grok, WorkBuddy, Qwen, Gemini CLI, Antigravity): /import [số|all|tên nguồn|sync]"),
     ("/login", "Đăng nhập gói dịch vụ: /login chatgpt|codex|copilot|aizen"),
     ("/logout", "Đăng xuất gói dịch vụ: /logout chatgpt|codex|copilot|aizen"),
     ("/restart", "Tải lại cấu hình, máy chủ MCP và kênh chat"),
@@ -509,28 +511,61 @@ static IMPORT_LISTS: std::sync::Mutex<Option<std::collections::HashMap<String, V
 
 async fn import_command(state: &Arc<AppState>, chat_id: &str, session_key: &str, arg: &str) -> String {
     use crate::coding::foreign;
+    let arg = arg.trim();
+    let names = || foreign::SOURCES.iter().map(|(id, _)| format!("`{id}`")).collect::<Vec<_>>().join(", ");
+    // This chat, brought up to date with the conversation it was imported from.
+    if matches!(arg.to_lowercase().as_str(), "sync" | "đồng bộ" | "dong bo") {
+        if !foreign::is_imported(state, session_key) {
+            return l!("This chat was not imported from another CLI. `/import` lists the conversations that can be.", "Chat này không được nhập từ CLI khác. Gõ `/import` để xem các cuộc trò chuyện nhập được.").into();
+        }
+        // A sync leaves a chat at work alone: "up to date" would not be true.
+        if crate::sessions::is_running(state, chat_id).await {
+            return l!("PUNI is still working in this chat. Run `/import sync` again once it has finished.", "PUNI vẫn đang làm việc trong chat này. Gõ lại `/import sync` khi xong nhé.").into();
+        }
+        return match foreign::sync_chat(state, session_key).await {
+            Ok(0) => l!("This chat is up to date with its source.", "Chat này đã khớp với bản gốc.").into(),
+            Ok(n) => l!(format!("Synced: {n} new messages."), format!("Đã đồng bộ: thêm {n} tin nhắn.")),
+            Err(e) => l!(format!("Sync failed: {e}"), format!("Đồng bộ không được: {e}")),
+        };
+    }
     if let Ok(n) = arg.parse::<usize>() {
         let picked = IMPORT_LISTS.lock().unwrap().as_ref().and_then(|m| m.get(chat_id)).and_then(|l| l.get(n.wrapping_sub(1)).cloned());
         let Some(session) = picked else {
             return l!("Run `/import` first, then `/import <number>` from that list.", "Gõ `/import` trước, rồi `/import <số>` theo danh sách đó.").into();
         };
+        let name = if session.title.is_empty() { l!("the conversation", "cuộc trò chuyện").to_string() } else { session.title.clone() };
         return match foreign::import(state, &session).await {
+            Ok(done) if done.existed => l!(
+                format!("**{name}** from {} was imported before: that chat is now up to date ({} new messages).", session.source_label(), done.added),
+                format!("**{name}** từ {} đã được nhập trước đó: chat ấy giờ đã đồng bộ (thêm {} tin nhắn).", session.source_label(), done.added)
+            ),
             Ok(_) => l!(
-                format!("Imported **{}** from {} as a new chat in the sidebar. Open it to continue the conversation here.", if session.title.is_empty() { "the conversation" } else { &session.title }, session.source_label()),
-                format!("Đã nhập **{}** từ {} thành một chat mới ở thanh bên. Mở nó để trò chuyện tiếp ở đây.", if session.title.is_empty() { "cuộc trò chuyện" } else { &session.title }, session.source_label())
+                format!("Imported **{name}** from {} as a new chat in the sidebar. Open it to continue the conversation here.", session.source_label()),
+                format!("Đã nhập **{name}** từ {} thành một chat mới ở thanh bên. Mở nó để trò chuyện tiếp ở đây.", session.source_label())
             ),
             Err(e) => l!(format!("Import failed: {e}"), format!("Nhập không được: {e}")),
         };
     }
     let scope = state.resolve_session_scope(session_key, chat_id).await;
-    let all = arg.eq_ignore_ascii_case("all");
+    // `/import all`: every folder; `/import minimax`: that CLI, every folder.
+    let source = foreign::source_id(arg);
+    if !arg.is_empty() && !arg.eq_ignore_ascii_case("all") && source.is_none() {
+        return l!(
+            format!("Unknown source `{arg}`. Sources: {}.", names()),
+            format!("Không có nguồn `{arg}`. Các nguồn: {}.", names())
+        );
+    }
+    let all = !arg.is_empty();
     let project = scope.project_path.clone();
-    let list = tokio::task::spawn_blocking(move || foreign::list(if all { None } else { Some(project.as_str()) }, 15)).await.unwrap_or_default();
+    let list = tokio::task::spawn_blocking(move || foreign::list_from(if all { None } else { Some(project.as_str()) }, source, 15)).await.unwrap_or_default();
     if list.is_empty() {
-        return if all {
-            l!("No Claude Code or Codex conversations were found (`~/.claude/projects`, `~/.codex/sessions`).", "Không tìm thấy cuộc trò chuyện Claude Code hay Codex nào (`~/.claude/projects`, `~/.codex/sessions`).").into()
-        } else {
-            l!(format!("No Claude Code or Codex conversations were recorded in `{}`. `/import all` lists those of every folder.", scope.project_path), format!("Chưa có cuộc trò chuyện Claude Code hay Codex nào trong `{}`. Gõ `/import all` để xem của mọi thư mục.", scope.project_path))
+        return match source {
+            Some(src) => l!(format!("No {} conversations were found on this computer.", foreign::source_label(src)), format!("Không tìm thấy cuộc trò chuyện {} nào trên máy này.", foreign::source_label(src))),
+            None if all => l!(format!("No conversations of other coding CLIs were found ({}).", names()), format!("Không tìm thấy cuộc trò chuyện nào của CLI lập trình khác ({}).", names())),
+            None => l!(
+                format!("No conversations of other coding CLIs were recorded in `{}`. `/import all` lists those of every folder, `/import minimax` (or another source: {}) those of one CLI.", scope.project_path, names()),
+                format!("Chưa có cuộc trò chuyện nào của CLI khác trong `{}`. Gõ `/import all` để xem của mọi thư mục, `/import minimax` (hoặc nguồn khác: {}) để xem của một CLI.", scope.project_path, names())
+            ),
         };
     }
     let where_ = if all { String::new() } else { format!(" {} `{}`", l!("in", "trong"), scope.project_path) };
@@ -538,9 +573,10 @@ async fn import_command(state: &Arc<AppState>, chat_id: &str, session_key: &str,
     for (i, s) in list.iter().enumerate() {
         let when = chrono::DateTime::from_timestamp_millis(s.modified_ms).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
         let title = if s.title.is_empty() { l!("(untitled)", "(chưa đặt tên)") } else { s.title.as_str() };
-        lines.push(format!("{}. {} · {} · {} {} · {}{}", i + 1, s.source_label(), when, s.turns, l!("turns", "lượt"), title, if all { format!(" (`{}`)", s.cwd) } else { String::new() }));
+        let done = if foreign::imported_chat(s).is_some() { l!(" · imported", " · đã nhập") } else { "" };
+        lines.push(format!("{}. {} · {} · {} {} · {}{}{done}", i + 1, s.source_label(), when, s.turns, l!("turns", "lượt"), title, if all { format!(" (`{}`)", s.cwd) } else { String::new() }));
     }
-    lines.push(l!("Use `/import <number>` to bring one in as a new chat.", "Gõ `/import <số>` để đưa một cuộc vào thành chat mới.").into());
+    lines.push(l!("Use `/import <number>` to bring one in as a new chat (one imported before is synced instead).", "Gõ `/import <số>` để đưa một cuộc vào thành chat mới (cuộc đã nhập thì được đồng bộ).").into());
     IMPORT_LISTS.lock().unwrap().get_or_insert_with(Default::default).insert(chat_id.to_string(), list);
     lines.join("  \n")
 }
@@ -715,7 +751,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     if let Some(focus) = arg_of(trimmed, "/compact") {
         let cfg = state.config.read().await.clone();
         let preset = state.db.lock().unwrap().get_metadata(&session_key).get("model_preset").and_then(Value::as_str).map(String::from);
-        let rt = resolve_model_runtime(&cfg, preset.as_deref());
+        let rt = crate::config::resolve_for_chat(&cfg, preset.as_deref(), crate::effort::of_chat(state, &session_key).as_deref());
         // Asked for: keep only the end of the conversation, or nothing of a short one.
         let keep = crate::context::Keep::Tail((crate::context::input_budget(&rt) / 12).clamp(1_000, 8_000));
         let res = match crate::context::compact_session(state, &session_key, &rt, keep, focus).await {
@@ -879,7 +915,8 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
             (db.get_messages(&session_key).unwrap_or_default(), db.get_metadata(&session_key))
         };
         let preset = input.model_preset.clone().or_else(|| meta.get("model_preset").and_then(Value::as_str).map(String::from));
-        let rt = resolve_model_runtime(&cfg, preset.as_deref());
+        let chat_effort = crate::effort::of_chat(state, &session_key);
+        let rt = crate::config::resolve_for_chat(&cfg, preset.as_deref(), chat_effort.as_deref());
         let archive = crate::context::load_archive(&meta);
         let used = crate::context::messages_tokens(&crate::context::wire_from(&msgs, &archive, false));
         let mut lines = vec![
@@ -890,6 +927,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
                 let note = if archive.upto > 0 { l!(", older messages summarized", ", tin nhắn cũ đã được tóm tắt") } else { "" };
                 l!(format!("History: about {used} tokens of {budget} available{note}"), format!("Lịch sử: khoảng {used} trên {budget} token cho phép{note}"))
             },
+            crate::effort::status_line(&crate::providers::effort_levels(&rt), rt.preset_effort.as_deref(), chat_effort.as_deref(), vi()),
         ];
         if let Some(g) = crate::goals::read_goal(state, &session_key) {
             lines.push(l!(format!("Goal ({}): {}", g.status, g.label()), format!("Việc đang giao ({}): {}", goal_status_vi(&g.status), g.label())));
@@ -934,6 +972,10 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
             l!(format!("Unknown preset `{arg}`."), format!("Không có preset `{arg}`."))
         };
         return Some(reply);
+    }
+
+    if let Some(arg) = arg_of(trimmed, "/effort") {
+        return Some(crate::effort::command(state, &session_key, input.model_preset.as_deref(), arg).await);
     }
 
     if let Some(arg) = arg_of(trimmed, "/skill") {
@@ -1080,7 +1122,15 @@ pub async fn channel_command(state: &Arc<AppState>, session_key: &str, text: &st
         "/start" => ChannelCommand::Reply(l!("Hi! Send me a message to start. /help lists commands.", "Chào bạn! Gửi tin nhắn để bắt đầu. Gõ /help để xem các lệnh.").into()),
         "/help" => ChannelCommand::Reply(if crate::island::ui_vi() { CHANNEL_COMMANDS_VI } else { CHANNEL_COMMANDS }.iter().map(|(c, d)| format!("{c} — {d}")).collect::<Vec<_>>().join("\n")),
         "/goal" if rest.is_empty() => ChannelCommand::Reply(match crate::goals::read_goal(state, session_key) {
-            Some(g) => l!(format!("Goal ({}): {}\n\nSend /cancel_goal to cancel it.", g.status, g.objective), format!("Việc đang giao ({}): {}\n\nGửi /cancel_goal để huỷ.", goal_status_vi(&g.status), g.objective)),
+            Some(mut g) => {
+                // The model wrote it: a forbidden phrase in it is not repeated.
+                let cfg = state.config.read().await.clone();
+                let rules = crate::rules::Settings::load(&cfg).guard_for(crate::rules::in_app(session_key), None).map(|g| g.rules).unwrap_or_default();
+                if !crate::rules::forbidden_in(&g.objective, &rules).is_empty() {
+                    g.objective = l!("(not shown: it breaks the owner's rules)", "(không hiện: trái quy tắc của chủ máy)").into();
+                }
+                l!(format!("Goal ({}): {}\n\nSend /cancel_goal to cancel it.", g.status, g.objective), format!("Việc đang giao ({}): {}\n\nGửi /cancel_goal để huỷ.", goal_status_vi(&g.status), g.objective))
+            }
             None => l!("Usage: /goal <task>", "Cách dùng: /goal <việc cần làm>").into(),
         }),
         "/goal" => ChannelCommand::Goal(rest.to_string()),

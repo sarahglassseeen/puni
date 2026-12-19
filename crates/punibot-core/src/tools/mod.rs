@@ -28,7 +28,8 @@ use crate::config::Config;
 use crate::state::{AppState, WorkspaceScope};
 use crate::workspaces::{clean_win_path, resolve_scoped_path};
 
-pub use agent_tools::session_handle;
+pub use agent_tools::{session_handle, tool_search_in};
+pub(crate) use agent_tools::resolve_handle;
 pub use files::{count_line_diff, glob_regex, unified_diff};
 
 pub struct ToolExecutionResult {
@@ -291,7 +292,7 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
             }),
         ));
     }
-    defs.push(def("message", "Send separate messages requested by the user or task, optionally with attachments. For normal replies, including scheduled reminders and reports, answer directly; the final reply is delivered to the current chat automatically. Use this tool to deliver generated images via media.", json!({
+    defs.push(def("message", "Send a message of its own: with files attached (media, e.g. generated images), or to another chat or channel. Normal replies, reminders and reports need no tool: the answer reaches the current chat by itself.", json!({
         "type": "object",
         "properties": {
             "content": { "type": "string", "description": "Message content." },
@@ -310,7 +311,7 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
         "type": "object",
         "properties": { "query": { "type": "string" }, "limit": { "type": "integer", "default": 10 } }
     })));
-    defs.push(def("search_sessions", "Find past chats by what was said in them. Use it when the user refers to something from before (\"we talked about …\", \"last time\", \"as before\", \"hôm trước\", \"lần trước\", \"như cũ\") or when an earlier chat probably holds what you need, and look here before you ask them to repeat themself. Accents and word order do not matter. Give the two or three words that matter, in the language the user writes in. Without a query it lists the latest chats with their first question. It also gives the @handle for send_session_message. It finds only what was said in chats: look at files, web pages and other sources directly.", json!({
+    defs.push(def("search_sessions", "Find past chats by what was said in them. Use it when the user refers to something from before that this chat does not hold (\"we talked about …\", \"last time\", \"as before\", \"hôm trước\", \"lần trước\", \"như cũ\"), and look here before you ask them to repeat themself. Not for guessing what a short or vague message means. Accents and word order do not matter. Give the two or three words that matter, in the language the user writes in. Without a query it lists the latest chats with their first question. It also gives the @handle for send_session_message. It finds only what was said in chats: look at files, web pages and other sources directly.", json!({
         "type": "object",
         "properties": {
             "query": { "type": "string", "maxLength": 500, "description": "Words to look for in titles and messages." },
@@ -374,6 +375,121 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
         })));
     }
     defs
+}
+
+// ------------------------------------------------- what every request carries
+
+/// Tools offered on every request. The others wait behind `tool_search`: their
+/// schemas were more than half of every request (December 2026, 7.9k of 14k
+/// tokens for "hey"), and a long list of tempting tools makes a model use them
+/// where none is needed. In a code project the coding tools are offered too.
+pub fn is_core(name: &str, coding: bool) -> bool {
+    match name {
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "find_files" | "grep" | "exec" | "web_search" | "web_fetch" | "skill" | "message" | "memory" | "ask_user" | "tool_search" | "call_tool" => true,
+        "apply_patch" | "todo_write" | "git" | "code_search" | "lsp" | "exec_session" => coding,
+        // MCP tools that are offered at all are few (`mcp_tools_listed`).
+        n => n.starts_with("mcp_"),
+    }
+}
+
+/// What a turn offers: `core` goes with every request, `deferred` is found
+/// with `tool_search` and called by its name or through `call_tool`.
+pub struct Offer {
+    pub core: Vec<Value>,
+    pub deferred: Vec<Value>,
+}
+
+/// A few words for each deferred tool in `tool_search`'s description: a model
+/// that does not know a tool exists never searches for it.
+fn gist(name: &str, description: &str) -> String {
+    let known = match name {
+        "cron" => "reminders and jobs at a time or every so often",
+        "spawn" => "hand a part of the work to a helper agent",
+        "search_sessions" => "find what was said in earlier chats",
+        "read_session" => "read an earlier chat",
+        "send_session_message" => "send a message to another chat",
+        "history_search" => "search the journal of past chats",
+        "my" => "look at or change PUNI's own settings",
+        "coding_agent" => "let a coding CLI (Claude Code, Codex …) do a coding job",
+        "exec_session" => "wait for, read, type into or stop a command left running",
+        "list_exec_sessions" => "list commands still running",
+        "rg" => "ripgrep with its own arguments",
+        "create_goal" => "start a long-running goal",
+        "update_goal" => "report on or finish a goal",
+        "present_plan" => "show a plan and wait for the user's decision",
+        "apply_patch" => "change several files or places at once",
+        "todo_write" => "keep a task list for long work",
+        "git" => "read the git history, diffs and status",
+        "code_search" => "search source code by meaning",
+        "lsp" => "definitions, references and errors from a language server",
+        "text_to_speech" => "make an audio file of spoken text",
+        "generate_image" => "make or edit a picture",
+        "run_cli_app" => "run a CLI app installed in Settings",
+        "island" => "notices, focus and to-dos on the Dynamic Island",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_string();
+    }
+    let first = description.split(['.', '\n']).next().unwrap_or("").trim();
+    let cut: String = first.chars().take(70).collect();
+    if cut.chars().count() < first.chars().count() { format!("{}…", cut.trim_end()) } else { cut }
+}
+
+/// Splits `all` into what every request carries and what waits behind
+/// `tool_search`. `must` stay in front whatever they are (plan mode, a goal).
+/// `mcp_deferred`: MCP servers have more tools than are offered directly.
+pub fn offer(all: Vec<Value>, coding: bool, must: &[&str], mcp_deferred: bool) -> Offer {
+    let name = |d: &Value| d.pointer("/function/name").and_then(Value::as_str).unwrap_or("").to_string();
+    let (mut core, deferred): (Vec<Value>, Vec<Value>) = all.into_iter().filter(|d| !matches!(name(d).as_str(), "tool_search" | "call_tool")).partition(|d| {
+        let n = name(d);
+        is_core(&n, coding) || must.contains(&n.as_str())
+    });
+    if !deferred.is_empty() || mcp_deferred {
+        let mut index: Vec<String> = deferred.iter().map(|d| format!("{}: {}", name(d), gist(&name(d), d.pointer("/function/description").and_then(Value::as_str).unwrap_or("")))).collect();
+        if mcp_deferred {
+            index.push("the tools of connected services (MCP): search by server, operation or field".into());
+        }
+        core.push(def(
+            "tool_search",
+            &format!(
+                "Get the parameters of a tool that is not listed here, by what you want to do or by exact names (\"select:cron,spawn\"). Then run it with call_tool (its name and an arguments object). More tools: {}.",
+                index.join("; ")
+            ),
+            json!({ "type": "object", "properties": { "query": { "type": "string", "minLength": 1, "description": "What the tool should do, or select:name1,name2" } }, "required": ["query"] }),
+        ));
+        core.push(def(
+            "call_tool",
+            "Run a tool that tool_search returned: its exact name and an arguments object matching its parameters.",
+            json!({ "type": "object", "properties": { "name": { "type": "string", "minLength": 1 }, "arguments": { "type": "object" } }, "required": ["name", "arguments"], "additionalProperties": false }),
+        ));
+    }
+    Offer { core, deferred }
+}
+
+/// A stored call as the tool that ran: a `call_tool` wrapper (a held-back or
+/// MCP tool) gives the tool inside it. For code that reads the history by
+/// tool name (summaries, condensing).
+pub fn stored_call(c: &Value) -> (String, Value) {
+    let name = c.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+    let args: Value = c.pointer("/function/arguments").and_then(Value::as_str).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(Value::Null);
+    if name == "call_tool" {
+        if let Some(inner) = args.get("name").and_then(Value::as_str) {
+            return (inner.to_string(), args.get("arguments").cloned().unwrap_or(Value::Null));
+        }
+    }
+    (name.to_string(), args)
+}
+
+/// The MCP servers have more tools than are offered directly.
+pub async fn mcp_deferred(state: &AppState) -> bool {
+    let defs = state.mcp.openai_tool_definitions().await;
+    !defs.is_empty() && !mcp_tools_listed(&defs)
+}
+
+/// Whether `project` is a code project: the coding tools are offered there.
+pub fn is_code_project(project: &str) -> bool {
+    crate::coding::project::project_note(std::path::Path::new(project)).is_some()
 }
 
 /// Few and small enough to be offered directly.

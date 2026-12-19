@@ -388,7 +388,7 @@ async fn imports_a_claude_code_conversation_as_a_chat() {
     let found = punibot_core::coding::foreign::list(Some(&cwd), 10);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].title, "add a README");
-    let chat = punibot_core::coding::foreign::import(&state, &found[0]).await.unwrap();
+    let chat = punibot_core::coding::foreign::import(&state, &found[0]).await.unwrap().chat_id;
     let key = local_session_key(&chat);
     let db = state.db.lock().unwrap();
     let roles: Vec<String> = db.get_messages(&key).unwrap().iter().map(|m| m.role.clone()).collect();
@@ -397,6 +397,173 @@ async fn imports_a_claude_code_conversation_as_a_chat() {
     let kinds: Vec<String> = events.iter().filter_map(|e| e["event"].as_str().map(str::to_string)).collect();
     assert_eq!(kinds, ["user_message", "message", "stream_end", "turn_end"]);
     drop(db);
+    // Deleted here, it is not brought back by the pass that follows Claude
+    // Code; imported again by hand, it becomes a new chat.
+    assert!(state.db.lock().unwrap().delete_session(&key).unwrap());
+    state.config.write().await.tools.coding.sync_sources = vec!["claude".into()];
+    punibot_core::coding::foreign::sync_pass(&state).await;
+    let chats = |state: &AppState| state.db.lock().unwrap().list_sessions(None).unwrap().len();
+    assert_eq!(chats(&state), 0, "the pass brought a deleted chat back");
+    let again = punibot_core::coding::foreign::import(&state, &found[0]).await.unwrap();
+    assert!(!again.existed && again.chat_id != chat);
+    assert_eq!(chats(&state), 1);
+
+    // A Codex rollout is known by its session id: archived by Codex (moved
+    // into `archived_sessions/`), its chat still syncs from the new place.
+    let live = home.join(".codex").join("sessions").join("2026").join("12").join("19");
+    std::fs::create_dir_all(&live).unwrap();
+    let rollout = |turns: &[(&str, &str)]| {
+        let mut lines = vec![json!({"timestamp":"2026-12-19T09:00:00Z","type":"session_meta","payload":{"id":"0199-codex","cwd":cwd,"source":"cli"}})];
+        for (q, a) in turns {
+            lines.push(json!({"timestamp":"2026-12-19T09:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":q}]}}));
+            lines.push(json!({"timestamp":"2026-12-19T09:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":a}]}}));
+        }
+        lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n") + "\n"
+    };
+    let name = "rollout-2026-12-19T09-00-00-0199-codex.jsonl";
+    std::fs::write(live.join(name), rollout(&[("fix it", "fixed")])).unwrap();
+    let codex = punibot_core::coding::foreign::list_from(None, Some("codex"), 10);
+    assert_eq!((codex.len(), codex[0].id.as_str()), (1, "0199-codex"));
+    let key = local_session_key(&punibot_core::coding::foreign::import(&state, &codex[0]).await.unwrap().chat_id);
+    let archived = home.join(".codex").join("archived_sessions");
+    std::fs::create_dir_all(&archived).unwrap();
+    std::fs::remove_file(live.join(name)).unwrap();
+    std::fs::write(archived.join(name), rollout(&[("fix it", "fixed"), ("and the tests", "done")])).unwrap();
+    assert_eq!(punibot_core::coding::foreign::sync_chat(&state, &key).await, Ok(2));
+    let texts: Vec<String> = state.db.lock().unwrap().get_messages(&key).unwrap().into_iter().map(|m| m.content).collect();
+    assert_eq!(texts, ["fix it", "fixed", "and the tests", "done"]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Keeping an imported chat in sync never loses what was said here and never
+/// adds a message twice: a chat that went on here keeps its own messages
+/// through every later sync, two syncs at once add once, a running turn is
+/// left alone, a source that rewrote its earlier messages adds nothing out of
+/// place, a vanished source leaves the chat as it is, an edited chat with as
+/// many messages as the import is not rebuilt, and a chat of the first
+/// version (no counts kept) is not filled a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn syncing_an_imported_chat_keeps_what_was_said_here() {
+    use punibot_core::coding::foreign::{self, ForeignSession};
+    use punibot_core::db::StoredMessage;
+    let (state, root) = test_state("http://127.0.0.1:9/v1");
+    // A Claude Code transcript of (prompt, answer) turns.
+    let write = |file: &std::path::Path, turns: &[(&str, &str)]| {
+        let mut lines = Vec::new();
+        for (i, (q, a)) in turns.iter().enumerate() {
+            lines.push(json!({"type":"user","uuid":format!("u{i}{q}"),"message":{"role":"user","content":q}}).to_string());
+            lines.push(json!({"type":"assistant","uuid":format!("a{i}{a}"),"message":{"id":format!("m{i}{a}"),"role":"assistant","content":[{"type":"text","text":a}]}}).to_string());
+        }
+        std::fs::write(file, lines.join("\n") + "\n").unwrap();
+    };
+    let session = |file: &std::path::Path| ForeignSession {
+        source: "claude",
+        path: file.to_path_buf(),
+        id: file.to_string_lossy().to_string(),
+        cwd: String::new(),
+        title: "t".into(),
+        turns: 1,
+        modified_ms: 0,
+    };
+    let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+    let say_here = |key: &str, role: &str, text: &str| {
+        let m = StoredMessage { role: role.into(), content: text.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis() };
+        state.db.lock().unwrap().append_message(key, &m).unwrap();
+    };
+
+    // A chat that went on here keeps its own words through every later sync.
+    let file = root.join("conv.jsonl");
+    let mut turns = vec![("p1", "r1")];
+    write(&file, &turns);
+    let chat = foreign::import(&state, &session(&file)).await.unwrap().chat_id;
+    let key = local_session_key(&chat);
+    assert_eq!(texts(&key), ["p1", "r1"]);
+    turns.push(("p2", "r2"));
+    write(&file, &turns);
+    assert_eq!(foreign::sync_chat(&state, &key).await, Ok(2));
+    say_here(&key, "user", "here q");
+    say_here(&key, "assistant", "here a");
+    turns.push(("p3", "r3"));
+    write(&file, &turns);
+    assert_eq!(foreign::sync_chat(&state, &key).await, Ok(2));
+    turns.push(("p4", "r4"));
+    write(&file, &turns);
+    assert_eq!(foreign::sync_chat(&state, &key).await, Ok(2));
+    assert_eq!(texts(&key), ["p1", "r1", "p2", "r2", "here q", "here a", "p3", "r3", "p4", "r4"]);
+    // Two syncs at once (opening the chat, the minute pass) add it once.
+    turns.push(("p5", "r5"));
+    write(&file, &turns);
+    let (a, b) = tokio::join!(foreign::sync_chat(&state, &key), foreign::sync_chat(&state, &key));
+    assert_eq!(a.unwrap() + b.unwrap(), 2);
+    assert_eq!(texts(&key)[8..], ["p4", "r4", "p5", "r5"]);
+    // A running turn is left alone; afterwards the sync catches up.
+    let (cancel, _rx) = tokio::sync::watch::channel(false);
+    state.active_turns.write().await.insert(chat.clone(), punibot_core::state::ActiveTurn { turn_id: "t".into(), started_at: 0.0, cancel });
+    turns.push(("p6", "r6"));
+    write(&file, &turns);
+    assert_eq!(foreign::sync_chat(&state, &key).await, Ok(0));
+    assert_eq!(texts(&key).len(), 12);
+    state.active_turns.write().await.remove(&chat);
+    assert_eq!(foreign::sync_chat(&state, &key).await, Ok(2));
+    // The other CLI rewrote what came before (rewound, compacted): nothing
+    // is added out of place, and what comes after that is added again.
+    let before = texts(&key);
+    write(&file, &[("x1", "y1"), ("x2", "y2"), ("x3", "y3"), ("x4", "y4"), ("x5", "y5"), ("x6", "y6"), ("x7", "y7"), ("x8", "y8")]);
+    assert_eq!(foreign::sync_chat(&state, &key).await, Ok(0));
+    assert_eq!(texts(&key), before);
+    write(&file, &[("x1", "y1"), ("x2", "y2"), ("x3", "y3"), ("x4", "y4"), ("x5", "y5"), ("x6", "y6"), ("x7", "y7"), ("x8", "y8"), ("x9", "y9")]);
+    assert_eq!(foreign::sync_chat(&state, &key).await, Ok(2));
+    assert_eq!(texts(&key)[before.len()..], ["x9", "y9"]);
+    // The source is gone: an error, and the chat stays as it is.
+    let kept = texts(&key);
+    std::fs::remove_file(&file).unwrap();
+    assert!(foreign::sync_chat(&state, &key).await.is_err());
+    assert_eq!(texts(&key), kept);
+    // The thread shows the turns that came in: each its own, after the chat's.
+    let (events, _, _) = state.db.lock().unwrap().get_thread_events(&key, 1000).unwrap();
+    let asked: Vec<&str> = events.iter().filter(|e| e["event"] == "user_message").filter_map(|e| e["text"].as_str()).collect();
+    assert_eq!(asked, ["p1", "p2", "p3", "p4", "p5", "p6", "x9"]);
+
+    // An untouched chat edited here (the last prompt changed and answered
+    // again: as many messages as before) is not rebuilt over.
+    let file = root.join("edited.jsonl");
+    let mut turns = vec![("q1", "s1"), ("q2", "s2")];
+    write(&file, &turns);
+    let key = local_session_key(&foreign::import(&state, &session(&file)).await.unwrap().chat_id);
+    let at = state.db.lock().unwrap().get_messages(&key).unwrap()[2].created_at_ms;
+    state.db.lock().unwrap().truncate_from_time(&key, at).unwrap();
+    say_here(&key, "user", "q2 edited");
+    say_here(&key, "assistant", "s2 again");
+    turns.push(("q3", "s3"));
+    write(&file, &turns);
+    assert_eq!(foreign::sync_chat(&state, &key).await, Ok(2));
+    assert_eq!(texts(&key), ["q1", "s1", "q2 edited", "s2 again", "q3", "s3"]);
+
+    // A chat imported by the first version kept only source and path.
+    let file = root.join("old.jsonl");
+    let mut turns = vec![("l1", "m1")];
+    write(&file, &turns);
+    let key = local_session_key(&foreign::import(&state, &session(&file)).await.unwrap().chat_id);
+    let first_version = |key: &str| {
+        state.db.lock().unwrap().update_metadata(key, |m| {
+            m.insert("imported_from".into(), json!({ "source": "claude", "path": file.to_string_lossy() }));
+        })
+    };
+    first_version(&key).unwrap();
+    turns.push(("l2", "m2"));
+    write(&file, &turns);
+    foreign::sync_chat(&state, &key).await.unwrap();
+    assert_eq!(texts(&key), ["l1", "m1", "l2", "m2"], "nothing said here: the chat follows its source");
+    first_version(&key).unwrap();
+    say_here(&key, "user", "local");
+    turns.push(("l3", "m3"));
+    write(&file, &turns);
+    foreign::sync_chat(&state, &key).await.unwrap();
+    assert_eq!(texts(&key), ["l1", "m1", "l2", "m2", "local"], "what is new cannot be told: nothing added twice");
+    turns.push(("l4", "m4"));
+    write(&file, &turns);
+    assert_eq!(foreign::sync_chat(&state, &key).await, Ok(2));
+    assert_eq!(texts(&key), ["l1", "m1", "l2", "m2", "local", "l4", "m4"]);
     let _ = std::fs::remove_dir_all(root);
 }
 

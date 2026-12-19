@@ -235,6 +235,10 @@ pub(crate) async fn run_check(state: &AppState, cfg: &Config, scope: &WorkspaceS
     if let Some(refused) = shell::guard_command(cfg, scope, command, None, None, false).await {
         return lasting(refused);
     }
+    // The owner's rules as they are now, not as they were when the job was made.
+    if let Some(refused) = crate::rules::veto_now(cfg, true, "exec", &serde_json::json!({ "command": command }), scope) {
+        return lasting(refused);
+    }
     let picked = match shell_pick::pick(command, None) {
         Ok(p) => p,
         Err(e) => return lasting(e),

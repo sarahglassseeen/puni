@@ -618,22 +618,23 @@ async fn the_users_name_stays_and_failures_are_silent() {
     assert!(b.title(&fork).ends_with("(fork)"));
     assert!(b.requests().len() <= 1);
 
-    // No model, then only a greeting: the beginning of the message stays, and the next answer is another chance.
+    // Only a greeting: nothing to name yet, so no call at all.
     let b = Bench::new(|i, _| match i {
         0 => (401, "{}".into()),
-        1 => text("NONE"),
         _ => text("Lịch trình Đà Lạt ba ngày"),
     })
     .await;
     let key = b.chat("hello", &[(true, "chào bạn"), (false, "Chào!")]);
+    titles::spawn(&b.state, &key, "chào bạn", "Chào!");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(b.requests().is_empty() && b.title(&key) == "chào bạn");
+    // A matter, but no model: the beginning of the message stays, and the next answer is another chance.
+    b.chat("hello", &[(true, "lên lịch đi Đà Lạt 3 ngày"), (false, "Ngày 1 …")]);
     for n in 1..=2 {
-        titles::spawn(&b.state, &key, "chào bạn", "Chào!");
+        titles::spawn(&b.state, &key, "lên lịch đi Đà Lạt 3 ngày", "Ngày 1 …");
         soon(|| b.requests().len() == n).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(b.title(&key), "chào bạn");
     }
-    b.chat("hello", &[(true, "lên lịch đi Đà Lạt 3 ngày"), (false, "Ngày 1 …")]);
-    titles::spawn(&b.state, &key, "lên lịch đi Đà Lạt 3 ngày", "Ngày 1 …");
     soon(|| b.title(&key) == "Lịch trình Đà Lạt ba ngày").await;
-    assert!(user_text(&b.requests()[2]).contains("USER: chào bạn\n\nUSER: lên lịch"));
+    assert!(user_text(&b.requests()[1]).contains("USER: chào bạn\n\nUSER: lên lịch"));
 }

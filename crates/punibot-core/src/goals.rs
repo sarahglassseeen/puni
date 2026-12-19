@@ -451,7 +451,14 @@ const JUDGE_ROOM: usize = 46_000;
 /// cannot be read: then the completion stands.
 pub async fn judge(state: &AppState, chain: &[ResolvedModelRuntime], goal: &Goal, ev: &Evidence<'_>, cancel: watch::Receiver<bool>) -> Option<Judgement> {
     let mut rt = chain.first()?.clone();
+    // The judge thinks as the model is set up to, not at the level the chat chose (`crate::effort`).
+    if rt.chat_effort {
+        rt.reasoning_effort = rt.preset_effort.clone();
+        rt.chat_effort = false;
+    }
     rt.temperature = 0.0;
+    // Behind the scenes: an empty or cut verdict is not asked for with more room.
+    rt.background = true;
     // Room for thinking and the list of requirements, but not for an essay.
     rt.max_tokens = rt.max_tokens.clamp(4_096, 8_192);
     let window = if rt.context_window_tokens == 0 { 128_000 } else { rt.context_window_tokens };
@@ -476,7 +483,7 @@ pub async fn judge(state: &AppState, chain: &[ResolvedModelRuntime], goal: &Goal
     let system = crate::templates::render("agent/goal_judge.md", json!({ "part": "system" }));
     let messages = [json!({ "role": "user", "content": user })];
     let chain: Vec<ResolvedModelRuntime> = std::iter::once(rt).chain(chain.iter().skip(1).cloned()).collect();
-    let ask = crate::runner::ask_counted(state, &chain, &system, &messages, &[], cancel);
+    let ask = crate::runner::ask_counted_as(state, "judge", &chain, &system, &messages, &[], cancel);
     let (resp, _) = tokio::time::timeout(JUDGE_TIME, ask).await.ok()?.ok()?;
     // Some servers put the whole answer into the reasoning.
     read_judgement(&resp.content).or_else(|| if resp.content.trim().is_empty() { read_judgement(&resp.reasoning) } else { None })

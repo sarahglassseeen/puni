@@ -78,15 +78,36 @@ pub trait Host: Send + Sync {
     fn refuses(&self, _name: &str, _args: &Value) -> Option<String> {
         None
     }
+    /// What the owner's rules say about the calls of a round, all at once
+    /// (`crate::rules`): for each, why it may not run. Empty: nothing to say.
+    async fn vetoes(&self, _calls: &[(&str, &Value)]) -> Vec<Option<String>> {
+        Vec::new()
+    }
 }
 
 /// Puts the calls of a reply right, also in the reply itself: the history must
-/// hold names and arguments every provider accepts.
-pub fn prepare(tools: &[Value], calls: &mut [ToolCall], cut_by_limit: bool) -> Vec<Prepared> {
+/// hold names and arguments every provider accepts. `deferred`: tools the turn
+/// holds back behind `tool_search` (`tools::offer`); they may be called by
+/// their name or through `call_tool`.
+pub fn prepare(tools: &[Value], deferred: &[Value], calls: &mut [ToolCall], cut_by_limit: bool) -> Vec<Prepared> {
     calls
         .iter_mut()
         .map(|c| {
-            let p = repair::prepare(tools, &c.name, &c.arguments, cut_by_limit);
+            if let Some(p) = deferred_call(tools, deferred, c, cut_by_limit) {
+                return p;
+            }
+            let mut p = repair::prepare(tools, &c.name, &c.arguments, cut_by_limit);
+            // A patch written as a shell command, where apply_patch is held back.
+            let patch = deferred.iter().find(|d| d.pointer("/function/name").and_then(Value::as_str) == Some("apply_patch"));
+            if let (Some(def), true) = (patch, p.error.as_deref().is_some_and(|e| e.contains("patches are applied by the tool apply_patch"))) {
+                let both: Vec<Value> = tools.iter().cloned().chain(std::iter::once(def.clone())).collect();
+                p = repair::prepare(&both, &c.name, &c.arguments, cut_by_limit);
+                if p.error.is_none() && p.name == "apply_patch" {
+                    c.name = "call_tool".into();
+                    c.arguments = json!({ "name": p.name, "arguments": p.args }).to_string();
+                    return p;
+                }
+            }
             let valid = serde_json::from_str::<Value>(&c.arguments).is_ok_and(|v| v.is_object());
             if p.error.is_none() {
                 // As it was written, unless something had to be mended.
@@ -106,6 +127,50 @@ pub fn prepare(tools: &[Value], calls: &mut [ToolCall], cut_by_limit: bool) -> V
             p
         })
         .collect()
+}
+
+/// A call to a tool the request does not list but the turn holds back: by its
+/// name (a model that knows it from before, or guessed it), or through
+/// `call_tool`. It runs as the real tool, so approvals, hooks, plan mode and
+/// the owner's rules see what it does. The history holds it as a `call_tool`
+/// call, which the request does list: some providers refuse calls to tools
+/// they were not given.
+fn deferred_call(tools: &[Value], deferred: &[Value], c: &mut ToolCall, cut_by_limit: bool) -> Option<Prepared> {
+    if deferred.is_empty() {
+        return None;
+    }
+    let wrapped = repair::resolve_name(tools, &c.name) == Some("call_tool");
+    let (name, raw) = if wrapped {
+        let v = match repair::parse_args(&c.arguments) {
+            repair::Parsed::Good(v) | repair::Parsed::Mended(v) => v,
+            _ => return None,
+        };
+        let name = v.get("name").and_then(Value::as_str)?.to_string();
+        let args = v.get("arguments").cloned().filter(|a| !a.is_null()).unwrap_or_else(|| json!({}));
+        // Arguments sent as a string of JSON.
+        let raw = match args {
+            Value::String(s) => s,
+            a => a.to_string(),
+        };
+        (name, raw)
+    } else {
+        if repair::resolve_name(tools, &c.name).is_some() {
+            return None;
+        }
+        (c.name.clone(), c.arguments.clone())
+    };
+    let real = repair::resolve_name(deferred, &name)?.to_string();
+    // The name as written: its other spellings carry meaning (KillShell ends a session).
+    let mut p = repair::prepare(deferred, &name, &raw, cut_by_limit);
+    if let Some(e) = p.error.as_mut() {
+        // It may never have seen the parameters: they come with the error.
+        if let Some(params) = deferred.iter().find(|d| d.pointer("/function/name").and_then(Value::as_str) == Some(real.as_str())).and_then(|d| d.pointer("/function/parameters")) {
+            e.push_str(&format!("\n\nThe parameters of {real}: {params}"));
+        }
+    }
+    c.name = "call_tool".into();
+    c.arguments = json!({ "name": p.name, "arguments": p.args }).to_string();
+    Some(p)
 }
 
 /// Stop is handled by these tools themselves: they have something to clean up.
@@ -212,6 +277,9 @@ pub async fn run_round(w: &Worker<'_>, host: &dyn Host, calls: &[ToolCall], prep
     // Agents run side by side as well: that is what they are for.
     let looks = |p: &Prepared| p.error.is_none() && (p.name == "spawn" || crate::tools::reads_only(w.state, &p.name, &p.args));
     let mut out: Vec<Done> = Vec::with_capacity(calls.len());
+    // The owner's rules first, for the whole round in one go.
+    let asked: Vec<(&str, &Value)> = prepared.iter().map(|p| (p.name.as_str(), &p.args)).collect();
+    let vetoes = host.vetoes(&asked).await;
     let mut i = 0;
     while i < calls.len() {
         // A run of calls that only look, or one call of any other kind.
@@ -227,6 +295,13 @@ pub async fn run_round(w: &Worker<'_>, host: &dyn Host, calls: &[ToolCall], prep
             let (c, p) = (&calls[k], &prepared[k]);
             if *cancel.borrow() {
                 settled.push((k, not_run(&c.id, p, "Not run: the user stopped the work before this call.".into())));
+                continue;
+            }
+            if let Some(why) = vetoes.get(k).cloned().flatten().filter(|_| p.error.is_none()) {
+                host.started(&c.id, &p.name, &p.args).await;
+                let d = not_run(&c.id, p, why);
+                host.finished(&d).await;
+                settled.push((k, d));
                 continue;
             }
             match admit(w, host, p, cancel).await {
@@ -261,7 +336,13 @@ pub async fn run_round(w: &Worker<'_>, host: &dyn Host, calls: &[ToolCall], prep
 
 /// A result as a message of the conversation.
 pub fn result_message(d: &Done) -> Value {
-    json!({ "role": "tool", "tool_call_id": d.id, "name": d.name, "content": d.output })
+    result_message_as(d, &d.name)
+}
+
+/// A result under the name its call has in the history (`call_tool` for a tool
+/// that was held back): Gemini matches results to calls by name.
+pub fn result_message_as(d: &Done, name: &str) -> Value {
+    json!({ "role": "tool", "tool_call_id": d.id, "name": name, "content": d.output })
 }
 
 #[cfg(test)]
@@ -300,6 +381,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn held_back_tools_run_as_themselves_and_are_kept_as_call_tool() {
+        let def = |n: &str, props: Value| json!({ "type": "function", "function": { "name": n, "description": n, "parameters": { "type": "object", "properties": props } } });
+        let core = vec![def("exec", json!({ "command": { "type": "string" } })), def("call_tool", json!({ "name": { "type": "string" }, "arguments": { "type": "object" } }))];
+        let held = vec![
+            def("exec_session", json!({ "session_id": { "type": "string" }, "terminate": { "type": "boolean" } })),
+            def("apply_patch", json!({ "edits": { "type": "array" }, "patch": { "type": "string" } })),
+        ];
+        let mut calls = vec![
+            call("a", "KillShell", json!({ "shell_id": "s1" })),
+            call("b", "call_tool", json!({ "name": "exec_session", "arguments": { "session_id": "s2" } })),
+            call("c", "exec", json!({ "command": "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch\nEOF" })),
+        ];
+        let p = prepare(&core, &held, &mut calls, false);
+        assert_eq!((p[0].name.as_str(), p[0].args["terminate"].as_bool()), ("exec_session", Some(true)), "KillShell still ends it");
+        assert_eq!((p[1].name.as_str(), p[1].args["session_id"].as_str()), ("exec_session", Some("s2")));
+        assert_eq!(p[2].name, "apply_patch", "{:?}", p[2].error);
+        // The history only holds calls the request offers.
+        assert!(calls.iter().all(|c| c.name == "call_tool"));
+        let wrapped: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(wrapped["name"], "exec_session");
+        assert_eq!(crate::tools::stored_call(&json!({ "function": { "name": "call_tool", "arguments": calls[2].arguments } })).0, "apply_patch");
+    }
+
     fn call(id: &str, name: &str, args: Value) -> ToolCall {
         ToolCall { id: id.into(), name: name.into(), arguments: args.to_string(), extra: None }
     }
@@ -318,7 +423,7 @@ mod tests {
         let tools = crate::tools::tool_definitions_for_scope(state, &cfg, Some(&scope)).await;
         // (Temporary: checkpoints would go to the data folder of whoever runs the tests.)
         let w = Worker { state, cfg: &cfg, scope: &scope, session_key: "websocket:t", chat_id: "t", turn_id: "t1", prompt: "", reader: "websocket:t", tools: &tools, can_ask: false, temporary: true, wakes: false, round_chars: 100_000 };
-        let prepared = prepare(&tools, &mut calls, false);
+        let prepared = prepare(&tools, &[], &mut calls, false);
         *t.began.lock().unwrap() = Some(Instant::now());
         (run_round(&w, t, &calls, &prepared, cancel).await, calls)
     }

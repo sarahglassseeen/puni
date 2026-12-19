@@ -115,7 +115,9 @@ impl Trace {
     fn add(&mut self, call_msg: &Value, failures: usize) {
         self.failures += failures;
         for c in calls(call_msg) {
-            let name = call_name(c);
+            // A held-back tool is stored as a call_tool wrapper: count what ran.
+            let (name, v) = crate::tools::stored_call(c);
+            let name = name.as_str();
             let key = if name.len() <= 64 && (self.kinds.len() < 16 || self.kinds.contains_key(name)) { name } else { "other" };
             *self.kinds.entry(key.to_string()).or_default() += 1;
             let (items, field) = match name {
@@ -124,8 +126,7 @@ impl Trace {
                 "load_skill" | "skill" => (&mut self.skills, "name"),
                 _ => continue,
             };
-            let args = c.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("");
-            if let Ok(v) = serde_json::from_str::<Value>(args) {
+            {
                 if let Some(s) = v.get(field).and_then(Value::as_str) {
                     remember(items, s);
                 }
@@ -240,7 +241,7 @@ pub fn condense(msgs: &mut Vec<Value>) -> Option<Condensed> {
     let mut last_todo = true;
     let mut eligible = Vec::new();
     for &(start, end, failures) in older.iter().rev() {
-        if last_todo && calls(&msgs[start]).iter().any(|c| call_name(c) == "todo_write") {
+        if last_todo && calls(&msgs[start]).iter().any(|c| call_name(c) == "todo_write" || crate::tools::stored_call(c).0 == "todo_write") {
             last_todo = false;
             continue;
         }

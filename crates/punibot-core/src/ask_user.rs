@@ -86,7 +86,7 @@ static OPEN: Waiting<Asked, Reply> = Waiting::new();
 pub fn tool_definition() -> Value {
     json!({ "type": "function", "function": {
         "name": "ask_user",
-        "description": "Let the user decide something, with options to pick from; the work waits for the answer. Use it when the decision is the user's and changes what you do: what they want, a trade-off only they can weigh, something costly or hard to undo. Do not use it for what you can find out (read, search, try it), for small choices with an obvious default (take it and say so), or to ask whether to go on. Look first, then ask everything you need in one call. Put the option you recommend first and end its label with \"(Recommended)\". The user can always write their own answer, so add no \"Other\" option. Write in the user's language.",
+        "description": "Let the user choose between options; the work waits for the answer. Only for decisions that are theirs and change what you do (what they want, a trade-off, something costly or hard to undo); not for what you can find out, small choices with an obvious default, or whether to go on. Ask everything in one call, the recommended option first with its label ending in \"(Recommended)\", no \"Other\" option. When the request itself is unclear, ask in plain words instead. Write in the user's language.",
         "parameters": {
             "type": "object",
             "properties": {

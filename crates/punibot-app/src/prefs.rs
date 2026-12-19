@@ -42,6 +42,20 @@ pub struct Prefs {
     pub mascot_v2_migrated: bool,
     /// What the mascot wears (`punibot_mascot::Outfit::id`).
     pub mascot_outfit: String,
+    /// Why the desktop pet went back into the app (shown in Settings and the
+    /// mascot's menu until it is tried again or makes it onto the desktop).
+    pub mascot_pet_error: Option<PetFailure>,
+}
+
+/// Why the desktop pet could not stay on the desktop.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PetFailure {
+    /// gpu (no adapter or device), dcomp (no transparent layer), driver (the
+    /// graphics driver crashed), crash, spawn (the process did not start) or start.
+    pub kind: String,
+    /// The technical reason: what the pet said and how it ended.
+    pub detail: String,
 }
 
 impl Default for Prefs {
@@ -64,6 +78,7 @@ impl Default for Prefs {
             mascot_desktop_pos: None,
             mascot_v2_migrated: false,
             mascot_outfit: punibot_mascot::Outfit::default().id().into(),
+            mascot_pet_error: None,
         }
     }
 }
@@ -104,5 +119,14 @@ mod tests {
         assert!(!p.mascot_enabled);
         assert!(!p.mascot_v2_migrated);
         assert!(p.mascot_desktop_mode);
+        assert_eq!(p.mascot_pet_error, None);
+    }
+
+    #[test]
+    fn the_desktop_pets_failure_is_kept() {
+        let mut p = Prefs::default();
+        p.mascot_pet_error = Some(PetFailure { kind: "dcomp".into(), detail: "no DirectComposition".into() });
+        let back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.mascot_pet_error, p.mascot_pet_error);
     }
 }

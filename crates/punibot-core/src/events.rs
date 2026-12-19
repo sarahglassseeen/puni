@@ -254,6 +254,12 @@ pub enum AgentEvent {
         #[serde(default)]
         asking: bool,
     },
+    /// The thinking level of a chat was chosen (`crate::effort`); `None` is
+    /// Auto, the model's own setting. Only on the bus, never stored.
+    ChatEffort {
+        #[serde(default)]
+        effort: Option<String>,
+    },
     /// The model feels this at this point of its answer (`crate::mood`).
     Mood {
         #[serde(default)]
@@ -330,5 +336,13 @@ mod tests {
         assert!(matches!(asked, AgentEvent::QuestionResolved { answers, .. } if answers[0].picked == ["SQLite"]));
         assert!(matches!(AgentEvent::from_value(&json!({"event": "plan", "id": "p", "title": "T", "plan": "x"})), AgentEvent::Plan { path, .. } if path.is_empty()));
         assert!(matches!(AgentEvent::from_value(&json!({"event": "plan_mode", "on": true})), AgentEvent::PlanMode { on: true, asking: false }));
+    }
+
+    #[test]
+    fn a_chats_thinking_level_parses() {
+        let set = AgentEvent::from_value(&json!({"event": "chat_effort", "chat_id": "c", "effort": "high"}));
+        assert!(matches!(set, AgentEvent::ChatEffort { effort: Some(e) } if e == "high"));
+        assert!(matches!(AgentEvent::from_value(&json!({"event": "chat_effort", "chat_id": "c", "effort": null})), AgentEvent::ChatEffort { effort: None }));
+        assert!(matches!(AgentEvent::from_value(&json!({"event": "chat_effort"})), AgentEvent::ChatEffort { effort: None }));
     }
 }

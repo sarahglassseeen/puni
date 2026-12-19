@@ -639,12 +639,9 @@ fn pieces(records: &[HistoryEntry]) -> Vec<Piece> {
 
 /// Dream reads more and may answer longer than the other helpers.
 fn dream_runtime(cfg: &Config) -> ResolvedModelRuntime {
-    let mut rt = utility_runtime(cfg, None);
-    if rt.preset_name != cfg.agents.defaults.utility_model.trim() {
-        let own = resolve_model_runtime(cfg, None).max_tokens;
-        rt.max_tokens = if own == 0 { 4_000 } else { own.min(4_000) };
-    }
-    rt
+    let name = cfg.agents.defaults.utility_model.trim();
+    let rt = if cfg.agents.defaults.model_presets.contains_key(name) { resolve_model_runtime(cfg, Some(name)) } else { resolve_model_runtime(cfg, None) };
+    crate::config::background_runtime(&rt, 4_000)
 }
 
 enum Trouble {

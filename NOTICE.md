@@ -17,8 +17,12 @@ licences apply to the parts named here.
   - `coding/commands.rs`: custom slash commands (`$ARGUMENTS`, `$1`…`$9`,
     `@path`, `` !`cmd` ``).
   - `coding/project.rs`: instruction files read from the repository root down.
-  - `coding/foreign.rs`: importing Claude Code and Codex transcripts and
-    repairing their tool-call history (three bugs of the original fixed).
+  - `coding/foreign/` (was `foreign.rs`): importing Claude Code and Codex
+    transcripts and repairing their tool-call history (three bugs of the
+    original fixed). The other sources there (MiniMax Agent, Aizen, pi, Qoder,
+    OpenCode, Kilo, Grok CLI, WorkBuddy/CodeBuddy, Qwen Code, Gemini CLI,
+    Antigravity) were written for PUNI from the files those programs keep on
+    the user's computer and their public documentation; no code was copied.
   - `coding/approval.rs`: approval modes and the read-only shell command rules.
   - `coding/code_search.rs`: identifier tokenizer, symbol chunking and BM25 ranking.
   - `coding/lsp.rs`: the LSP tool set (definition, references, hover, symbols,
@@ -104,6 +108,23 @@ ideas and numbers were taken; the code is PUNI's own, drawn with egui.
 | zai-org/ZCode (design notes) | a group of steps that narrates the current step, then sums it up by kind; "finished while you were away" marks |
 | zed-industries/zed, block/goose | the state of a step on its icon, not in a spinner after it |
 | Emil Kowalski, Rauno Freiberg, Vercel Web Interface Guidelines, Apple HIG, Material 3, Fluent | timing by how often a thing is used, nothing animated on a key press, concentric corners, layered shadows, contrast of small grey text and orange buttons |
+
+## Rule enforcement studied on December 18, 2026
+
+The owner's rules (Settings → Rules, `punibot-core/src/rules.rs`) follow how
+these vendors and papers make models keep to a policy. Only ideas were taken;
+the code and the wording are PUNI's own, and none of their services is called.
+
+| Source | What PUNI took up |
+|---|---|
+| OpenAI Model Spec (chain of command), "The Instruction Hierarchy" (Wallace et al., 2024), GPT-4.1 and GPT-5 prompting guides | rules in the system prompt, the order of precedence spelled out, text from outside without authority, instructions at the start and a reminder at the end, no contradicting rules |
+| Anthropic prompting guides, Claude Code (CLAUDE.md as a reminder that overrides), Constitutional Classifiers | the reminder behind every message, judging an answer together with its request |
+| AWS Bedrock Guardrails (word filters, Automated Reasoning checks) | forbidden phrases found without a model; findings with the rule that was broken, fed back for a rewrite in a few rounds |
+| NVIDIA NeMo Guardrails (self-check output rail), Guardrails AI (validators with reask, refrain) | a separate call that checks every answer before it is shown; rewrite, then show with a warning or refuse |
+| Claude Code (CLAUDE.md, PreToolUse hooks, deny rules), OpenAI Codex (AGENTS.md skipped in untrusted projects, `.rules` with forbidden decisions), Cursor and Windsurf rules, Kiro steering, Gemini CLI (policy engine, fingerprinted project hooks), the "Rules File Backdoor" report by Pillar Security | rules in `RULES.md` files with one rule per heading, a project's file only after the owner approved its text, hidden characters taken out, forbidden commands, paths and phrases refused in code before a call runs, a separate check of the actions of a round |
+| Anthropic's tool search tool and Claude Code's deferred tools, OpenAI's `tool_search`, Cursor's dynamic context discovery | rarely used tools held back behind `tool_search` and called by name or through `call_tool`, the tool list unchanged within a turn |
+| DeepSeek thinking mode documentation | `thinking: disabled` for calls behind the scenes, which "low" does not turn off |
+| Liu et al. "Lost in the Middle" (2023), Li et al. on instruction drift (2024), IFScale (2025), RuLES (Mu et al., 2023), IFEval (Zhou et al., 2023), Huang et al. on self-correction (2023) | reminders against drift, few short checkable rules, feedback from outside the model instead of asking it to look again |
 
 ## nanobot
 

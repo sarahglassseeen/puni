@@ -218,7 +218,7 @@ fn kinds_at(dir: &Path) -> Vec<ProjectKind> {
 
 /// Folders never taken as a project: the home folder and drive roots (a stray
 /// package.json there is not a project).
-fn is_outer(dir: &Path) -> bool {
+pub(crate) fn is_outer(dir: &Path) -> bool {
     dir.parent().is_none() || dirs::home_dir().is_some_and(|h| h == dir)
 }
 

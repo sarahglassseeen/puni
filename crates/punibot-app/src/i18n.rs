@@ -216,6 +216,11 @@ tr_table! {
         model: "Model", "Model";
         default_model: "Mặc định", "Default";
         thinking: "Suy luận", "Thinking";
+        effort_tip: "Model suy nghĩ kỹ đến đâu trong chat này. Tự chọn: theo cài đặt của model.", "How hard the model thinks in this chat. Auto: the model's own setting.";
+        effort_menu_title: "Mức suy luận cho chat này", "Thinking effort for this chat";
+        effort_auto_of: "Tự chọn (theo model: {e})", "Auto (model's setting: {e})";
+        effort_model_default: "mặc định", "default";
+        effort_next_turn: "Áp dụng từ tin nhắn sau", "Applies from your next message";
         working: "Đang làm việc…", "Working…";
         empty_hint: "Hỏi bất cứ điều gì, kéo thả file vào đây, hoặc gõ / để xem lệnh.", "Ask anything, drop files here, or type / for commands.";
         error: "Lỗi", "Error";
@@ -537,10 +542,19 @@ tr_table! {
         coding_refresh: "Kiểm tra lại", "Refresh";
         coding_terminal_opened: "Đã mở một cửa sổ dòng lệnh. Làm theo hướng dẫn trong đó rồi bấm Kiểm tra lại.", "A terminal window opened. Follow it, then press Refresh.";
         coding_import: "Nhập hội thoại từ CLI khác", "Import conversations from other CLIs";
-        coding_import_help: "Tiếp tục ở PUNI một hội thoại của Claude Code hoặc Codex; nó được chép thành một chat mới.", "Continue a Claude Code or Codex conversation in PUNI; it is copied into a new chat.";
+        coding_import_help: "Tiếp tục ở PUNI một hội thoại của Claude Code, Codex, MiniMax, Aizen, pi, Qoder, OpenCode… Nó được chép thành một chat mới; nhập lại hay mở chat ấy thì nó được đồng bộ với bản gốc.", "Continue a conversation of Claude Code, Codex, MiniMax, Aizen, pi, Qoder, OpenCode… in PUNI. It is copied into a new chat; importing it again or opening that chat syncs it with the original.";
         coding_import_btn: "Nhập", "Import";
-        coding_import_none: "Không có hội thoại nào trong ~/.claude/projects hay ~/.codex/sessions", "No conversations in ~/.claude/projects or ~/.codex/sessions";
+        coding_import_none: "Không tìm thấy hội thoại nào của các CLI lập trình trên máy này", "No conversations of coding CLIs were found on this computer";
+        coding_import_none_in: "Không có hội thoại nào của {source} để nhập", "No {source} conversations to import";
         coding_imported: "Đã nhập thành chat mới: {title}", "Imported as a new chat: {title}";
+        coding_import_all: "Tất cả", "All";
+        coding_import_loading: "Đang đọc các hội thoại…", "Reading the conversations…";
+        coding_sync_btn: "Đồng bộ", "Sync";
+        coding_synced: "Đã đồng bộ {title}: thêm {n} tin nhắn", "Synced {title}: {n} new messages";
+        coding_up_to_date: "{title} đã khớp với bản gốc", "{title} is up to date with the original";
+        coding_imported_mark: "đã nhập", "imported";
+        coding_sync_auto: "Tự đồng bộ {source}", "Keep {source} in sync";
+        coding_sync_auto_help: "Mỗi phút: hội thoại mới của {source} (từ một tuần trước) thành chat, chat đã nhập nhận thêm những gì vừa nói bên đó.", "Every minute: new {source} conversations (from a week back) become chats, and imported chats get what was just said there.";
         coding_turns: "{n} lượt", "{n} turns";
         pairing_request: "{channel} · {sender} muốn nhắn với punibot. Duyệt mã này nếu đó là bạn hoặc người bạn tin. Người đó cũng sẽ hỏi được PUNI về các chat khác của bạn.", "{channel} · {sender} wants to message punibot. Approve this code if it is you or someone you trust. They will also be able to ask PUNI about your other chats.";
         later: "Để sau", "Later";
@@ -727,6 +741,18 @@ tr_table! {
         mascot_recall_app: "Gọi về trong ứng dụng", "Recall inside app";
         mascot_click_through: "Khóa xuyên chuột (giữ Ctrl để kéo)", "Click-through lock (hold Ctrl to interact)";
         mascot_reset_all: "Đặt lại vị trí & kích thước", "Reset position & size";
+        mascot_pet_failed: "Linh vật không ra được màn hình nên đang ở trong ứng dụng.", "The mascot could not go onto the desktop, so she stays inside the app.";
+        mascot_pet_err_gpu: "Không có card đồ hoạ DirectX 12 nào trên máy vẽ được linh vật ngoài màn hình.", "No DirectX 12 graphics card on this PC could draw the mascot on the desktop.";
+        mascot_pet_err_dcomp: "Windows không tạo được lớp trong suốt (DirectComposition) để linh vật đứng trên màn hình.", "Windows could not make the transparent layer (DirectComposition) the mascot stands on.";
+        mascot_pet_err_driver: "Trình điều khiển (driver) card đồ hoạ bị lỗi khi vẽ linh vật. Cập nhật driver card đồ hoạ có thể khắc phục.", "The graphics card's driver crashed while drawing the mascot. Updating the graphics driver may fix it.";
+        mascot_pet_err_crash: "Linh vật ngoài màn hình bị dừng đột ngột nhiều lần liên tiếp.", "The desktop mascot stopped unexpectedly several times in a row.";
+        mascot_pet_err_spawn: "Không mở được tiến trình linh vật (phần mềm diệt virus có thể đã chặn).", "The mascot's process could not be started (an antivirus may have blocked it).";
+        mascot_pet_err_start: "Không khởi động được phần đồ hoạ của linh vật ngoài màn hình.", "The graphics for the desktop mascot could not be started.";
+        mascot_pet_retry: "Thử lại", "Try again";
+        mascot_pet_open_log: "Mở nhật ký", "Open log";
+        mascot_pet_detail: "Chi tiết kỹ thuật", "Technical details";
+        mascot_pet_notify_title: "Linh vật ở lại trong ứng dụng", "The mascot stays inside the app";
+        mascot_pet_notify_hint: "Xem lý do và thử lại trong Cài đặt → Chung.", "See why and try again in Settings → General.";
         mascot_size_xl: "Cỡ rất lớn", "XL size";
         mascot_size_2xl: "Cỡ siêu lớn", "2XL size";
         mascot_say_love: "Cảm ơn bạn nhiều nha! Mình vui lắm luôn!", "Thank you so much! That makes me really happy!";
@@ -747,6 +773,7 @@ pub fn all_tables() -> Vec<(&'static str, &'static [(&'static str, &'static str)
         (crate::automations_page::AutoTr::PREFIX, crate::automations_page::AutoTr::KEYS),
         (crate::skills_page::SkillsTr::PREFIX, crate::skills_page::SkillsTr::KEYS),
         (crate::steps::StepsTr::PREFIX, crate::steps::StepsTr::KEYS),
+        (crate::rules_page::RulesTr::PREFIX, crate::rules_page::RulesTr::KEYS),
     ]
 }
 

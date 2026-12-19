@@ -39,6 +39,7 @@ impl Runtime {
             crate::automation::spawn_heartbeat(st.clone());
             crate::automation::spawn_trigger_queue(st.clone());
             tokio::spawn(crate::session_search::fill_index(st.clone()));
+            crate::coding::foreign::spawn_sync_loop(st.clone());
             let cfg = st.config.read().await.clone();
             st.channels.sync_all(&st, &cfg).await;
             st.mcp.sync_from_config(&st.http, &cfg).await;

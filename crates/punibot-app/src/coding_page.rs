@@ -1,22 +1,43 @@
 //! Settings → Coding: the coding helpers (`tools.coding`), the coding CLIs
-//! installed on this computer with their sign-in state, and importing Claude
-//! Code / Codex conversations.
+//! installed on this computer with their sign-in state, and importing (and
+//! keeping in sync) conversations of other coding CLIs (`foreign`).
 
 use eframe::egui::{self, RichText};
 use punibot_core::coding::{cli_agents, foreign};
 use punibot_core::config::Config;
 use punibot_core::state::AppState;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::i18n::Tr;
 use crate::icons::Icon;
 use punibot_core::runtime::Runtime;
 
+/// Conversations of one source as listed, and which of them were imported.
+#[derive(Default, Clone)]
+struct Listing {
+    sessions: Vec<foreign::ForeignSession>,
+    imported: HashSet<String>,
+}
+
 #[derive(Default)]
 pub struct CodingPage {
     clis: Arc<Mutex<Option<Vec<cli_agents::CliStatus>>>>,
     clis_loading: Arc<Mutex<bool>>,
-    sessions: Arc<Mutex<Option<Vec<foreign::ForeignSession>>>>,
+    /// The conversations of the chosen source (`None`: all), and whether a
+    /// listing is being read.
+    sessions: Arc<Mutex<Option<Listing>>>,
+    loading: Arc<Mutex<bool>>,
+    /// Counts the listings started: one that ends after a newer one began
+    /// (another chip clicked while it was read) is thrown away.
+    listing_gen: Arc<AtomicU64>,
+    /// The sources with conversations here, and how many each has.
+    counts: Arc<Mutex<Option<Vec<(&'static str, usize)>>>>,
+    source: Option<&'static str>,
+    /// Conversations being imported or synced (`ForeignSession::key`): their
+    /// button waits, so a double click does not make two chats of one.
+    busy: Arc<Mutex<HashSet<String>>>,
     message: Arc<Mutex<Option<String>>>,
     verify_cmd: Option<String>,
 }
@@ -40,10 +61,31 @@ impl CodingPage {
         });
     }
 
-    fn load_sessions(&self, ctx: &egui::Context) {
-        let (sessions, ctx) = (self.sessions.clone(), ctx.clone());
+    /// Reads the counts and the chosen source's conversations on a thread.
+    /// `clear`: the list shown is another source's, so it goes at once.
+    fn load_sessions(&self, ctx: &egui::Context, state: &Arc<AppState>, clear: bool) {
+        let (sessions, counts, loading, latest, ctx, source, state) = (self.sessions.clone(), self.counts.clone(), self.loading.clone(), self.listing_gen.clone(), ctx.clone(), self.source, state.clone());
+        let this = {
+            let mut shown = sessions.lock().unwrap();
+            if clear {
+                *shown = None;
+            }
+            *loading.lock().unwrap() = true;
+            latest.fetch_add(1, Ordering::SeqCst) + 1
+        };
         std::thread::spawn(move || {
-            *sessions.lock().unwrap() = Some(foreign::list(None, 30));
+            *counts.lock().unwrap() = Some(foreign::counts());
+            ctx.request_repaint();
+            let list = foreign::list_from(None, source, 30);
+            // Imported, and that chat was not deleted since (else it is imported anew).
+            let exists = |chat: String| state.db.lock().unwrap().session_exists(&punibot_core::events::local_session_key(&chat));
+            let imported = list.iter().filter(|s| foreign::imported_chat(s).is_some_and(&exists)).map(|s| s.key()).collect();
+            let mut shown = sessions.lock().unwrap();
+            if latest.load(Ordering::SeqCst) != this {
+                return;
+            }
+            *shown = Some(Listing { sessions: list, imported });
+            *loading.lock().unwrap() = false;
             ctx.request_repaint();
         });
     }
@@ -53,9 +95,8 @@ impl CodingPage {
         if self.clis.lock().unwrap().is_none() {
             self.load_clis(ui.ctx(), false);
         }
-        if self.sessions.lock().unwrap().is_none() {
-            *self.sessions.lock().unwrap() = Some(Vec::new());
-            self.load_sessions(ui.ctx());
+        if self.sessions.lock().unwrap().is_none() && !*self.loading.lock().unwrap() {
+            self.load_sessions(ui.ctx(), state, false);
         }
         if let Some(m) = self.message.lock().unwrap().clone() {
             ui.horizontal(|ui| {
@@ -213,6 +254,7 @@ impl CodingPage {
         }
 
         let mut reload_sessions = false;
+        let mut refreshed = false;
         crate::style::section(
             ui,
             t.coding_import,
@@ -220,19 +262,66 @@ impl CodingPage {
             Some(t.coding_import_help),
             |ui| {
                 if crate::style::icon_button(ui, Icon::REFRESH, t.coding_refresh).clicked() {
-                    reload_sessions = true;
+                    refreshed = true;
                 }
             },
             |ui| {
-                let list = self.sessions.lock().unwrap().clone().unwrap_or_default();
-                if list.is_empty() {
-                    crate::style::empty_state(ui, Icon::ARROW_SQUARE_IN, t.coding_import_none);
+                // One chip per source that has conversations here.
+                let counts = self.counts.lock().unwrap().clone().unwrap_or_default();
+                if !counts.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        let total: usize = counts.iter().map(|(_, n)| n).sum();
+                        let mut on = self.source.is_none();
+                        if crate::style::toggle_pill(ui, &mut on, &format!("{} · {total}", t.coding_import_all)).clicked() && self.source.is_some() {
+                            self.source = None;
+                            reload_sessions = true;
+                        }
+                        for (id, n) in &counts {
+                            let mut on = self.source == Some(*id);
+                            if crate::style::toggle_pill(ui, &mut on, &format!("{} · {n}", foreign::source_label(id))).clicked() && self.source != Some(*id) {
+                                self.source = Some(*id);
+                                reload_sessions = true;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+                // Keeping the chosen source in sync by itself.
+                if let Some(src) = self.source {
+                    let label = foreign::source_label(src);
+                    let mut on = c.sync_sources.iter().any(|s| s == src);
+                    if crate::style::toggle_row(ui, &mut on, t.coding_sync_auto.replace("{source}", label)).on_hover_text(t.coding_sync_auto_help.replace("{source}", label)).changed() {
+                        c.sync_sources.retain(|s| s != src);
+                        if on {
+                            c.sync_sources.push(src.to_string());
+                        }
+                    }
+                    ui.add(egui::Label::new(RichText::new(t.coding_sync_auto_help.replace("{source}", label)).size(12.0).color(p.muted_fg)).wrap());
+                    ui.add_space(8.0);
+                }
+                let loading = *self.loading.lock().unwrap();
+                let listing = self.sessions.lock().unwrap().clone().unwrap_or_default();
+                if listing.sessions.is_empty() {
+                    if loading {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(14.0));
+                            ui.label(RichText::new(t.coding_import_loading).size(12.5).color(p.muted_fg));
+                        });
+                    } else if let Some(src) = self.source {
+                        // Its chip counts files: some hold no conversation (helpers' sessions, empty ones).
+                        crate::style::empty_state(ui, Icon::ARROW_SQUARE_IN, &t.coding_import_none_in.replace("{source}", foreign::source_label(src)));
+                    } else {
+                        crate::style::empty_state(ui, Icon::ARROW_SQUARE_IN, t.coding_import_none);
+                    }
                     return;
                 }
-                for s in list.iter().take(30) {
+                for s in listing.sessions.iter().take(30) {
+                    let done = listing.imported.contains(&s.key());
+                    let busy = self.busy.lock().unwrap().contains(&s.key());
                     crate::style::card(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let text_w = (ui.available_width() - 110.0).max(120.0);
+                            let text_w = (ui.available_width() - 120.0).max(120.0);
                             ui.vertical(|ui| {
                                 ui.set_max_width(text_w);
                                 let title = if s.title.is_empty() { "(untitled)" } else { s.title.as_str() };
@@ -240,20 +329,31 @@ impl CodingPage {
                                 let when = chrono::DateTime::from_timestamp_millis(s.modified_ms)
                                     .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
                                     .unwrap_or_default();
+                                let mark = if done { format!(" · {}", t.coding_imported_mark) } else { String::new() };
                                 ui.add(
-                                    egui::Label::new(RichText::new(format!("{} · {when} · {} · {}", s.source_label(), t.coding_turns.replace("{n}", &s.turns.to_string()), s.cwd)).size(12.0).color(p.muted_fg))
+                                    egui::Label::new(RichText::new(format!("{} · {when} · {}{mark} · {}", s.source_label(), t.coding_turns.replace("{n}", &s.turns.to_string()), s.cwd)).size(12.0).color(p.muted_fg))
                                         .truncate(),
                                 );
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if crate::style::secondary_button(ui, Some(Icon::ARROW_SQUARE_IN), t.coding_import_btn).clicked() {
-                                    let (st, sess, msg, ctx) = (state.clone(), s.clone(), self.message.clone(), ui.ctx().clone());
-                                    let (ok_text, err_text) = (t.coding_imported.to_string(), t.error.to_string());
+                                let (icon, label) = if done { (Icon::REFRESH, t.coding_sync_btn) } else { (Icon::ARROW_SQUARE_IN, t.coding_import_btn) };
+                                if ui.add_enabled_ui(!busy, |ui| crate::style::secondary_button(ui, Some(icon), label)).inner.clicked() && self.busy.lock().unwrap().insert(s.key()) {
+                                    let (st, sess, msg, ctx, list, busy) = (state.clone(), s.clone(), self.message.clone(), ui.ctx().clone(), self.sessions.clone(), self.busy.clone());
+                                    let (ok_text, synced, same, err_text) = (t.coding_imported.to_string(), t.coding_synced.to_string(), t.coding_up_to_date.to_string(), t.error.to_string());
                                     rt.spawn(async move {
+                                        let name = if sess.title.is_empty() { "(untitled)".to_string() } else { sess.title.clone() };
                                         let text = match foreign::import(&st, &sess).await {
-                                            Ok(_) => ok_text.replace("{title}", if sess.title.is_empty() { "(untitled)" } else { &sess.title }),
+                                            Ok(done) if done.existed && done.added == 0 => same.replace("{title}", &name),
+                                            Ok(done) if done.existed => synced.replace("{title}", &name).replace("{n}", &done.added.to_string()),
+                                            Ok(_) => {
+                                                if let Some(l) = list.lock().unwrap().as_mut() {
+                                                    l.imported.insert(sess.key());
+                                                }
+                                                ok_text.replace("{title}", &name)
+                                            }
                                             Err(e) => format!("{err_text}: {e}"),
                                         };
+                                        busy.lock().unwrap().remove(&sess.key());
                                         *msg.lock().unwrap() = Some(text);
                                         ctx.request_repaint();
                                     });
@@ -264,8 +364,9 @@ impl CodingPage {
                 }
             },
         );
-        if reload_sessions {
-            self.load_sessions(ui.ctx());
+        if reload_sessions || refreshed {
+            // Another source: its list replaces the one shown, with the spinner meanwhile.
+            self.load_sessions(ui.ctx(), state, reload_sessions);
         }
     }
 }

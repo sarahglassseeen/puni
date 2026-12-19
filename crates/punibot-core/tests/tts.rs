@@ -588,7 +588,11 @@ async fn asked_to_tell_something_it_speaks() {
     assert_eq!(seen[..2], ["speak".to_string(), "Ngày xưa có một con cáo.".to_string()]);
     let l = log.lock().unwrap();
     let calls: Vec<Value> = l.iter().filter(|r| r.path.ends_with("/chat/completions")).map(|r| r.json()).collect();
-    let file_tool = |i: usize| calls[i]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "text_to_speech");
+    // Offered directly or behind tool_search (`tools::offer`), but not at all
+    // in a spoken turn that asks for no file.
+    let file_tool = |i: usize| {
+        calls[i]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "text_to_speech" || t["function"]["name"] == "tool_search" && t["function"]["description"].as_str().unwrap_or("").contains("text_to_speech:"))
+    };
     assert_eq!([file_tool(0), file_tool(1), file_tool(2)], [false, true, true]);
     assert!(calls[2]["messages"][0]["content"].to_string().contains("# Your voice"));
     assert!(tts::wants_file("Thu âm câu này giúp mình") && !tts::wants_file("Tôi muốn nghe chị cười"));
