@@ -25,7 +25,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/model", "List or switch model presets: /model <preset>"),
     ("/effort", "Thinking effort of this chat: /effort [auto|none|low|medium|high|xhigh|max]"),
     ("/theme", "Customize, create or switch PUNI's desktop UI theme with AI: /theme [preset|list|light|dark|reset|<description>]"),
-    ("/memory", "Show what PUNI remembers; /memory undo takes back the last change"),
+    ("/memory", "Show memory, vault search/history/stats, or undo: /memory [search|history|stats|undo]"),
     ("/dream", "Work the journal of past conversations into memory"),
     ("/dream-log", "List saved versions of memory"),
     ("/dream-restore", "Restore a memory version: /dream-restore <id>"),
@@ -61,7 +61,7 @@ pub const COMMANDS_VI: &[(&str, &str)] = &[
     ("/model", "Xem hoặc đổi preset model: /model <tên preset>"),
     ("/effort", "Mức suy luận của chat này: /effort [tự chọn|tắt|thấp|vừa|cao|rất cao|tối đa]"),
     ("/theme", "Chỉnh hoặc tạo giao diện PUNI bằng AI: /theme [tên giao diện|list|light|dark|reset|<mô tả>]"),
-    ("/memory", "Xem những điều PUNI đã nhớ; /memory undo để bỏ lần ghi gần nhất"),
+    ("/memory", "Xem trí nhớ, tìm/lịch sử/thống kê kho vault, hoặc hoàn tác: /memory [search|history|stats|undo]"),
     ("/dream", "Gom nhật ký các cuộc trò chuyện vào trí nhớ"),
     ("/dream-log", "Xem các bản lưu trước của trí nhớ"),
     ("/dream-restore", "Khôi phục một bản trí nhớ cũ: /dream-restore <mã>"),
@@ -325,7 +325,7 @@ pub async fn reset_session(state: &Arc<AppState>, chat_id: &str, session_key: &s
     state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
 }
 
-/// `/memory [undo]`: what is remembered, and taking back the last change.
+/// `/memory [undo|search|history|stats]`: what is remembered, vault queries, and taking back the last change.
 fn memory_command(ws: &Path, arg: &str) -> String {
     if arg == "undo" {
         // Headings come with the first entry of a file; nobody remembers them.
@@ -358,8 +358,15 @@ fn memory_command(ws: &Path, arg: &str) -> String {
             Err(e) => l!(format!("Could not take it back: {e}"), format!("Không hoàn tác được: {e}")),
         };
     }
+    if let Some(reply) = crate::memory::vault::slash_subcommand(ws, arg, vi()) {
+        return reply;
+    }
     if !arg.is_empty() {
-        return l!("Usage: `/memory` shows what is remembered, `/memory undo` takes back the last change.", "Cách dùng: `/memory` để xem những điều đã nhớ, `/memory undo` để bỏ lần ghi gần nhất.").into();
+        return l!(
+            "Usage: `/memory` shows what is remembered, `/memory undo` takes back the last change, `/memory search <query>` searches the vault, `/memory history [query]` shows history, `/memory stats` shows vault stats.",
+            "Cách dùng: `/memory` để xem những điều đã nhớ, `/memory undo` để bỏ lần ghi gần nhất, `/memory search <từ khoá>` (`tìm`) để tìm trong vault, `/memory history [từ khoá]` (`lịch sử`) để xem lịch sử, `/memory stats` (`thống kê`) để xem thống kê."
+        )
+        .into();
     }
     let mut out = Vec::new();
     for (target, size, entries) in crate::memory::overview(ws) {
@@ -388,6 +395,10 @@ fn memory_command(ws: &Path, arg: &str) -> String {
         }
     }
     out.push(l!("`/memory undo` takes back the last change. Both files are plain text and can be edited by hand.", "Gõ `/memory undo` để bỏ lần ghi gần nhất. Hai file này là văn bản thường, bạn có thể sửa bằng tay.").into());
+    let footer = crate::memory::vault::format_overview_footer(ws, vi());
+    if !footer.is_empty() {
+        out.push(footer);
+    }
     out.join("\n\n")
 }
 

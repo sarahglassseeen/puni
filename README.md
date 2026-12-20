@@ -21,6 +21,7 @@ Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 - **Agent làm việc trên máy**: đọc/sửa file, chạy lệnh (PowerShell, cmd, Git Bash), tìm web, MCP, skills, agent con (có thể chạy model khác khi người dùng yêu cầu), lập kế hoạch, mục tiêu, tác vụ theo lịch.
 - **Trợ lý lập trình**: kiểm tra sau mỗi lần sửa, chạy test liên quan, LSP, tìm mã, điểm khôi phục (`/rewind`), và chạy Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode… khi cần.
 - **Nhập và đồng bộ hội thoại từ CLI khác**: Claude Code, Codex, MiniMax, Aizen, pi, Qoder, OpenCode, Kilo, Grok CLI, WorkBuddy, CodeBuddy, Qwen Code, Gemini CLI, Antigravity (Cài đặt → Lập trình hoặc `/import`). Chat đã nhập được cập nhật khi mở lại; bật "Tự đồng bộ" cho một CLI thì hội thoại mới của nó tự thành chat.
+- **Bộ nhớ dài hạn 3 tầng tối ưu token**: **Core** (`USER.md`/`MEMORY.md`) giữ ổn định từng byte cho prompt cache; **Archival Semantic Vault** (`vault.sqlite3`, SQLite FTS5/BM25) hỗ trợ tìm tiếng Việt không dấu, lưu lịch sử song thời gian (`valid_from`/`valid_until`/`superseded_by`), tự gợi nhớ ngắn gọn ngoài system prompt với `$0` chi phí embedding API; và **Episodic** tìm lại trong lịch sử hội thoại. Hỗ trợ `/memory search`, `/memory history`, `/memory stats` (và `/memory undo`).
 - **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng ElevenLabs (xem [hướng dẫn lấy token bằng F12](#hướng-dẫn-bật-giọng-nói-elevenlabs-lấy-token-bằng-f12) bên dưới).
 - **Linh vật cáo** trên màn hình; cảm xúc và cử chỉ do chính model đang trả lời quyết định.
 - **Dynamic Island** phía trên màn hình (dựa trên 岛仔 / Daozai).
@@ -238,6 +239,16 @@ Cũng ngày 18/12/2026, trang **Quy tắc** (Cài đặt → Quy tắc, `rules.r
 | Claude Code, OpenAI Codex, Cursor, Windsurf, Kiro, Gemini CLI; báo cáo "Rules File Backdoor" của Pillar Security | <https://code.claude.com/docs/en/hooks> · <https://developers.openai.com/codex/rules> · <https://geminicli.com/docs/hooks/reference/> | Quy tắc trong tệp RULES.md, mỗi tiêu đề một quy tắc; tệp của dự án chỉ có hiệu lực khi được duyệt; bỏ ký tự ẩn; chặn lệnh, đường dẫn và cụm từ cấm bằng mã trước khi chạy |
 | Anthropic (tool search, deferred tools), OpenAI `tool_search`, Cursor | <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool> · <https://cursor.com/blog/dynamic-context-discovery> | Hoãn công cụ ít dùng sau `tool_search` để mỗi yêu cầu nhẹ hơn |
 | Lost in the Middle, IFScale, RuLES, IFEval, nghiên cứu về tự sửa lỗi | <https://arxiv.org/abs/2307.03172> · <https://arxiv.org/abs/2507.11538> · <https://arxiv.org/abs/2311.04235> | Nhắc lại để model không trôi, quy tắc ngắn và kiểm tra được, phản hồi từ bên ngoài |
+
+Ngày 20/12/2026, bộ nhớ dài hạn 3 tầng và cơ chế tối ưu token (`memory.rs`, `memory/vault.rs`, `memory/learn.rs`) được thiết kế dựa trên ý tưởng từ các dự án mã nguồn mở dưới đây. Chỉ tham khảo ý tưởng, không chép mã và không gọi dịch vụ nào của họ:
+
+| Nguồn | Trang web | Ý tưởng PUNI dùng |
+|---|---|---|
+| Letta / MemGPT (Apache-2.0) | <https://github.com/letta-ai/letta> | Phân tầng Core (`USER.md` / `MEMORY.md`) và Archival (`vault.sqlite3`) |
+| Zep / Graphiti (Apache-2.0) | <https://github.com/getzep/graphiti> | Hiệu lực song thời gian (`valid_from`, `valid_until`, `superseded_by`) để lưu lịch sử không ghi đè mất dữ liệu cũ |
+| Mem0 (Apache-2.0) | <https://github.com/mem0ai/mem0> | Khử trùng lặp và cập nhật bộ nhớ có cấu trúc |
+| SimpleMem (MIT) | <https://github.com/aiming-lab/SimpleMem> | Nén ngữ nghĩa gọn nhẹ và truy xuất tốn ít token |
+| OpenViking (AGPL-3.0), MemPalace (MIT), SQLite FTS5/BM25 và mẫu prompt caching | <https://github.com/volcengine/OpenViking> · <https://github.com/MemPalace/mempalace> | Đánh chỉ mục cục bộ không tốn chi phí API embedding, truy xuất theo tầng và chèn gợi nhớ không phá prompt cache |
 
 ### 4. Tài nguyên và công cụ
 

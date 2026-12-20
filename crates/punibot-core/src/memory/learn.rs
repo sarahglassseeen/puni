@@ -242,6 +242,51 @@ async fn apply(store: &MemoryStore, ops: Vec<Op>, reason: &'static str) -> Resul
     }
 }
 
+/// Archives operations that could not fit into Core `USER.md`/`MEMORY.md` into
+/// the Tier 1 Archival Vault at zero extra LLM cost.
+async fn archive_overflow(workspace: std::path::PathBuf, ops: Vec<Op>, source_session: String) {
+    if ops.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(vault) = super::vault::VaultStore::open(&workspace) else { return };
+        for op in ops {
+            if op.action == Action::Remove || op.content.trim().is_empty() {
+                continue;
+            }
+            let kind = if op.target == Target::User { "preference" } else { "fact" };
+            let _ = vault.save(kind, "overflow", op.target.name(), &op.content, 3, &source_session);
+        }
+    })
+    .await;
+}
+
+/// Filters `waiting` down to operations that were not already saved into Core
+/// by `make_room`, plus any fresh `no_room` overflow returned by `make_room`.
+fn unplaced_overflow(waiting: &[Op], more: &Outcome) -> Vec<Op> {
+    let placed: Vec<String> = more
+        .changes
+        .iter()
+        .filter_map(|(_, c)| match c {
+            Change::Added(t) | Change::Same(t) => Some(super::vault::fold_vi(t)),
+            Change::Replaced { after, .. } => Some(super::vault::fold_vi(after)),
+            Change::Removed(_) => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for op in waiting {
+        if op.action == Action::Remove || op.content.trim().is_empty() {
+            continue;
+        }
+        let f = super::vault::fold_vi(&op.content);
+        if !placed.iter().filter(|p| !p.is_empty()).any(|p| p == &f || f.starts_with(p.as_str()) || p.starts_with(f.as_str())) {
+            out.push(op.clone());
+        }
+    }
+    out.extend(more.no_room.iter().cloned());
+    out
+}
+
 /// Entries that found no room: the model is asked once to make some.
 async fn make_room(state: &AppState, rt: &ResolvedModelRuntime, store: &MemoryStore, waiting: &[Op], reason: &'static str) -> Option<Outcome> {
     let list: Vec<String> = waiting.iter().map(|o| format!("- for {}: {}", o.target.name().to_uppercase(), clip(&o.content, 600))).collect();
@@ -443,8 +488,15 @@ async fn learn_from(state: &Arc<AppState>, cfg: &Config, session_key: &str, pres
         waiting.extend(done.no_room);
     }
     if !waiting.is_empty() {
-        if let Some(done) = make_room(state, &rt, &store, &waiting, "chat").await {
-            changes.extend(done.changes.into_iter().map(|(_, c)| c));
+        match make_room(state, &rt, &store, &waiting, "chat").await {
+            Some(done) => {
+                let overflow = unplaced_overflow(&waiting, &done);
+                changes.extend(done.changes.into_iter().map(|(_, c)| c));
+                archive_overflow(store.workspace.clone(), overflow, session_key.to_string()).await;
+            }
+            None => {
+                archive_overflow(store.workspace.clone(), waiting, session_key.to_string()).await;
+            }
         }
     }
     announce(state, session_key, &changes).await;
@@ -662,11 +714,18 @@ async fn dream_batch(state: &AppState, rt: &ResolvedModelRuntime, system: &str, 
     let mut done = apply(store, ops, "dream").await.map_err(Trouble::Outside)?;
     if !done.no_room.is_empty() {
         let waiting = std::mem::take(&mut done.no_room);
-        if let Some(more) = make_room(state, rt, store, &waiting, "dream").await {
-            done.left_out.retain(|(o, _)| !waiting.contains(o));
-            done.changes.extend(more.changes);
-            done.left_out.extend(more.left_out);
-            done.steps += more.steps;
+        match make_room(state, rt, store, &waiting, "dream").await {
+            Some(more) => {
+                let overflow = unplaced_overflow(&waiting, &more);
+                done.left_out.retain(|(o, _)| !waiting.contains(o));
+                done.changes.extend(more.changes);
+                done.left_out.extend(more.left_out);
+                done.steps += more.steps;
+                archive_overflow(store.workspace.clone(), overflow, "dream".to_string()).await;
+            }
+            None => {
+                archive_overflow(store.workspace.clone(), waiting, "dream".to_string()).await;
+            }
         }
     }
     let bad = bad + done.left_out.len();

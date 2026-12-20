@@ -546,6 +546,16 @@ impl Turn {
             }
         }
         self.em.store_message(msg).await;
+        if !self.req.temporary && self.brief.is_none() {
+            // Relevant vault facts apply to this turn only: appended to `wire`, never stored.
+            if let Some(note) = crate::memory::vault::recall_note(Path::new(&self.cfg.agents.defaults.workspace), &input.text) {
+                match wire.get_mut("content") {
+                    Some(Value::String(s)) => s.push_str(&format!("\n\n{note}")),
+                    Some(Value::Array(parts)) => parts.push(json!({ "type": "text", "text": note })),
+                    _ => {}
+                }
+            }
+        }
         self.wire.push(wire);
         self.tell_plan_mode();
     }

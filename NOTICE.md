@@ -126,6 +126,21 @@ the code and the wording are PUNI's own, and none of their services is called.
 | DeepSeek thinking mode documentation | `thinking: disabled` for calls behind the scenes, which "low" does not turn off |
 | Liu et al. "Lost in the Middle" (2023), Li et al. on instruction drift (2024), IFScale (2025), RuLES (Mu et al., 2023), IFEval (Zhou et al., 2023), Huang et al. on self-correction (2023) | reminders against drift, few short checkable rules, feedback from outside the model instead of asking it to look again |
 
+## Long-term memory & token optimization studied on December 20, 2026
+
+PUNI's three-tier long-term memory (`punibot-core/src/memory.rs`,
+`memory/vault.rs`, `memory/learn.rs`) draws on ideas and public design patterns
+from these projects. Only ideas were taken; the code and wording are PUNI's own,
+no code was copied, and none of their services is called.
+
+| Source | Licence | What PUNI took up |
+|---|---|---|
+| Letta / MemGPT (`letta-ai/letta`) | Apache-2.0 | tiered Core (`USER.md` / `MEMORY.md`) vs. Archival paging (`memory/vault.sqlite3`) |
+| Zep / Graphiti (`getzep/graphiti`) | Apache-2.0 | bi-temporal validity (`valid_from`, `valid_until`, `superseded_by`) for non-destructive updates and history |
+| Mem0 (`mem0ai/mem0`) | Apache-2.0 | deduplication and structured memory updates |
+| SimpleMem (`aiming-lab/SimpleMem`) | MIT | lightweight semantic compression and low-token retrieval |
+| OpenViking (`volcengine/OpenViking`), MemPalace (`MemPalace/mempalace`), local SQLite FTS5 / BM25 & prompt-caching patterns | AGPL-3.0 (OpenViking), MIT (MemPalace) — ideas only, no code copied | zero-API-cost local indexing, tiered retrieval, and cache-stable injection (recall kept out of the static system prompt) |
+
 ## nanobot
 
 - Source: https://github.com/HKUDS/nanobot (MIT). The provider registry, tool
