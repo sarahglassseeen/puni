@@ -436,18 +436,19 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.menu_margin = Margin::same(6);
         s.spacing.window_margin = Margin::same(18);
         s.animation_time = if motion() { ANIMATION_TIME } else { 0.0 };
-        // A thin floating scroll bar: invisible until the pointer is in the
-        // area, a soft grey handle then. It takes no room; lists of cards
-        // leave a gutter for it themselves (`scroll_gutter`).
+        // A thin floating scroll bar: softly visible at rest so position is
+        // always legible and easy to grab; expands slightly on hover. It takes
+        // no room; lists of cards leave a gutter for it themselves (`scroll_gutter`).
         s.spacing.scroll = egui::style::ScrollStyle::floating();
-        s.spacing.scroll.bar_width = 8.0;
-        s.spacing.scroll.floating_width = 4.0;
+        s.spacing.scroll.bar_width = 9.0;
+        s.spacing.scroll.floating_width = 5.0;
+        s.spacing.scroll.handle_min_length = 32.0;
         s.spacing.scroll.foreground_color = true;
-        s.spacing.scroll.dormant_handle_opacity = 0.0;
-        s.spacing.scroll.active_handle_opacity = 0.28;
-        s.spacing.scroll.interact_handle_opacity = 0.5;
-        s.spacing.scroll.active_background_opacity = 0.0;
-        s.spacing.scroll.interact_background_opacity = 0.0;
+        s.spacing.scroll.dormant_handle_opacity = 0.16;
+        s.spacing.scroll.active_handle_opacity = 0.42;
+        s.spacing.scroll.interact_handle_opacity = 0.68;
+        s.spacing.scroll.active_background_opacity = 0.04;
+        s.spacing.scroll.interact_background_opacity = 0.08;
         use egui::TextStyle;
         s.text_styles.insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
         s.text_styles.insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
@@ -1422,23 +1423,32 @@ pub fn spatial_time(secs: f32) -> f32 {
 }
 
 /// Soft edges on a scrolled list, only where there is more to see that
-/// way: content slides under them instead of being cut by a hard line.
+/// way: a solid outer lip eases smoothly into the content so scrolled text
+/// glides under the header and composer instead of being cut cleanly.
 pub fn edge_fades<R>(painter: &egui::Painter, out: &egui::scroll_area::ScrollAreaOutput<R>, color: Color32, height: f32) {
     let r = out.inner_rect;
     let off = out.state.clamped_offset().y;
     let more_below = out.content_size.y - off - r.height() > 1.0;
     let fade = |top: bool| {
         let h = height.min(r.height() / 3.0);
-        let band = if top { egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.min.y + h)) } else { egui::Rect::from_min_max(egui::pos2(r.min.x, r.max.y - h), r.max) };
+        let lip = 4.0_f32.min(h * 0.4);
         let (solid, clear) = (color, color.gamma_multiply(0.0));
-        let (a, b) = if top { (solid, clear) } else { (clear, solid) };
+        let (y0, y1, y2, c0, c1, c2) = if top {
+            (r.min.y, r.min.y + lip, r.min.y + h, solid, solid, clear)
+        } else {
+            (r.max.y - h, r.max.y - lip, r.max.y, clear, solid, solid)
+        };
         let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(band.left_top(), a);
-        mesh.colored_vertex(band.right_top(), a);
-        mesh.colored_vertex(band.left_bottom(), b);
-        mesh.colored_vertex(band.right_bottom(), b);
+        mesh.colored_vertex(egui::pos2(r.min.x, y0), c0);
+        mesh.colored_vertex(egui::pos2(r.max.x, y0), c0);
+        mesh.colored_vertex(egui::pos2(r.min.x, y1), c1);
+        mesh.colored_vertex(egui::pos2(r.max.x, y1), c1);
+        mesh.colored_vertex(egui::pos2(r.min.x, y2), c2);
+        mesh.colored_vertex(egui::pos2(r.max.x, y2), c2);
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(1, 2, 3);
+        mesh.add_triangle(2, 3, 4);
+        mesh.add_triangle(3, 4, 5);
         painter.add(mesh);
     };
     if off > 1.0 {

@@ -225,6 +225,10 @@ pub struct PunibotApp {
     /// Following the end of a growing thread: the offset shown and the end it
     /// glides toward (egui's own stick-to-bottom jumps a line at a time).
     follow: (f32, f32),
+    /// Middle-mouse autoscroll state for the main chat thread.
+    middle_scroll: crate::scroll_ux::MiddleScroll,
+    /// Inner rect of the thread scroll viewport from the last frame.
+    thread_rect: egui::Rect,
 }
 
 /// The thread no longer follows its end: since when (the number of items
@@ -501,6 +505,8 @@ impl PunibotApp {
             palette_dismissed: None,
             composer_panel_h: 0.0,
             follow: (0.0, 0.0),
+            middle_scroll: crate::scroll_ux::MiddleScroll::default(),
+            thread_rect: egui::Rect::NOTHING,
             rt,
             ctx: ctx.clone(),
         };
@@ -596,6 +602,7 @@ impl PunibotApp {
         self.unread.remove(&s.chat_id);
         self.page = None;
         self.settings = None;
+        self.middle_scroll.cancel();
         let external = !s.key.starts_with(LOCAL_SESSION_PREFIX);
         let scope = self.rt.block_on(self.state.resolve_session_scope(&s.key, &s.chat_id));
         self.discard_temporary();
@@ -645,6 +652,7 @@ impl PunibotApp {
     fn start_new_chat(&mut self, temporary: bool) {
         self.page = None;
         self.settings = None;
+        self.middle_scroll.cancel();
         self.discard_temporary();
         let chat_id = if temporary {
             self.rt.block_on(sessions::new_temporary_chat(&self.state))
@@ -1248,6 +1256,7 @@ impl PunibotApp {
             if style::nav_row(ui, icon, label, self.page == Some(page) && self.settings.is_none()).clicked() {
                 self.settings = None;
                 self.page = if self.page == Some(page) { None } else { Some(page) };
+                self.middle_scroll.cancel();
             }
         }
         let channels_open = self.settings.as_ref().is_some_and(|w| w.on_channels());
@@ -2031,6 +2040,8 @@ impl PunibotApp {
             self.thread_overflows = false;
             self.prompt_cursor = None;
             self.todos_scrolled = false;
+            self.middle_scroll.cancel();
+            self.thread_rect = egui::Rect::NOTHING;
         }
         // Keys scroll the thread when no field has the keyboard (egui's
         // scroll area has none of its own): a page, a line, to the top, to the end.
@@ -2040,6 +2051,7 @@ impl PunibotApp {
         let nudge = if key(Key::PageUp) { page } else if key(Key::ArrowUp) { 48.0 } else if key(Key::PageDown) { -page } else if key(Key::ArrowDown) { -48.0 } else { 0.0 };
         let to_top = key(Key::Home);
         if key(Key::End) {
+            self.middle_scroll.cancel();
             self.scroll_to_end = true;
             self.detached = None;
         }
@@ -2107,29 +2119,59 @@ impl PunibotApp {
         if let (true, Some(d)) = (show_thinking, worked) {
             style::repaint_next_second(ui.ctx(), d);
         }
-        // Scrolling up, by wheel or key, leaves the end: the chat stops
-        // following it until the user is back at the bottom.
-        let over = ui.rect_contains_pointer(ui.max_rect());
-        let wheel = |up: bool| over && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if (delta.y > 0.0) == up && delta.y != 0.0)));
+        // Scrolling up, by wheel, touchpad, touch swipe, middle-mouse, or key,
+        // leaves the end: the chat stops following it until the user is back at
+        // the bottom.
+        let viewport = if self.thread_rect.is_positive() { self.thread_rect } else { ui.max_rect() };
+        let mid_delta = self.middle_scroll.update(ui.ctx(), viewport);
+        let mid_active = self.middle_scroll.active();
+        let over = ui.rect_contains_pointer(viewport);
+        let scroll_up_wheel = over
+            && ui.input(|i| {
+                i.smooth_scroll_delta().y > 0.0
+                    || i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if delta.y > 0.0))
+            });
+        let scroll_down_wheel = over
+            && ui.input(|i| {
+                i.smooth_scroll_delta().y < 0.0
+                    || i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if delta.y < 0.0))
+            });
+        let touch_active = ui.input(|i| {
+            i.any_touches()
+                || i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start | egui::TouchPhase::Move, .. })
+                })
+        });
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        let mid_up = mid_delta > 0.0;
+        let mid_down = mid_delta < 0.0;
         let up_keys = nudge > 0.0 || to_top;
         let down_keys = nudge < 0.0;
-        if wheel(true) || up_keys {
-            self.detached.get_or_insert(Detach { at: items_len, left: to_top });
+        if scroll_up_wheel || up_keys || mid_up || (over && touch_active && ui.input(|i| i.pointer.delta().y > 1.5)) {
+            self.detached.get_or_insert(Detach { at: items_len, left: to_top || mid_up });
         } else if let Some(d) = self.detached {
             // Back at the end after having left it, or a scroll down there,
             // follows again; so does a thread that fits its view.
-            let back = self.thread_from_end <= 24.0 && (d.left || wheel(false) || down_keys);
-            if back || !self.thread_overflows {
-                self.detached = None;
+            if !mid_active && !touch_active && !ui.input(|i| i.pointer.primary_down()) {
+                let back = self.thread_from_end <= 16.0 && (d.left || scroll_down_wheel || down_keys || mid_down);
+                if back || !self.thread_overflows {
+                    self.detached = None;
+                }
             }
         }
+        let is_scrolling = mid_active
+            || touch_active
+            || scroll_up_wheel
+            || scroll_down_wheel
+            || ui.input(|i| i.pointer.any_down() && i.pointer.delta().y.abs() > 0.5);
+        let user_scrolling = mid_active || touch_active || pointer_down || scroll_up_wheel || scroll_down_wheel || nudge != 0.0;
 
         // Following the end: the view glides there (a time constant of 90 ms)
-        // instead of jumping a line at a time as the answer grows. Just after
-        // a chat opens, while the navigator aims, or with animations off,
-        // egui's own stick-to-bottom does it.
+        // only when streaming/aiming and no user scroll input is active, so
+        // egui's native axis physics and touch drag-scroll run unimpeded.
+        let prev_offset = self.follow.0;
         let following = self.detached.is_none() && scroll_target.is_none();
-        let glide = following && frames >= 3 && motion;
+        let glide = following && frames >= 3 && motion && !user_scrolling && (self.follow.1 - self.follow.0) > 1.0 && (running || now < self.aim_until);
         if scroll_target.is_some() || to_end {
             self.aim_until = now + 0.35;
         }
@@ -2145,22 +2187,34 @@ impl PunibotApp {
             self.follow.0 = next;
             area = area.vertical_scroll_offset(next);
         } else {
-            area = area.stick_to_bottom(following);
+            area = area.stick_to_bottom(following).animated(motion);
         }
         if to_top {
             area = area.vertical_scroll_offset(0.0);
         }
         let chat_key = self.chat.key.clone();
         let out = area.show(ui, |ui| {
-                let width = (ui.available_width() - 32.0).min(760.0);
+                let width = (ui.available_width() - 32.0).clamp(0.0, 760.0);
+                if mid_delta != 0.0 {
+                    ui.scroll_with_delta_animation(egui::vec2(0.0, mid_delta), egui::style::ScrollAnimation::none());
+                }
                 if nudge != 0.0 {
-                    ui.scroll_with_delta(egui::vec2(0.0, nudge));
+                    ui.scroll_with_delta_animation(
+                        egui::vec2(0.0, nudge),
+                        if motion { egui::style::ScrollAnimation::duration(0.14) } else { egui::style::ScrollAnimation::none() },
+                    );
                 }
                 // Folds and their open state belong to this chat.
-                ui.push_id(chat_key, |ui| ui.vertical_centered(|ui| {
-                    ui.set_max_width(width);
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.add_space(10.0);
+                ui.push_id(chat_key, |ui| {
+                    let avail = ui.available_width();
+                    let pad = ((avail - width) * 0.5).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(pad);
+                        ui.vertical(|ui| {
+                            ui.set_width(width);
+                            ui.set_max_width(width);
+                            ui.add_space(10.0);
                         let mut idx = 0;
                         while idx < items_len {
                             if let Some(len) = self.thread_cache.runs[idx] {
@@ -2301,11 +2355,12 @@ impl PunibotApp {
                                         // (and stay while "Copied" shows). Under the newest answer
                                         // they stay in view, dimmed, so they are easy to find.
                                         if has_actions {
+                                            ui.add_space(2.0);
                                             let newest = !is_user && Some(idx) == last_answer;
                                             let shown = style::eased_bool(ui.ctx(), ui.scope_id().with("actions"), hovered_prev == Some(idx) || is_copied, 0.18);
                                             let alpha = if newest { 0.45 + 0.55 * shown } else { shown };
                                             let layout = if is_user { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
-                                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), layout, |ui| {
+                                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), layout, |ui| {
                                                 if alpha <= 0.0 {
                                                     return;
                                                 }
@@ -2350,7 +2405,7 @@ impl PunibotApp {
                                     })
                                     .response
                                     .rect;
-                                if ui.rect_contains_pointer(rect) {
+                                if !is_scrolling && ui.rect_contains_pointer(rect) {
                                     hovered_now = Some(idx);
                                 }
                                 if scroll_target == Some(idx) {
@@ -2375,14 +2430,15 @@ impl PunibotApp {
                             ui.add_space(10.0);
                             style::thinking(ui, t.thinking_label, thinking_detail.as_deref());
                         }
-                        ui.add_space(18.0);
+                        ui.add_space(56.0);
                         if to_end {
                             // Also while gliding: it turns a scroll still on its
                             // way to an earlier aim toward the end.
                             ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                         }
+                        });
                     });
-                }));
+                });
             });
         for id in revealed_all {
             self.reveal.remove(&id);
@@ -2390,6 +2446,7 @@ impl PunibotApp {
         if moving {
             ui.ctx().request_repaint();
         }
+        self.thread_rect = out.inner_rect;
         self.thread_from_end = (out.content_size.y - out.state.clamped_offset().y - out.inner_rect.height()).max(0.0);
         self.thread_overflows = out.content_size.y > out.inner_rect.height() + 1.0;
         if let Some(d) = self.detached.as_mut() {
@@ -2399,7 +2456,9 @@ impl PunibotApp {
         }
         let end = (out.content_size.y - out.inner_rect.height()).max(0.0);
         let offset = out.state.clamped_offset().y;
-        if glide && now >= self.aim_until && (offset - self.follow.0).abs() > 1.0 && end - offset > 24.0 {
+        if (glide && now >= self.aim_until && (offset - self.follow.0).abs() > 1.0 && end - offset > 24.0)
+            || (following && !glide && now >= self.aim_until && (end - offset) > 24.0 && offset < prev_offset - 1.0)
+        {
             // Something else moved the view (the scroll bar, a key): the user
             // took over, and the chat stops following until they are back.
             self.detached.get_or_insert(Detach { at: items_len, left: true });
@@ -2415,12 +2474,14 @@ impl PunibotApp {
         }
         // Text slides under the header and the composer instead of being cut.
         if self.prefs.background_image.is_none() {
-            style::edge_fades(ui.painter(), &out, p.bg, 18.0);
+            style::edge_fades(ui.painter(), &out, p.bg, 28.0);
         }
+        self.middle_scroll.paint(ui, out.inner_rect);
         if follow_paused {
             self.detached.get_or_insert(Detach { at: items_len, left: false });
         }
         if self.jump_to_latest(ui, out.inner_rect, running, items_len) {
+            self.middle_scroll.cancel();
             self.scroll_to_end = true;
             self.detached = None;
         }
@@ -2448,7 +2509,7 @@ impl PunibotApp {
     /// and carries an orange dot while the agent is still at work below.
     /// True when clicked.
     fn jump_to_latest(&mut self, ui: &mut egui::Ui, area: egui::Rect, running: bool, items_len: usize) -> bool {
-        let far = (self.detached.is_some() && self.thread_from_end > 48.0) || self.thread_from_end > 600.0;
+        let far = (self.detached.is_some() && self.thread_from_end > 120.0) || self.thread_from_end > 420.0;
         let k = style::eased_bool(ui.ctx(), egui::Id::unique("jump-to-latest"), far, 0.16);
         if k <= 0.0 {
             return false;
@@ -2462,7 +2523,7 @@ impl PunibotApp {
         let w = ui.ctx().animate_value_with_time(egui::Id::unique("jump-to-latest-w"), w, style::spatial_time(0.16));
         // It rises 6 points as it fades in.
         let rise = if style::motion() { 6.0 * (1.0 - k) } else { 0.0 };
-        let c = egui::pos2(area.center().x, area.bottom() - 26.0 + rise);
+        let c = egui::pos2(area.center().x, area.bottom() - 22.0 + rise);
         let rect = egui::Rect::from_center_size(c, egui::vec2(w, 34.0));
         let resp = ui.interact(rect, egui::Id::unique("jump-to-latest-btn"), egui::Sense::click()).on_hover_text(t.jump_latest);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t.jump_latest));
@@ -2472,9 +2533,9 @@ impl PunibotApp {
         for shadow in style::float_shadows(&p) {
             painter.add(shadow.as_shape(rect, 17.0));
         }
-        painter.rect(rect, 17.0, style::mix(p.card, p.sidebar_hover, ht), Stroke::new(1.0, style::mix(p.border, p.border_strong, ht)), egui::StrokeKind::Inside);
+        painter.rect(rect, 17.0, style::mix(p.card, p.sidebar_hover, ht), Stroke::new(1.0, style::mix(p.border_strong, p.accent, ht * 0.5)), egui::StrokeKind::Inside);
         let arrow_x = if text.is_some() { rect.left() + 8.0 + 11.0 } else { c.x };
-        icons::paint(&painter, egui::Rect::from_center_size(egui::pos2(arrow_x, c.y), egui::vec2(16.0, 16.0)), Icon::ARROW_DOWN, style::mix(p.muted_fg, p.fg, ht));
+        icons::paint(&painter, egui::Rect::from_center_size(egui::pos2(arrow_x, c.y), egui::vec2(16.0, 16.0)), Icon::ARROW_DOWN, style::mix(p.fg.gamma_multiply(0.82), p.fg, ht));
         if let Some(g) = text {
             if w >= g.size().x + 30.0 {
                 painter.galley(egui::pos2(arrow_x + 14.0, c.y - g.size().y / 2.0), g, p.body);
@@ -3283,6 +3344,7 @@ impl PunibotApp {
     }
 
     fn open_settings(&mut self) {
+        self.middle_scroll.cancel();
         let cfg = self.rt.block_on(async { self.state.config.read().await.clone() });
         self.settings = Some(SettingsWindow::new(cfg));
     }
@@ -3984,7 +4046,7 @@ fn draw_item(
     let p = style::palette(ui);
     match item {
         Item::User { text, attachments, .. } => {
-            ui.add_space(16.0);
+            ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 ui.set_max_width(ui.available_width() * 0.78);
                 bubble(ui, p.bubble, |ui| {
@@ -4009,7 +4071,7 @@ fn draw_item(
             });
         }
         Item::Assistant { text, streaming, .. } => {
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             if show_brand {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -4126,6 +4188,7 @@ fn draw_item(
             if *status == ToolStatus::Running && ran_ms >= 1_000 {
                 style::repaint_next_second(ui.ctx(), std::time::Duration::from_millis(ran_ms as u64));
             }
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 rail_node_with(ui, icons::for_tool(name), icon_color, stroke, spin, 26.0);
                 let tail = if took.is_some() { 72.0 } else { 0.0 };
@@ -4152,9 +4215,13 @@ fn draw_item(
             });
         }
         Item::Status { text } => {
-            ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            ui.horizontal_top(|ui| {
                 rail_node(ui, Icon::INFO, p.muted_fg, p.rail, 26.0);
-                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.muted_fg)).wrap());
+                ui.vertical(|ui| {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.muted_fg)).wrap());
+                });
             });
         }
         Item::FileEdit { summary, path, diff, added, removed } => {
@@ -4702,6 +4769,7 @@ impl eframe::App for PunibotApp {
                     self.open_session(&s);
                 } else {
                     self.page = None;
+                    self.middle_scroll.cancel();
                     self.open_chat_id(punibot_core::events::chat_id_from_key(&key));
                 }
             }
@@ -4720,7 +4788,7 @@ impl eframe::App for PunibotApp {
         if !self.chat.external && !empty {
             let shown = egui::Panel::bottom("composer")
                 .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 16, right: 16, top: 4, bottom: 8 }))
-                .show_separator_line(false)
+                .show_separator_line(self.thread_from_end > 2.0)
                 .show(ui, |ui| {
                     let width = ui.available_width().min(760.0);
                     ui.vertical_centered(|ui| {
