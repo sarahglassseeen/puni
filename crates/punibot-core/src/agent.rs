@@ -1207,7 +1207,7 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
     let primary = chain[0].clone();
     let mut tools = tool_definitions_for_scope(&state, &cfg, None).await;
     // What speaks for PUNI or outlives the task is the main agent's business.
-    const NOT_FOR_HELPERS: &[&str] = &["message", "cron", "my", "send_session_message", "island", "text_to_speech", "memory", "spawn"];
+    const NOT_FOR_HELPERS: &[&str] = &["message", "cron", "my", "send_session_message", "island", "text_to_speech", "memory", "spawn", "ui_theme"];
     tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str).is_some_and(|n| !NOT_FOR_HELPERS.contains(&n) && brief.agent.allows(n)));
     // The rules of the chat the helper works for.
     let local_rules = crate::rules::in_app(&brief.session_key);
@@ -1369,6 +1369,15 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     }
     if req.goal_start_requested || goal.as_ref().is_some_and(Goal::is_active) {
         must.extend(["create_goal", "update_goal"]);
+    }
+    if req.input.as_ref().is_some_and(|i| {
+        let model = i.model_text.as_deref().unwrap_or("");
+        i.text.trim_start().starts_with("[Theme]")
+            || model.trim_start().starts_with("[Theme]")
+            || i.text.contains("ui_theme")
+            || model.contains("ui_theme")
+    }) {
+        must.push("ui_theme");
     }
     let opts = crate::prompt::Options {
         include_memory: !req.temporary,

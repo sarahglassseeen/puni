@@ -337,6 +337,7 @@ impl PunibotApp {
             platform::ensure_start_menu_shortcut();
         }
         apply_look(&ctx, &prefs);
+        style::apply_theme(&ctx, &punibot_core::theme::resolved_active());
 
         let state = rt.state.clone();
 
@@ -991,6 +992,7 @@ impl PunibotApp {
                     }
                     sessions_dirty = true;
                 }
+                AgentEvent::ThemeChanged => self.sync_theme(ctx, true),
                 _ => {}
             }
             if ev.chat_id.as_deref() == Some(self.chat.chat_id.as_str()) {
@@ -1361,7 +1363,9 @@ impl PunibotApp {
                     self.reload_sessions();
                 }
                 if style::icon_button_sized(ui, if dark { Icon::SUN } else { Icon::MOON }, t.toggle_theme, 30.0, false).clicked() {
+                    let mode = if dark { "light" } else { "dark" };
                     self.prefs.theme = if dark { ThemeChoice::Light } else { ThemeChoice::Dark };
+                    let _ = punibot_core::theme::set_mode(None, mode);
                     apply_look(ui.ctx(), &self.prefs);
                     self.prefs.save();
                 }
@@ -3591,6 +3595,39 @@ impl PunibotApp {
             }
         }
 
+    }
+    fn sync_theme(&mut self, ctx: &egui::Context, from_event: bool) {
+        let resolved = punibot_core::theme::resolved_active();
+        style::apply_theme(ctx, &resolved);
+        self.title_bar_dark = None;
+        if from_event {
+            if let Some(mode) = resolved.mode.as_deref() {
+                self.prefs.theme = match mode {
+                    "light" => ThemeChoice::Light,
+                    "dark" => ThemeChoice::Dark,
+                    "system" => ThemeChoice::System,
+                    _ => self.prefs.theme,
+                };
+            }
+            if let Some(scale) = resolved.font_scale {
+                self.prefs.font_scale = scale.clamp(0.8, 1.6);
+            }
+            match resolved.wallpaper {
+                Some(Some((path, op))) => {
+                    self.background = None;
+                    self.prefs.background_image = Some(path);
+                    self.prefs.background_opacity = op.clamp(0.0, 1.0);
+                }
+                Some(None) => {
+                    self.background = None;
+                    self.prefs.background_image = None;
+                }
+                None => {}
+            }
+            apply_look(ctx, &self.prefs);
+            self.prefs.save();
+            ctx.request_repaint();
+        }
     }
 }
 

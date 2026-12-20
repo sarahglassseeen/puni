@@ -274,6 +274,7 @@ pub enum AgentEvent {
     /// The user said goodbye: the spoken conversation ends after this reply.
     VoiceBye,
     SessionsChanged,
+    ThemeChanged,
     PairingChanged,
     HistoryInvalidated,
     #[serde(other)]
@@ -344,5 +345,13 @@ mod tests {
         assert!(matches!(set, AgentEvent::ChatEffort { effort: Some(e) } if e == "high"));
         assert!(matches!(AgentEvent::from_value(&json!({"event": "chat_effort", "chat_id": "c", "effort": null})), AgentEvent::ChatEffort { effort: None }));
         assert!(matches!(AgentEvent::from_value(&json!({"event": "chat_effort"})), AgentEvent::ChatEffort { effort: None }));
+    }
+
+    #[test]
+    fn theme_changed_event_parses() {
+        assert!(matches!(
+            AgentEvent::from_value(&json!({"event": "theme_changed"})),
+            AgentEvent::ThemeChanged
+        ));
     }
 }

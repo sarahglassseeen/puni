@@ -10,8 +10,9 @@
 
 use crate::icons::{self, Icon};
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Shadow, Stroke, Theme};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     /// The main area.
     pub bg: Color32,
@@ -110,11 +111,112 @@ pub const DARK: Palette = Palette {
     shadow: Color32::from_rgba_premultiplied(0, 0, 0, 110),
 };
 
+static ACTIVE_LIGHT: AtomicPtr<Palette> = AtomicPtr::new(std::ptr::null_mut());
+static ACTIVE_DARK: AtomicPtr<Palette> = AtomicPtr::new(std::ptr::null_mut());
+static IS_CUSTOM_THEME: AtomicBool = AtomicBool::new(false);
+static CORNER_RADIUS: AtomicU8 = AtomicU8::new(12);
+
+fn is_custom_theme() -> bool {
+    IS_CUSTOM_THEME.load(Ordering::Acquire)
+}
+
+pub fn corner_radius() -> u8 {
+    CORNER_RADIUS.load(Ordering::Relaxed)
+}
+
+fn widget_radius() -> u8 {
+    (corner_radius() as u32 * 2 / 3).max(4) as u8
+}
+
+fn from_theme_palette(tp: &punibot_core::theme::ThemePalette) -> Palette {
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let [sr, sg, sb, sa] = tp.shadow;
+    Palette {
+        bg: rgb(tp.bg),
+        fg: rgb(tp.fg),
+        body: rgb(tp.body),
+        muted_fg: rgb(tp.muted_fg),
+        sidebar: rgb(tp.sidebar),
+        sidebar_fg: rgb(tp.sidebar_fg),
+        sidebar_muted: rgb(tp.sidebar_muted),
+        sidebar_selected: rgb(tp.sidebar_selected),
+        sidebar_hover: rgb(tp.sidebar_hover),
+        border: rgb(tp.border),
+        border_strong: rgb(tp.border_strong),
+        secondary: rgb(tp.secondary),
+        card: rgb(tp.card),
+        bubble: rgb(tp.bubble),
+        primary: rgb(tp.primary),
+        primary_fg: rgb(tp.primary_fg),
+        accent: rgb(tp.accent),
+        accent_soft: rgb(tp.accent_soft),
+        rail: rgb(tp.rail),
+        link: rgb(tp.link),
+        ok: rgb(tp.ok),
+        warn: rgb(tp.warn),
+        danger: rgb(tp.danger),
+        danger_bg: rgb(tp.danger_bg),
+        shadow: Color32::from_rgba_premultiplied(sr, sg, sb, sa),
+    }
+}
+
+fn store_palette(slot: &AtomicPtr<Palette>, next: Palette) {
+    let cur = slot.load(Ordering::Acquire);
+    if !cur.is_null() {
+        // SAFETY: non-null pointers stored here come from `Box::into_raw` and are never freed.
+        if unsafe { *cur } == next {
+            return;
+        }
+    }
+    slot.store(Box::into_raw(Box::new(next)), Ordering::Release);
+}
+
+fn active_palette(dark: bool) -> &'static Palette {
+    let ptr = if dark {
+        ACTIVE_DARK.load(Ordering::Acquire)
+    } else {
+        ACTIVE_LIGHT.load(Ordering::Acquire)
+    };
+    if ptr.is_null() {
+        if dark { &DARK } else { &LIGHT }
+    } else {
+        // SAFETY: non-null pointers stored here come from `Box::into_raw` and are never freed.
+        unsafe { &*ptr }
+    }
+}
+
+fn color_luma(c: Color32) -> u32 {
+    (c.r() as u32 * 299 + c.g() as u32 * 587 + c.b() as u32 * 114) / 1000
+}
+
+pub fn apply_theme(ctx: &egui::Context, resolved: &punibot_core::theme::ResolvedTheme) {
+    if resolved.is_default {
+        ACTIVE_LIGHT.store(std::ptr::null_mut(), Ordering::Release);
+        ACTIVE_DARK.store(std::ptr::null_mut(), Ordering::Release);
+        IS_CUSTOM_THEME.store(false, Ordering::Release);
+    } else {
+        store_palette(&ACTIVE_LIGHT, from_theme_palette(&resolved.light));
+        store_palette(&ACTIVE_DARK, from_theme_palette(&resolved.dark));
+        IS_CUSTOM_THEME.store(true, Ordering::Release);
+    }
+    CORNER_RADIUS.store(resolved.corner_radius.clamp(4, 20), Ordering::Relaxed);
+    ctx.set_visuals_of(Theme::Light, visuals(active_palette(false), false));
+    ctx.set_visuals_of(Theme::Dark, visuals(active_palette(true), true));
+}
+
 /// Hover / pressed fill of the orange buttons: Mistral's primary-deep.
 pub fn primary_hover(dark: bool) -> Color32 {
-    // Deeper on hover in both themes: a lighter orange would wash out the
-    // white arrow on the send button.
-    if dark { Color32::from_rgb(0xDC, 0x57, 0x22) } else { Color32::from_rgb(0xD9, 0x41, 0x00) }
+    if !is_custom_theme() {
+        // Deeper on hover in both themes: a lighter orange would wash out the
+        // white arrow on the send button.
+        return if dark { Color32::from_rgb(0xDC, 0x57, 0x22) } else { Color32::from_rgb(0xD9, 0x41, 0x00) };
+    }
+    let primary = active_palette(dark).primary;
+    if color_luma(primary) < 60 {
+        mix(primary, Color32::WHITE, 0.14)
+    } else {
+        mix(primary, Color32::BLACK, 0.15)
+    }
 }
 
 /// The fill of orange buttons with words on them (Save, Allow), and its
@@ -122,7 +224,11 @@ pub fn primary_hover(dark: bool) -> Color32 {
 /// 4.5:1 (on #F2591A it is 3.4:1). The round send button keeps the brand
 /// orange: an icon needs 3:1.
 pub fn button_orange() -> (Color32, Color32) {
-    (Color32::from_rgb(0xCF, 0x4A, 0x12), Color32::from_rgb(0xB5, 0x3F, 0x0E))
+    if !is_custom_theme() {
+        (Color32::from_rgb(0xCF, 0x4A, 0x12), Color32::from_rgb(0xB5, 0x3F, 0x0E))
+    } else {
+        (active_palette(true).primary, primary_hover(true))
+    }
 }
 
 /// The far-left icon rail: a peach strip a step warmer than the list panel
@@ -138,7 +244,7 @@ pub fn rail_bg(dark: bool) -> Color32 {
 pub fn primary_gradient(dark: bool) -> (Color32, Color32) {
     // Flat in the clean look: both ends are the action orange. Give the
     // second a different colour to bring the gradient back everywhere.
-    let c = if dark { DARK.primary } else { LIGHT.primary };
+    let c = active_palette(dark).primary;
     (c, c)
 }
 
@@ -231,11 +337,7 @@ pub fn sunset_stripe(painter: &egui::Painter, rect: egui::Rect) {
 }
 
 pub fn palette(ui: &egui::Ui) -> &'static Palette {
-    if ui.visuals().dark_mode {
-        &DARK
-    } else {
-        &LIGHT
-    }
+    active_palette(ui.visuals().dark_mode)
 }
 
 /// The Segoe UI Semibold family (see `fonts.rs`).
@@ -274,8 +376,9 @@ fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
     v.weak_text_color = Some(p.muted_fg);
     v.warn_fg_color = p.warn;
     v.error_fg_color = p.danger;
-    v.window_corner_radius = CornerRadius::same(16);
-    v.menu_corner_radius = CornerRadius::same(12);
+    let cr = corner_radius();
+    v.window_corner_radius = CornerRadius::same(cr.saturating_add(4));
+    v.menu_corner_radius = CornerRadius::same(cr);
     v.window_stroke = Stroke::new(1.0, p.border);
     // Mostly flat: Mistral's modal (0 16 48 -8) and card (0 4 12) levels only.
     v.window_shadow = Shadow { offset: [0, 16], blur: 48, spread: 0, color: p.shadow.gamma_multiply(2.0) };
@@ -285,7 +388,7 @@ fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
     v.selection.stroke = Stroke::new(1.5, p.accent);
     v.slider_trailing_fill = true;
     v.handle_shape = egui::style::HandleShape::Circle;
-    let r = CornerRadius::same(8);
+    let r = CornerRadius::same(widget_radius());
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.bg;
     w.noninteractive.weak_bg_fill = p.bg;
@@ -322,8 +425,8 @@ fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
 pub const ANIMATION_TIME: f32 = 0.18;
 
 pub fn install(ctx: &egui::Context) {
-    ctx.set_visuals_of(Theme::Light, visuals(&LIGHT, false));
-    ctx.set_visuals_of(Theme::Dark, visuals(&DARK, true));
+    ctx.set_visuals_of(Theme::Light, visuals(active_palette(false), false));
+    ctx.set_visuals_of(Theme::Dark, visuals(active_palette(true), true));
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(12.0, 5.0);
@@ -509,7 +612,11 @@ fn solid_button(ui: &mut egui::Ui, icon: Option<Icon>, text: &str, fill: Color32
 /// The one main action of a page or dialog: Mistral orange, 8 px corners.
 pub fn primary_button(ui: &mut egui::Ui, icon: Option<Icon>, text: &str) -> egui::Response {
     let p = palette(ui);
-    let (fill, hover) = button_orange();
+    let (fill, hover) = if is_custom_theme() {
+        (p.primary, primary_hover(ui.visuals().dark_mode))
+    } else {
+        button_orange()
+    };
     solid_button(ui, icon, text, fill, hover, p.primary_fg, None, true, Some(fill))
 }
 
@@ -598,11 +705,11 @@ pub fn menu_separator(ui: &mut egui::Ui) {
 /// The frame every dialog uses: card, hairline border, soft shadow, 22 px padding.
 pub fn dialog_frame(ui_style: &egui::Style) -> egui::Frame {
     let dark = ui_style.visuals.dark_mode;
-    let p = if dark { &DARK } else { &LIGHT };
+    let p = active_palette(dark);
     egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(16)
+        .corner_radius(corner_radius().saturating_add(4))
         .inner_margin(Margin::same(24))
         .shadow(Shadow { offset: [0, 16], blur: 48, spread: 0, color: p.shadow.gamma_multiply(2.0) })
 }
@@ -894,7 +1001,7 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let r = egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(12)
+        .corner_radius(corner_radius())
         .inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 10 })
         .shadow(if dark { Shadow::NONE } else { Shadow { offset: [0, 1], blur: 2, spread: 0, color: p.shadow } })
         .show(ui, |ui| {
@@ -1062,7 +1169,7 @@ pub fn section<R>(
     let r = egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(12)
+        .corner_radius(corner_radius())
         .inner_margin(Margin { left: 20, right: 20, top: 14, bottom: 16 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1204,7 +1311,7 @@ pub fn kpi_card(
     let resp = egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(12)
+        .corner_radius(corner_radius())
         .inner_margin(Margin::same(16))
         .shadow(if dark { Shadow::NONE } else { Shadow { offset: [0, 1], blur: 2, spread: 0, color: p.shadow } })
         .show(ui, |ui| {
@@ -1347,7 +1454,7 @@ pub fn edge_fades<R>(painter: &egui::Painter, out: &egui::scroll_area::ScrollAre
 /// soft ambient one for the lift, both a warm near-black instead of grey
 /// pure black. Dark mode lets the lighter fill and the border do the work.
 pub fn float_shadows(p: &Palette) -> [Shadow; 2] {
-    let dark = p.bg == DARK.bg;
+    let dark = if is_custom_theme() { color_luma(p.bg) < 128 } else { p.bg == DARK.bg };
     let ink = |a: u8| Color32::from_rgba_unmultiplied(0x1F, 0x1E, 0x1D, a);
     if dark {
         [Shadow { offset: [0, 1], blur: 2, spread: 0, color: ink(90) }, Shadow { offset: [0, 6], blur: 18, spread: 0, color: ink(70) }]

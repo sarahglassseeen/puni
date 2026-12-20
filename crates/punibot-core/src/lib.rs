@@ -68,6 +68,7 @@ pub mod stream_text;
 pub mod subagents;
 pub mod talk_end;
 pub mod templates;
+pub mod theme;
 pub mod titles;
 pub mod tools;
 pub mod tts;

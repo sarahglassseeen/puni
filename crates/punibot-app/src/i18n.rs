@@ -239,6 +239,11 @@ tr_table! {
         theme_system: "Theo hệ thống", "System";
         theme_light: "Sáng", "Light";
         theme_dark: "Tối", "Dark";
+        theme_preset: "Bộ giao diện", "Theme preset";
+        theme_preset_help: "Chọn giao diện có sẵn hoặc gõ /theme trong chat để nhờ AI tự thiết kế màu sắc, cỡ chữ và hình nền.", "Pick a preset, or type /theme in chat to let AI design custom colors, font size and wallpaper.";
+        theme_custom_badge: "tự tạo", "custom";
+        theme_reset: "Đặt lại mặc định", "Reset to default";
+        theme_delete: "Xoá", "Delete";
         text_size: "Cỡ chữ", "Text size";
         show_reasoning: "Hiện phần suy luận của model", "Show the model's reasoning";
         autostart: "Chạy khi khởi động Windows", "Start with Windows";

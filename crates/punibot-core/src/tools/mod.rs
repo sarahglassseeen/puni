@@ -306,6 +306,7 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
     // Subagents do not see what is remembered already: they report, the main agent saves.
     if main.is_some() {
         defs.push(crate::memory::tool_definition());
+        defs.push(crate::theme::tool_definition());
     }
     defs.push(def("history_search", "Search past session summaries stored in memory/history.jsonl.", json!({
         "type": "object",
@@ -426,6 +427,7 @@ fn gist(name: &str, description: &str) -> String {
         "generate_image" => "make or edit a picture",
         "run_cli_app" => "run a CLI app installed in Settings",
         "island" => "notices, focus and to-dos on the Dynamic Island",
+        "ui_theme" => "switch, design, inspect or reset the app's UI theme",
         _ => "",
     };
     if !known.is_empty() {
@@ -658,6 +660,10 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
             }
             "message" => message_tool(state, cfg, scope, session_key, chat_id, args).await,
             "island" => match crate::island::tool(args) {
+                Ok(out) => ok(out),
+                Err(e) => err(&e),
+            },
+            "ui_theme" => match crate::theme::tool(state, args) {
                 Ok(out) => ok(out),
                 Err(e) => err(&e),
             },

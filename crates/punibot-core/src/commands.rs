@@ -24,6 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/status", "Show model, context use, goal and background work"),
     ("/model", "List or switch model presets: /model <preset>"),
     ("/effort", "Thinking effort of this chat: /effort [auto|none|low|medium|high|xhigh|max]"),
+    ("/theme", "Customize, create or switch PUNI's desktop UI theme with AI: /theme [preset|list|light|dark|reset|<description>]"),
     ("/memory", "Show what PUNI remembers; /memory undo takes back the last change"),
     ("/dream", "Work the journal of past conversations into memory"),
     ("/dream-log", "List saved versions of memory"),
@@ -59,6 +60,7 @@ pub const COMMANDS_VI: &[(&str, &str)] = &[
     ("/status", "Xem model đang dùng, mức dùng ngữ cảnh, việc đang giao và việc chạy nền"),
     ("/model", "Xem hoặc đổi preset model: /model <tên preset>"),
     ("/effort", "Mức suy luận của chat này: /effort [tự chọn|tắt|thấp|vừa|cao|rất cao|tối đa]"),
+    ("/theme", "Chỉnh hoặc tạo giao diện PUNI bằng AI: /theme [tên giao diện|list|light|dark|reset|<mô tả>]"),
     ("/memory", "Xem những điều PUNI đã nhớ; /memory undo để bỏ lần ghi gần nhất"),
     ("/dream", "Gom nhật ký các cuộc trò chuyện vào trí nhớ"),
     ("/dream-log", "Xem các bản lưu trước của trí nhớ"),
@@ -490,6 +492,9 @@ fn builtin_prompt(trimmed: &str) -> Option<String> {
     if let Some(focus) = arg_of(trimmed, "/review") {
         let focus = if focus.is_empty() { String::new() } else { format!("\n\nFocus especially on: {focus}") };
         return Some(format!("{REVIEW_PROMPT}{focus}"));
+    }
+    if let Some(arg) = arg_of(trimmed, "/theme") {
+        return Some(crate::theme::agent_prompt(arg));
     }
     None
 }
@@ -978,6 +983,12 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         return Some(crate::effort::command(state, &session_key, input.model_preset.as_deref(), arg).await);
     }
 
+    if let Some(arg) = arg_of(trimmed, "/theme") {
+        if let Some(reply) = crate::theme::slash_reply(state, arg) {
+            return Some(reply);
+        }
+    }
+
     if let Some(arg) = arg_of(trimmed, "/skill") {
         let cfg = state.config.read().await.clone();
         let scope = state.resolve_session_scope(&session_key, chat_id).await;
@@ -1178,8 +1189,6 @@ pub async fn submit(state: &Arc<AppState>, input: UserInput) -> Submitted {
         }
         plain = false;
         text = task.to_string();
-    } else if let Some(p) = builtin_prompt(&trimmed) {
-        prompt = Some(p);
     } else if trimmed.starts_with('/') || trimmed.starts_with('!') {
         if let Some(reply) = handle_command(state, &input, &trimmed).await {
             if !reply.is_empty() {
@@ -1187,8 +1196,11 @@ pub async fn submit(state: &Arc<AppState>, input: UserInput) -> Submitted {
             }
             return Submitted::Command;
         }
-        // A custom command (.punibot/.claude/.gemini commands, ~/.codex/prompts).
-        if trimmed.starts_with('/') {
+        if let Some(p) = builtin_prompt(&trimmed) {
+            plain = false;
+            prompt = Some(p);
+        } else if trimmed.starts_with('/') {
+            // A custom command (.punibot/.claude/.gemini commands, ~/.codex/prompts).
             let (name, args) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed.as_str(), ""));
             let scope = state.resolve_session_scope(&session_key, &chat_id).await;
             if let Some(cmd) = crate::coding::commands::find(Path::new(&scope.project_path), name) {

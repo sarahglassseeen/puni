@@ -763,9 +763,121 @@ impl SettingsWindow {
                 let sel = themes.iter().position(|v| *v == prefs.theme).unwrap_or(0);
                 if let Some(i) = crate::style::segmented(ui, "general-theme", &[t.theme_system, t.theme_light, t.theme_dark], sel) {
                     prefs.theme = themes[i];
+                    let _ = punibot_core::theme::set_mode(None, match prefs.theme {
+                        ThemeChoice::System => "system",
+                        ThemeChoice::Light => "light",
+                        ThemeChoice::Dark => "dark",
+                    });
                     out.look_changed = true;
                 }
             });
+            {
+                let presets = punibot_core::theme::list_themes();
+                let active = presets
+                    .iter()
+                    .find(|th| th.active)
+                    .or_else(|| presets.iter().find(|th| th.id == "default"))
+                    .or_else(|| presets.first());
+                let p = crate::style::palette(ui);
+                let mut apply_id: Option<String> = None;
+                let mut delete_id: Option<String> = None;
+                let mut do_reset = false;
+                crate::style::field_row(ui, t.theme_preset, |ui| {
+                    // Right-to-left row: add the rightmost control first.
+                    if let Some(act) = active {
+                        if !act.builtin
+                            && crate::style::row_action(ui, crate::icons::Icon::TRASH, t.theme_delete, true).clicked()
+                        {
+                            delete_id = Some(act.id.clone());
+                        }
+                        if act.id != "default"
+                            && crate::style::row_action(ui, crate::icons::Icon::ROTATE, t.theme_reset, false).clicked()
+                        {
+                            do_reset = true;
+                        }
+                    }
+                    let selected_label = active.map(|a| a.label.as_str()).unwrap_or("Default");
+                    let badge_font = egui::FontId::proportional(10.5);
+                    let row_font = egui::FontId::proportional(13.0);
+                    let badge_w = ui.painter().layout_no_wrap(t.theme_custom_badge.to_string(), badge_font.clone(), p.accent).size().x + 12.0;
+                    let max_row_w = presets
+                        .iter()
+                        .map(|item| {
+                            let lw = ui.painter().layout_no_wrap(item.label.clone(), row_font.clone(), p.fg).size().x;
+                            let extra = if item.builtin { 0.0 } else { badge_w + 8.0 };
+                            52.0 + lw + extra + 34.0
+                        })
+                        .fold(240.0f32, f32::max);
+                    crate::style::combo("general-theme-preset")
+                        .selected_text(selected_label)
+                        .width(200.0)
+                        .height(340.0)
+                        .show_ui(ui, |ui| {
+                            let row_w = max_row_w;
+                            for item in &presets {
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 32.0), egui::Sense::click());
+                                let ht = crate::style::hover_t(ui, &resp);
+                                if ht > 0.0 {
+                                    ui.painter().rect_filled(rect, 7.0, crate::style::mix(egui::Color32::TRANSPARENT, p.sidebar_hover, ht));
+                                }
+                                let cy = rect.center().y;
+                                for (idx, [r, g, b]) in item.swatches.iter().enumerate() {
+                                    let c = egui::pos2(rect.left() + 14.0 + idx as f32 * 12.0, cy);
+                                    ui.painter().circle_filled(c, 5.0, egui::Color32::from_rgb(*r, *g, *b));
+                                    ui.painter().circle_stroke(c, 5.0, egui::Stroke::new(0.8, p.border_strong));
+                                }
+                                let font = if item.active {
+                                    egui::FontId::new(13.0, crate::style::sb())
+                                } else {
+                                    row_font.clone()
+                                };
+                                let fg = if item.active { p.fg } else { crate::style::mix(p.body, p.fg, ht) };
+                                let galley = ui.painter().layout_no_wrap(item.label.clone(), font, fg);
+                                let tx = rect.left() + 52.0;
+                                let tw = galley.size().x;
+                                ui.painter().galley(egui::pos2(tx, cy - galley.size().y / 2.0), galley, fg);
+                                if !item.builtin {
+                                    let bg_galley = ui.painter().layout_no_wrap(t.theme_custom_badge.to_string(), badge_font.clone(), p.accent);
+                                    let br = egui::Rect::from_min_size(
+                                        egui::pos2(tx + tw + 8.0, cy - 9.0),
+                                        egui::vec2(bg_galley.size().x + 12.0, 18.0),
+                                    );
+                                    ui.painter().rect_filled(br, 9.0, p.accent_soft);
+                                    ui.painter().galley(egui::pos2(br.center().x - bg_galley.size().x / 2.0, br.center().y - bg_galley.size().y / 2.0), bg_galley, p.accent);
+                                }
+                                if item.active {
+                                    crate::icons::paint(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, cy), egui::vec2(16.0, 16.0)),
+                                        crate::icons::Icon::CHECK,
+                                        p.accent,
+                                    );
+                                }
+                                let resp = if item.description.is_empty() { resp } else { resp.on_hover_text(&item.description) };
+                                if resp.clicked() && !item.active {
+                                    apply_id = Some(item.id.clone());
+                                }
+                            }
+                        });
+                    if let Some(act) = active {
+                        let (sr, _) = ui.allocate_exact_size(egui::vec2(38.0, 20.0), egui::Sense::hover());
+                        let cy = sr.center().y;
+                        for (idx, [r, g, b]) in act.swatches.iter().enumerate() {
+                            let c = egui::pos2(sr.left() + 7.0 + idx as f32 * 12.0, cy);
+                            ui.painter().circle_filled(c, 5.0, egui::Color32::from_rgb(*r, *g, *b));
+                            ui.painter().circle_stroke(c, 5.0, egui::Stroke::new(0.8, p.border_strong));
+                        }
+                    }
+                });
+                ui.add(egui::Label::new(RichText::new(t.theme_preset_help).size(12.0).color(p.muted_fg)).wrap());
+                if let Some(id) = apply_id {
+                    let _ = punibot_core::theme::apply_theme(Some(state.as_ref()), &id, None);
+                } else if let Some(id) = delete_id {
+                    let _ = punibot_core::theme::delete_theme(Some(state.as_ref()), &id);
+                } else if do_reset {
+                    let _ = punibot_core::theme::reset(Some(state.as_ref()));
+                }
+            }
             crate::style::field_row(ui, t.text_size, |ui| {
                 if crate::style::slider(ui, &mut prefs.font_scale, 0.8..=1.6, 0.05, Some(2)).drag_stopped() {
                     out.look_changed = true;

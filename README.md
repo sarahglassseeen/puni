@@ -24,6 +24,7 @@ Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 - **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng ElevenLabs (xem [hướng dẫn lấy token bằng F12](#hướng-dẫn-bật-giọng-nói-elevenlabs-lấy-token-bằng-f12) bên dưới).
 - **Linh vật cáo** trên màn hình; cảm xúc và cử chỉ do chính model đang trả lời quyết định.
 - **Dynamic Island** phía trên màn hình (dựa trên 岛仔 / Daozai).
+- **Tuỳ chỉnh giao diện bằng AI (`/theme`)**: dùng lệnh `/theme <mô tả>` để nhờ AI tự thiết kế bảng màu, cỡ chữ, độ bo góc, hình nền và áp dụng trực tiếp ngay trên app (tương tự `/theme` của Antigravity), kèm 10 bộ giao diện có sẵn (`Catppuccin`, `Tokyo Night`, `Dracula`, `Nord`, `Everforest`, `Gruvbox Material`, `One Dark Pro`, `Vesper`, `Sakura`, `Mặc định`). Quản lý nhanh trong **Cài đặt → Chung** hoặc dùng `/theme list`, `/theme <tên>`, `/theme light|dark|system`, `/theme reset`.
 - **Kênh chat**: Telegram, Discord, Slack, Email, Matrix, Mattermost, Signal, Feishu, DingTalk, WeCom, QQ, WeChat, WhatsApp, Microsoft Teams, Linear…
 - **Dán ảnh bằng Ctrl+V**, kéo thả file, đọc PDF/DOCX/XLSX/PPTX.
 - **Máy chủ API cục bộ** nói giao thức OpenAI / Claude / Gemini, chạy qua Gemini Web.
