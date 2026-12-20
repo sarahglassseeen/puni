@@ -22,6 +22,7 @@ Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 - **Trợ lý lập trình**: kiểm tra sau mỗi lần sửa, chạy test liên quan, LSP, tìm mã, điểm khôi phục (`/rewind`), và chạy Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode… khi cần.
 - **Nhập và đồng bộ hội thoại từ CLI khác**: Claude Code, Codex, MiniMax, Aizen, pi, Qoder, OpenCode, Kilo, Grok CLI, WorkBuddy, CodeBuddy, Qwen Code, Gemini CLI, Antigravity (Cài đặt → Lập trình hoặc `/import`). Chat đã nhập được cập nhật khi mở lại; bật "Tự đồng bộ" cho một CLI thì hội thoại mới của nó tự thành chat.
 - **Bộ nhớ dài hạn 3 tầng tối ưu token**: **Core** (`USER.md`/`MEMORY.md`) giữ ổn định từng byte cho prompt cache; **Archival Semantic Vault** (`vault.sqlite3`, SQLite FTS5/BM25) hỗ trợ tìm tiếng Việt không dấu, lưu lịch sử song thời gian (`valid_from`/`valid_until`/`superseded_by`), tự gợi nhớ ngắn gọn ngoài system prompt với `$0` chi phí embedding API; và **Episodic** tìm lại trong lịch sử hội thoại. Hỗ trợ `/memory search`, `/memory history`, `/memory stats` (và `/memory undo`).
+- **Quy tắc bắt buộc 6 lớp (`RULES.md` harness)**: quản lý trong **Cài đặt → Quy tắc** với thứ bậc ưu tiên 5 mức; hỗ trợ chỉ thị máy kiểm tra ngay dưới tiêu đề (`Áp dụng:`, `Cấm:`, `Bắt buộc:`, `Định dạng:`, `Cấm lệnh:`, `Cấm sửa:`, `Đường dẫn:`, `Ghim:`), kiểm tra đầu ra tất định không cần lượt LLM, neo lại bằng `<system-reminder>` giữa vòng công cụ & sau nén ngữ cảnh (không lưu vào lịch sử chat), 2 mẫu harness sẵn dùng (**Kỷ luật thực thi** & **Chuẩn lập trình**), cùng lệnh `/rules`, `/rules check <nội dung>` và `/rules reload`.
 - **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng ElevenLabs (xem [hướng dẫn lấy token bằng F12](#hướng-dẫn-bật-giọng-nói-elevenlabs-lấy-token-bằng-f12) bên dưới).
 - **Linh vật cáo** trên màn hình; cảm xúc và cử chỉ do chính model đang trả lời quyết định.
 - **Dynamic Island** phía trên màn hình (dựa trên 岛仔 / Daozai).
@@ -249,6 +250,16 @@ Ngày 20/12/2026, bộ nhớ dài hạn 3 tầng và cơ chế tối ưu token (
 | Mem0 (Apache-2.0) | <https://github.com/mem0ai/mem0> | Khử trùng lặp và cập nhật bộ nhớ có cấu trúc |
 | SimpleMem (MIT) | <https://github.com/aiming-lab/SimpleMem> | Nén ngữ nghĩa gọn nhẹ và truy xuất tốn ít token |
 | OpenViking (AGPL-3.0), MemPalace (MIT), SQLite FTS5/BM25 và mẫu prompt caching | <https://github.com/volcengine/OpenViking> · <https://github.com/MemPalace/mempalace> | Đánh chỉ mục cục bộ không tốn chi phí API embedding, truy xuất theo tầng và chèn gợi nhớ không phá prompt cache |
+
+Cũng ngày 20/12/2026, cơ chế áp dụng quy tắc `RULES.md` được nâng cấp lên harness 6 lớp dựa trên các mẫu thiết kế công khai dưới đây (chỉ tham khảo ý tưởng, không chép mã và không gọi dịch vụ nào của họ):
+
+| Nguồn | Ý tưởng PUNI dùng |
+|---|---|
+| Claude Code | Khung `<system-reminder>` để neo lại quy tắc động và chèn lại sau khi nén ngữ cảnh |
+| OpenAI Codex | Thứ bậc ưu tiên chỉ thị 5 mức (Instruction Hierarchy): quy tắc chủ máy > quy tắc dự án đã duyệt > yêu cầu người dùng > hướng dẫn dự án/skill > dữ liệu công cụ/bên ngoài |
+| Cursor | Quy tắc phạm vi theo đường dẫn kiểu `.mdc` (`Đường dẫn:` / `Paths:`) chỉ kích hoạt khi chạm tệp khớp mẫu |
+| WorkBuddy / ZCode | Khung bao harness tách biệt nhắc lại quy tắc và trích dẫn quy tắc vi phạm khỏi lịch sử hội thoại |
+| Guardrails AI, NVIDIA NeMo Guardrails | Bộ kiểm tra đầu ra tất định không tốn lượt LLM (`Bắt buộc:`, `Định dạng:`) chạy trước bước kiểm tra ngữ nghĩa |
 
 ### 4. Tài nguyên và công cụ
 

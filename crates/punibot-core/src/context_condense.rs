@@ -52,7 +52,7 @@ fn call_name(c: &Value) -> &str {
 
 fn is_failure(body: &str) -> bool {
     let b = body.trim_start();
-    b.starts_with("Error") || b.starts_with(crate::context::INTERRUPTED_TOOL_RESULT)
+    b.starts_with("Error") || b.starts_with(crate::context::INTERRUPTED_TOOL_RESULT) || b.starts_with(crate::rules::REFUSED) || b.starts_with(crate::rules::UNCHECKED)
 }
 
 /// (start, end, failures) of every completed exchange: the assistant call

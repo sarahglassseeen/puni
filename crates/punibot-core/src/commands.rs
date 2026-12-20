@@ -26,6 +26,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "Thinking effort of this chat: /effort [auto|none|low|medium|high|xhigh|max]"),
     ("/theme", "Customize, create or switch PUNI's desktop UI theme with AI: /theme [preset|list|light|dark|reset|<description>]"),
     ("/memory", "Show memory, vault search/history/stats, or undo: /memory [search|history|stats|undo]"),
+    ("/rules", "Show active RULES.md, enforcement layers, or test text (/rules check <text>)"),
     ("/dream", "Work the journal of past conversations into memory"),
     ("/dream-log", "List saved versions of memory"),
     ("/dream-restore", "Restore a memory version: /dream-restore <id>"),
@@ -62,6 +63,7 @@ pub const COMMANDS_VI: &[(&str, &str)] = &[
     ("/effort", "Mức suy luận của chat này: /effort [tự chọn|tắt|thấp|vừa|cao|rất cao|tối đa]"),
     ("/theme", "Chỉnh hoặc tạo giao diện PUNI bằng AI: /theme [tên giao diện|list|light|dark|reset|<mô tả>]"),
     ("/memory", "Xem trí nhớ, tìm/lịch sử/thống kê kho vault, hoặc hoàn tác: /memory [search|history|stats|undo]"),
+    ("/rules", "Xem RULES.md đang áp dụng, các lớp kiểm soát hoặc kiểm tra văn bản (/rules check <văn bản>)"),
     ("/dream", "Gom nhật ký các cuộc trò chuyện vào trí nhớ"),
     ("/dream-log", "Xem các bản lưu trước của trí nhớ"),
     ("/dream-restore", "Khôi phục một bản trí nhớ cũ: /dream-restore <mã>"),
@@ -703,6 +705,12 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     if let Some(arg) = arg_of(trimmed, "/memory") {
         let cfg = state.config.read().await.clone();
         return Some(memory_command(&workspace(&cfg), arg));
+    }
+
+    if let Some(arg) = arg_of(trimmed, "/rules") {
+        let cfg = state.config.read().await.clone();
+        let ws = workspace(&cfg);
+        return Some(crate::rules::slash_command(&cfg, &ws, &session_key, arg, vi()));
     }
 
     if trimmed == "/dream" {

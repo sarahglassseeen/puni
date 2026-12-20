@@ -141,6 +141,22 @@ no code was copied, and none of their services is called.
 | SimpleMem (`aiming-lab/SimpleMem`) | MIT | lightweight semantic compression and low-token retrieval |
 | OpenViking (`volcengine/OpenViking`), MemPalace (`MemPalace/mempalace`), local SQLite FTS5 / BM25 & prompt-caching patterns | AGPL-3.0 (OpenViking), MIT (MemPalace) — ideas only, no code copied | zero-API-cost local indexing, tiered retrieval, and cache-stable injection (recall kept out of the static system prompt) |
 
+## Harness rule enforcement studied on December 20, 2026
+
+PUNI's upgraded 6-layer `RULES.md` harness (`punibot-core/src/rules.rs`,
+`agent.rs`, `context_condense.rs`, `assets/templates/agent/rules_check.md`,
+`punibot-app/src/rules_page.rs`) draws on these public design patterns. Only
+ideas were taken; the code and wording are PUNI's own, no code was copied, and
+none of their services is called.
+
+| Source | What PUNI took up |
+|---|---|
+| Claude Code | `<system-reminder>` envelopes for dynamic rule re-anchoring and post-compaction re-injection |
+| OpenAI Codex | explicit 5-level Instruction Hierarchy ordering owner rules, approved project rules, user requests, project instructions/skills, and external data |
+| Cursor | `.mdc`-style glob-scoped rules (`Paths:` / `Đường dẫn:`) activated when matching files are touched |
+| WorkBuddy / ZCode | structured harness envelopes separating active policy reminders and violation re-quotes from conversation history |
+| Guardrails AI, NVIDIA NeMo Guardrails | deterministic, zero-LLM output validators (`Required:` / `Bắt buộc:`, `Format:` / `Định dạng:`) run before semantic checks |
+
 ## nanobot
 
 - Source: https://github.com/HKUDS/nanobot (MIT). The provider registry, tool

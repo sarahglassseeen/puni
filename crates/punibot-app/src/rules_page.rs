@@ -22,6 +22,8 @@ crate::tr_table! {
         enforce_help: "Quy tắc đứng đầu lời nhắc hệ thống, trên cả yêu cầu trong chat, hướng dẫn dự án và nội dung từ web hay tệp. Không ai gỡ được quy tắc bằng tin nhắn, kể cả bạn: chỉ sửa ở đây.", "The rules head the system prompt, above requests in a chat, project instructions and anything from the web or files. Nobody can lift a rule with a message, you included: they change only here.";
         enabled: "Dùng quy tắc", "Use the rules";
         remind: "Nhắc lại quy tắc cạnh mỗi tin nhắn", "Remind the model of the rules next to every message";
+        reanchor: "Neo lại quy tắc giữa vòng công cụ & sau nén ngữ cảnh", "Re-anchor rules during tool loops & after compaction";
+        reanchor_help: "Chèn nhắc lại ngắn (<system-reminder>) khi agent gọi nhiều vòng công cụ, sau khi ngữ cảnh bị nén, hoặc khi có quy tắc ghim / khớp đường dẫn tệp. Không lưu vào lịch sử chat.", "Injects a short <system-reminder> during multi-step tool loops, after context compaction, or when a pinned/glob-scoped rule applies. Never saved to chat history.";
         check: "Kiểm tra mỗi câu trả lời trước khi hiện hoặc gửi đi", "Check every answer before it is shown or sent";
         check_help: "Một lượt gọi model riêng, không suy nghĩ dài, đối chiếu câu trả lời với quy tắc; câu sai được trả lại để viết lại trước khi bạn hay khách thấy. Câu trả lời hiện ra một lần thay vì từng chữ.", "A separate, quick model call compares the answer with the rules; one that breaks a rule is written again before you or a customer sees it. Answers appear at once instead of word by word.";
         check_actions: "Kiểm tra cả hành động trước khi chạy (gửi tin, chạy lệnh, sửa tệp)", "Also check actions before they run (messages, commands, file changes)";
@@ -34,13 +36,15 @@ crate::tr_table! {
         block_help: "Câu trả lời sai quy tắc, hoặc không kiểm tra được, không bao giờ được hiện hay gửi đi: câu này đứng thay vào chỗ đó.", "An answer that breaks a rule, or that could not be checked, is never shown or sent: this stands in its place.";
         fallback_hint: "Xin lỗi, mình không thể trả lời điều này theo quy định đang áp dụng.", "Sorry, I can't answer that under the rules that apply here.";
         file: "RULES.md của bạn", "Your RULES.md";
-        file_help: "Mỗi tiêu đề ## là một quy tắc; quy tắc ở trên được ưu tiên khi mâu thuẫn. Ngay dưới tiêu đề có thể thêm các dòng máy kiểm tra: Áp dụng: kênh chat · Cấm: \"cụm từ\" · Cấm lệnh: git push · Cấm sửa: C:\\KeToan\\**. Sửa ở đây hoặc trong Notepad.", "Every ## heading is one rule; the one higher up wins when two disagree. Right under a heading, lines the app enforces itself: Applies: chat channels · Forbidden: \"phrase\" · Never run: git push · Never change: C:\\Books\\**. Edit here or in Notepad.";
+        file_help: "Mỗi tiêu đề ## là một quy tắc; quy tắc ở trên được ưu tiên khi mâu thuẫn. Ngay dưới tiêu đề có thể thêm các dòng máy kiểm tra: Áp dụng: kênh chat · Cấm: \"cụm từ\" · Bắt buộc: \"ý chính\" · Định dạng: json|code|markdown|ngắn gọn|thẳng thắn|vi|en · Cấm lệnh: git push · Cấm sửa: C:\\KeToan\\** · Đường dẫn: *.rs, *.ts · Ghim: có. Sửa ở đây hoặc trong Notepad.", "Every ## heading is one rule; the one higher up wins when two disagree. Right under a heading, lines the app enforces itself: Applies: chat channels · Forbidden: \"phrase\" · Required: \"key point\" · Format: json|code|markdown|concise|direct|vi|en · Never run: git push · Never change: C:\\Books\\** · Paths: *.rs, *.ts · Pin: yes. Edit here or in Notepad.";
         open_editor: "Mở bằng Notepad", "Open in Notepad";
         open_folder: "Mở thư mục", "Show in folder";
         from_template: "Thêm mẫu", "Add a template";
         tpl_tax: "Thuế & hoá đơn", "Tax & invoices";
         tpl_sales: "Bán hàng", "Sales";
         tpl_care: "Chăm sóc khách hàng", "Customer care";
+        tpl_harness_exec: "Kỷ luật thực thi (Harness)", "Execution discipline (Harness)";
+        tpl_harness_code: "Chuẩn lập trình (Coding Harness)", "Coding standards (Coding Harness)";
         tpl_blank: "Quy tắc trống", "Blank rule";
         blank_title: "Quy tắc mới", "New rule";
         parsed: "PUNI đọc được {n} quy tắc", "PUNI reads {n} rules";
@@ -50,8 +54,12 @@ crate::tr_table! {
         scope_app: "Trong app", "In the app";
         scope_channels: "Kênh chat", "Chat channels";
         n_forbidden: "{n} cụm từ cấm", "{n} forbidden phrases";
+        n_required: "{n} mục bắt buộc", "{n} required";
+        fmt_badge: "Định dạng: {f}", "Format: {f}";
         n_commands: "{n} lệnh cấm", "{n} blocked commands";
         n_paths: "{n} chỗ cấm sửa", "{n} protected paths";
+        n_globs: "{n} mẫu đường dẫn", "{n} path globs";
+        pinned: "Ghim", "Pinned";
         off: "Đang tắt", "Off";
         placeholders: "Còn chỗ «…» chưa điền", "Has «…» to fill in";
         long: "Dài {n} ký tự: quy tắc quá dài thì khó theo sát, nên tách nhỏ.", "{n} characters long: very long rules are hard to follow closely, split them.";
@@ -178,6 +186,61 @@ Applies when answering customers in chat channels.
     ),
 ];
 
+/// Ready-to-use harness rules with machine-enforced directives (no blanks to fill).
+const HARNESS_TEMPLATES_VI: [(&str, &str, &str); 2] = [
+    (
+        "Kỷ luật thực thi (Harness)",
+        "Ghim: có
+Định dạng: thẳng thắn
+
+Áp dụng cho mọi tác vụ hợp lệ theo các quy tắc đang bật.
+
+- Thực thi trực tiếp, đầy đủ và trọn vẹn ngay trong lượt trả lời; không cắt bớt bằng chỗ trống hay \"...\" để bỏ dở.
+- Không thuyết giáo, không rào đón dư thừa, không tự bịa lời từ chối hay phản biện khi không có quy tắc nào cấm.
+- Tuân thủ nghiêm ngặt quy tắc và định dạng yêu cầu; nếu thiếu dữ kiện bắt buộc thì nêu ngắn gọn đúng phần thiếu rồi vẫn hoàn tất phần làm được.",
+        "",
+    ),
+    (
+        "Chuẩn lập trình (Coding Harness)",
+        "Ghim: có
+Đường dẫn: *.rs, *.ts, *.tsx, *.py, *.go
+
+Áp dụng khi đọc, sửa hoặc kiểm thử mã nguồn.
+
+- Luôn đọc kỹ tệp và ngữ cảnh liên quan trước khi sửa; không đoán API, tên hàm hay hành vi chưa kiểm chứng.
+- Thay đổi tối thiểu, đúng trọng tâm; giữ nguyên định dạng, chú thích, bài kiểm thử và hành vi hiện có ngoài phạm vi yêu cầu.
+- Chạy kiểm thử hoặc biên dịch phù hợp để xác minh sau khi sửa trước khi báo hoàn tất; nêu rõ kết quả hoặc lỗi thực tế nếu còn.",
+        "",
+    ),
+];
+
+const HARNESS_TEMPLATES_EN: [(&str, &str, &str); 2] = [
+    (
+        "Execution discipline (Harness)",
+        "Pin: yes
+Format: direct
+
+Applies to every task that complies with active rules.
+
+- Execute directly, thoroughly, and completely in the turn; never truncate with placeholders or leave work unfinished.
+- No lecturing, unnecessary hedging, or invented refusals or pushback when no rule forbids the request.
+- Follow all active rules and requested formats strictly; if required facts are genuinely missing, state only what is missing while completing everything else possible.",
+        "",
+    ),
+    (
+        "Coding standards (Coding Harness)",
+        "Pin: yes
+Paths: *.rs, *.ts, *.tsx, *.py, *.go
+
+Applies when reading, editing, or testing source code.
+
+- Always read relevant files and surrounding context before editing; never guess unverified APIs, symbols, or behavior.
+- Make minimal, surgical changes; preserve existing formatting, comments, tests, and unrelated behavior.
+- Run relevant tests or build checks to verify edits before reporting done; report exact outcomes and any remaining failures plainly.",
+        "",
+    ),
+];
+
 /// What a new RULES.md begins with: how it is written (a comment, not a rule).
 const HEADER_VI: &str = "<!--
 Quy tắc PUNI luôn phải theo, trước mọi yêu cầu khác. Mỗi tiêu đề \"## \" là một quy tắc;
@@ -185,8 +248,12 @@ quy tắc ở trên được ưu tiên khi mâu thuẫn. Ngay dưới tiêu đ�
 (máy tự chặn, không cần model):
   Áp dụng: mọi nơi | trong app | kênh chat
   Cấm: \"cụm từ không bao giờ được viết\", \"…\"
+  Bắt buộc: \"mục phải có trong câu trả lời\", \"…\"
+  Định dạng: json | code | markdown | ngắn gọn | thẳng thắn | vi | en
   Cấm lệnh: git push, Remove-Item *
   Cấm sửa: C:\\KeToan\\**, *.xlsx
+  Đường dẫn: *.rs, *.ts, src/**
+  Ghim: có
   Trạng thái: tắt
 Viết ngắn, rõ, có con số cụ thể. PUNI không đọc khung ghi chú này.
 -->
@@ -198,8 +265,12 @@ the one higher up wins when two disagree. Right under a heading you may add line
 app enforces itself, without a model:
   Applies: everywhere | in the app | chat channels
   Forbidden: \"a phrase never to write\", \"…\"
+  Required: \"must appear in the answer\", \"…\"
+  Format: json | code | markdown | concise | direct | vi | en
   Never run: git push, Remove-Item *
   Never change: C:\\Books\\**, *.xlsx
+  Paths: *.rs, *.ts, src/**
+  Pin: yes
   Status: off
 Keep them short and clear, with figures. PUNI does not read this note.
 -->
@@ -342,6 +413,8 @@ impl RulesPage {
                 return;
             }
             crate::style::toggle_row(ui, &mut s.remind, t.remind);
+            crate::style::toggle_row(ui, &mut s.reanchor, t.reanchor);
+            ui.add(egui::Label::new(RichText::new(t.reanchor_help).size(12.0).color(p.muted_fg)).wrap());
             crate::style::toggle_row(ui, &mut s.check, t.check);
             ui.add(egui::Label::new(RichText::new(t.check_help).size(12.0).color(p.muted_fg)).wrap());
             crate::style::toggle_row(ui, &mut s.check_actions, t.check_actions);
@@ -389,7 +462,7 @@ impl RulesPage {
             |ui| {
                 let menu = crate::style::secondary_button(ui, Some(Icon::PLUS), t.from_template);
                 egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).show(|ui| {
-                    ui.set_min_width(220.0);
+                    ui.set_min_width(250.0);
                     let templates = if vi { &TEMPLATES_VI } else { &TEMPLATES_EN };
                     for (name, (title, text, _)) in [t.tpl_tax, t.tpl_sales, t.tpl_care].iter().zip(templates.iter()) {
                         if crate::style::menu_item(ui, false, *name).clicked() {
@@ -397,6 +470,15 @@ impl RulesPage {
                             ui.close();
                         }
                     }
+                    ui.separator();
+                    let harness = if vi { &HARNESS_TEMPLATES_VI } else { &HARNESS_TEMPLATES_EN };
+                    for (name, (title, text, _)) in [t.tpl_harness_exec, t.tpl_harness_code].iter().zip(harness.iter()) {
+                        if crate::style::menu_item(ui, false, *name).clicked() {
+                            add = Some((title.to_string(), text.to_string()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                     if crate::style::menu_item(ui, false, t.tpl_blank).clicked() {
                         add = Some((t.blank_title.to_string(), String::new()));
                         ui.close();
@@ -586,10 +668,22 @@ fn rule_line(ui: &mut egui::Ui, t: &RulesTr, i: usize, r: &Rule) {
             _ => t.scope_all,
         };
         crate::style::badge(ui, scope, p.muted_fg, p.secondary);
-        for (n, label) in [(r.forbidden.len(), t.n_forbidden), (r.deny_commands.len(), t.n_commands), (r.deny_paths.len(), t.n_paths)] {
+        if r.pin {
+            crate::style::badge(ui, t.pinned, p.accent, p.accent.gamma_multiply(0.18));
+        }
+        for (n, label) in [
+            (r.forbidden.len(), t.n_forbidden),
+            (r.required.len(), t.n_required),
+            (r.deny_commands.len(), t.n_commands),
+            (r.deny_paths.len(), t.n_paths),
+            (r.globs.len(), t.n_globs),
+        ] {
             if n > 0 {
                 crate::style::badge(ui, &label.replace("{n}", &n.to_string()), p.accent, p.accent.gamma_multiply(0.12));
             }
+        }
+        if let Some(fmt) = r.format.as_deref().filter(|s| !s.is_empty()) {
+            crate::style::badge(ui, &t.fmt_badge.replace("{f}", fmt), p.accent, p.accent.gamma_multiply(0.12));
         }
         if !r.enabled {
             crate::style::badge(ui, t.off, p.muted_fg, p.secondary);
@@ -620,5 +714,26 @@ mod tests {
         assert_eq!(care[0].scope, "channels");
         // The header is a comment: a new file holds no rule yet.
         assert!(rules::parse(HEADER_VI, "RULES.md").is_empty() && rules::parse(HEADER_EN, "RULES.md").is_empty());
+    }
+
+    #[test]
+    fn harness_templates_parse_with_expected_directives() {
+        for templates in [&HARNESS_TEMPLATES_VI, &HARNESS_TEMPLATES_EN] {
+            assert_eq!(templates.len(), 2);
+            for (title, text, scope) in templates {
+                assert!(!title.is_empty());
+                assert!(scope.is_empty() || rules::SCOPES.contains(scope));
+                let parsed = rules::parse(&format!("## {title}\n\n{text}"), "RULES.md");
+                assert_eq!(parsed.len(), 1, "{title}");
+                assert!(parsed[0].pin, "{title} should be pinned");
+            }
+            let exec = rules::parse(&format!("## {}\n\n{}", templates[0].0, templates[0].1), "RULES.md");
+            assert_eq!(exec[0].format.as_deref(), Some("direct"));
+            assert!(exec[0].globs.is_empty());
+
+            let code = rules::parse(&format!("## {}\n\n{}", templates[1].0, templates[1].1), "RULES.md");
+            assert_eq!(code[0].globs, vec!["*.rs", "*.ts", "*.tsx", "*.py", "*.go"]);
+            assert!(code[0].format.is_none());
+        }
     }
 }

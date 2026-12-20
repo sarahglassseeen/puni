@@ -449,6 +449,8 @@ struct Turn {
     rules_seen: Vec<Option<std::time::SystemTime>>,
     /// Whether the rules of the app's chats hold (a helper takes its chat's).
     rules_local: bool,
+    /// Context was condensed, compacted, or squeezed since the last anchored model call.
+    rules_compacted: bool,
     /// Drafts the rules sent back and the notes about them: never shown, and
     /// never summed up into what is kept of the conversation.
     rejected: Vec<String>,
@@ -608,6 +610,7 @@ impl Turn {
                     context::drop_bound_reasoning(&mut shorter);
                     self.wire = shorter;
                     self.meter.rewritten();
+                    self.rules_compacted = true;
                     crate::tools::file_state::context_cut(self.reader());
                     self.em.notice(&say!("Condensed older tool steps ({} → {} tokens)", "Đã rút gọn các bước cũ ({} → {} token)", c.before, c.after)).await;
                 }
@@ -620,6 +623,7 @@ impl Turn {
         if self.size() > b.input {
             let dropped = context::squeeze(&mut self.wire, self.fixed, b.input * 9 / 10, &mut self.meter);
             if dropped > 0 {
+                self.rules_compacted = true;
                 crate::tools::file_state::context_cut(self.reader());
                 self.em.notice(&say!("Left out {dropped} older messages to fit the model's context", "Đã bỏ {dropped} tin nhắn cũ để vừa ngữ cảnh của model")).await;
             }
@@ -660,6 +664,7 @@ impl Turn {
                 self.wire = context::wire_from(&history, &archive, self.face);
                 self.archive = archive;
                 self.meter.rewritten();
+                self.rules_compacted = true;
                 self.compact_failures = 0;
                 crate::tools::file_state::context_cut(self.reader());
                 // The list lives in the app, not in the messages.
@@ -709,17 +714,17 @@ impl Turn {
     /// Answers of this turn are compared with the owner's rules before
     /// anyone sees them. A helper's report is not: the answer made of it is.
     fn checks_rules(&self) -> bool {
-        self.brief.is_none() && self.guard.as_ref().is_some_and(|g| g.broken.is_some() || !g.rules.is_empty() && (g.check || g.rules.iter().any(|r| !r.forbidden.is_empty())))
+        self.brief.is_none() && self.guard.as_ref().is_some_and(|g| g.broken.is_some() || !g.rules.is_empty() && (g.check || crate::rules::has_code_checks(&g.rules)))
     }
 
-    /// Forbidden phrases first (no model needed), then the separate check.
+    /// Code checks first (no model needed), then the separate check.
     async fn check_rules(&self, content: &str) -> crate::rules::Outcome {
         let Some(g) = self.guard.as_ref() else { return crate::rules::Outcome::Follows };
         if let Some(e) = &g.broken {
             return crate::rules::Outcome::Unchecked(say!("RULES.md could not be read: {e}", "không đọc được RULES.md: {e}"));
         }
         let (text, _) = crate::mood::strip(content);
-        let found = crate::rules::forbidden_in(&text, &g.rules);
+        let found = crate::rules::code_violations(&text, &g.rules);
         if !found.is_empty() {
             return crate::rules::Outcome::Breaks(found);
         }
@@ -803,8 +808,9 @@ impl Turn {
                 let thought = thought_from.map(|from| thought_to.unwrap_or_else(Instant::now).duration_since(from));
                 (saw_text, saw_reasoning, thought)
             });
-            // The rules' reminder behind every message somebody wrote: on the
-            // way to the model only, never in the history.
+            // The rules' reminder behind every message somebody wrote, and the
+            // turn-boundary rule anchor: on the way to the model only, never in
+            // the history.
             let reminded;
             let wire: &[Value] = match self.guard.as_ref().and_then(|g| g.reminder.as_deref()) {
                 Some(r) => {
@@ -812,6 +818,16 @@ impl Turn {
                     &reminded
                 }
                 None => &self.wire,
+            };
+            let anchored;
+            let mut did_anchor = false;
+            let wire: &[Value] = match self.guard.as_ref().filter(|g| g.reanchor) {
+                Some(g) => {
+                    anchored = crate::rules::with_turn_anchor(wire, &g.rules, self.rules_compacted);
+                    did_anchor = true;
+                    &anchored
+                }
+                None => wire,
             };
             let res = call_with_recovery(
                 &self.state.http,
@@ -825,6 +841,9 @@ impl Turn {
                 self.cancel.clone(),
             )
             .await;
+            if did_anchor && res.is_ok() {
+                self.rules_compacted = false;
+            }
             let (saw_text, saw_reasoning, thought) = fwd.await.unwrap_or((false, false, None));
             if let Some(d) = thought {
                 self.thought = d;
@@ -847,7 +866,9 @@ impl Turn {
                     // Whatever is left to do is done without asking.
                     let target = context::budget(&self.chain[err.at.min(self.chain.len() - 1)]).input.min(size * 8 / 10);
                     if self.size() > target {
-                        context::squeeze(&mut self.wire, self.fixed, target, &mut self.meter);
+                        if context::squeeze(&mut self.wire, self.fixed, target, &mut self.meter) > 0 {
+                            self.rules_compacted = true;
+                        }
                     }
                     self.size() < size * 95 / 100
                 }
@@ -1255,6 +1276,7 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
         guard,
         rules_seen: Vec::new(),
         rules_local: local_rules,
+        rules_compacted: false,
         rejected: Vec::new(),
         // A helper's tools are few already: all of them are offered.
         deferred: Vec::new(),
@@ -1442,6 +1464,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         guard,
         rules_seen: Vec::new(),
         rules_local: crate::rules::in_app(&req.session_key),
+        rules_compacted: false,
         rejected: Vec::new(),
         deferred: offer.deferred,
         req,
@@ -1453,6 +1476,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         if crate::context_condense::condense(&mut t.wire).is_some() {
             crate::tools::file_state::context_cut(&t.req.session_key);
             t.meter.rewritten();
+            t.rules_compacted = true;
         }
         t.condensed_to = t.size();
     }
@@ -1580,7 +1604,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                     if let Some(o) = draft.as_object_mut() {
                         o.remove("tool_calls");
                     }
-                    let told = note(&crate::rules::rewrite_note(&v));
+                    let told = note(&crate::rules::rewrite_note_for(&v, t.guard.as_ref().map(|g| g.rules.as_slice()).unwrap_or(&[])));
                     t.rejected.push(r.resp.content.clone());
                     t.wire.push(draft);
                     t.wire.push(told);
