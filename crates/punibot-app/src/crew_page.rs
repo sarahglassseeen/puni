@@ -82,7 +82,7 @@ crate::tr_table! {
         bp_build_review_desc: "1 AI tập trung viết code, 1 AI độc lập phản biện lỗi và kiểm tra chất lượng.", "One AI builds the change while a second reviews bugs and quality independently.";
         bp_parallel_title: "Song song 2 Worktree", "Parallel 2 Worktrees";
         bp_parallel_desc: "Chạy 2 thành viên trên 2 nhánh git worktree riêng biệt, không giẫm chân sửa cùng file.", "Run two members in isolated git worktrees so parallel edits never collide.";
-        bp_arena_title: "Hội đồng Arena (So sánh 2–3 AI)", "Arena Council (Compare 2–3 AIs)";
+        bp_arena_title: "Hội đồng Arena", "Arena Council";
         bp_arena_desc: "2–3 AI cùng giải một bài toán, AI điều phối chấm điểm từng bản và gộp phương án tốt nhất.", "2–3 AIs tackle the same task while the coordinator scores and merges the best parts.";
 
         // Section 3: Launch single member
@@ -380,16 +380,18 @@ impl CrewPage {
         let mut outcome = CrewPageOutcome::default();
 
         style::scroll_gutter(ui);
+        let viewport_w = ui.available_width();
+        let width = (viewport_w - 32.0).clamp(320.0, 920.0);
+        let pad = ((viewport_w - width) * 0.5).max(8.0);
         egui::ScrollArea::vertical()
             .id_salt("crew-page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let width = (ui.available_width() - 16.0).min(920.0);
-                let pad = ((ui.available_width() - width) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
                     ui.add_space(pad);
                     ui.vertical(|ui| {
                         ui.set_width(width);
+                        ui.set_max_width(width);
                         ui.add_space(6.0);
 
                         style::page_header(ui, Icon::DELEGATION, t.title, Some(t.subtitle), |ui| {
@@ -1276,13 +1278,8 @@ impl CrewPage {
                 ui.add_space(10.0);
 
                 let avail = ui.available_width();
-                let stacked = avail < 640.0;
+                let stacked = avail < 700.0;
                 let gap = 10.0;
-                let card_w = if stacked {
-                    avail
-                } else {
-                    ((avail - gap * 2.0) / 3.0).floor().max(190.0)
-                };
 
                 let build_picks = crew::recommend_for_blueprint(Blueprint::BuildReview, &self.clis);
                 let parallel_picks =
@@ -1343,108 +1340,128 @@ impl CrewPage {
                         .corner_radius(style::corner_radius())
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
-                            ui.set_width((card_w - 26.0).max(160.0));
-                            ui.horizontal(|ui| {
-                                icons::show(ui, *icon, 16.0, p.accent);
-                                ui.label(style::strong(*title, 13.5).color(p.fg));
-                            });
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(*desc).size(12.0).color(p.muted_fg),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(6.0);
-
-                            // Auto-picked CLIs row
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                ui.label(
-                                    RichText::new(t.squad_auto_picks)
-                                        .size(11.0)
-                                        .color(p.muted_fg),
-                                );
-                                if picks.is_empty() {
-                                    ui.label(
-                                        RichText::new(t.squad_no_cli_detected)
-                                            .size(11.0)
-                                            .color(p.muted_fg),
-                                    );
-                                } else {
-                                    for (a, b) in picks {
-                                        let chip = if b.is_empty() || a == b {
-                                            a.clone()
-                                        } else {
-                                            format!("{a}: {b}")
-                                        };
-                                        style::badge(ui, &chip, p.link, p.accent_soft);
-                                    }
+                            ui.vertical(|ui| {
+                                let inner_w = ui.available_width().max(160.0);
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                if !stacked {
+                                    ui.set_min_height(156.0);
                                 }
-                            });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                                    icons::show(ui, *icon, 16.0, p.accent);
+                                    ui.add(
+                                        egui::Label::new(
+                                            style::strong(*title, 13.5).color(p.fg),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(*desc).size(12.0).color(p.muted_fg),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(6.0);
 
-                            ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                                if *has_direct_launch {
-                                    let is_this_busy = self.launching_blueprint == Some(*bp);
-                                    if is_this_busy {
-                                        style::spinner(ui, 13.0);
-                                        ui.label(
-                                            RichText::new(t.squad_launching)
-                                                .size(11.5)
+                                // Auto-picked CLIs row
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.set_width(inner_w);
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(t.squad_auto_picks)
+                                                .size(11.0)
                                                 .color(p.muted_fg),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                    if picks.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(t.squad_no_cli_detected)
+                                                    .size(11.0)
+                                                    .color(p.muted_fg),
+                                            )
+                                            .wrap(),
                                         );
                                     } else {
-                                        let can_direct =
-                                            task_ready && installed && !self.action_busy;
-                                        let disabled_tip = if !installed {
-                                            t.squad_need_runtime
+                                        for (a, b) in picks {
+                                            let chip = if b.is_empty() || a == b {
+                                                a.clone()
+                                            } else {
+                                                format!("{a}: {b}")
+                                            };
+                                            style::badge(ui, &chip, p.link, p.accent_soft);
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    if *has_direct_launch {
+                                        let is_this_busy = self.launching_blueprint == Some(*bp);
+                                        if is_this_busy {
+                                            style::spinner(ui, 13.0);
+                                            ui.label(
+                                                RichText::new(t.squad_launching)
+                                                    .size(11.5)
+                                                    .color(p.muted_fg),
+                                            );
                                         } else {
-                                            t.squad_need_task
-                                        };
+                                            let can_direct =
+                                                task_ready && installed && !self.action_busy;
+                                            let disabled_tip = if !installed {
+                                                t.squad_need_runtime
+                                            } else {
+                                                t.squad_need_task
+                                            };
+                                            let resp = ui
+                                                .add_enabled_ui(can_direct, |ui| {
+                                                    style::primary_button(
+                                                        ui,
+                                                        Some(Icon::PLAY),
+                                                        t.squad_launch_now,
+                                                    )
+                                                })
+                                                .inner
+                                                .on_disabled_hover_text(disabled_tip);
+                                            if resp.clicked() {
+                                                pending.push(PendingAction::LaunchBlueprint(*bp));
+                                            }
+                                        }
                                         let resp = ui
-                                            .add_enabled_ui(can_direct, |ui| {
-                                                style::primary_button(
+                                            .add_enabled_ui(task_ready, |ui| {
+                                                style::secondary_button(
                                                     ui,
-                                                    Some(Icon::PLAY),
-                                                    t.squad_launch_now,
+                                                    Some(Icon::SPARKLE),
+                                                    ai_btn_label,
                                                 )
                                             })
                                             .inner
-                                            .on_disabled_hover_text(disabled_tip);
+                                            .on_disabled_hover_text(t.squad_need_task);
                                         if resp.clicked() {
-                                            pending.push(PendingAction::LaunchBlueprint(*bp));
+                                            *send_to_chat = Some(chat_cmd.clone());
+                                        }
+                                    } else {
+                                        let resp = ui
+                                            .add_enabled_ui(task_ready, |ui| {
+                                                style::primary_button(
+                                                    ui,
+                                                    Some(Icon::SPARKLES),
+                                                    ai_btn_label,
+                                                )
+                                            })
+                                            .inner
+                                            .on_disabled_hover_text(t.squad_need_task);
+                                        if resp.clicked() {
+                                            *send_to_chat = Some(chat_cmd.clone());
                                         }
                                     }
-                                    let resp = ui
-                                        .add_enabled_ui(task_ready, |ui| {
-                                            style::secondary_button(
-                                                ui,
-                                                Some(Icon::SPARKLE),
-                                                ai_btn_label,
-                                            )
-                                        })
-                                        .inner
-                                        .on_disabled_hover_text(t.squad_need_task);
-                                    if resp.clicked() {
-                                        *send_to_chat = Some(chat_cmd.clone());
-                                    }
-                                } else {
-                                    let resp = ui
-                                        .add_enabled_ui(task_ready, |ui| {
-                                            style::primary_button(
-                                                ui,
-                                                Some(Icon::SPARKLES),
-                                                ai_btn_label,
-                                            )
-                                        })
-                                        .inner
-                                        .on_disabled_hover_text(t.squad_need_task);
-                                    if resp.clicked() {
-                                        *send_to_chat = Some(chat_cmd.clone());
-                                    }
-                                }
+                                });
                             });
                         });
                 };
@@ -1457,11 +1474,13 @@ impl CrewPage {
                         render_card(ui, spec, pending, send_to_chat);
                     }
                 } else {
-                    ui.horizontal_top(|ui| {
+                    ui.scope(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        for spec in &specs {
-                            render_card(ui, spec, pending, send_to_chat);
-                        }
+                        ui.columns(3, |cols| {
+                            for (col, spec) in cols.iter_mut().zip(specs.iter()) {
+                                render_card(col, spec, pending, send_to_chat);
+                            }
+                        });
                     });
                 }
             },
@@ -1544,7 +1563,7 @@ impl CrewPage {
                             ui.end_row();
 
                             ui.label(RichText::new(t.workdir_label).size(13.0).color(p.muted_fg));
-                            let wd_w = (ui.available_width() - 8.0).clamp(240.0, 580.0);
+                            let wd_w = (ui.available_width() - 8.0).clamp(200.0, 480.0);
                             ui.add(
                                 style::line_edit(&mut self.launch_workdir)
                                     .hint_text(t.workdir_hint)
