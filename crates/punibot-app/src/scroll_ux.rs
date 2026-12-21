@@ -1,5 +1,5 @@
 //! Windows-style middle-mouse-button autoscroll (hold-drag-release and
-//! click-to-toggle modes) with a themed circular anchor indicator.
+//! click-to-toggle modes) using standard OS cursor icons.
 
 use eframe::egui;
 
@@ -13,12 +13,6 @@ const MAX_SPEED: f32 = 2800.0;
 /// Maximum per-frame time step used to integrate velocity so frame hitches
 /// cannot jump the scroll position.
 const MAX_DT: f32 = 0.05;
-
-/// Radius of the circular autoscroll anchor indicator (28 px diameter).
-const ANCHOR_RADIUS: f32 = 14.0;
-
-/// Minimum inset from `viewport` edges for the painted anchor center.
-const ANCHOR_INSET: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum State {
@@ -101,62 +95,6 @@ impl MiddleScroll {
             ctx.request_repaint();
         }
         out.delta_y
-    }
-
-    /// Paint the themed Windows-style circular autoscroll anchor indicator inside `viewport`
-    /// when active (center dot + up/down directional arrows, highlighting active direction).
-    pub fn paint(&self, ui: &egui::Ui, viewport: egui::Rect) {
-        let State::Active { origin, last_dy, .. } = self.state else {
-            return;
-        };
-        if viewport.width() <= 0.0 || viewport.height() <= 0.0 {
-            return;
-        }
-
-        let center = clamp_center(origin, viewport);
-        let rect = egui::Rect::from_center_size(center, egui::vec2(ANCHOR_RADIUS * 2.0, ANCHOR_RADIUS * 2.0));
-        let painter = ui
-            .ctx()
-            .layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::unique("middle-scroll-anchor"),
-            ))
-            .with_clip_rect(viewport);
-        let p = crate::style::palette(ui);
-
-        for shadow in crate::style::float_shadows(p) {
-            painter.add(shadow.as_shape(rect, ANCHOR_RADIUS));
-        }
-        painter.circle(
-            center,
-            ANCHOR_RADIUS,
-            p.card.gamma_multiply(0.92),
-            egui::Stroke::new(1.0, p.border_strong),
-        );
-        painter.circle_filled(center, 2.5, p.fg);
-
-        let up_color = if last_dy < -DEADZONE { p.accent } else { p.muted_fg };
-        let down_color = if last_dy > DEADZONE { p.accent } else { p.muted_fg };
-
-        // Clockwise winding in screen coordinates (+y points down).
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                center + egui::vec2(0.0, -10.0),
-                center + egui::vec2(3.5, -6.0),
-                center + egui::vec2(-3.5, -6.0),
-            ],
-            up_color,
-            egui::Stroke::NONE,
-        ));
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                center + egui::vec2(-3.5, 6.0),
-                center + egui::vec2(3.5, 6.0),
-                center + egui::vec2(0.0, 10.0),
-            ],
-            down_color,
-            egui::Stroke::NONE,
-        ));
     }
 
     fn step(&mut self, input: FrameInput, viewport: egui::Rect) -> StepOutput {
@@ -253,22 +191,6 @@ pub fn autoscroll_velocity(dy: f32) -> f32 {
     let d = dy.abs() - DEADZONE;
     let speed = (d * 2.2 + (d / 26.0).powi(2) * 320.0).min(MAX_SPEED);
     -dy.signum() * speed
-}
-
-fn clamp_center(origin: egui::Pos2, viewport: egui::Rect) -> egui::Pos2 {
-    let bounds = viewport.shrink(ANCHOR_INSET);
-    let fallback = viewport.center();
-    let x = if bounds.min.x <= bounds.max.x {
-        origin.x.clamp(bounds.min.x, bounds.max.x)
-    } else {
-        fallback.x
-    };
-    let y = if bounds.min.y <= bounds.max.y {
-        origin.y.clamp(bounds.min.y, bounds.max.y)
-    } else {
-        fallback.y
-    };
-    egui::pos2(x, y)
 }
 
 #[cfg(test)]
@@ -461,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn dt_is_clamped_and_center_clamps_safely() {
+    fn dt_is_clamped() {
         let mut ms = MiddleScroll::default();
         let vp = viewport();
         ms.step(middle_press(egui::pos2(200.0, 300.0)), vp);
@@ -475,11 +397,5 @@ mod tests {
             vp,
         );
         assert_eq!(clamped.delta_y, -MAX_SPEED * MAX_DT);
-
-        let edge = clamp_center(egui::pos2(-50.0, 900.0), vp);
-        assert_eq!(edge, egui::pos2(ANCHOR_INSET, 600.0 - ANCHOR_INSET));
-
-        let tiny = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(30.0, 40.0));
-        assert_eq!(clamp_center(egui::pos2(12.0, 22.0), tiny), tiny.center());
     }
 }

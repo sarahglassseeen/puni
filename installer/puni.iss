@@ -5,7 +5,7 @@
 ; CTY GILOTEX VN - https://gilotex.pro.vn/
 
 #ifndef AppVersion
-  #define AppVersion "0.6.2"
+  #define AppVersion "0.6.3"
 #endif
 #ifndef PuniExe
   #define PuniExe "..\target\release\PUNI.exe"

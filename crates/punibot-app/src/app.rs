@@ -2554,7 +2554,6 @@ impl PunibotApp {
         if self.prefs.background_image.is_none() {
             style::edge_fades(ui.painter(), &out, p.bg, 28.0);
         }
-        self.middle_scroll.paint(ui, out.inner_rect);
         if follow_paused {
             self.detached.get_or_insert(Detach { at: items_len, left: false });
         }
@@ -4577,7 +4576,7 @@ fn draw_item(
         }
         Item::Notice { text } => {
             ui.add_space(8.0);
-            let card_resp = egui::Frame::new()
+            egui::Frame::new()
                 .fill(p.secondary)
                 .stroke(Stroke::new(1.0, p.border))
                 .corner_radius(10)
@@ -4588,7 +4587,7 @@ fn draw_item(
                         ui.spacing_mut().item_spacing.x = 10.0;
                         ui.vertical(|ui| {
                             ui.add_space(2.0);
-                            icons::show(ui, Icon::INFO, 16.0, p.accent);
+                            icons::show(ui, Icon::INFO, 16.0, p.muted_fg);
                         });
                         ui.vertical(|ui| {
                             ui.set_width(ui.available_width());
@@ -4600,14 +4599,7 @@ fn draw_item(
                             CommonMarkViewer::new().show(ui, cache, text);
                         });
                     });
-                })
-                .response;
-            let r = card_resp.rect;
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(egui::pos2(r.left() + 1.0, r.top() + 7.0), egui::pos2(r.left() + 3.5, r.bottom() - 7.0)),
-                1.5,
-                p.accent.gamma_multiply(0.55),
-            );
+                });
             None
         }
         Item::Error { text } => {
