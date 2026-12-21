@@ -157,6 +157,12 @@ none of their services is called.
 | WorkBuddy / ZCode | structured harness envelopes separating active policy reminders and violation re-quotes from conversation history |
 | Guardrails AI, NVIDIA NeMo Guardrails | deterministic, zero-LLM output validators (`Required:` / `Bắt buộc:`, `Format:` / `Định dạng:`) run before semantic checks |
 
+## Facade Code integration (December 21, 2026)
+
+- Source: https://github.com/y5ez3g/facadecode
+- Licence: MIT License.
+- Integration: PUNI integrates the official Facade Framework sidecar binaries (`facade.exe`, `facade-mcp.exe`, release `v0.1.1`) and MCP protocol for parallel PTY-based coding agent orchestration, live terminal screen inspection, and SSH Agent Mesh (`punibot-core/src/facade.rs`, `punibot-app/src/facade_page.rs`, `/facade` & `/team` commands). Sidecar binaries are downloaded separately and are not vendored into this repository.
+
 ## nanobot
 
 - Source: https://github.com/HKUDS/nanobot (MIT). The provider registry, tool

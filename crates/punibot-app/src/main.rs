@@ -9,6 +9,7 @@ mod coding_page;
 mod context_view;
 mod diffs;
 mod docks;
+mod facade_page;
 mod fonts;
 mod i18n;
 mod icons;

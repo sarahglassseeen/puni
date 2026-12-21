@@ -134,6 +134,10 @@ pub struct PunibotApp {
     /// A page shown in the main area instead of the chat.
     page: Option<Page>,
     automations: crate::automations_page::AutomationsPage,
+    facade_page: crate::facade_page::FacadePage,
+    facade_dock_agents: Arc<Mutex<Option<Vec<punibot_core::facade::FacadeAgent>>>>,
+    facade_dock_busy: Arc<Mutex<bool>>,
+    facade_dock_last: Option<std::time::Instant>,
     skills: crate::skills_page::SkillsPage,
     usage: crate::usage_page::UsagePage,
     /// Item index of the user prompt the navigator jumped to.
@@ -277,16 +281,18 @@ impl RunClock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Automations,
+    Agents,
     Skills,
     Usage,
 }
 
 impl Page {
-    /// `PUNIBOT_DEV_PAGE=automations|skills|usage` opens a page at start (for
+    /// `PUNIBOT_DEV_PAGE=automations|agents|facade|skills|usage` opens a page at start (for
     /// looking at a page while working on it).
     fn from_env() -> Option<Page> {
         match std::env::var("PUNIBOT_DEV_PAGE").ok()?.as_str() {
             "automations" => Some(Page::Automations),
+            "agents" | "facade" => Some(Page::Agents),
             "skills" => Some(Page::Skills),
             "usage" => Some(Page::Usage),
             _ => None,
@@ -463,6 +469,10 @@ impl PunibotApp {
             hwnd: 0,
             page: Page::from_env(),
             automations: Default::default(),
+            facade_page: Default::default(),
+            facade_dock_agents: Default::default(),
+            facade_dock_busy: Default::default(),
+            facade_dock_last: None,
             skills: Default::default(),
             usage: Default::default(),
             prompt_cursor: None,
@@ -1252,7 +1262,12 @@ impl PunibotApp {
                 ui.ctx().memory_mut(|m| m.request_focus(egui::Id::unique("sidebar-search")));
             }
         }
-        for (page, icon, label) in [(Page::Automations, Icon::CLOCK, t.nav_automations), (Page::Skills, Icon::BLOCKS, t.nav_skills), (Page::Usage, Icon::CHART, t.nav_usage)] {
+        for (page, icon, label) in [
+            (Page::Automations, Icon::CLOCK, t.nav_automations),
+            (Page::Agents, Icon::DELEGATION, t.nav_agents),
+            (Page::Skills, Icon::BLOCKS, t.nav_skills),
+            (Page::Usage, Icon::CHART, t.nav_usage),
+        ] {
             if style::nav_row(ui, icon, label, self.page == Some(page) && self.settings.is_none()).clicked() {
                 self.settings = None;
                 self.page = if self.page == Some(page) { None } else { Some(page) };
@@ -2920,6 +2935,106 @@ impl PunibotApp {
             self.subagents_at = None;
         }
         ui.add_space(4.0);
+    }
+
+    /// Compact clickable pills for locally running Facade Code agents, above
+    /// the composer. Never blocks the UI thread and always queries with
+    /// `local_only = true` so offline SSH machines never stall polling.
+    fn facade_dock(&mut self, ui: &mut egui::Ui) {
+        let enabled = match self.state.config.try_read() {
+            Ok(cfg) => punibot_core::facade::Settings::from_config(&cfg).enabled,
+            Err(_) => {
+                // Keep cached chips visible if the config lock is briefly held.
+                true
+            }
+        };
+        if !enabled {
+            if let Ok(mut slot) = self.facade_dock_agents.try_lock() {
+                if slot.as_ref().is_some_and(|v| !v.is_empty()) {
+                    *slot = Some(Vec::new());
+                }
+            }
+            return;
+        }
+
+        let should_poll = self
+            .facade_dock_last
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(4));
+        let busy = *self.facade_dock_busy.lock().unwrap();
+        if should_poll && !busy {
+            if let Ok(cfg) = self.state.config.try_read().map(|c| c.clone()) {
+                self.facade_dock_last = Some(std::time::Instant::now());
+                *self.facade_dock_busy.lock().unwrap() = true;
+                let out = self.facade_dock_agents.clone();
+                let busy_flag = self.facade_dock_busy.clone();
+                let ctx = ui.ctx().clone();
+                self.rt.spawn(async move {
+                    let running = if punibot_core::facade::detect_binaries(&cfg).facade.is_some() {
+                        punibot_core::facade::list_agents(&cfg, true)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|a| a.running)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    *out.lock().unwrap() = Some(running);
+                    *busy_flag.lock().unwrap() = false;
+                    ctx.request_repaint();
+                });
+            }
+        }
+
+        let agents = self
+            .facade_dock_agents
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        if agents.is_empty() {
+            return;
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(4));
+
+        let t = self.t();
+        let p = *style::palette(ui);
+        let mut open_ref: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{}:", t.facade_dock)).size(12.5).color(p.muted_fg));
+            for a in &agents {
+                let display = if !a.name.is_empty() {
+                    a.name.as_str()
+                } else if !a.reference.is_empty() {
+                    a.reference.as_str()
+                } else {
+                    a.id.as_str()
+                };
+                let label = if a.cli.is_empty() {
+                    display.to_string()
+                } else {
+                    format!("{display} · {}", a.cli)
+                };
+                let target = if !a.reference.is_empty() {
+                    a.reference.clone()
+                } else if !a.id.is_empty() {
+                    a.id.clone()
+                } else {
+                    a.name.clone()
+                };
+                if facade_dock_pill(ui, &label, &p).clicked() {
+                    open_ref = Some(target);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if let Some(target) = open_ref {
+            self.facade_page.select_agent(target);
+            self.settings = None;
+            self.page = Some(Page::Agents);
+            self.middle_scroll.cancel();
+        }
     }
 
     /// New pairing requests pop up so they can be approved at once.
@@ -4761,6 +4876,13 @@ impl eframe::App for PunibotApp {
                         open_key = Some(key);
                     }
                 }
+                Page::Agents => self.facade_page.show(
+                    ui,
+                    &lang,
+                    &self.rt,
+                    &self.state,
+                    &self.chat.scope.project_path,
+                ),
                 Page::Skills => self.skills.show(ui, &lang, &self.rt, &self.state),
                 Page::Usage => self.usage.show(ui, &lang, &self.rt, &self.state),
             });
@@ -4796,6 +4918,7 @@ impl eframe::App for PunibotApp {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             self.todo_dock(ui);
                             self.subagent_dock(ui);
+                            self.facade_dock(ui);
                             self.queued_dock(ui);
                             self.needs_dock(ui);
                             self.composer(ui);
@@ -4838,6 +4961,25 @@ impl eframe::App for PunibotApp {
         self.draw_mascot(&ctx, dark);
         self.focus_prev = ctx.memory(|m| m.focused());
     }
+}
+
+/// Compact clickable pill in `facade_dock`: green dot + `name · cli`.
+fn facade_dock_pill(ui: &mut egui::Ui, label: &str, p: &style::Palette) -> egui::Response {
+    let font = egui::FontId::proportional(12.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.fg);
+    let size = egui::vec2(galley.size().x + 28.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let t = style::hover_t(ui, &resp);
+    let fill = style::mix(p.card, p.sidebar_hover, t);
+    let stroke = style::mix(p.border, p.border_strong, t);
+    ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    ui.painter().circle_filled(egui::pos2(rect.left() + 11.0, rect.center().y), 3.0, p.ok);
+    ui.painter().galley(
+        egui::pos2(rect.left() + 20.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        p.fg,
+    );
+    resp
 }
 
 /// A chat that was found: the title (`untitled` when it has none) and, when it
