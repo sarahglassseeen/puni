@@ -3,11 +3,11 @@
 use punibot_core::assets::BuiltinSkills;
 use punibot_core::config::Config;
 use punibot_core::crew::{
-    detect_clis, detect_runtime_from, ensure_aizen_registered_in, extract_zip_bytes,
+    detect_clis, detect_runtime_from, ensure_aizen_registered_in, extract_zip_bytes, format_status,
     is_ai_subcommand, is_read_only_tool_call, mission_prompt, parse_agent_list, parse_machine_list,
-    parse_sha256_sums, parse_status, recommend_for_blueprint, sha256_hex, slash_command, status,
-    tool_definition, verify_sha256, Blueprint, CliPresence, Settings, CREW_CLIS, ENGINE_VERSION,
-    KEY,
+    parse_sha256_sums, parse_status, recommend_for_blueprint, sha256_hex, short_version,
+    slash_command, status, tool_definition, verify_sha256, Blueprint, CliPresence, CrewStatus,
+    Settings, CREW_CLIS, ENGINE_VERSION, KEY,
 };
 use punibot_core::db::DbStore;
 use punibot_core::mcp::effective_servers;
@@ -584,6 +584,102 @@ fn ai_subcommand_mission_prompt_and_embedded_skill() {
     assert!(BuiltinSkills::get("facade/SKILL.md").is_none());
 }
 
+#[test]
+fn short_version_strips_metadata_and_prefix() {
+    assert_eq!(short_version("0.1.1+framework.1797189695.5cba946a"), "v0.1.1");
+    assert_eq!(short_version("v0.2.0+abc"), "v0.2.0");
+    assert_eq!(short_version("V0.3.1+build.9"), "v0.3.1");
+    assert_eq!(short_version("0.1.1"), "v0.1.1");
+    assert_eq!(short_version(""), format!("v{ENGINE_VERSION}"));
+    assert_eq!(short_version("   "), format!("v{ENGINE_VERSION}"));
+    assert_eq!(short_version("+framework.only"), format!("v{ENGINE_VERSION}"));
+}
+
+#[test]
+fn format_status_hides_paths_and_hash_unless_debug() {
+    let st = CrewStatus {
+        installed: true,
+        enabled: true,
+        binary_path: Some(PathBuf::from(
+            r"C:\Users\PC\AppData\Local\Programs\PUNI\crew-runtime\facade.exe",
+        )),
+        version: "0.1.1+framework.1797189695.5cba946a84c3b2a396e928dba4634ce24718e67f".into(),
+        engine_running: true,
+        home: r"C:\Users\PC\.facade".into(),
+        member_count: 2,
+        raw: String::new(),
+    };
+    let clis = vec![
+        CliPresence {
+            id: "claude".into(),
+            label: "Claude Code".into(),
+            installed: true,
+            path: Some(PathBuf::from("/bin/claude")),
+        },
+        CliPresence {
+            id: "codex".into(),
+            label: "Codex".into(),
+            installed: false,
+            path: None,
+        },
+        CliPresence {
+            id: "aizen".into(),
+            label: "Aizen".into(),
+            installed: true,
+            path: Some(PathBuf::from("/bin/aizen")),
+        },
+        CliPresence {
+            id: "opencode".into(),
+            label: String::new(),
+            installed: true,
+            path: Some(PathBuf::from("/bin/opencode")),
+        },
+    ];
+
+    for vi in [true, false] {
+        let out = format_status(&st, &clis, false, vi);
+        assert!(out.contains("PUNI Crew") && out.contains("`v0.1.1`"));
+        assert!(out.contains("(3/4): **Aizen**, Claude Code, opencode"));
+        assert!(out.contains("/crew arena"));
+        assert!(out.contains("/crew squad build-review"));
+        assert!(out.contains("/crew start aizen --name dev1"));
+        assert!(out.contains("/crew help"));
+        assert!(!out.contains("facade.exe"));
+        assert!(!out.contains(".facade"));
+        assert!(!out.contains("+framework."));
+        assert!(!out.contains("Binary:"));
+        assert!(!out.contains("Home:"));
+
+        let dbg = format_status(&st, &clis, true, vi);
+        assert!(dbg.contains("`v0.1.1`"));
+        assert!(dbg.contains("Binary:") && dbg.contains("Home:"));
+        assert!(dbg.contains("facade.exe") && dbg.contains(".facade"));
+        assert!(!dbg.contains("+framework."));
+    }
+
+    let none_clis = vec![fake_cli("claude", false), fake_cli("aizen", false)];
+    assert!(format_status(&st, &none_clis, false, true).contains("(0/2): chưa có"));
+    assert!(format_status(&st, &none_clis, false, false).contains("(0/2): none"));
+
+    let missing = CrewStatus {
+        installed: false,
+        enabled: true,
+        binary_path: None,
+        version: String::new(),
+        engine_running: false,
+        home: r"C:\Users\PC\.facade".into(),
+        member_count: 0,
+        raw: String::new(),
+    };
+    let missing_out = format_status(&missing, &none_clis, false, false);
+    assert!(missing_out.contains("not installed") && missing_out.contains("`v0.1.1`"));
+    assert!(!missing_out.contains("Binary:") && !missing_out.contains("Home:"));
+    assert!(!missing_out.contains(".facade") && !missing_out.contains("facade.exe"));
+
+    let missing_dbg = format_status(&missing, &none_clis, true, false);
+    assert!(missing_dbg.contains("Binary:") && missing_dbg.contains("Home:"));
+}
+
 #[tokio::test]
 async fn slash_command_help_status_clis_and_toggle() {
     let root = temp_dir("slash");
@@ -598,18 +694,50 @@ async fn slash_command_help_status_clis_and_toggle() {
     let ws = state_root.join("workspace");
 
     let help_en = slash_command(&state, &cfg, &ws, "help", false).await;
-    assert!(help_en.contains("/crew") && help_en.contains("arena"));
+    for needle in [
+        "PUNI Crew",
+        "/crew run",
+        "build-review",
+        "parallel",
+        "arena",
+        "aizen",
+        "/crew install",
+        "/crew start aizen --name dev1",
+        "/crew send dev1",
+        "/crew screen dev1 80",
+        "Ex:",
+    ] {
+        assert!(help_en.contains(needle), "help_en missing `{needle}`");
+    }
     assert!(!help_en.to_ascii_lowercase().contains("facade"));
     assert!(!help_en.to_ascii_lowercase().contains("mcp"));
 
     let help_vi = slash_command(&state, &cfg, &ws, "help", true).await;
-    assert!(help_vi.contains("/crew install"));
+    for needle in [
+        "PUNI Crew",
+        "/crew chạy",
+        "build-review",
+        "parallel",
+        "arena",
+        "aizen",
+        "/crew install",
+        "/crew start aizen --name dev1",
+        "/crew send dev1",
+        "/crew screen dev1 80",
+        "VD:",
+    ] {
+        assert!(help_vi.contains(needle), "help_vi missing `{needle}`");
+    }
     assert!(!help_vi.to_ascii_lowercase().contains("facade"));
     assert!(!help_vi.to_ascii_lowercase().contains("mcp"));
 
     let st_missing = slash_command(&state, &cfg, &ws, "status", false).await;
     assert!(st_missing.contains("PUNI Crew") && st_missing.contains("not installed"));
     assert!(!st_missing.to_ascii_lowercase().contains("facade"));
+    assert!(!st_missing.contains("Binary:") && !st_missing.contains("Home:"));
+
+    let st_debug = slash_command(&state, &cfg, &ws, "status --debug", false).await;
+    assert!(st_debug.contains("Binary:") && st_debug.contains("Home:"));
 
     let clis_out = slash_command(&state, &cfg, &ws, "clis", false).await;
     assert!(clis_out.contains("Aizen") && clis_out.contains("Claude Code"));

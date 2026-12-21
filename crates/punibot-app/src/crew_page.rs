@@ -43,6 +43,7 @@ crate::tr_table! {
         version_label: "Phiên bản", "Version";
         source_label: "Bộ chạy", "Runtime";
         home_label: "Thư mục dữ liệu", "Data home";
+        tech_details: "Chi tiết kỹ thuật", "Technical details";
         members_count_label: "Thành viên", "Members";
         enable_toggle: "Bật PUNI Crew", "Enable PUNI Crew";
         saving_toggle: "Đang lưu cấu hình…", "Saving setting…";
@@ -66,6 +67,7 @@ crate::tr_table! {
         squad_task_label: "Nhiệm vụ chung", "Shared task";
         squad_task_hint: "Nhập nhiệm vụ cho cả đội…", "Describe the task for the whole crew…";
         squad_workdir_note: "Thư mục áp dụng:", "Target folder:";
+        squad_modes_hint: "Mở ngay: chạy trực tiếp (0 token AI) · Giao AI điều phối: PUNI tự theo dõi & tổng hợp · Hội đồng Arena: 2–3 AI cùng làm rồi chấm & gộp.", "Launch now: runs directly (0 AI tokens) · Delegate to AI: PUNI monitors & summarizes · Arena Council: 2–3 AIs solve, score & merge.";
         squad_need_task: "Nhập nhiệm vụ ở ô phía trên trước.", "Enter a task in the box above first.";
         squad_need_runtime: "Cài bộ chạy Crew trước khi mở trực tiếp.", "Install the Crew runtime before launching directly.";
         squad_auto_picks: "Tự chọn:", "Auto-pick:";
@@ -566,10 +568,9 @@ impl CrewPage {
             self.sending = false;
             match res {
                 ActionResult::RuntimeInstalled(Ok(info)) => {
-                    let ver = info
-                        .version
-                        .clone()
-                        .unwrap_or_else(|| crew::ENGINE_VERSION.to_string());
+                    let ver = crew::short_version(
+                        info.version.as_deref().unwrap_or(crew::ENGINE_VERSION),
+                    );
                     self.runtime = Some(info);
                     self.set_info(t.installed_runtime_msg.replace("{v}", &ver));
                     self.needs_refresh = true;
@@ -597,13 +598,19 @@ impl CrewPage {
                     self.set_error(t.err_prefix.replace("{e}", &e));
                     self.needs_refresh = true;
                 }
-                ActionResult::BlueprintLaunched(_, Ok(out)) => {
-                    let detail = if out.trim().is_empty() { "OK" } else { out.trim() };
-                    self.set_info(t.squad_launched_msg.replace("{m}", detail));
+                ActionResult::BlueprintLaunched(bp, Ok(out)) => {
+                    let bp_title = blueprint_title(t, bp);
+                    let detail = if out.trim().is_empty() {
+                        bp_title.to_string()
+                    } else {
+                        format!("{bp_title} — {}", out.trim())
+                    };
+                    self.set_info(t.squad_launched_msg.replace("{m}", &detail));
                     self.needs_refresh = true;
                 }
-                ActionResult::BlueprintLaunched(_, Err(e)) => {
-                    self.set_error(t.err_prefix.replace("{e}", &e));
+                ActionResult::BlueprintLaunched(bp, Err(e)) => {
+                    let bp_title = blueprint_title(t, bp);
+                    self.set_error(t.err_prefix.replace("{e}", &format!("{bp_title}: {e}")));
                 }
                 ActionResult::Launched(Ok(out)) => {
                     let detail = if out.trim().is_empty() { "OK" } else { out.trim() };
@@ -980,53 +987,42 @@ impl CrewPage {
             None,
             Some(t.sec_status_help),
             |ui| {
-                if engine_on {
-                    style::badge(ui, t.badge_engine_on, p.ok, p.ok.gamma_multiply(0.14));
-                } else {
-                    style::badge(ui, t.badge_engine_idle, p.muted_fg, p.secondary);
-                }
-                ui.add_space(6.0);
-                if installed {
-                    style::badge(ui, t.badge_ready, p.ok, p.ok.gamma_multiply(0.14));
-                } else if loaded {
-                    style::badge(ui, t.badge_missing, p.warn, p.warn.gamma_multiply(0.14));
+                if loaded {
+                    if engine_on {
+                        style::badge(ui, t.badge_engine_on, p.ok, p.ok.gamma_multiply(0.14));
+                    } else {
+                        style::badge(ui, t.badge_engine_idle, p.muted_fg, p.secondary);
+                    }
                 }
             },
             |ui| {
                 if let Some(st) = &status {
-                    let version_display = if !installed {
-                        t.badge_missing.to_string()
-                    } else if !st.version.trim().is_empty() {
-                        st.version.trim().to_string()
-                    } else if let Some(v) = self
-                        .runtime
-                        .as_ref()
-                        .and_then(|r| r.version.as_deref())
-                        .filter(|v| !v.trim().is_empty())
-                    {
-                        v.trim().to_string()
+                    let raw_version = if !st.version.trim().is_empty() {
+                        st.version.trim()
                     } else {
-                        format!("v{}", crew::ENGINE_VERSION)
+                        self.runtime
+                            .as_ref()
+                            .and_then(|r| r.version.as_deref())
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or(crew::ENGINE_VERSION)
                     };
+                    let version_short = crew::short_version(raw_version);
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!("{}:", t.version_label))
-                                .size(12.5)
-                                .color(p.muted_fg),
-                        );
-                        ui.label(
-                            style::strong(&version_display, 13.0)
-                                .color(if installed { p.fg } else { p.warn }),
-                        );
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         if installed {
-                            ui.add_space(16.0);
-                            ui.label(
-                                RichText::new(format!("{}:", t.members_count_label))
-                                    .size(12.5)
-                                    .color(p.muted_fg),
+                            style::badge(ui, t.badge_ready, p.ok, p.ok.gamma_multiply(0.14));
+                            style::badge(ui, &version_short, p.link, p.accent_soft)
+                                .on_hover_text(format!("{}: {version_short}", t.version_label));
+                            style::badge(
+                                ui,
+                                &format!("{}: {}", t.members_count_label, st.member_count),
+                                p.fg,
+                                p.secondary,
                             );
-                            ui.label(style::strong(st.member_count.to_string(), 13.0).color(p.fg));
+                        } else {
+                            style::badge(ui, t.badge_missing, p.warn, p.warn.gamma_multiply(0.14));
                         }
                     });
 
@@ -1034,43 +1030,74 @@ impl CrewPage {
                         .binary_path
                         .as_ref()
                         .or_else(|| self.runtime.as_ref().and_then(|r| r.binary.as_ref()));
-                    if let Some(path) = binary_path {
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("{}:", t.source_label))
-                                    .size(12.0)
-                                    .color(p.muted_fg),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(path.display().to_string())
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(p.body),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        });
-                    }
-                    if !st.home.trim().is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("{}:", t.home_label))
-                                    .size(12.0)
-                                    .color(p.muted_fg),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(st.home.trim())
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(p.muted_fg),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
+                    let show_raw_version = installed && raw_version != version_short;
+                    let has_tech =
+                        binary_path.is_some() || !st.home.trim().is_empty() || show_raw_version;
+                    if has_tech {
+                        ui.add_space(4.0);
+                        style::collapsing(
+                            RichText::new(t.tech_details).size(12.0).color(p.muted_fg),
+                        )
+                        .id_salt("crew-tech-details")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            if show_raw_version {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}:", t.version_label))
+                                            .size(11.5)
+                                            .color(p.muted_fg),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(raw_version)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.muted_fg),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                            }
+                            if let Some(path) = binary_path {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}:", t.source_label))
+                                            .size(11.5)
+                                            .color(p.muted_fg),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(path.display().to_string())
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.body),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                            }
+                            if !st.home.trim().is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}:", t.home_label))
+                                            .size(11.5)
+                                            .color(p.muted_fg),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(st.home.trim())
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.muted_fg),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                            }
                         });
                     }
                 } else {
@@ -1237,6 +1264,15 @@ impl CrewPage {
                     )
                     .on_hover_text(&effective_wd);
                 });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t.squad_modes_hint)
+                            .size(12.0)
+                            .color(p.muted_fg),
+                    )
+                    .wrap(),
+                );
                 ui.add_space(10.0);
 
                 let avail = ui.available_width();
@@ -2107,6 +2143,14 @@ fn member_row(
                 });
             }
         });
+}
+
+fn blueprint_title<'a>(t: &'a CrewTr, bp: Blueprint) -> &'a str {
+    match bp {
+        Blueprint::BuildReview => t.bp_build_review_title,
+        Blueprint::ParallelWorktree => t.bp_parallel_title,
+        Blueprint::Arena => t.bp_arena_title,
+    }
 }
 
 fn member_target(m: &CrewMember) -> &str {

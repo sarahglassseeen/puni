@@ -2319,7 +2319,7 @@ impl PunibotApp {
                                 fold.show_body_unindented(ui, |ui| {
                                     for (k, item) in group.iter().enumerate() {
                                         ui.push_id(("activity-item", idx, k), |ui| {
-                                            draw_item(ui, item, false, logo_id, &mut self.md_cache, t, steps_tr, show_reasoning, &mut open_settings);
+                                            let _ = draw_item(ui, item, false, logo_id, &mut self.md_cache, t, steps_tr, show_reasoning, &mut open_settings);
                                         });
                                     }
                                 });
@@ -2356,71 +2356,134 @@ impl PunibotApp {
                             let show_brand = self.thread_cache.assistant_header[idx];
                             let next_ts = self.thread_cache.next_user_ts[idx];
                             let is_copied = self.copied_feedback.is_some_and(|(ci, _)| ci == idx);
+                            let is_user = matches!(item, Item::User { .. });
+                            let has_actions = is_user || matches!(item, Item::Assistant { streaming: false, .. });
                             ui.push_id(idx, |ui| {
+                                let row_left = ui.cursor().left();
+                                let row_width = ui.available_width();
                                 let rect = ui
                                     .scope(|ui| {
                                         if let Some(k) = fade.filter(|k| *k < 1.0) {
                                             // Ease out: quick at first, settling at the end.
                                             ui.multiply_opacity(1.0 - (1.0 - k.max(0.0)).powi(3));
                                         }
-                                        draw_item(ui, item, show_brand, logo_id, &mut self.md_cache, t, steps_tr, show_reasoning, &mut open_settings);
-                                        let is_user = matches!(item, Item::User { .. });
-                                        let has_actions = is_user || matches!(item, Item::Assistant { streaming: false, .. });
-                                        // The row keeps its height; its buttons fade in on hover
-                                        // (and stay while "Copied" shows). Under the newest answer
-                                        // they stay in view, dimmed, so they are easy to find.
-                                        if has_actions {
-                                            ui.add_space(2.0);
-                                            let newest = !is_user && Some(idx) == last_answer;
-                                            let shown = style::eased_bool(ui.ctx(), ui.scope_id().with("actions"), hovered_prev == Some(idx) || is_copied, 0.18);
-                                            let alpha = if newest { 0.45 + 0.55 * shown } else { shown };
-                                            let layout = if is_user { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
-                                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), layout, |ui| {
-                                                if alpha <= 0.0 {
-                                                    return;
-                                                }
-                                                ui.multiply_opacity(alpha);
-                                                egui::Frame::new()
-                                                    .fill(p.card)
-                                                    .stroke(Stroke::new(1.0, p.border))
-                                                    .corner_radius(8)
-                                                    .inner_margin(egui::Margin::symmetric(4, 2))
-                                                    .show(ui, |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                                            if is_copied {
-                                                                let _ = style::icon_button_sized(ui, Icon::CHECK, t.copied, 22.0, false);
-                                                                ui.label(RichText::new(t.copied).size(11.5).color(p.ok));
-                                                                ui.add_space(4.0);
-                                                            } else if style::icon_button_sized(ui, Icon::COPY, t.copy, 22.0, false).clicked() {
-                                                                action = Some(ItemAction::Copy(punibot_core::tts::strip_audio_tags(item.text()).into_owned()));
-                                                                copied_idx = Some(idx);
-                                                            }
-                                                            if !is_user && !is_copied {
-                                                                let speaking = self.talk.speaking();
-                                                                let (icon, tip) = if speaking { (Icon::SPEAKER_SLASH, t.stop_speaking) } else { (Icon::SPEAKER_HIGH, t.read_aloud) };
-                                                                if style::icon_button_sized(ui, icon, tip, 22.0, false).clicked() {
-                                                                    action = Some(ItemAction::Speak(item.text().to_string()));
-                                                                }
-                                                            }
+                                        let user_bubble_rect = draw_item(ui, item, show_brand, logo_id, &mut self.md_cache, t, steps_tr, show_reasoning, &mut open_settings);
+                                        if is_user {
+                                            // Inline to the left of the bubble with zero vertical space added.
+                                            let shown = style::eased_bool(ui.ctx(), ui.scope_id().with("actions"), hovered_prev == Some(idx) || is_copied, 0.14);
+                                            if shown > 0.01 {
+                                                if let Some(brect) = user_bubble_rect {
+                                                    let fits_left = brect.left() - row_left >= 80.0;
+                                                    let bar_rect = if fits_left {
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(row_left, brect.center().y - 13.0),
+                                                            egui::pos2(brect.left() - 6.0, brect.center().y + 13.0),
+                                                        )
+                                                    } else {
+                                                        let left = brect.left() + 4.0;
+                                                        let right = (brect.right() - 4.0).max(left);
+                                                        let top = (brect.bottom() - 26.0).max(brect.top());
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(left, top),
+                                                            egui::pos2(right, (top + 26.0).min(brect.bottom())),
+                                                        )
+                                                    };
+                                                    // Use new_child (not scope_builder) so egui's TopDown advance_after_rects
+                                                    // never rewinds or shifts the parent cursor.
+                                                    let mut bar_ui = ui.new_child(
+                                                        egui::UiBuilder::new()
+                                                            .id_salt("user-actions")
+                                                            .max_rect(bar_rect)
+                                                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                                                    );
+                                                    bar_ui.multiply_opacity(shown);
+                                                    bar_ui.spacing_mut().item_spacing.x = 2.0;
+                                                    if !fits_left {
+                                                        let bg_w = if is_copied {
+                                                            76.0_f32.min(bar_rect.width())
+                                                        } else {
+                                                            let mut n = 1;
                                                             if editable && !running {
-                                                                if let Item::User { text, created_at_ms, .. } = item {
-                                                                    if *created_at_ms > 0 && style::icon_button_sized(ui, Icon::PENCIL, t.edit_resend, 22.0, false).clicked() {
-                                                                        action = Some(ItemAction::Edit(text.clone(), *created_at_ms));
+                                                                if let Item::User { created_at_ms, .. } = item {
+                                                                    if *created_at_ms > 0 {
+                                                                        n += 1;
                                                                     }
                                                                 }
-                                                                if style::icon_button_sized(ui, Icon::FORK, t.fork_here, 22.0, false).clicked() {
-                                                                    action = Some(ItemAction::Fork(next_ts));
+                                                                n += 1;
+                                                            }
+                                                            (n as f32 * 26.0 + 4.0).min(bar_rect.width())
+                                                        };
+                                                        let bg_rect = egui::Rect::from_min_max(egui::pos2(bar_rect.right() - bg_w, bar_rect.top()), bar_rect.max);
+                                                        bar_ui.painter().rect_filled(bg_rect, 8.0, p.card.gamma_multiply(0.92));
+                                                    }
+                                                    if is_copied {
+                                                        bar_ui.add(egui::Label::new(RichText::new(t.copied).size(11.5).color(p.ok)).selectable(false));
+                                                        icons::show(&mut bar_ui, Icon::CHECK, 14.0, p.ok);
+                                                    } else {
+                                                        if style::icon_button_sized(&mut bar_ui, Icon::COPY, t.copy, 24.0, false).clicked() {
+                                                            action = Some(ItemAction::Copy(punibot_core::tts::strip_audio_tags(item.text()).into_owned()));
+                                                            copied_idx = Some(idx);
+                                                        }
+                                                        if editable && !running {
+                                                            if let Item::User { text, created_at_ms, .. } = item {
+                                                                if *created_at_ms > 0 && style::icon_button_sized(&mut bar_ui, Icon::PENCIL, t.edit_resend, 24.0, false).clicked() {
+                                                                    action = Some(ItemAction::Edit(text.clone(), *created_at_ms));
                                                                 }
                                                             }
-                                                        });
-                                                    });
-                                            });
+                                                            if style::icon_button_sized(&mut bar_ui, Icon::FORK, t.fork_here, 24.0, false).clicked() {
+                                                                action = Some(ItemAction::Fork(next_ts));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if has_actions {
+                                            // Pre-allocate the fixed 26px bar unconditionally so layout never shifts on hover.
+                                            // Under the newest answer the buttons stay visible, dimmed, so they are easy to find.
+                                            ui.add_space(4.0);
+                                            let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+                                            let newest = Some(idx) == last_answer;
+                                            let shown = style::eased_bool(ui.ctx(), ui.scope_id().with("actions"), hovered_prev == Some(idx) || is_copied, 0.14);
+                                            let alpha = if newest { 0.55 + 0.45 * shown } else { shown };
+                                            if alpha > 0.01 {
+                                                // Use new_child so buttons stay strictly inside bar_rect with 0.000px layout shift.
+                                                let mut bar_ui = ui.new_child(
+                                                    egui::UiBuilder::new()
+                                                        .id_salt("assistant-actions")
+                                                        .max_rect(bar_rect)
+                                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                                );
+                                                bar_ui.multiply_opacity(alpha);
+                                                bar_ui.spacing_mut().item_spacing.x = 2.0;
+                                                if is_copied {
+                                                    icons::show(&mut bar_ui, Icon::CHECK, 14.0, p.ok);
+                                                    bar_ui.add(egui::Label::new(RichText::new(t.copied).size(11.5).color(p.ok)).selectable(false));
+                                                    bar_ui.add_space(4.0);
+                                                } else if style::icon_button_sized(&mut bar_ui, Icon::COPY, t.copy, 24.0, false).clicked() {
+                                                    action = Some(ItemAction::Copy(punibot_core::tts::strip_audio_tags(item.text()).into_owned()));
+                                                    copied_idx = Some(idx);
+                                                }
+                                                if !is_copied {
+                                                    let speaking = self.talk.speaking();
+                                                    let (icon, tip) = if speaking { (Icon::SPEAKER_SLASH, t.stop_speaking) } else { (Icon::SPEAKER_HIGH, t.read_aloud) };
+                                                    if style::icon_button_sized(&mut bar_ui, icon, tip, 24.0, false).clicked() {
+                                                        action = Some(ItemAction::Speak(item.text().to_string()));
+                                                    }
+                                                }
+                                                if editable && !running && style::icon_button_sized(&mut bar_ui, Icon::FORK, t.fork_here, 24.0, false).clicked() {
+                                                    action = Some(ItemAction::Fork(next_ts));
+                                                }
+                                            }
                                         }
                                     })
                                     .response
                                     .rect;
-                                if !is_scrolling && ui.rect_contains_pointer(rect) {
+                                let hover_rect = if is_user {
+                                    egui::Rect::from_min_max(egui::pos2(row_left, rect.top()), egui::pos2(row_left + row_width, rect.bottom()))
+                                } else {
+                                    rect
+                                };
+                                if !is_scrolling && ui.rect_contains_pointer(hover_rect) {
                                     hovered_now = Some(idx);
                                 }
                                 if scroll_target == Some(idx) {
@@ -4053,7 +4116,7 @@ fn activity_header(ui: &mut egui::Ui, tool_icons: &[Icon], title: egui::text::La
 }
 
 /// A user message card with a subtle border and soft shadow.
-fn bubble(ui: &mut egui::Ui, fill: Color32, add: impl FnOnce(&mut egui::Ui)) {
+fn bubble(ui: &mut egui::Ui, fill: Color32, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     let p = *style::palette(ui);
     let dark = ui.visuals().dark_mode;
     egui::Frame::new()
@@ -4061,7 +4124,8 @@ fn bubble(ui: &mut egui::Ui, fill: Color32, add: impl FnOnce(&mut egui::Ui)) {
         .stroke(Stroke::new(1.0, if dark { p.border } else { p.border_strong.gamma_multiply(0.6) }))
         .corner_radius(14)
         .inner_margin(egui::Margin::symmetric(16, 10))
-        .show(ui, add);
+        .show(ui, add)
+        .response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4157,33 +4221,39 @@ fn draw_item(
     st: &crate::steps::StepsTr,
     show_reasoning: bool,
     open_settings: &mut bool,
-) {
+) -> Option<egui::Rect> {
     let p = style::palette(ui);
     match item {
         Item::User { text, attachments, .. } => {
-            ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                ui.set_max_width(ui.available_width() * 0.78);
-                bubble(ui, p.bubble, |ui| {
-                    // The bubble hugs its text instead of spanning the column.
-                    if attachments.is_empty() && !text.is_empty() {
-                        let w = ui.painter().layout(text.clone(), egui::FontId::proportional(15.0), p.body, ui.available_width()).size().x;
-                        ui.set_max_width(w.ceil() + 1.0);
-                    }
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        if !text.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(text).size(15.0)).wrap());
+            ui.add_space(12.0);
+            let bubble_rect = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    let avail = ui.available_width();
+                    let max_w = if avail >= 320.0 { (avail - 96.0).min(avail * 0.78) } else { avail * 0.78 };
+                    ui.set_max_width(max_w);
+                    bubble(ui, p.bubble, |ui| {
+                        // The bubble hugs its text instead of spanning the column.
+                        if attachments.is_empty() && !text.is_empty() {
+                            let w = ui.painter().layout(text.clone(), egui::FontId::proportional(15.0), p.body, ui.available_width()).size().x;
+                            ui.set_max_width(w.ceil() + 1.0);
                         }
-                        for a in attachments {
-                            let name = std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| a.clone());
-                            ui.horizontal(|ui| {
-                                icons::show(ui, Icon::PAPERCLIP, 15.0, p.muted_fg);
-                                ui.label(RichText::new(name).size(12.5).color(p.muted_fg)).on_hover_text(a);
-                            });
-                        }
-                    });
-                });
-            });
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            if !text.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(text).size(15.0)).wrap());
+                            }
+                            for a in attachments {
+                                let name = std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| a.clone());
+                                ui.horizontal(|ui| {
+                                    icons::show(ui, Icon::PAPERCLIP, 15.0, p.muted_fg);
+                                    ui.label(RichText::new(name).size(12.5).color(p.muted_fg)).on_hover_text(a);
+                                });
+                            }
+                        });
+                    })
+                    .rect
+                })
+                .inner;
+            Some(bubble_rect)
         }
         Item::Assistant { text, streaming, .. } => {
             ui.add_space(10.0);
@@ -4217,11 +4287,12 @@ fn draw_item(
             if *streaming && text.is_empty() {
                 style::thinking(ui, t.thinking_label, None);
             }
+            None
         }
         Item::Reasoning { text, streaming, ms, .. } => {
             // Hidden, or emptied by a retry that did not think again.
             if !show_reasoning || (text.is_empty() && !*streaming) {
-                return;
+                return None;
             }
             // Open while the model thinks, so its thought can be watched;
             // folded once it is done, unless the user opened or closed it.
@@ -4278,6 +4349,7 @@ fn draw_item(
                     );
                 });
             });
+            None
         }
         Item::Tool { name, hint, status, started_ms, ended_ms, .. } => {
             let now_ms = chrono::Utc::now().timestamp_millis();
@@ -4328,6 +4400,7 @@ fn draw_item(
                     });
                 }
             });
+            None
         }
         Item::Status { text } => {
             ui.add_space(2.0);
@@ -4338,6 +4411,7 @@ fn draw_item(
                     ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.muted_fg)).wrap());
                 });
             });
+            None
         }
         Item::FileEdit { summary, path, diff, added, removed } => {
             let (added, removed) = (*added, *removed);
@@ -4382,6 +4456,7 @@ fn draw_item(
                     });
                 }
             });
+            None
         }
         Item::Asked { answers, words, outcome, .. } => {
             ui.add_space(8.0);
@@ -4415,6 +4490,7 @@ fn draw_item(
                     });
                 });
             });
+            None
         }
         Item::Plan { plan, outcome, remarks } => {
             // An older version folds away once a new one is being written.
@@ -4479,6 +4555,7 @@ fn draw_item(
                     });
                 }
             });
+            None
         }
         Item::TurnDone { worked_ms, at_ms, stopped } => {
             // The end of the work, said once and quietly: how long, and when.
@@ -4496,31 +4573,68 @@ fn draw_item(
                 };
                 ui.label(RichText::new(line).size(12.5).color(p.muted_fg));
             });
+            None
         }
         Item::Notice { text } => {
-            ui.add_space(6.0);
-            egui::Frame::new().fill(p.secondary).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    icons::show(ui, Icon::INFO, 16.0, p.muted_fg);
-                    ui.vertical(|ui| {
-                        CommonMarkViewer::new().show(ui, cache, text);
+            ui.add_space(8.0);
+            let card_resp = egui::Frame::new()
+                .fill(p.secondary)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            icons::show(ui, Icon::INFO, 16.0, p.accent);
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width());
+                            ui.style_mut().override_font_id = None;
+                            ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+                            ui.style_mut().text_styles.insert(egui::TextStyle::Heading, egui::FontId::new(15.5, style::sb()));
+                            ui.spacing_mut().item_spacing.y = 5.5;
+                            ui.spacing_mut().interact_size.y = 20.0;
+                            CommonMarkViewer::new().show(ui, cache, text);
+                        });
                     });
-                });
-            });
+                })
+                .response;
+            let r = card_resp.rect;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(egui::pos2(r.left() + 1.0, r.top() + 7.0), egui::pos2(r.left() + 3.5, r.bottom() - 7.0)),
+                1.5,
+                p.accent.gamma_multiply(0.55),
+            );
+            None
         }
         Item::Error { text } => {
-            ui.add_space(6.0);
-            egui::Frame::new().fill(p.danger_bg).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    icons::show(ui, Icon::ALERT, 16.0, p.danger);
-                    ui.vertical(|ui| {
-                        ui.add(egui::Label::new(RichText::new(format!("{}: {text}", t.error)).color(p.danger)).wrap());
-                        if text.contains("API key") && style::pill_with(ui, Some(Icon::SETTINGS), t.open_settings, true, false).clicked() {
-                            *open_settings = true;
-                        }
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(p.danger_bg)
+                .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.3)))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            icons::show(ui, Icon::ALERT, 16.0, p.danger);
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(format!("{}: {text}", t.error)).color(p.danger)).wrap());
+                            if text.contains("API key") && style::pill_with(ui, Some(Icon::SETTINGS), t.open_settings, true, false).clicked() {
+                                *open_settings = true;
+                            }
+                        });
                     });
                 });
-            });
+            None
         }
     }
 }

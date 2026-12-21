@@ -2168,114 +2168,171 @@ fn split_tokens(input: &str) -> Vec<String> {
     out
 }
 
+/// Strips build metadata (`+...`) and any leading `v`/`V`, falling back to
+/// [`ENGINE_VERSION`], and returns a clean `vX.Y.Z` label.
+pub fn short_version(raw: &str) -> String {
+    let base = raw.trim().split('+').next().unwrap_or("").trim();
+    let core = base.trim_start_matches(['v', 'V']).trim();
+    let core = if core.is_empty() {
+        ENGINE_VERSION
+    } else {
+        core
+    };
+    format!("v{core}")
+}
+
 fn help_text(vi: bool) -> String {
     if vi {
-        "**PUNI Crew (`/crew`)**\n\
-        - `/crew` hoặc `/crew status`: xem trạng thái runtime và số thành viên\n\
-        - `/crew list [--local]`: liệt kê các thành viên đang hoạt động\n\
-        - `/crew clis`: kiểm tra Aizen và 12 CLI lập trình hỗ trợ\n\
-        - `/crew start <cli> [--name N] [--workdir W] [--worktree B] [--machine M]`: khởi chạy thành viên\n\
-        - `/crew stop <id|all>`: dừng một hoặc tất cả thành viên\n\
-        - `/crew resume <id>`: tiếp tục thành viên đã dừng\n\
-        - `/crew screen <id> [số_dòng]`: xem màn hình terminal\n\
-        - `/crew send <id> <tin_nhắn>`: gửi tin nhắn vào hộp thư thành viên\n\
-        - `/crew type <id> <lệnh>`: gõ chữ + Enter vào terminal thành viên\n\
-        - `/crew mesh [list|add <ssh...>|connect <ssh...>]`: quản lý node SSH từ xa\n\
-        - `/crew install [runtime|aizen]`: tải PUNI Crew runtime hoặc Aizen CLI\n\
-        - `/crew on` (`bật`) | `/crew off` (`tắt`): bật/tắt PUNI Crew\n\
-        - `/crew run <việc>` (`chạy <việc>`): giao AI điều phối đội bằng tool gốc `crew`\n\
-        - `/crew squad <build-review|parallel-worktree|arena> <việc>` | `/crew arena <việc>`: chạy blueprint / Arena"
+        "**PUNI Crew — Hướng dẫn sử dụng**  \n\
+        Chạy **Aizen** và 12 CLI lập trình song song ngay trong PUNI (tool gốc tích hợp sẵn, không cần cấu hình cầu nối ngoài).\n\n\
+        **1. AI tự điều phối (khuyên dùng)**\n\
+        - `/crew run <yêu cầu>` (hoặc `/crew chạy <yêu cầu>`) — PUNI tự chọn CLI phù hợp, chia việc và tổng hợp kết quả. *VD: `/crew chạy Viết unit test cho module auth rồi sửa các test lỗi`*\n\
+        - `/crew squad build-review <yêu cầu>` — cặp **Builder + Reviewer** (1 AI viết code, 1 AI kiểm lỗi). *VD: `/crew squad build-review Thêm cache cho hàm fetch và rà soát edge case`*\n\
+        - `/crew squad parallel <yêu cầu>` (alias: `parallel-worktree`) — **2 AI trên 2 git worktree riêng**, sửa song song không xung đột. *VD: `/crew squad parallel Tách phần API và giao diện thành 2 nhánh độc lập`*\n\
+        - `/crew arena <câu hỏi / yêu cầu>` — **Hội đồng AI (2–3 CLI)** trả lời độc lập, so sánh ưu/nhược điểm và chọn phương án đồng thuận. *VD: `/crew arena So sánh SQLite và Postgres cho ứng dụng desktop này`*\n\n\
+        **2. Điều khiển thủ công (0 token AI)**\n\
+        - `/crew` · `/crew status` — xem trạng thái runtime & CLI sẵn sàng (`--debug` để hiện đường dẫn)\n\
+        - `/crew clis` — kiểm tra Aizen và 12 CLI lập trình hỗ trợ\n\
+        - `/crew list [--local]` — liệt kê các thành viên đang hoạt động\n\
+        - `/crew start <cli> [--name tên] [--worktree nhánh] [--workdir thư_mục] [--machine máy]` — mở một thành viên *(VD: `/crew start aizen --name dev1`)*\n\
+        - `/crew send <tên> <tin_nhắn>` — gửi tin nhắn vào hộp thư *(VD: `/crew send dev1 Kiểm tra lại hàm parse`)*\n\
+        - `/crew type <tên> <lệnh>` — gõ chữ + Enter trực tiếp vào terminal *(tiện cho phiên Aizen / PTY)*\n\
+        - `/crew screen <tên> [số_dòng]` — chụp màn hình terminal *(VD: `/crew screen dev1 80`)*\n\
+        - `/crew resume <tên>` · `/crew stop <tên|all>` — tiếp tục hoặc dừng thành viên\n\n\
+        **3. Đa máy SSH & Cài đặt**\n\
+        - `/crew mesh [list|add <user@host>|connect <user@host>]` — quản lý node SSH từ xa\n\
+        - `/crew install [runtime|aizen|all]` — tải hoặc cập nhật runtime và Aizen CLI\n\
+        - `/crew on` (`bật`) · `/crew off` (`tắt`) — bật/tắt PUNI Crew\n\n\
+        Mẹo: mở tab **PUNI Crew** ở thanh bên trái để chạy Đội hình/Arena 1 chạm, xem CLI Radar và theo dõi terminal trực tiếp."
             .into()
     } else {
-        "**PUNI Crew (`/crew`)**\n\
-        - `/crew` or `/crew status`: show runtime status and active member count\n\
-        - `/crew list [--local]`: list crew members\n\
-        - `/crew clis`: check Aizen and the 12 supported coding CLIs\n\
-        - `/crew start <cli> [--name N] [--workdir W] [--worktree B] [--machine M]`: start a member\n\
-        - `/crew stop <id|all>`: stop one or all members\n\
-        - `/crew resume <id>`: resume a stopped member\n\
-        - `/crew screen <id> [lines]`: snapshot a member's terminal screen\n\
-        - `/crew send <id> <message>`: send an inbox message to a member\n\
-        - `/crew type <id> <text>`: type text + Enter into a member's terminal\n\
-        - `/crew mesh [list|add <ssh...>|connect <ssh...>]`: manage remote SSH nodes\n\
-        - `/crew install [runtime|aizen]`: install PUNI Crew runtime or Aizen CLI\n\
-        - `/crew on` | `/crew off`: enable or disable PUNI Crew\n\
-        - `/crew run <task>`: orchestrate the task with the native `crew` tool\n\
-        - `/crew squad <build-review|parallel-worktree|arena> <task>` | `/crew arena <task>`: run a blueprint or Arena mode"
+        "**PUNI Crew — User Guide**  \n\
+        Run **Aizen** and 12 coding CLIs in parallel right inside PUNI (built-in native tool, zero extra bridge setup).\n\n\
+        **1. AI-orchestrated workflows (recommended)**\n\
+        - `/crew run <task>` — PUNI picks the best CLIs, delegates work, and synthesizes results. *Ex: `/crew run Write unit tests for the auth module and fix any failures`*\n\
+        - `/crew squad build-review <task>` — **Builder + Reviewer** pair (1 AI writes code, 1 AI reviews). *Ex: `/crew squad build-review Add caching to fetch and audit edge cases`*\n\
+        - `/crew squad parallel <task>` (alias: `parallel-worktree`) — **2 AIs on 2 separate git worktrees**, editing in parallel without conflicts. *Ex: `/crew squad parallel Split API changes and UI tweaks across separate branches`*\n\
+        - `/crew arena <question / task>` — **AI Council (2–3 CLIs)** answers independently, compares trade-offs, and synthesizes consensus. *Ex: `/crew arena Compare SQLite vs Postgres for this desktop app`*\n\n\
+        **2. Manual control (zero AI tokens)**\n\
+        - `/crew` · `/crew status` — runtime status & ready CLIs (`--debug` shows paths)\n\
+        - `/crew clis` — inspect Aizen and the 12 supported coding CLIs\n\
+        - `/crew list [--local]` — list active members\n\
+        - `/crew start <cli> [--name name] [--worktree branch] [--workdir dir] [--machine host]` — start a member *(Ex: `/crew start aizen --name dev1`)*\n\
+        - `/crew send <name> <message>` — send an inbox message *(Ex: `/crew send dev1 Re-check the parse function`)*\n\
+        - `/crew type <name> <command>` — type text + Enter into the terminal *(handy for Aizen / PTY sessions)*\n\
+        - `/crew screen <name> [lines]` — snapshot terminal screen *(Ex: `/crew screen dev1 80`)*\n\
+        - `/crew resume <name>` · `/crew stop <name|all>` — resume or stop members\n\n\
+        **3. Remote SSH mesh & Setup**\n\
+        - `/crew mesh [list|add <user@host>|connect <user@host>]` — manage remote SSH nodes\n\
+        - `/crew install [runtime|aizen|all]` — download or update the runtime and Aizen CLI\n\
+        - `/crew on` · `/crew off` — enable or disable PUNI Crew\n\n\
+        Tip: open the **PUNI Crew** tab in the left sidebar for 1-click Squads/Arena, CLI Radar, and live terminal viewer."
             .into()
     }
 }
 
-fn format_status(st: &CrewStatus, clis: &[CliPresence], vi: bool) -> String {
-    let installed_clis: Vec<&str> = clis
+pub fn format_status(st: &CrewStatus, clis: &[CliPresence], debug: bool, vi: bool) -> String {
+    let mut ready_labels: Vec<String> = Vec::new();
+    let has_aizen = clis
         .iter()
-        .filter(|c| c.installed)
-        .map(|c| c.id.as_str())
-        .collect();
-    let cli_text = if installed_clis.is_empty() {
+        .any(|c| c.installed && c.id.eq_ignore_ascii_case("aizen"));
+    if has_aizen {
+        ready_labels.push("**Aizen**".to_string());
+    }
+    for c in clis {
+        if !c.installed || c.id.eq_ignore_ascii_case("aizen") {
+            continue;
+        }
+        let label = c.label.trim();
+        if label.is_empty() {
+            ready_labels.push(c.id.clone());
+        } else {
+            ready_labels.push(label.to_string());
+        }
+    }
+    let ready = ready_labels.len();
+    let total = clis.len();
+    let cli_text = if ready_labels.is_empty() {
         if vi { "chưa có" } else { "none" }.to_string()
     } else {
-        installed_clis.join(", ")
+        ready_labels.join(", ")
+    };
+
+    let debug_line = || {
+        let bin = st
+            .binary_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "?".into());
+        format!("  \nBinary: `{bin}` · Home: `{}`", st.home)
     };
 
     if !st.installed {
-        return if vi {
+        let install_ver = short_version(ENGINE_VERSION);
+        let mut msg = if vi {
             format!(
-                "**PUNI Crew** runtime **chưa được cài đặt**.\n\
-                Gõ `/crew install runtime` để tải bản `v{ENGINE_VERSION}` (kiểm tra SHA-256), hoặc `/crew install aizen` để cài Aizen CLI.  \n\
-                CLI đã thấy: {cli_text}"
+                "**PUNI Crew** runtime **chưa được cài đặt**.  \n\
+                Gõ `/crew install runtime` để tải bản `{install_ver}` (kiểm tra SHA-256), hoặc `/crew install aizen` để cài Aizen CLI.  \n\
+                CLI sẵn sàng ({ready}/{total}): {cli_text}"
             )
         } else {
             format!(
-                "**PUNI Crew** runtime is **not installed**.\n\
-                Run `/crew install runtime` to download and SHA-256 verify `v{ENGINE_VERSION}`, or `/crew install aizen` for Aizen CLI.  \n\
-                Detected CLIs: {cli_text}"
+                "**PUNI Crew** runtime is **not installed**.  \n\
+                Run `/crew install runtime` to download and SHA-256 verify `{install_ver}`, or `/crew install aizen` for Aizen CLI.  \n\
+                Ready CLIs ({ready}/{total}): {cli_text}"
             )
         };
+        if debug {
+            msg.push_str(&debug_line());
+        }
+        return msg;
     }
 
     let enabled_label = if st.enabled {
         if vi { "đang bật" } else { "enabled" }
+    } else if vi {
+        "đang tắt (`crew.enabled = false`)"
     } else {
-        if vi { "đang tắt (`crew.enabled = false`)" } else { "disabled (`crew.enabled = false`)" }
+        "disabled (`crew.enabled = false`)"
     };
     let engine_label = if st.engine_running {
         if vi { "đang chạy" } else { "running" }
+    } else if vi {
+        "chưa chạy / nghỉ"
     } else {
-        if vi { "chưa chạy / nghỉ" } else { "stopped / idle" }
+        "stopped / idle"
     };
-    let ver = if st.version.is_empty() {
-        ENGINE_VERSION
-    } else {
-        st.version.as_str()
-    };
-    let bin = st
-        .binary_path
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "?".into());
+    let ver = short_version(&st.version);
 
-    if vi {
+    let mut msg = if vi {
         format!(
-            "**PUNI Crew** `{ver}` ({enabled_label})  \n\
-            Runtime: **{engine_label}** · Thành viên: **{}**  \n\
-            Binary: `{bin}`  \n\
-            Home: `{}`  \n\
-            CLI đã cài: {cli_text}  \n\
-            Gõ `/crew help` để xem các lệnh con.",
-            st.member_count, st.home
+            "**PUNI Crew** `{ver}` · {enabled_label}  \n\
+            Runtime: **{engine_label}** · Thành viên đang chạy: **{count}**  \n\
+            CLI sẵn sàng ({ready}/{total}): {cli_text}\n\n\
+            **Thử nhanh (gõ trực tiếp vào chat):**\n\
+            - `/crew arena So sánh 2 phương án kiến trúc cho bài toán này` — hỏi hội đồng 2–3 AI cùng lúc\n\
+            - `/crew squad build-review Thêm tính năng X và tự kiểm lỗi` — 1 AI viết code + 1 AI review\n\
+            - `/crew start aizen --name dev1` — mở nhanh 1 phiên Aizen thủ công (0 token)\n\n\
+            Mở tab **PUNI Crew** ở thanh bên trái để điều khiển trực quan, hoặc gõ `/crew help` để xem hướng dẫn chi tiết.",
+            count = st.member_count
         )
     } else {
         format!(
-            "**PUNI Crew** `{ver}` ({enabled_label})  \n\
-            Runtime: **{engine_label}** · Members: **{}**  \n\
-            Binary: `{bin}`  \n\
-            Home: `{}`  \n\
-            Installed CLIs: {cli_text}  \n\
-            Run `/crew help` for subcommands.",
-            st.member_count, st.home
+            "**PUNI Crew** `{ver}` · {enabled_label}  \n\
+            Runtime: **{engine_label}** · Active members: **{count}**  \n\
+            Ready CLIs ({ready}/{total}): {cli_text}\n\n\
+            **Quick start (type right in chat):**\n\
+            - `/crew arena Compare 2 architectural options for this problem` — ask a 2–3 AI council at once\n\
+            - `/crew squad build-review Add feature X and review edge cases` — 1 AI codes + 1 AI reviews\n\
+            - `/crew start aizen --name dev1` — open a manual Aizen session (zero AI tokens)\n\n\
+            Open the **PUNI Crew** tab in the left sidebar for visual controls, or run `/crew help` for the full guide.",
+            count = st.member_count
         )
+    };
+    if debug {
+        msg.push_str(&debug_line());
     }
+    msg
 }
 
 pub async fn slash_command(
@@ -2294,9 +2351,10 @@ pub async fn slash_command(
 
     match sub.as_str() {
         "" | "status" | "tt" => {
+            let debug = rest.split_whitespace().any(|t| t == "--debug" || t == "-v");
             let st = status(cfg).await;
             let clis = detect_clis();
-            format_status(&st, &clis, vi)
+            format_status(&st, &clis, debug, vi)
         }
         "help" | "?" | "huong" => help_text(vi),
         "clis" | "cli" => {
