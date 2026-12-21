@@ -157,11 +157,12 @@ none of their services is called.
 | WorkBuddy / ZCode | structured harness envelopes separating active policy reminders and violation re-quotes from conversation history |
 | Guardrails AI, NVIDIA NeMo Guardrails | deterministic, zero-LLM output validators (`Required:` / `Bắt buộc:`, `Format:` / `Định dạng:`) run before semantic checks |
 
-## Facade Code integration (December 21, 2026)
+## PUNI Crew (December 21, 2026)
 
-- Source: https://github.com/y5ez3g/facadecode
-- Licence: MIT License.
-- Integration: PUNI integrates the official Facade Framework sidecar binaries (`facade.exe`, `facade-mcp.exe`, release `v0.1.1`) and MCP protocol for parallel PTY-based coding agent orchestration, live terminal screen inspection, and SSH Agent Mesh (`punibot-core/src/facade.rs`, `punibot-app/src/facade_page.rs`, `/facade` & `/team` commands). Sidecar binaries are downloaded separately and are not vendored into this repository.
+- **`y5ez3g/facadecode`** (https://github.com/y5ez3g/facadecode) — Licence: MIT License.
+  Used as the underlying PTY engine runtime (release `v0.1.1`) powering PUNI Crew's parallel coding CLI sessions, live terminal viewer, and SSH remote nodes (`crates/punibot-core/src/crew.rs`, `crates/punibot-app/src/crew_page.rs`, `/crew` command). Runtime binaries are downloaded separately or placed alongside the app in `crew-runtime/` and are not vendored into this repository.
+- **`talmetis-labs/aizen`** (https://github.com/talmetis-labs/aizen) — Licence: Apache License 2.0.
+  First-class Aizen CLI integration inside PUNI Crew (Radar CLI detection, quick installer, and automatic registration). "Aizen" is a trademark of the Aizen authors; PUNI is not Aizen.
 
 ## nanobot
 

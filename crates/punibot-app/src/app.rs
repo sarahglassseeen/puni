@@ -134,10 +134,10 @@ pub struct PunibotApp {
     /// A page shown in the main area instead of the chat.
     page: Option<Page>,
     automations: crate::automations_page::AutomationsPage,
-    facade_page: crate::facade_page::FacadePage,
-    facade_dock_agents: Arc<Mutex<Option<Vec<punibot_core::facade::FacadeAgent>>>>,
-    facade_dock_busy: Arc<Mutex<bool>>,
-    facade_dock_last: Option<std::time::Instant>,
+    crew_page: crate::crew_page::CrewPage,
+    crew_dock_members: Arc<Mutex<Option<Vec<punibot_core::crew::CrewMember>>>>,
+    crew_dock_busy: Arc<Mutex<bool>>,
+    crew_dock_last: Option<std::time::Instant>,
     skills: crate::skills_page::SkillsPage,
     usage: crate::usage_page::UsagePage,
     /// Item index of the user prompt the navigator jumped to.
@@ -281,18 +281,18 @@ impl RunClock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Automations,
-    Agents,
+    Crew,
     Skills,
     Usage,
 }
 
 impl Page {
-    /// `PUNIBOT_DEV_PAGE=automations|agents|facade|skills|usage` opens a page at start (for
+    /// `PUNIBOT_DEV_PAGE=automations|crew|agents|skills|usage` opens a page at start (for
     /// looking at a page while working on it).
     fn from_env() -> Option<Page> {
         match std::env::var("PUNIBOT_DEV_PAGE").ok()?.as_str() {
             "automations" => Some(Page::Automations),
-            "agents" | "facade" => Some(Page::Agents),
+            "crew" | "agents" => Some(Page::Crew),
             "skills" => Some(Page::Skills),
             "usage" => Some(Page::Usage),
             _ => None,
@@ -469,10 +469,10 @@ impl PunibotApp {
             hwnd: 0,
             page: Page::from_env(),
             automations: Default::default(),
-            facade_page: Default::default(),
-            facade_dock_agents: Default::default(),
-            facade_dock_busy: Default::default(),
-            facade_dock_last: None,
+            crew_page: Default::default(),
+            crew_dock_members: Default::default(),
+            crew_dock_busy: Default::default(),
+            crew_dock_last: None,
             skills: Default::default(),
             usage: Default::default(),
             prompt_cursor: None,
@@ -1264,7 +1264,7 @@ impl PunibotApp {
         }
         for (page, icon, label) in [
             (Page::Automations, Icon::CLOCK, t.nav_automations),
-            (Page::Agents, Icon::DELEGATION, t.nav_agents),
+            (Page::Crew, Icon::DELEGATION, t.nav_crew),
             (Page::Skills, Icon::BLOCKS, t.nav_skills),
             (Page::Usage, Icon::CHART, t.nav_usage),
         ] {
@@ -2937,19 +2937,19 @@ impl PunibotApp {
         ui.add_space(4.0);
     }
 
-    /// Compact clickable pills for locally running Facade Code agents, above
+    /// Compact clickable pills for locally running PUNI Crew members, above
     /// the composer. Never blocks the UI thread and always queries with
-    /// `local_only = true` so offline SSH machines never stall polling.
-    fn facade_dock(&mut self, ui: &mut egui::Ui) {
+    /// `local_only = true` so offline SSH nodes never stall polling.
+    fn crew_dock(&mut self, ui: &mut egui::Ui) {
         let enabled = match self.state.config.try_read() {
-            Ok(cfg) => punibot_core::facade::Settings::from_config(&cfg).enabled,
+            Ok(cfg) => punibot_core::crew::Settings::from_config(&cfg).enabled,
             Err(_) => {
                 // Keep cached chips visible if the config lock is briefly held.
                 true
             }
         };
         if !enabled {
-            if let Ok(mut slot) = self.facade_dock_agents.try_lock() {
+            if let Ok(mut slot) = self.crew_dock_members.try_lock() {
                 if slot.as_ref().is_some_and(|v| !v.is_empty()) {
                     *slot = Some(Vec::new());
                 }
@@ -2958,23 +2958,23 @@ impl PunibotApp {
         }
 
         let should_poll = self
-            .facade_dock_last
+            .crew_dock_last
             .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(4));
-        let busy = *self.facade_dock_busy.lock().unwrap();
+        let busy = *self.crew_dock_busy.lock().unwrap();
         if should_poll && !busy {
             if let Ok(cfg) = self.state.config.try_read().map(|c| c.clone()) {
-                self.facade_dock_last = Some(std::time::Instant::now());
-                *self.facade_dock_busy.lock().unwrap() = true;
-                let out = self.facade_dock_agents.clone();
-                let busy_flag = self.facade_dock_busy.clone();
+                self.crew_dock_last = Some(std::time::Instant::now());
+                *self.crew_dock_busy.lock().unwrap() = true;
+                let out = self.crew_dock_members.clone();
+                let busy_flag = self.crew_dock_busy.clone();
                 let ctx = ui.ctx().clone();
                 self.rt.spawn(async move {
-                    let running = if punibot_core::facade::detect_binaries(&cfg).facade.is_some() {
-                        punibot_core::facade::list_agents(&cfg, true)
+                    let running = if punibot_core::crew::detect_runtime(&cfg).binary.is_some() {
+                        punibot_core::crew::list_members(&cfg, true)
                             .await
                             .unwrap_or_default()
                             .into_iter()
-                            .filter(|a| a.running)
+                            .filter(|m| m.running)
                             .collect()
                     } else {
                         Vec::new()
@@ -2986,13 +2986,13 @@ impl PunibotApp {
             }
         }
 
-        let agents = self
-            .facade_dock_agents
+        let members = self
+            .crew_dock_members
             .lock()
             .unwrap()
             .clone()
             .unwrap_or_default();
-        if agents.is_empty() {
+        if members.is_empty() {
             return;
         }
         ui.ctx()
@@ -3002,37 +3002,37 @@ impl PunibotApp {
         let p = *style::palette(ui);
         let mut open_ref: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{}:", t.facade_dock)).size(12.5).color(p.muted_fg));
-            for a in &agents {
-                let display = if !a.name.is_empty() {
-                    a.name.as_str()
-                } else if !a.reference.is_empty() {
-                    a.reference.as_str()
+            ui.label(RichText::new(format!("{}:", t.crew_dock)).size(12.5).color(p.muted_fg));
+            for m in &members {
+                let display = if !m.name.is_empty() {
+                    m.name.as_str()
+                } else if !m.reference.is_empty() {
+                    m.reference.as_str()
                 } else {
-                    a.id.as_str()
+                    m.id.as_str()
                 };
-                let label = if a.cli.is_empty() {
+                let label = if m.cli.is_empty() {
                     display.to_string()
                 } else {
-                    format!("{display} · {}", a.cli)
+                    format!("{display} · {}", m.cli)
                 };
-                let target = if !a.reference.is_empty() {
-                    a.reference.clone()
-                } else if !a.id.is_empty() {
-                    a.id.clone()
+                let target = if !m.reference.is_empty() {
+                    m.reference.clone()
+                } else if !m.id.is_empty() {
+                    m.id.clone()
                 } else {
-                    a.name.clone()
+                    m.name.clone()
                 };
-                if facade_dock_pill(ui, &label, &p).clicked() {
+                if crew_dock_pill(ui, &label, &p).clicked() {
                     open_ref = Some(target);
                 }
             }
         });
         ui.add_space(4.0);
         if let Some(target) = open_ref {
-            self.facade_page.select_agent(target);
+            self.crew_page.select_member(target);
             self.settings = None;
-            self.page = Some(Page::Agents);
+            self.page = Some(Page::Crew);
             self.middle_scroll.cancel();
         }
     }
@@ -4869,6 +4869,7 @@ impl eframe::App for PunibotApp {
         if let Some(page) = self.page {
             let lang = self.prefs.language.clone();
             let mut open_key: Option<String> = None;
+            let mut send_to_chat: Option<String> = None;
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 16 })).show(ui, |ui| match page {
                 Page::Automations => {
                     self.automations.show(ui, &lang, &self.rt, &self.state);
@@ -4876,13 +4877,18 @@ impl eframe::App for PunibotApp {
                         open_key = Some(key);
                     }
                 }
-                Page::Agents => self.facade_page.show(
-                    ui,
-                    &lang,
-                    &self.rt,
-                    &self.state,
-                    &self.chat.scope.project_path,
-                ),
+                Page::Crew => {
+                    let out = self.crew_page.show(
+                        ui,
+                        &lang,
+                        &self.rt,
+                        &self.state,
+                        &self.chat.scope.project_path,
+                    );
+                    if out.send_to_chat.is_some() {
+                        send_to_chat = out.send_to_chat;
+                    }
+                }
                 Page::Skills => self.skills.show(ui, &lang, &self.rt, &self.state),
                 Page::Usage => self.usage.show(ui, &lang, &self.rt, &self.state),
             });
@@ -4894,6 +4900,32 @@ impl eframe::App for PunibotApp {
                     self.middle_scroll.cancel();
                     self.open_chat_id(punibot_core::events::chat_id_from_key(&key));
                 }
+            }
+            if let Some(cmd) = send_to_chat {
+                self.page = None;
+                self.settings = None;
+                self.middle_scroll.cancel();
+                if self.chat.external || self.chat.chat_id.is_empty() {
+                    self.start_new_chat(false);
+                }
+                self.guiding = None;
+                self.detached = None;
+                self.scroll_to_end = true;
+                self.docks.hand_over(&self.chat.chat_id);
+                self.chat.thread.push_user_echo(cmd.clone());
+                let input = UserInput {
+                    chat_id: self.chat.chat_id.clone(),
+                    text: cmd,
+                    attachments: vec![],
+                    model_preset: self.chat.preset.clone(),
+                    voice: false,
+                };
+                let state = self.state.clone();
+                self.rt.spawn(async move {
+                    commands::submit(&state, input).await;
+                });
+                self.mascot.on_user_message();
+                ctx.request_repaint();
             }
             self.dialogs(&ctx);
             self.draw_mascot(&ctx, dark);
@@ -4918,7 +4950,7 @@ impl eframe::App for PunibotApp {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             self.todo_dock(ui);
                             self.subagent_dock(ui);
-                            self.facade_dock(ui);
+                            self.crew_dock(ui);
                             self.queued_dock(ui);
                             self.needs_dock(ui);
                             self.composer(ui);
@@ -4963,8 +4995,8 @@ impl eframe::App for PunibotApp {
     }
 }
 
-/// Compact clickable pill in `facade_dock`: green dot + `name · cli`.
-fn facade_dock_pill(ui: &mut egui::Ui, label: &str, p: &style::Palette) -> egui::Response {
+/// Compact clickable pill in `crew_dock`: green dot + `name · cli`.
+fn crew_dock_pill(ui: &mut egui::Ui, label: &str, p: &style::Palette) -> egui::Response {
     let font = egui::FontId::proportional(12.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.fg);
     let size = egui::vec2(galley.size().x + 28.0, 26.0);

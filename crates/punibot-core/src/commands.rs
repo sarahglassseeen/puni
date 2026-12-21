@@ -42,8 +42,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/rewind", "Put files the agent edited back as they were before a turn: /rewind [number]"),
     ("/commands", "List custom commands (.punibot, .claude and .gemini commands, ~/.codex/prompts)"),
     ("/agents", "Installed coding CLIs (Claude Code, Codex, Gemini CLI …) and their sign-in"),
-    ("/facade", "Manage Facade Code agent team: /facade [status|list|start|stop|resume|screen|send|type|machines|install|on|off|run <task>]"),
-    ("/team", "Alias for /facade — coordinate a team of coding CLI agents"),
+    ("/crew", "Manage PUNI Crew (Aizen + 12 CLIs): /crew [status|list|clis|start|stop|resume|screen|send|type|mesh|install|on|off|run|squad|arena]"),
     ("/import", "Continue a conversation of another coding CLI (Claude Code, Codex, MiniMax Code, Aizen, pi, Qoder, OpenCode, Kilo, Grok, WorkBuddy, Qwen, Gemini CLI, Antigravity): /import [number|all|source|sync]"),
     ("/login", "Sign in to a subscription: /login chatgpt|codex|copilot|aizen"),
     ("/logout", "Sign out of a subscription: /logout chatgpt|codex|copilot|aizen"),
@@ -81,8 +80,7 @@ pub const COMMANDS_VI: &[(&str, &str)] = &[
     ("/rewind", "Trả các file agent đã sửa về như trước một lượt: /rewind [số]"),
     ("/commands", "Xem lệnh tự tạo (.punibot, .claude, .gemini, ~/.codex/prompts)"),
     ("/agents", "Xem các CLI lập trình đã cài (Claude Code, Codex, Gemini CLI…) và tình trạng đăng nhập"),
-    ("/facade", "Quản lý đội agent Facade Code: /facade [status|list|start|stop|resume|screen|send|type|machines|install|on|off|run <việc>]"),
-    ("/team", "Tên gọi tắt của /facade — điều phối đội agent CLI lập trình"),
+    ("/crew", "Quản lý PUNI Crew (Aizen + 12 CLI): /crew [status|list|clis|start|stop|resume|screen|send|type|mesh|install|on|off|run|squad|arena]"),
     ("/import", "Tiếp tục một cuộc trò chuyện của CLI lập trình khác (Claude Code, Codex, MiniMax Code, Aizen, pi, Qoder, OpenCode, Kilo, Grok, WorkBuddy, Qwen, Gemini CLI, Antigravity): /import [số|all|tên nguồn|sync]"),
     ("/login", "Đăng nhập gói dịch vụ: /login chatgpt|codex|copilot|aizen"),
     ("/logout", "Đăng xuất gói dịch vụ: /logout chatgpt|codex|copilot|aizen"),
@@ -513,9 +511,10 @@ fn builtin_prompt(trimmed: &str) -> Option<String> {
     if let Some(arg) = arg_of(trimmed, "/theme") {
         return Some(crate::theme::agent_prompt(arg));
     }
-    if let Some(arg) = arg_of(trimmed, "/facade").or_else(|| arg_of(trimmed, "/team")) {
-        if let Some(task) = crate::facade::is_run_subcommand(arg) {
-            return Some(crate::facade::run_prompt(task, vi()));
+    if let Some(arg) = arg_of(trimmed, "/crew") {
+        if let Some((mode, task)) = crate::crew::is_ai_subcommand(arg) {
+            let clis = crate::crew::detect_clis();
+            return Some(crate::crew::mission_prompt(mode, &task, &clis, vi()));
         }
     }
     None
@@ -648,13 +647,13 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         return Some(agents_command().await);
     }
 
-    if let Some(arg) = arg_of(trimmed, "/facade").or_else(|| arg_of(trimmed, "/team")) {
-        if crate::facade::is_run_subcommand(arg).is_some() {
+    if let Some(arg) = arg_of(trimmed, "/crew") {
+        if crate::crew::is_ai_subcommand(arg).is_some() {
             return None;
         }
         let cfg = state.config.read().await.clone();
         let scope = state.resolve_session_scope(&session_key, chat_id).await;
-        return Some(crate::facade::slash_command(state, &cfg, Path::new(&scope.project_path), arg, vi()).await);
+        return Some(crate::crew::slash_command(state, &cfg, Path::new(&scope.project_path), arg, vi()).await);
     }
 
     if trimmed == "/commands" {

@@ -894,13 +894,6 @@ pub fn effective_servers(cfg: &Config) -> BTreeMap<String, (Option<String>, Valu
     for (name, srv) in &cfg.tools.mcp_servers {
         out.insert(name.clone(), (None, expand_server_env(srv)));
     }
-    if !out.contains_key(crate::facade::MCP_SERVER_NAME)
-        && !cfg.tools.mcp_servers.contains_key(crate::facade::MCP_SERVER_NAME)
-    {
-        if let Some(srv) = crate::facade::mcp_server_entry(cfg) {
-            out.insert(crate::facade::MCP_SERVER_NAME.to_string(), (Some("facade".into()), srv));
-        }
-    }
     out.retain(|_, (_, srv)| !is_disabled(srv));
     out
 }

@@ -1238,7 +1238,7 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
     let primary = chain[0].clone();
     let mut tools = tool_definitions_for_scope(&state, &cfg, None).await;
     // What speaks for PUNI or outlives the task is the main agent's business.
-    const NOT_FOR_HELPERS: &[&str] = &["message", "cron", "my", "send_session_message", "island", "text_to_speech", "memory", "spawn", "ui_theme"];
+    const NOT_FOR_HELPERS: &[&str] = &["message", "cron", "my", "send_session_message", "island", "text_to_speech", "memory", "spawn", "ui_theme", "crew"];
     tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str).is_some_and(|n| !NOT_FOR_HELPERS.contains(&n) && brief.agent.allows(n)));
     // The rules of the chat the helper works for.
     let local_rules = crate::rules::in_app(&brief.session_key);
@@ -1410,6 +1410,17 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
             || model.contains("ui_theme")
     }) {
         must.push("ui_theme");
+    }
+    if req.input.as_ref().is_some_and(|i| {
+        let model = i.model_text.as_deref().unwrap_or("");
+        i.text.trim_start().starts_with("[Crew]")
+            || model.trim_start().starts_with("[Crew]")
+            || i.text.contains("/crew")
+            || model.contains("/crew")
+            || i.text.contains("crew")
+            || model.contains("crew")
+    }) {
+        must.push("crew");
     }
     let opts = crate::prompt::Options {
         include_memory: !req.temporary,

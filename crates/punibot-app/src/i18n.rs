@@ -680,10 +680,10 @@ tr_table! {
         notify_on_done: "Thông báo Windows khi PUNI trả lời xong hoặc cần bạn quyết định (lúc cửa sổ không ở trước)", "Windows notification when PUNI finishes or needs your decision (while the window is not in front)";
         show_diff: "Xem thay đổi", "Show changes";
         nav_automations: "Tự động hoá", "Automations";
-        nav_agents: "Đội Agent", "Agent Team";
+        nav_crew: "PUNI Crew", "PUNI Crew";
         nav_skills: "Skill và ứng dụng", "Skills & apps";
         nav_usage: "Thống kê", "Usage";
-        facade_dock: "Đội Agent", "Agent Team";
+        crew_dock: "PUNI Crew", "PUNI Crew";
         lang_template: "Tạo file mẫu…", "Make a template…";
         lang_template_help: "Ghi lang/template.json với mọi chuỗi tiếng Anh. Dịch rồi lưu thành lang/<mã>.json (ví dụ fr.json) để thêm ngôn ngữ.", "Writes lang/template.json with every string in English. Translate it and save it as lang/<code>.json (for example fr.json) to add a language.";
         hero_greeting: "PUNI có thể giúp gì cho bạn hôm nay?", "How can PUNI help you today?";
@@ -787,7 +787,7 @@ pub fn all_tables() -> Vec<(&'static str, &'static [(&'static str, &'static str)
         (crate::skills_page::SkillsTr::PREFIX, crate::skills_page::SkillsTr::KEYS),
         (crate::steps::StepsTr::PREFIX, crate::steps::StepsTr::KEYS),
         (crate::rules_page::RulesTr::PREFIX, crate::rules_page::RulesTr::KEYS),
-        (crate::facade_page::FacadeTr::PREFIX, crate::facade_page::FacadeTr::KEYS),
+        (crate::crew_page::CrewTr::PREFIX, crate::crew_page::CrewTr::KEYS),
     ]
 }
 

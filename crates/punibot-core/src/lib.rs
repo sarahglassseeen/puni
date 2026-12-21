@@ -30,7 +30,7 @@ mod cron_run;
 pub mod db;
 pub mod effort;
 pub mod events;
-pub mod facade;
+pub mod crew;
 pub mod frontmatter;
 pub mod gemini_api;
 pub mod gemini_web;

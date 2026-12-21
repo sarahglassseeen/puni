@@ -307,6 +307,7 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
     if main.is_some() {
         defs.push(crate::memory::tool_definition());
         defs.push(crate::theme::tool_definition());
+        defs.push(crate::crew::tool_definition());
     }
     defs.push(def("history_search", "Search past session summaries stored in memory/history.jsonl.", json!({
         "type": "object",
@@ -428,6 +429,7 @@ fn gist(name: &str, description: &str) -> String {
         "run_cli_app" => "run a CLI app installed in Settings",
         "island" => "notices, focus and to-dos on the Dynamic Island",
         "ui_theme" => "switch, design, inspect or reset the app's UI theme",
+        "crew" => "coordinate coding CLI agents (Aizen, Claude, Codex…) with blueprints, Arena mode and remote nodes",
         _ => "",
     };
     if !known.is_empty() {
@@ -530,6 +532,7 @@ pub fn reads_only(state: &AppState, name: &str, args: &Value) -> bool {
             let text = |k: &str| args.get(k).and_then(Value::as_str);
             crate::coding::approval::is_read_only_command(text("command").or_else(|| text("cmd")).unwrap_or(""), text("shell"))
         }
+        "crew" => crate::crew::is_read_only_tool_call(args),
         "call_tool" => args.get("name").and_then(Value::as_str).is_some_and(|n| state.mcp.is_read_only(n)),
         n => n.starts_with("mcp_") && state.mcp.is_read_only(n),
     }
@@ -664,6 +667,10 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
                 Err(e) => err(&e),
             },
             "ui_theme" => match crate::theme::tool(state, args) {
+                Ok(out) => ok(out),
+                Err(e) => err(&e),
+            },
+            "crew" => match crate::crew::tool(state, cfg, std::path::Path::new(&scope.project_path), args).await {
                 Ok(out) => ok(out),
                 Err(e) => err(&e),
             },
