@@ -20,7 +20,7 @@ ureq = { path = "island-daozai/vendor/ureq" }
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
 
 [workspace.package]
-version = "0.6.3"
+version = "0.7.0"
 edition = "2021"
 
 [workspace.dependencies]
