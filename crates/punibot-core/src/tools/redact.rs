@@ -24,6 +24,10 @@ enum Check {
     Password,
     /// "The password is …" in a sentence.
     Prose,
+    /// Right behind the word: "tài khoản admin, mật khẩu admin@123".
+    Bare,
+    /// A few digits: "Mã OTP: 482913".
+    Code,
 }
 
 struct Rule {
@@ -46,7 +50,7 @@ const TOKENS: &[(&str, &str)] = &[
     ("npm token", r"npm_[A-Za-z0-9]{30,}"),
     ("PyPI token", r"pypi-[A-Za-z0-9_-]{40,}"),
     ("SendGrid key", r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}"),
-    ("Telegram bot token", r"[0-9]{8,10}:AA[A-Za-z0-9_-]{32,34}"),
+    ("Telegram bot token", r"[0-9]{8,10}:(?:AA[A-Za-z0-9_-]{32,34}|[A-Za-z0-9_-]{35})"),
     ("Discord bot token", r"[MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}"),
     ("Shopify token", r"shp(?:at|ca|pa|ss)_[A-Fa-f0-9]{30,}"),
     ("DigitalOcean token", r"do[opr]_v1_[a-f0-9]{40,}"),
@@ -61,10 +65,11 @@ const TOKENS: &[(&str, &str)] = &[
 
 /// The end of a name that holds a password or a key, e.g. `DB_PASSWORD`, `clientSecret`.
 const PASS_NAMES: &str = r"(?:[A-Za-z0-9]+[_.-])*(?:[A-Za-z0-9]*?(?:password|passwd|passphrase|passcode|pwd)|pass|mk)s?|mật\s?khẩu|mat\s?khau";
-const KEY_NAMES: &str = r"(?:[A-Za-z0-9]+[_.-])*[A-Za-z0-9]*?(?:secret|token|credential|(?:api|access|private|account|secret|auth|encryption|signing|master|licen[cs]e)[_ -]?key)s?";
+const KEY_NAMES: &str = r"(?:[A-Za-z0-9]+[_.-])*[A-Za-z0-9]*?(?:secret|token|credential|(?:api|access|private|account|secret|auth|encryption|signing|master|licen[cs]e)[_ -]?key)s?|(?:khoá|khóa|khoa|mã|key)\s?(?:api|bí mật|bi mat|truy cập|truy cap)";
 /// What stands between a name and its value: `=`, `: `, `=>`, also with the
-/// end of a quoted name (`"token": `) or a type (`key: &str = `).
-const SEP: &str = r#"(?:[_-]?[0-9]{1,2})?["'`\]]{0,2}\s{0,3}(?::\s{0,2}&?(?:'static\s)?(?:str|String|string)\s{0,2}=|=>|:=|==|=|:)\s{0,3}"#;
+/// end of a quoted name (`"token": `), a type (`key: &str = `) or the marks of
+/// Markdown (`**Mật khẩu**: `, `**Mật khẩu:** `).
+const SEP: &str = r#"(?:[_-]?[0-9]{1,2})?["'`\]*_]{0,4}\s{0,3}(?::\s{0,2}&?(?:'static\s)?(?:str|String|string)\s{0,2}=|=>|:=|==|=|:)[*_]{0,3}\s{0,3}[*_]{0,3}"#;
 /// The value, in one of four forms; the last has no quotes.
 const VALUE: &str = r#"(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s"'`,;<>(){}\[\]|]+))"#;
 
@@ -91,9 +96,20 @@ fn rules() -> &'static [Rule] {
         // "mật khẩu wifi nhà mình là …", "the password for the router is …"
         add(
             "password",
-            r#"(?i)(?:^|[^\w])(?:mật\s?khẩu|mat\s?khau|password|passcode|pass)(?:\s+[\w.@/-]+){0,5}?(?:\s{0,2}[:=]|\s+(?:là|la|is|was))\s{1,2}["'“‘]?([^\s"'”’,;]+)"#.into(),
+            r#"(?i)(?:^|[^\w])(?:mật\s?khẩu|mat\s?khau|password|passcode|pass)(?:\s+\(?[\w.@/-]+\)?){0,5}?[*_]{0,3}(?:\s{0,2}[:=]|\s+(?:là|la|is|was))[*_]{0,3}\s{1,2}[*_`]{0,3}["'“‘]?([^\s"'`”’,;]+)"#.into(),
             Check::Prose,
         );
+        // Alone in a block of code: "Mật khẩu:", "```", the word, "```".
+        for (kind, names, check) in [("password", PASS_NAMES, Check::Password), ("key or token", KEY_NAMES, Check::Value)] {
+            add(kind, format!(r"(?i)(?:^|[^\w])(?:{names})(?:[ \t]+[^\s:`]+){{0,6}}[ \t]{{0,2}}[*_]{{0,3}}:[*_]{{0,3}}\s{{1,4}}```[a-z]{{0,12}}\r?\n[ \t]*([^\s`]+)[ \t]*\r?\n?[ \t]*```"), check);
+        }
+        // "Mã OTP: 482913", "mã PIN là 4821". ("Pin: 5000 mAh" is a battery.)
+        add(
+            "one-time code or PIN",
+            r#"(?i)(?:^|[^\w])(?:(?:mã|ma)\s?(?:otp|pin|xác thực|xac thuc)|otp|pin code|one-time (?:code|password)|verification code)(?:\s+[^\W\d_]+){0,3}?[*_`]{0,3}\s{0,2}(?:[:=]|\s(?:là|la|is))[*_]{0,3}\s{0,3}[*_`"'“‘]{0,3}([0-9]{4,8})(?:[^0-9\w%]|$)"#.into(),
+            Check::Code,
+        );
+        add("password", r#"(?i)(?:^|[^\w])(?:mật\s?khẩu|mat\s?khau|password|passcode)[*_]{0,3}\s{1,2}[*_`"'“‘]{0,3}([^\s"'`”’,;*]+)"#.into(), Check::Bare);
         out
     });
     &RULES
@@ -158,18 +174,92 @@ fn figures(v: &str) -> bool {
     v.chars().any(|c| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ':' | '/' | '-' | '%')) && !v.chars().all(|c| c.is_ascii_digit())
 }
 
+/// `'password' => 'required|string|min:8|confirmed'`: what a form checks.
+fn is_validation(v: &str) -> bool {
+    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z_]{2,20}(?::[\w,.%-]{1,40})?$").unwrap());
+    static ALONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:min|max|size|between|length|digits|same|confirmed|required)(?::[\d,]+|_\w+)?$").unwrap());
+    v.contains('|') && v.split('|').all(|p| PART.is_match(p)) || ALONE.is_match(v)
+}
+
 /// `call`: the value runs into a bracket, as in `token = next(…)` or `d["x"]`.
 fn counts(check: Check, v: &str, call: bool) -> bool {
+    if matches!(check, Check::Password | Check::Prose | Check::Bare | Check::Value) && is_validation(v) {
+        return false;
+    }
     match check {
         Check::Shape => varied(v, 6) && !example(v),
+        // (`123456` is what a manual shows.)
+        Check::Code => varied(v, 2) && !matches!(v, "1234" | "12345" | "123456" | "1234567" | "12345678"),
         Check::Random => random(v),
         Check::Value => !call && v.chars().count() >= 10 && letter_and_digit(v) && varied(v, 6) && !v.contains(char::is_whitespace) && !example(v) && !counted(v) && !reference(v),
-        Check::Password | Check::Prose => {
+        // `password VARCHAR(255)`, `password = models.CharField(max_length=128)`:
+        // a type or a call.
+        Check::Prose | Check::Bare if v.find('(').is_some_and(|i| i > 0 && v[..i].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':'))) => false,
+        // "password sha256", "mật khẩu Windows11" name something else.
+        Check::Bare if v.chars().all(|c| c.is_ascii_digit()) || known_name(v) => false,
+        Check::Password | Check::Prose | Check::Bare => {
             let digits = v.chars().all(|c| c.is_ascii_digit());
             let least = if digits && check == Check::Prose { 8 } else { 6 };
             let marks = v.contains(['!', '@', '#', '$', '%', '^', '&', '*', '?', '+', '~']);
             let strong = digits || letter_and_digit(v) || marks && v.chars().any(char::is_alphabetic);
             !call && v.chars().count() >= least && strong && varied(v, 3) && !v.contains(char::is_whitespace) && !figures(v) && !example(v) && !reference(v)
+        }
+    }
+}
+
+/// A program, a protocol or a method with its number.
+fn known_name(v: &str) -> bool {
+    // "quên mật khẩu lan@shop.vn": whose it is.
+    if v.split_once('@').is_some_and(|(n, d)| !n.is_empty() && d.contains('.') && d.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) && d.rsplit('.').next().is_some_and(|e| e.chars().all(|c| c.is_ascii_alphabetic()))) {
+        return true;
+    }
+    static KNOWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:windows|office|excel|word|iphone|ipad|ios|macos|android|galaxy|mysql|postgres|postgresql|python|node|php|java|sha|md|aes|rsa|hmac|bcrypt|argon|scrypt|pbkdf|oauth|wpa|wep|tls|ssl|utf|base|web|http|v|version|level|chapter|step|field|input|reset|page)[-_ ]?\d[\d.]*[a-z]?$").unwrap());
+    KNOWN.is_match(v)
+}
+
+/// Passwords and keys in tables of Markdown: below a column that is called so,
+/// or beside a cell that is.
+fn in_tables(text: &str, out: &mut Vec<(usize, usize, &'static str)>) {
+    static NAME: LazyLock<[Regex; 2]> = LazyLock::new(|| [PASS_NAMES, KEY_NAMES].map(|n| Regex::new(&format!(r"(?i)^(?:{n})(?:\s+[\w/-]+){{0,2}}$")).unwrap()));
+    let bare = |c: &str| c.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`' | '"')).to_string();
+    let named = |c: &str| NAME.iter().position(|n| n.is_match(&bare(c)));
+    // The columns of the table we are in that hold one.
+    let mut columns: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        if line.matches('|').count() < 2 {
+            columns.clear();
+            continue;
+        }
+        // Each cell with where it begins.
+        let mut cells: Vec<(usize, &str)> = Vec::new();
+        let mut from = 0;
+        for (i, _) in line.match_indices('|').chain([(line.len(), "")]) {
+            cells.push((start + from, &line[from..i]));
+            from = (i + 1).min(line.len());
+        }
+        let mut take = |cell: &(usize, &str), kind: usize| {
+            let value = cell.1.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '`' | '"'));
+            if counts(if kind == 0 { Check::Password } else { Check::Value }, value, false) {
+                let from = cell.0 + cell.1.find(value).unwrap_or(0);
+                out.push((from, from + value.len(), if kind == 0 { "password" } else { "key or token" }));
+            }
+        };
+        let names: Vec<(usize, usize)> = cells.iter().enumerate().filter_map(|(i, c)| named(c.1).map(|k| (i, k))).collect();
+        for (i, k) in &names {
+            if let Some(next) = cells.get(i + 1) {
+                take(next, *k);
+            }
+        }
+        for (i, k) in &columns {
+            if let Some(cell) = cells.get(*i) {
+                take(cell, *k);
+            }
+        }
+        if columns.is_empty() {
+            columns = names;
         }
     }
 }
@@ -217,13 +307,14 @@ pub fn secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
     let mut found: Vec<(usize, usize, &'static str)> = Vec::new();
     private_keys(text, &mut found);
     url_passwords(text, &mut found);
+    in_tables(text, &mut found);
     for rule in rules() {
         let mut at = 0;
         while let Some(c) = rule.re.captures_at(text, at) {
             let Some((group, m)) = c.iter().enumerate().skip(1).find_map(|(i, m)| m.map(|m| (i, m))) else { break };
             // Without quotes it may run into the end of the sentence.
             let bare = c.len() < 5 || group == 4;
-            let value = if bare { m.as_str().trim_end_matches(['.', ':', ')', '…', '?']) } else { m.as_str() };
+            let value = if bare { m.as_str().trim_end_matches(['.', ':', ')', '…', '?', '*']) } else { m.as_str() };
             let end = m.start() + value.len();
             let call = group == 4 && text[m.end()..].starts_with(['(', '[', '{', '<']);
             if counts(rule.check, value, call) {
@@ -363,6 +454,27 @@ mod tests {
             ("pass wifi: hoilamgi123", "pass wifi: [removed: password]"),
             ("The password for the router is admin@123.", "The password for the router is [removed: password]."),
             ("mk: quynh@1990", "mk: [removed: password]"),
+            // As models lay it out.
+            ("**Mật khẩu**: hoamai2020", "**Mật khẩu**: [removed: password]"),
+            ("- **Mật khẩu:** `hoamai2020`", "- **Mật khẩu:** `[removed: password]`"),
+            ("Mật khẩu: **hoamai2020**", "Mật khẩu: **[removed: password]**"),
+            ("- **Password**: `hoamai2020`", "- **Password**: `[removed: password]`"),
+            ("1. **Tài khoản:** admin\n2. **Mật khẩu:** Hoa$en2026!", "1. **Tài khoản:** admin\n2. **Mật khẩu:** [removed: password]"),
+            ("| Tài khoản | Mật khẩu |\n|---|---|\n| admin | hoamai2020 |\n| lan | `Lan@2026` |", "| Tài khoản | Mật khẩu |\n|---|---|\n| admin | [removed: password] |\n| lan | `[removed: password]` |"),
+            ("| **Mật khẩu** | hoamai2020 |", "| **Mật khẩu** | [removed: password] |"),
+            ("Tài khoản admin, mật khẩu admin@123", "Tài khoản admin, mật khẩu [removed: password]"),
+            ("Mã OTP: 482913", "Mã OTP: [removed: one-time code or PIN]"),
+            ("Dạ mã PIN của thẻ là 4821 ạ", "Dạ mã PIN của thẻ là [removed: one-time code or PIN] ạ"),
+            ("**Mã OTP:** `482913`", "**Mã OTP:** `[removed: one-time code or PIN]`"),
+            ("`Mật khẩu: hoamai2020`", "`Mật khẩu: [removed: password]`"),
+            ("mật khẩu \"hoamai2020\" nhé", "mật khẩu \"[removed: password]\" nhé"),
+            ("mật khẩu wifi của quán là **quan2026**.", "mật khẩu wifi của quán là **[removed: password]**."),
+            ("**API key:** `7f3a9c21b8d44e0fa1c2`", "**API key:** `[removed: key or token]`"),
+            ("Khoá API: 7f3a9c21b8d44e0fa1c2", "Khoá API: [removed: key or token]"),
+            ("mã truy cập: 7f3a9c21b8d44e0fa1c2", "mã truy cập: [removed: key or token]"),
+            ("Mật khẩu (wifi): hoamai2020", "Mật khẩu (wifi): [removed: password]"),
+            ("Mật khẩu:\n```\nhoamai2020\n```", "Mật khẩu:\n```\n[removed: password]\n```"),
+            ("Đây là khoá API của bạn:\n\n```text\n7f3a9c21b8d44e0fa1c2\n```", "Đây là khoá API của bạn:\n\n```text\n[removed: key or token]\n```"),
         ] {
             assert_eq!(redact(text), want);
         }
@@ -372,6 +484,13 @@ mod tests {
     fn what_only_looks_like_a_secret_stays() {
         let picture = format!("data:image/png;base64,iVBORw0KGgo/{}Q7ZT2KFW9XLMB4VN/{}==", "AKIA", fake("", 400));
         for text in [
+            "CREATE TABLE users (\n  id INT PRIMARY KEY,\n  password VARCHAR(255) NOT NULL\n);",
+            "ALTER TABLE users ADD COLUMN password NVARCHAR(64);",
+            "class User(models.Model):\n    password = models.CharField(max_length=128)",
+            "password: Mapped[str] = mapped_column(String(60))",
+            "return ['email' => 'required|email', 'password' => 'required|string|min:8|confirmed'];",
+            "const rules = { password: 'min:8' };",
+            "Đổi mật khẩu:\n```\nnpm run doi-mat-khau\n```",
             "commit 3f2a9c1e5b7d8f0a1b2c3d4e5f60718293a4b5c6",
             "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
             "id 550e8400-e29b-41d4-a716-446655440000",
@@ -406,8 +525,19 @@ mod tests {
             "mật khẩu đã đổi hôm 16/12/2026",
             "đổi mật khẩu là 16/12/2026",
             "the password is stored in 1Password",
+            "| Trường | Yêu cầu |\n|---|---|\n| Mật khẩu | tối thiểu 8 ký tự |\n| Email | có @ |",
+            "| Tên | Mật khẩu |\n|---|---|\n| admin | đã đổi |\n\nMã đơn DH20261224 đã giao.",
+            "mật khẩu Windows11 có thể đặt lại trong Settings",
+            "password sha256, not md5",
+            "Mật khẩu cần đổi 90 ngày một lần, mật khẩu cấp2 thì 30 ngày",
+            "**Mật khẩu**: tối thiểu 8 ký tự",
             "API key: lưu trong 1Password",
             "pin laptop là 5000mAh",
+            "Pin: 5000 mAh, sạc 67 W",
+            "Mã đơn: 482913, mã PIN gồm 4 số",
+            "OTP có 6 chữ số, hết hạn sau 1200 giây",
+            "Mã OTP: 123456",
+            "Quên mật khẩu lan@shop.vn thì báo em",
             "bypass: abc123def456",
             "postgres://postgres:postgres@localhost:5432/dev",
             "https://user:password@example.com",

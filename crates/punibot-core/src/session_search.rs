@@ -503,7 +503,7 @@ mod tests {
     fn say(db: &Mutex<DbStore>, key: &str, role: &str, content: &str, at: i64) {
         let db = db.lock().unwrap();
         db.ensure_session(key, None, None).unwrap();
-        db.append_message(key, &StoredMessage { role: role.into(), content: content.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: at }).unwrap();
+        db.append_message(key, &StoredMessage { role: role.into(), content: content.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: at, unseen: None }).unwrap();
     }
 
     fn keys(db: &Mutex<DbStore>, text: &str) -> Vec<String> {

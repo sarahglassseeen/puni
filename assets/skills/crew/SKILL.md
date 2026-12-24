@@ -1,6 +1,7 @@
 ---
 name: crew
-description: Coordinate PUNI Crew — a team of coding CLI agents (Aizen + 12 CLIs) using the native built-in `crew` tool, Crew Blueprints (`build-review`, `parallel-worktree`), Arena / Consensus mode, git worktrees, and remote SSH nodes. Use for `/crew run`, `/crew squad`, `/crew arena`, multi-agent parallel coding or review, "đội agent", or supervising running crew members.
+description: >
+  A team of coding CLIs (Claude Code, Codex, Aizen and others) at work side by side: "/crew", "đội agent", parallel worktrees, one CLI reviews another, arena, watching a team that runs.
 ---
 
 # PUNI Crew

@@ -5,6 +5,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::rules::Closed;
+
 /// Instruction files read from every directory between the repository root and
 /// the working directory, in this order. Several CLIs keep the same text under
 /// different names; identical copies are shown once.
@@ -66,6 +68,14 @@ pub struct InstructionFile {
     pub text: String,
 }
 
+/// `text` of an instruction file as the owner's rules let it be told.
+pub(super) fn told(closed: Option<&Closed>, file: &Path, text: String, project: &Path) -> Option<String> {
+    match closed {
+        Some(c) => c.told(file, text, project),
+        None => Some(text),
+    }
+}
+
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -75,8 +85,9 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// Instruction files that apply to `project`, outermost first. `skip` drops a
-/// file (used for punibot's own template copies).
-pub fn instruction_files(project: &Path, skip: impl Fn(&str, &str) -> bool) -> Vec<InstructionFile> {
+/// file (used for punibot's own template copies). `closed`: files the owner's
+/// rules keep closed are not told, nor what stands in them.
+pub fn instruction_files(project: &Path, closed: Option<&Closed>, skip: impl Fn(&str, &str) -> bool) -> Vec<InstructionFile> {
     let root = git_root(project).unwrap_or_else(|| project.to_path_buf());
     let mut out: Vec<InstructionFile> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -89,6 +100,7 @@ pub fn instruction_files(project: &Path, skip: impl Fn(&str, &str) -> bool) -> V
             if text.is_empty() || skip(name, &text) {
                 continue;
             }
+            let Some(text) = told(closed, &path, text, project) else { continue };
             let key = text.split_whitespace().collect::<Vec<_>>().join(" ");
             if seen.contains(&key) {
                 continue;
@@ -280,18 +292,73 @@ pub fn git_branch(root: &Path) -> Option<String> {
     })
 }
 
+/// Entries of a folder a look around it reads at most.
+const LOOK: usize = 500;
+
+/// Folders right below `dir`, by name; none for the home folder and drives,
+/// which hold everything.
+fn child_dirs(dir: &Path) -> Vec<PathBuf> {
+    if is_outer(dir) {
+        return Vec::new();
+    }
+    let mut out: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().take(LOOK).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
+    out.sort();
+    out
+}
+
+/// The repositories right below a folder that is in none itself: a folder of
+/// projects, or a project with notes beside it.
+pub fn child_repos(dir: &Path) -> Vec<PathBuf> {
+    if git_root(dir).is_some() {
+        return Vec::new();
+    }
+    child_dirs(dir).into_iter().filter(|d| d.join(".git").exists()).collect()
+}
+
+/// Whether work in this folder is likely work on code: it is a project
+/// ([`project_note`]), one lies right below it, somebody left instructions for
+/// coding agents, or there are programs in it. An empty folder is not (yet).
+pub fn looks_like_code(dir: &Path) -> bool {
+    if project_note(dir).is_some() {
+        return true;
+    }
+    if is_outer(dir) {
+        return false;
+    }
+    // PUNI's own folder has an AGENTS.md as well; SOUL.md lies beside it there.
+    let own = dir.join("SOUL.md").is_file();
+    if INSTRUCTION_FILES.iter().any(|f| !(own && *f == "AGENTS.md") && dir.join(f).is_file()) {
+        return true;
+    }
+    let programs = |d: &Path, most: usize| fs::read_dir(d).into_iter().flatten().flatten().take(most).any(|e| super::code_search::is_program(&e.path()) && e.path().is_file());
+    if programs(dir, LOOK) {
+        return true;
+    }
+    let below = child_dirs(dir);
+    below.iter().filter(|d| !super::code_search::skipped(d)).take(50).any(|d| !kinds_at(d).is_empty() || programs(d, 50))
+}
+
 /// A short "## Project" note for the system prompt: repository root, branch,
-/// build system and its check command.
+/// build system and its check command, and repositories right below the folder.
 pub fn project_note(project: &Path) -> Option<String> {
     let root = git_root(project);
     let kinds = detect(project);
-    if root.is_none() && kinds.is_empty() {
+    let below = child_repos(project);
+    if root.is_none() && kinds.is_empty() && below.is_empty() {
         return None;
     }
     let mut lines = vec!["# Project".to_string()];
     if let Some(r) = &root {
-        let branch = git_branch(r).map(|b| format!(" (branch `{b}`)")).unwrap_or_default();
-        lines.push(format!("- Git repository: `{}`{branch}", r.display()));
+        // Without the branch: the prompt would change with it, and with the
+        // prompt what the provider has cached of the whole chat.
+        lines.push(format!("- Git repository: `{}`", r.display()));
+    }
+    for r in below.iter().take(8) {
+        let kind = kinds_at(r).first().map(|k| format!(", {}", k.label)).unwrap_or_default();
+        lines.push(format!("- Git repository in a subfolder: `{}`{kind}", r.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    if below.len() > 8 {
+        lines.push(format!("- … and {} more repositories below this folder", below.len() - 8));
     }
     for k in &kinds {
         match &k.check {
@@ -321,7 +388,7 @@ mod tests {
         fs::write(root.join("CLAUDE.md"), "@AGENTS.md").unwrap();
         fs::write(root.join("app/GEMINI.md"), "Use tabs.").unwrap();
         fs::write(root.join("app/CLAUDE.md"), "App: run npm test.").unwrap();
-        let files = instruction_files(&root.join("app/src"), |_, _| false);
+        let files = instruction_files(&root.join("app/src"), None, |_, _| false);
         let labels: Vec<_> = files.iter().map(|f| f.label.as_str()).collect();
         assert_eq!(labels, ["AGENTS.md", "app/CLAUDE.md"]);
         let _ = fs::remove_dir_all(&root);
@@ -346,7 +413,46 @@ mod tests {
         assert!(kind_for_file(&root.join("README.md")).is_none());
         assert_eq!(detect(&root.join("crates/a/src"))[0].root, root.join("crates/a"));
         fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        assert!(project_note(&root).unwrap().contains("branch `main`"));
+        assert!(!project_note(&root).unwrap().contains("main"), "the branch would change the prompt");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folders_that_are_no_repository_may_still_be_code() {
+        let root = tmp("code");
+        let put = |p: &str| {
+            fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            fs::write(root.join(p), "x").unwrap();
+        };
+        for (folder, file, code) in [
+            ("a", "app/.git/HEAD", true),
+            ("b", "web/package.json", true),
+            ("c", "script.py", true),
+            ("d", "tools/run.ps1", true),
+            ("e", "CLAUDE.md", true),
+            ("f", "index.html", true),
+            ("g", "photos/a.jpg", false),
+            ("h", "notes.md", false),
+            ("i", "data.json", false),
+            ("j", "node_modules/x.js", false),
+            ("k", "a/b/deep.py", false),
+        ] {
+            put(&format!("{folder}/{file}"));
+            assert_eq!(looks_like_code(&root.join(folder)), code, "{file}");
+        }
+        fs::create_dir_all(root.join("empty")).unwrap();
+        assert!(!looks_like_code(&root.join("empty")) && !looks_like_code(&root.join("not there")));
+        assert!(!looks_like_code(&dirs::home_dir().unwrap()) && !looks_like_code(root.ancestors().last().unwrap()));
+        // PUNI's own folder: its AGENTS.md is no sign of a project.
+        put("own/AGENTS.md");
+        put("own/SOUL.md");
+        assert!(!looks_like_code(&root.join("own")));
+        // The repositories of a folder of projects are named.
+        fs::write(root.join("a/app/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join("a/app/Cargo.toml"), "[package]").unwrap();
+        let note = project_note(&root.join("a")).unwrap();
+        assert!(note.contains("in a subfolder: `app`, Rust (Cargo)"), "{note}");
+        assert!(child_repos(&root.join("a/app")).is_empty() && project_note(&root.join("c")).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

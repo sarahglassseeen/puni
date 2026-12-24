@@ -42,6 +42,9 @@ pub struct Brief {
     pub plans: bool,
     /// Preset to run on; the chat's own when empty.
     pub model: String,
+    /// What the owner said last in the chat that asked: the task is a model's
+    /// words, and never counts as the owner's.
+    pub owner: String,
 }
 
 #[derive(Debug, Clone)]
@@ -103,14 +106,23 @@ impl Task {
         })
     }
 
-    /// The report as the result of the `spawn` call, or as a message.
+    /// The report as the result of the `spawn` call, or as a message. One that
+    /// broke off says what it had done: nobody should start from the beginning,
+    /// or miss a file that was changed.
     fn report(&self) -> String {
         let head = format!("[{} agent \"{}\", {} steps, {:.0} s, id {}]", self.brief.agent.name, self.label, self.iteration, self.elapsed_seconds(), self.brief.task_id);
         match (&self.result, &self.error) {
             (Some(r), _) => format!("{head}\n\n{r}\n\n(To ask this agent more, call spawn with resume \"{}\".)", self.brief.task_id),
-            (None, Some(e)) => format!("{head}\n\nIt failed: {e}"),
-            (None, None) => format!("{head}\n\nIt was stopped before it had a result."),
+            (None, Some(e)) => format!("{head}\n\nIt failed: {e}{}", self.left_behind()),
+            (None, None) => format!("{head}\n\nIt was stopped before it had a result.{}", self.left_behind()),
         }
+    }
+
+    fn left_behind(&self) -> String {
+        let files: Vec<String> = self.edited.iter().take(30).map(|p| crate::workspaces::clean_win_path(p)).collect();
+        let changed = if files.is_empty() { String::new() } else { format!("\nFiles it had changed by then: {}", files.join(", ")) };
+        let more = if self.iteration > 1 { format!("\nIts conversation is kept: spawn with resume \"{}\" and the task \"go on\" lets it continue where it was.", self.brief.task_id) } else { String::new() };
+        format!("{changed}{more}")
     }
 }
 
@@ -125,6 +137,8 @@ pub struct Spawn<'a> {
     pub planning: bool,
     /// Plan mode counts for the turn that asks, now or later.
     pub plans: bool,
+    /// What the owner said last in it.
+    pub owner: &'a str,
     pub cancel: Option<&'a watch::Receiver<bool>>,
     pub args: &'a Value,
 }
@@ -148,7 +162,17 @@ fn model_roster(cfg: &crate::config::Config) -> String {
 
 /// Definition of the `spawn` tool, with the agents and models there are.
 pub fn tool_definition(scope: &WorkspaceScope, cfg: &crate::config::Config) -> Value {
-    let defs = agent_defs::all(std::path::Path::new(&scope.project_path), &crate::config::data_dir());
+    let project = std::path::Path::new(&scope.project_path);
+    let mut defs = agent_defs::all(project, &crate::config::data_dir());
+    // One whose file the owner's rules keep closed cannot be started, and what
+    // is said of the others tells nothing out of closed files.
+    if let Some(closed) = crate::rules::Closed::now(cfg, project).filter(|_| defs.iter().any(|d| d.source != "builtin")) {
+        defs.retain(|d| d.source == "builtin" || !closed.holds(std::path::Path::new(&d.source)));
+        for d in defs.iter_mut().filter(|d| d.source != "builtin") {
+            let file = std::path::PathBuf::from(&d.source);
+            d.description = closed.told(&file, std::mem::take(&mut d.description), project).unwrap_or_default();
+        }
+    }
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     let roster = model_roster(cfg);
     let model_help = if crate::config::model_choices(cfg).len() > 1 {
@@ -194,12 +218,13 @@ impl SubagentManager {
         if task.is_empty() {
             return Err("missing 'task'".into());
         }
-        if task.chars().count() < 16 {
+        let resume = s("resume");
+        // One that is asked again knows what it is about.
+        if resume.is_empty() && task.chars().count() < 16 {
             return Err("the task is too short for somebody who knows nothing of this conversation: write down the goal, the paths and what the report must contain".into());
         }
         let label = Some(s("label")).filter(|l| !l.is_empty()).unwrap_or_else(|| task.chars().take(48).collect());
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let resume = s("resume");
         let task_id = if resume.is_empty() {
             let defs = agent_defs::all(std::path::Path::new(&c.scope.project_path), &crate::config::data_dir());
             let wanted = Some(s("agent")).filter(|a| !a.is_empty()).unwrap_or_else(|| "general".into());
@@ -210,6 +235,9 @@ impl SubagentManager {
             // The model asked for (by preset name, model id or "provider/model"),
             // else the agent file's, else the chat's own.
             let cfg = state.config.read().await.clone();
+            if agent.source != "builtin" && crate::rules::Closed::now(&cfg, std::path::Path::new(&c.scope.project_path)).is_some_and(|k| k.holds(std::path::Path::new(&agent.source))) {
+                return Err(format!("the owner's rules keep the file of the agent '{}' closed. Start another one, or do the work yourself.", agent.name));
+            }
             let asked = s("model");
             let model = match crate::config::find_model_choice(&cfg, &asked) {
                 Some(m) => m.name,
@@ -232,6 +260,7 @@ impl SubagentManager {
                 can_ask: c.can_ask,
                 plans: c.plans,
                 model,
+                owner: c.owner.to_string(),
             };
             self.tasks.write().await.insert(task_id.clone(), Task {
                 brief,
@@ -267,6 +296,7 @@ impl SubagentManager {
             t.brief.turn_id = c.turn_id.to_string();
             t.brief.can_ask = c.can_ask;
             t.brief.plans = c.plans;
+            t.brief.owner = c.owner.to_string();
             (t.state, t.phase, t.cancel) = ("queued".into(), "queued".into(), cancel_tx);
             (t.result, t.error, t.completed_at) = (None, None, None);
             t.created_at = now_s();
@@ -400,7 +430,6 @@ impl SubagentManager {
         }
     }
 
-    /// Helpers of a session that have not finished yet.
     /// Edits of the main agent that were left unchecked because a helper still
     /// changes files: they come back with its report.
     pub async fn leave_edits(&self, session_key: &str, files: Vec<PathBuf>) {
@@ -414,6 +443,7 @@ impl SubagentManager {
         self.tasks.read().await.values().any(|t| t.brief.session_key == session_key && t.live() && !t.brief.agent.read_only)
     }
 
+    /// Helpers of a session that have not finished yet.
     pub async fn running_for_session(&self, session_key: &str) -> usize {
         self.tasks.read().await.values().filter(|t| t.brief.session_key == session_key && t.live()).count()
     }
@@ -522,5 +552,71 @@ async fn worker(state: Arc<AppState>, task_id: String, task: String, cancel: wat
         tokio::spawn(async move {
             crate::agent::deliver_background(&state, &session_key, input).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(state: &str, iteration: u32) -> Task {
+        let brief = Brief { task_id: "sub-1".into(), agent: AgentDef { name: "general".into(), ..Default::default() }, session_key: "websocket:c".into(), chat_id: "c".into(), turn_id: "t".into(), can_ask: false, plans: false, model: String::new(), owner: String::new() };
+        Task {
+            brief,
+            label: "tidy".into(),
+            task_description: "Tidy the folder".into(),
+            state: state.into(),
+            phase: String::new(),
+            revision: 1,
+            iteration,
+            created_at: now_s(),
+            completed_at: Some(now_s()),
+            result: None,
+            error: None,
+            tool_events: Vec::new(),
+            usage: None,
+            thread_events: Vec::new(),
+            edited: Vec::new(),
+            waited_for: false,
+            cancel: watch::channel(false).0,
+        }
+    }
+
+    #[test]
+    fn a_helper_that_broke_off_says_what_it_leaves_behind() {
+        let mut t = task("error", 12);
+        t.error = Some("the server did not answer".into());
+        t.edited = vec![PathBuf::from(r"\\?\C:\p\a.rs"), PathBuf::from("b.rs")];
+        let r = t.report();
+        assert!(r.contains("It failed: the server did not answer") && r.contains(r"changed by then: C:\p\a.rs, b.rs") && r.contains("resume \"sub-1\""), "{r}");
+        // Nothing done yet: nothing to go on from.
+        t.iteration = 1;
+        t.edited.clear();
+        assert!(!t.report().contains("resume") && !t.report().contains("Files"), "{}", t.report());
+        let t = task("cancelled", 5);
+        assert!(t.report().contains("stopped before it had a result") && t.report().contains("resume"));
+        let mut t = task("done", 5);
+        t.result = Some("All tidy.".into());
+        assert!(t.report().contains("All tidy.") && !t.report().contains("kept"));
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_is_asked_again_may_be_told_in_few_words() {
+        let root = std::env::temp_dir().join(format!("puni-sub-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(AppState::new(crate::config::Config::default(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap()));
+        let scope = WorkspaceScope::new(&root.to_string_lossy(), true);
+        let ask = |args: Value| {
+            let (state, scope) = (state.clone(), scope.clone());
+            async move {
+                let c = Spawn { session_key: "websocket:c", chat_id: "c", turn_id: "t", scope: &scope, can_ask: false, planning: false, plans: false, owner: "", cancel: None, args: &args };
+                state.subagents.spawn(&state, c).await.unwrap_err()
+            }
+        };
+        assert!(ask(json!({ "task": "go on" })).await.contains("too short"));
+        // The words are enough; that one is not there any more.
+        let e = ask(json!({ "task": "go on", "resume": "sub-gone" })).await;
+        assert!(e.contains("no agent with the id 'sub-gone'"), "{e}");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

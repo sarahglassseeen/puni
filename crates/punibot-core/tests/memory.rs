@@ -210,6 +210,48 @@ async fn the_tool_works_in_a_chat_that_is_restricted_to_a_project() {
     assert!(!memory::review_due(&b.state, &key));
 }
 
+/// The memory stands in front of everything that was said: when it changes, a
+/// chat goes on with the text it began with, and hears what is new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_in_the_memory_does_not_have_the_chat_read_anew() {
+    let b = Bench::new(|_, req| {
+        let told = req["messages"].as_array().unwrap().last().unwrap()["role"] == "user" && user_text(req).contains("nhớ là");
+        if req.get("tools").is_some() && told {
+            tool_call("memory", json!({ "target": "user", "operations": [{ "action": "add", "content": "Thích câu trả lời ngắn" }] }))
+        } else {
+            text("Vâng.")
+        }
+    })
+    .await;
+    b.put(Target::User, "- Tên là Lan\n");
+    let mut bus = b.state.subscribe();
+    let chat = sessions::new_chat(&b.state, None).await;
+    for words in ["chào bạn", "nhớ là mình thích câu trả lời ngắn", "cảm ơn nhé"] {
+        send(&b.state, &chat, words).await;
+        assert_eq!(until_turn_end(&mut bus, &chat).await, "completed");
+    }
+    // Another chat has changed it meanwhile.
+    assert!(b.file(Target::User).contains("Thích câu trả lời ngắn"));
+    b.put(Target::User, "- Thích câu trả lời ngắn\n- Dùng pnpm\n");
+    for words in ["làm tiếp đi", "xong chưa"] {
+        send(&b.state, &chat, words).await;
+        assert_eq!(until_turn_end(&mut bus, &chat).await, "completed");
+    }
+    let asked = || b.requests().into_iter().filter(|r| r.get("tools").is_some()).map(|r| r["messages"].as_array().unwrap().clone()).collect::<Vec<_>>();
+    let own = asked();
+    for w in own.windows(2) {
+        assert_eq!(w[1][..w[0].len()], w[0][..], "every request begins with all of the one before");
+    }
+    let news: Vec<String> = own.last().unwrap().iter().filter_map(|m| m["content"].as_str()).filter(|c| c.starts_with("[PUNI] What you remember has changed")).map(str::to_string).collect();
+    assert!(news.len() == 1 && news[0].contains("New:\n- Dùng pnpm") && news[0].contains("No longer there:\n- Tên là Lan") && !news[0].contains("ngắn"), "{news:?}");
+    // A new chat begins with what the files say now.
+    let other = sessions::new_chat(&b.state, None).await;
+    send(&b.state, &other, "chào bạn").await;
+    assert_eq!(until_turn_end(&mut bus, &other).await, "completed");
+    let top = asked().last().unwrap()[0]["content"].as_str().unwrap().to_string();
+    assert!(top.contains("Dùng pnpm") && !top.contains("Tên là Lan"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_temporary_chat_leaves_no_trace_in_memory() {
     let b = Bench::new(|i, _| if i == 0 { tool_call("memory", json!({ "target": "user", "operations": [{ "action": "add", "content": "Secret wish" }] })) } else { text("ok") }).await;
@@ -638,6 +680,29 @@ async fn the_users_name_stays_and_failures_are_silent() {
     }
     soon(|| b.title(&key) == "Lịch trình Đà Lạt ba ngày").await;
     assert!(user_text(&b.requests()[1]).contains("USER: chào bạn\n\nUSER: lên lịch"));
+}
+
+/// A server that knows "low" to "max" but not "none": the switch that turns
+/// thinking off stays, or the model spends the few tokens of a title on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_none_does_not_turn_thinking_on() {
+    let b = Bench::new(|_, req| match req["reasoning_effort"].as_str() {
+        Some("none") => (400, r#"{"error":{"message":"reasoning_effort: unknown variant `none`, expected one of `low`, `medium`, `high`, `max`"}}"#.into()),
+        _ if req["thinking"]["type"] != "disabled" => ended("", "length"),
+        _ => text("Sửa lỗi đăng nhập"),
+    })
+    .await;
+    b.state.config.write().await.agents.defaults.model = "deepseek-v4.1-flash".into();
+    let said = [(true, "giúp mình sửa lỗi đăng nhập trên điện thoại"), (false, "Đã sửa.")];
+    let sent = |b: &Bench| b.requests().iter().map(|r| (r["reasoning_effort"].clone(), r["thinking"]["type"].clone())).collect::<Vec<_>>();
+    let (one, two) = (b.chat("one", &said), b.chat("two", &said));
+    titles::spawn(&b.state, &one, said[0].1, "Đã sửa.");
+    soon(|| b.title(&one) == "Sửa lỗi đăng nhập").await;
+    assert_eq!(sent(&b), [(json!("none"), json!("disabled")), (Value::Null, json!("disabled"))]);
+    // The next call knows it.
+    titles::spawn(&b.state, &two, said[0].1, "Đã sửa.");
+    soon(|| b.title(&two) == "Sửa lỗi đăng nhập").await;
+    assert_eq!(sent(&b)[2..], [(Value::Null, json!("disabled"))]);
 }
 
 // ------------------------------------------------------------------- vault

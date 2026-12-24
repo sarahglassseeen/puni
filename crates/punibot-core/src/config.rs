@@ -732,15 +732,20 @@ pub fn data_dir() -> PathBuf {
         .join(".punibot")
 }
 
-/// Tests (`cargo test` puts them into `target/*/deps`) work in a folder of
-/// their own: they must never write into the user's data.
+/// Tests and tools of a debug build work in a folder of their own, wherever
+/// their program lies (a copied test program once wrote its settings over the
+/// owner's): only the app itself uses his data.
 fn test_home() -> Option<PathBuf> {
     static HOME: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
-        let exe = std::env::current_exe().ok()?;
-        let test = cfg!(debug_assertions) && exe.parent()?.file_name()? == "deps";
+        let test = cfg!(debug_assertions) && !is_app(&std::env::current_exe().unwrap_or_default());
         test.then(|| std::env::temp_dir().join(format!("punibot-test-home-{}", std::process::id())))
     });
     HOME.clone()
+}
+
+/// `PUNI.exe`; `PUNI-3f2a91c0.exe` is a test of its crate.
+fn is_app(exe: &Path) -> bool {
+    exe.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("puni") || n.eq_ignore_ascii_case("punibot"))
 }
 
 pub fn config_path() -> PathBuf {
@@ -834,6 +839,14 @@ pub fn load_config() -> Config {
 /// they become 0, automatic. Once per file: whoever picks one of these numbers
 /// later means it.
 fn adopt_auto_limits(cfg: &mut Config) {
+    // 120 s for a command and 600 s at most were written into every file as
+    // well: builds, tests and servers were ended in the middle. No page of the
+    // app has ever offered these two, so nobody chose them either.
+    let ex = &mut cfg.tools.exec;
+    if (ex.max_runtime, ex.max_runtime_limit) == (120, 600) {
+        let d = ExecToolConfig::default();
+        (ex.max_runtime, ex.max_runtime_limit) = (d.max_runtime, d.max_runtime_limit);
+    }
     let d = &mut cfg.agents.defaults;
     if std::mem::replace(&mut d.auto_limits, true) {
         return;
@@ -1016,9 +1029,18 @@ pub fn save_config(cfg: &Config) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     let tmp = path.with_extension("json.tmp");
+    *LAST_SAVE.lock().unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), json.clone()));
     fs::write(&tmp, json)?;
     fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+static LAST_SAVE: std::sync::Mutex<Option<(std::time::Instant, String)>> = std::sync::Mutex::new(None);
+
+/// What PUNI itself wrote into config.json last, if it did so since `t`: a
+/// change that is not among it was the work of a command (`rules::net`).
+pub(crate) fn saved_since(t: std::time::Instant) -> Option<String> {
+    LAST_SAVE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(at, _)| *at > t).map(|(_, json)| json.clone())
 }
 
 pub use crate::registry::{find_provider_spec, ProviderSpec, PROVIDER_SPECS};
@@ -1077,6 +1099,8 @@ pub struct ResolvedModelRuntime {
     pub output_auto: bool,
     /// Offer the tools (the history refers to them) but forbid calling one.
     pub no_tool_calls: bool,
+    /// Everything was said already: an empty reply is an end, not a failure.
+    pub may_be_silent: bool,
     /// Steers requests of one chat to the same prompt cache (OpenAI). Says nothing about the chat.
     pub cache_key: String,
     /// A call behind the scenes (a title, a check, a summary): it is never
@@ -1233,6 +1257,7 @@ pub fn gemini_web_runtime(cfg: &Config) -> ResolvedModelRuntime {
         window_auto: false,
         output_auto: false,
         no_tool_calls: false,
+        may_be_silent: false,
         cache_key: String::new(),
         background: false,
     }
@@ -1392,6 +1417,7 @@ pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, e
         window_auto: false,
         output_auto: false,
         no_tool_calls: false,
+        may_be_silent: false,
         cache_key: String::new(),
         background: false,
     };
@@ -1654,6 +1680,15 @@ mod model_choice_tests {
     }
 
     #[test]
+    fn only_the_app_itself_uses_the_owners_data() {
+        assert_ne!(data_dir(), dirs::home_dir().unwrap().join(".punibot"));
+        assert!(is_app(Path::new("C:/x/target/debug/PUNI.exe")) && is_app(Path::new("punibot.exe")));
+        for other in ["C:/x/target/debug/deps/PUNI-3f2a91c0.exe", "C:/Temp/guard-copy.exe", "C:/x/target/debug/examples/tool_lab.exe", ""] {
+            assert!(!is_app(Path::new(other)), "{other}");
+        }
+    }
+
+    #[test]
     fn an_old_main_model_becomes_a_preset_with_its_provider() {
         let mut c = Config::default();
         with_key(&mut c, "deepseek");
@@ -1728,8 +1763,8 @@ mod model_choice_tests {
         let forced = resolve_model_runtime_with(&c, Some("plain"), Some("high"));
         assert_eq!((forced.api.as_str(), forced.chat_effort, forced.preset_effort.as_deref()), ("responses", true, None));
         // More thinking, more room to answer in.
-        let (auto, max) = (resolve_for_chat(&c, Some("ds"), None), resolve_for_chat(&c, Some("ds"), Some("max")));
-        assert_eq!((auto.max_tokens, max.max_tokens), (32_000, 64_000));
+        let (off, max) = (resolve_for_chat(&c, Some("ds"), Some("none")), resolve_for_chat(&c, Some("ds"), Some("max")));
+        assert_eq!((off.max_tokens, max.max_tokens), (32_000, 256_000));
         assert_eq!((max.reasoning_effort.as_deref(), max.chat_effort), (Some("max"), true));
         // Calls behind the scenes do not think as the chat wants.
         let bg = background_runtime(&max, 1_000);
@@ -1885,6 +1920,14 @@ mod compat_tests {
             "a": { "model": "x", "maxTokens": 8192, "contextWindowTokens": 200000 }, "b": { "model": "y", "maxTokens": 4096, "contextWindowTokens": 128000 } } } } });
         let mut c = config_from_value_lenient(old).0;
         adopt_auto_limits(&mut c);
+        // The old limits of commands, once defaults, go in any file; own ones stay.
+        let limits = |v: Value| {
+            let mut c = config_from_value_lenient(json!({ "agents": { "defaults": { "autoLimits": true } }, "tools": { "exec": v } })).0;
+            adopt_auto_limits(&mut c);
+            (c.tools.exec.max_runtime, c.tools.exec.max_runtime_limit)
+        };
+        assert_eq!(limits(json!({ "maxRuntime": 120, "maxRuntimeLimit": 600 })), (3600, 86400));
+        assert_eq!(limits(json!({ "maxRuntime": 300, "maxRuntimeLimit": 600 })), (300, 600));
         let d = &c.agents.defaults;
         let limits = |p: &ModelPresetConfig| (p.max_tokens, p.context_window_tokens);
         assert_eq!((d.max_tokens, d.context_window_tokens), (0, 0));

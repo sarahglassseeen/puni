@@ -704,7 +704,8 @@ pub fn read(path: &Path) -> Option<Arc<Doc>> {
         Err(_) => return known.map(|(_, _, doc)| doc),
     };
     let (raw, _) = crate::tools::text_file::decode(&bytes).ok()?;
-    let doc = Arc::new(Doc::new(&raw));
+    // (Nothing is written back from here: a broken byte is shown as such.)
+    let doc = Arc::new(Doc::new(&crate::tools::text_file::readable(raw)));
     let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
     let kept = kept.get_or_insert_with(HashMap::new);
     if kept.len() > 2_000 {

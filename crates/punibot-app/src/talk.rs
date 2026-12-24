@@ -114,11 +114,96 @@ struct Reading {
     splitter: tts::Splitter,
     /// Tools ran in this turn: only the opening of the final answer is said.
     worked: bool,
-    /// The final answer was handed over (`on_final_answer`).
+    /// The result of the work was handed over (`on_final_answer`).
     finished: bool,
-    /// Words of the answer came in pieces. An answer checked against the
-    /// owner's rules comes whole (`punibot_core::rules`).
-    streamed: bool,
+    /// The answer whose words come in pieces, and which of them the speaker has
+    /// got. One that a rule of the owner's holds back comes whole
+    /// (`punibot_core::rules`).
+    stream: String,
+    given: String,
+    again: Option<Again>,
+}
+
+/// An answer that was taken back while it was read: a request that is made
+/// again, or a draft the owner's rules turned down.
+struct Again {
+    /// What the speaker had got of it, and how far what comes now is the same.
+    given: String,
+    same: usize,
+    /// What came until then: said from here when it turns out to be another answer.
+    held: Vec<String>,
+}
+
+impl Reading {
+    fn new(cfg: &TtsConfig) -> Self {
+        let keep_tags = tts::supports_tags(&tts::model_id(cfg));
+        let splitter = tts::Splitter::new(cfg.max_chars.max(40) as usize, keep_tags).stop_at_blocks();
+        Self { splitter, worked: false, finished: false, stream: String::new(), given: String::new(), again: None }
+    }
+
+    /// What of this piece is to be said, and whether everything before it has
+    /// to stop. An answer that begins again as it did is not said twice; one
+    /// that turns out to be another is said from its start.
+    fn next(&mut self, chunk: String) -> (Vec<String>, bool) {
+        let new = letters(&chunk);
+        let Some(mut a) = self.again.take() else {
+            self.given.push_str(&new);
+            return (vec![chunk], false);
+        };
+        let rest = &a.given[a.same..];
+        if rest.len() > new.len() && rest.starts_with(&new) {
+            a.same += new.len();
+            a.held.push(chunk);
+            self.again = Some(a);
+            return (Vec::new(), false);
+        }
+        if let Some(more) = new.strip_prefix(rest) {
+            // As far as it was said, and on behind it.
+            let chunk = behind(&chunk, rest.chars().count());
+            self.given = a.given + more;
+            return (vec![chunk], false);
+        }
+        a.held.push(chunk);
+        self.given = letters(&a.held.concat());
+        (a.held, true)
+    }
+
+    /// The words of another answer come now. One that was taken back is
+    /// compared with it; one that is complete is not.
+    fn begins(&mut self, stream_id: &str) {
+        self.stream = stream_id.to_string();
+        if self.again.is_none() {
+            self.given.clear();
+        }
+    }
+
+    /// What the whole answer has behind the words the speaker has got.
+    fn missing(&mut self, mut splitter: tts::Splitter, text: &str) -> Option<String> {
+        let mut all = splitter.push(text);
+        all.extend(splitter.finish());
+        let all = all.join(" ");
+        let more = letters(&all).strip_prefix(&self.given).filter(|m| !m.is_empty())?.to_string();
+        let words = behind(&all, self.given.chars().count());
+        self.given.push_str(&more);
+        Some(words)
+    }
+}
+
+/// What two readings of the same words have in common.
+fn letters(t: &str) -> String {
+    t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// The text behind its first `n` letters.
+fn behind(t: &str, n: usize) -> String {
+    let mut left = n;
+    let rest = t.trim_start_matches(|c: char| {
+        let of = letters(c.encode_utf8(&mut [0; 4])).chars().count();
+        let gone = left > 0 || of == 0 && !is_mark(c);
+        left = left.saturating_sub(of);
+        gone
+    });
+    rest.to_string()
 }
 
 /// A mood and the gesture that goes with it, by name.
@@ -903,7 +988,7 @@ impl Talk {
         let Some(mark) = char::from_u32(MARK + self.moods.len() as u32 % 0x1000) else { return false };
         self.moods.push((mood.to_string(), gesture.map(str::to_string)));
         let chunks = r.splitter.push(&mark.to_string());
-        self.say_chunks(chunks);
+        self.read(chat_id, chunks);
         true
     }
 
@@ -1018,9 +1103,7 @@ impl Talk {
             return;
         }
         self.hush();
-        let keep_tags = tts::supports_tags(&tts::model_id(&self.cfg));
-        let splitter = tts::Splitter::new(self.cfg.max_chars.max(40) as usize, keep_tags).stop_at_blocks();
-        self.reading.insert(chat_id.to_string(), Reading { splitter, worked: false, finished: false, streamed: false });
+        self.reading.insert(chat_id.to_string(), Reading::new(&self.cfg));
     }
 
     /// This reply is to be heard (the model says so in its first words).
@@ -1030,56 +1113,111 @@ impl Talk {
         }
     }
 
-    pub fn on_delta(&mut self, chat_id: &str, text: &str) {
-        if let Some(r) = self.reading.get_mut(chat_id) {
-            r.streamed = true;
-            if !r.worked {
-                let chunks = r.splitter.push(text);
-                self.say_chunks(chunks);
+    pub fn on_delta(&mut self, chat_id: &str, stream_id: &str, text: &str) {
+        if let Some(r) = self.reading.get_mut(chat_id).filter(|r| !r.worked) {
+            if r.stream != stream_id {
+                r.begins(stream_id);
             }
+            let chunks = r.splitter.push(text);
+            self.read(chat_id, chunks);
         }
+    }
+
+    /// What was shown of these answers is taken back. Nothing stops yet: what
+    /// comes instead mostly begins the same (Gemini Web sends every answer once
+    /// more, whole, at its end).
+    pub fn on_reset(&mut self, chat_id: &str, stream_ids: &[String]) {
+        let new = Reading::new(&self.cfg);
+        let Some(r) = self.reading.get_mut(chat_id).filter(|r| !r.worked && stream_ids.contains(&r.stream)) else { return };
+        let given = r.again.take().map_or_else(|| std::mem::take(&mut r.given), |a| a.given);
+        let again = (!given.is_empty()).then(|| Again { given, same: 0, held: Vec::new() });
+        *r = Reading { again, ..new };
+    }
+
+    /// Hands pieces of this chat's answer to the speaker.
+    fn read(&mut self, chat_id: &str, chunks: Vec<String>) {
+        for chunk in chunks {
+            let Some(r) = self.reading.get_mut(chat_id) else { return };
+            let (say, stop) = r.next(chunk);
+            if stop {
+                self.stop_reading();
+            }
+            self.say_chunks(say);
+        }
+    }
+
+    /// The answer is complete. When it is shorter than what the speaker has got,
+    /// or none came, the rest is not said.
+    fn settle(&mut self, chat_id: &str) {
+        let Some((r, a)) = self.reading.get_mut(chat_id).and_then(|r| r.again.take().map(|a| (r, a))) else { return };
+        if r.splitter.is_full() {
+            // Nobody hears more of a long one, whichever it is.
+            r.given = a.given;
+            return;
+        }
+        r.given = letters(&a.held.concat());
+        self.stop_reading();
+        self.say_chunks(a.held);
+    }
+
+    /// What is being said belongs to an answer nobody gave.
+    fn stop_reading(&mut self) {
+        self.speaker.stop();
+        self.due.clear();
+        self.last_moods.clear();
     }
 
     /// The turn used a tool (or its text paused for one): from now on only the
     /// opening of the final answer is said.
     pub fn on_tool(&mut self, chat_id: &str) {
         if let Some(r) = self.reading.get_mut(chat_id) {
-            r.worked = true;
+            // An answer before this step was not the last one.
+            (r.worked, r.finished) = (true, false);
         }
     }
 
-    /// The final answer of a turn, whole.
-    pub fn on_final_answer(&mut self, chat_id: &str, text: &str) {
-        if let Some(r) = self.reading.get_mut(chat_id) {
-            // Nothing came in pieces: the whole answer is read as if streamed
-            // (the rest when the turn ends).
-            if !r.worked && !r.streamed && !r.finished {
-                r.finished = true;
-                let chunks = r.splitter.push(text);
-                self.say_chunks(chunks);
-                return;
-            }
-            if r.worked && !r.finished {
-                r.finished = true;
+    /// A final answer of a turn, whole.
+    pub fn on_final_answer(&mut self, chat_id: &str, stream_id: &str, text: &str) {
+        let whole = Reading::new(&self.cfg);
+        let Some(r) = self.reading.get_mut(chat_id) else { return };
+        if r.worked {
+            if !std::mem::replace(&mut r.finished, true) {
                 let keep_tags = tts::supports_tags(&tts::model_id(&self.cfg));
                 let summary = tts::spoken_summary(text, SUMMARY_CHARS.min(self.cfg.max_chars.max(40) as usize), keep_tags);
                 if !summary.trim().is_empty() {
                     self.speaker.say(&summary, Some(summary.clone()));
                 }
             }
+            return;
+        }
+        // Said to its last word now: the turn may go on in silence for a while
+        // (a check, a question that nobody sees).
+        let mut chunks = Vec::new();
+        if r.stream != stream_id {
+            // Nothing came in pieces.
+            r.begins(stream_id);
+            chunks = r.splitter.push(text);
+        }
+        chunks.extend(r.splitter.finish());
+        self.read(chat_id, chunks);
+        self.settle(chat_id);
+        // The owner's rules may have put an ending behind what came in pieces.
+        if let Some(more) = self.reading.get_mut(chat_id).and_then(|r| r.missing(whole.splitter, text)) {
+            self.say_chunks(vec![more]);
         }
     }
 
     /// The turn ended: read what is left, or stop when it was cancelled.
     pub fn on_turn_end(&mut self, chat_id: &str, outcome: &str) {
-        if let Some(mut r) = self.reading.remove(chat_id) {
-            if outcome == "cancelled" {
-                self.speaker.stop();
-            } else if !r.worked {
-                let chunks = r.splitter.finish();
-                self.say_chunks(chunks);
-            }
+        if outcome == "cancelled" && self.reading.remove(chat_id).is_some() {
+            self.speaker.stop();
         }
+        if let Some(r) = self.reading.get_mut(chat_id).filter(|r| !r.worked) {
+            let chunks = r.splitter.finish();
+            self.read(chat_id, chunks);
+            self.settle(chat_id);
+        }
+        self.reading.remove(chat_id);
         if self.conversation && self.conversation_chat.as_deref() == Some(chat_id) {
             if outcome == "cancelled" {
                 self.end_conversation();
@@ -1331,6 +1469,165 @@ mod tests {
         t.fill_silence(&ctx, |_| None);
         assert_eq!(heard.take(), [fillers()[0]]);
         assert!(t.sent_at.is_none());
+    }
+
+    /// The draft had been read aloud when the owner's rules turned it down: the
+    /// screen was emptied, the voice went on and read the second answer behind it.
+    #[test]
+    fn an_answer_that_was_taken_back_is_read_no_further() {
+        let (mut t, mut heard) = talk();
+        let ids = |s: &str| vec![s.to_string(), format!("r_{s}")];
+        // Turned down: what counts is another answer, and it is said whole.
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Dạ sản phẩm này rất tốt. Bên em giao ");
+        assert_eq!(heard.take(), ["Dạ sản phẩm này rất tốt."]);
+        t.on_reset("a", &ids("s1"));
+        t.on_delta("a", "s2", "Dạ sản phẩm này được bảo hành ");
+        t.on_delta("a", "s2", "một năm. Anh cần gì thêm ạ?");
+        assert_eq!(heard.take(), ["Dạ sản phẩm này được bảo hành một năm."]);
+        t.on_final_answer("a", "s2", "Dạ sản phẩm này được bảo hành một năm. Anh cần gì thêm ạ?");
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take(), ["Anh cần gì thêm ạ?"]);
+
+        // The same beginning: it goes on behind it, and nothing is said twice.
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Chào anh. Hôm nay trời đẹp. Mai ");
+        let mut said = heard.take();
+        t.on_reset("a", &ids("s1"));
+        for d in ["**Chào", " anh.** ", "Hôm nay trời đẹp. ", "Tối nay có mưa. ", "Nhớ mang ô."] {
+            t.on_delta("a", "s1", d);
+        }
+        t.on_turn_end("a", "completed");
+        said.extend(heard.take());
+        assert_eq!(said.join(" "), "Chào anh. Hôm nay trời đẹp. Tối nay có mưa. Nhớ mang ô.");
+
+        // It differs later on: from the start, so that nobody hears half of each.
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Một. Hai. Ba. ");
+        heard.take();
+        t.on_reset("a", &ids("s1"));
+        for d in ["Một. ", "Hai. ", "Bốn. "] {
+            t.on_delta("a", "s2", d);
+        }
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take().join(" "), "Một. Hai. Bốn.");
+    }
+
+    #[test]
+    fn a_reset_stops_only_what_it_takes_back() {
+        let (mut t, mut heard) = talk();
+        let ids = |s: &str| vec![s.to_string()];
+        // Gemini Web: the whole answer once more at its end.
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Xin chào! Mình là PUNI. ");
+        t.on_delta("a", "s1", "Bạn cần gì?");
+        let mut said = heard.take();
+        t.on_reset("a", &ids("s1"));
+        t.on_delta("a", "s1", "Xin chào! Mình là PUNI. Bạn cần gì?");
+        t.on_final_answer("a", "s1", "Xin chào! Mình là PUNI. Bạn cần gì?");
+        t.on_turn_end("a", "completed");
+        said.extend(heard.take());
+        assert_eq!(said.join(" "), "Xin chào! Mình là PUNI. Bạn cần gì?");
+
+        // Another chat, or an earlier answer of this one: nothing happens.
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Một. Hai ");
+        t.on_reset("b", &ids("s1"));
+        t.on_reset("a", &ids("s0"));
+        t.on_delta("a", "s1", "ba. ");
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take().join(" "), "Một. Hai ba.");
+
+        // Turned down, and the next one comes whole.
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Giá là 5 triệu. ");
+        heard.take();
+        t.on_reset("a", &ids("s1"));
+        t.on_final_answer("a", "s2", "Mình chưa có giá.");
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take(), ["Mình chưa có giá."]);
+
+        // Nothing comes instead, or less than was said.
+        for (then, said) in [("", vec![]), ("Một. ", vec!["Một."])] {
+            t.begin_reply("a");
+            t.on_delta("a", "s1", "Một. Hai. ");
+            t.on_reset("a", &ids("s1"));
+            t.on_delta("a", "s2", then);
+            t.on_turn_end("a", "failed");
+            assert_eq!(heard.take(), said, "what was queued before is not said any more");
+        }
+
+        // Words next to a tool call, and then the work: only its result is said.
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Để mình xem. ");
+        assert_eq!(heard.take(), ["Để mình xem."]);
+        t.on_reset("a", &ids("s1"));
+        t.on_tool("a");
+        t.on_final_answer("a", "s2", "Trời nắng.");
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take(), ["Trời nắng."]);
+    }
+
+    /// "Để mình xem." and no call: the model is asked about it, unseen, and goes
+    /// on. Both are heard, the first at once.
+    #[test]
+    fn an_answer_is_said_when_it_is_complete() {
+        let (mut t, mut heard) = talk();
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Chào bạn. Để mình xem thời tiết nhé.");
+        t.on_final_answer("a", "s1", "Chào bạn. Để mình xem thời tiết nhé.");
+        assert_eq!(heard.take().join(" "), "Chào bạn. Để mình xem thời tiết nhé.");
+        t.on_tool("a");
+        t.on_final_answer("a", "s2", "Trời nắng.");
+        // A check asked something, and nothing was done: that is not said again.
+        t.on_final_answer("a", "s3", "Trời nắng thật.");
+        t.on_tool("a");
+        t.on_final_answer("a", "s4", "Trời nắng, chiều có mưa.");
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take(), ["Trời nắng.", "Trời nắng, chiều có mưa."]);
+        // Two answers in one turn do not run into each other, however they come.
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Xong rồi.");
+        t.on_final_answer("a", "s1", "Xong rồi.");
+        t.on_delta("a", "s2", "Đúng vậy, mình chưa chạy test.");
+        t.on_final_answer("a", "s2", "Đúng vậy, mình chưa chạy test.");
+        t.on_final_answer("a", "s3", "Mình chạy rồi, đều qua.");
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take().join(" "), "Xong rồi. Đúng vậy, mình chưa chạy test. Mình chạy rồi, đều qua.");
+        // The owner's rules end every answer in the same way.
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Áo này còn hàng. Giá 200 nghìn.");
+        t.on_final_answer("a", "s1", "Áo này còn hàng. Giá 200 nghìn.\n\nEm cảm ơn ạ.");
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take(), ["Áo này còn hàng.", "Giá 200 nghìn.", "Em cảm ơn ạ."]);
+        // A long one is read as far as is allowed, also when it comes once more.
+        let long = "Câu này nói về trà. ".repeat(80);
+        t.begin_reply("a");
+        t.on_delta("a", "s1", &long);
+        let once = heard.take();
+        t.on_reset("a", &["s1".to_string()]);
+        t.on_delta("a", "s1", &long);
+        t.on_final_answer("a", "s1", &long);
+        t.on_turn_end("a", "completed");
+        assert!(!once.is_empty() && heard.take().is_empty());
+    }
+
+    #[test]
+    fn moods_of_an_answer_said_again_come_once() {
+        let (mut t, mut heard) = talk();
+        t.begin_reply("a");
+        assert!(t.on_mood("a", "happy", None));
+        t.on_delta("a", "s1", "Chào bạn. ");
+        t.on_reset("a", &["s1".to_string()]);
+        assert!(t.on_mood("a", "happy", None));
+        t.on_delta("a", "s1", "Chào bạn. ");
+        assert!(t.on_mood("a", "sad", None));
+        t.on_delta("a", "s1", "Tiếc quá nhỉ. ");
+        t.on_turn_end("a", "completed");
+        let marks: Vec<usize> = heard.captions().iter().map(|c| c.chars().filter(|c| is_mark(*c)).count()).collect();
+        assert_eq!(marks, [1, 1]);
+        assert_eq!(behind("A. B\u{e001}. \u{e002}C, d", 2), "\u{e001}. \u{e002}C, d");
+        assert_eq!(behind("A. B. Cd", 2), "Cd");
     }
 
     #[test]

@@ -154,6 +154,9 @@ pub struct PunibotApp {
     subagent_open: Option<String>,
     /// The owner's rules for the helper dock, read again every few seconds.
     dock_guard: Option<(std::time::Instant, Option<punibot_core::rules::Guard>)>,
+    /// Words of helpers as those rules let them be shown, so that they are not
+    /// judged anew in every frame.
+    dock_fits: HashMap<String, String>,
     /// The task list card above the composer is unfolded.
     todos_open: bool,
     /// Its long list was scrolled to the item in progress once.
@@ -483,6 +486,7 @@ impl PunibotApp {
             subagents_at: None,
             subagent_open: None,
             dock_guard: None,
+            dock_fits: HashMap::new(),
             todos_open: true,
             todos_scrolled: false,
             docks: Docks::default(),
@@ -863,9 +867,14 @@ impl PunibotApp {
                         self.talk.on_bye(c);
                     }
                 }
-                AgentEvent::Delta { text, .. } => {
+                AgentEvent::StreamReset { stream_ids } => {
                     if let Some(c) = ev.chat_id.as_deref() {
-                        self.talk.on_delta(c, text);
+                        self.talk.on_reset(c, stream_ids);
+                    }
+                }
+                AgentEvent::Delta { stream_id, text } => {
+                    if let Some(c) = ev.chat_id.as_deref() {
+                        self.talk.on_delta(c, stream_id, text);
                     }
                     if ev.chat_id.as_deref() == Some(self.chat.chat_id.as_str()) {
                         self.mascot.on_stream_chunk(text);
@@ -898,10 +907,10 @@ impl PunibotApp {
                         self.talk.on_tool(c);
                     }
                 }
-                AgentEvent::StreamEnd { text, resuming: false, .. } => {
+                AgentEvent::StreamEnd { stream_id, text, resuming: false } => {
                     if let Some(c) = &ev.chat_id {
                         self.last_answer.insert(c.clone(), punibot_core::tts::strip_audio_tags(text).into_owned());
-                        self.talk.on_final_answer(c, text);
+                        self.talk.on_final_answer(c, stream_id, text);
                     }
                 }
                 AgentEvent::TurnEnd { outcome, failure_message, .. } => {
@@ -2238,9 +2247,19 @@ impl PunibotApp {
                                 // "while a step runs", which flickers between steps).
                                 // (A thought being written after it still belongs to the work.)
                                 let live = running && self.chat.thread.items[idx + len..].iter().all(|i| matches!(i, Item::Reasoning { streaming: true, .. }));
-                                let failed = group.iter().filter(|i| matches!(i, Item::Tool { status: ToolStatus::Error, .. })).count();
+                                let count = |s: ToolStatus| group.iter().filter(|i| matches!(i, Item::Tool { status, .. } if *status == s)).count();
+                                // What the owner's rules stopped has not run, and nothing went wrong.
+                                let (failed, stopped) = (count(ToolStatus::Error), count(ToolStatus::Stopped));
                                 let names: Vec<&str> = group.iter().filter_map(|i| if let Item::Tool { name, .. } = i { Some(name.as_str()) } else { None }).collect();
-                                let failed_label = (failed > 0).then(|| t.activity_failed.replace("{n}", &failed.to_string()));
+                                let ran: Vec<&str> = group.iter().filter_map(|i| if let Item::Tool { name, status, .. } = i { (*status != ToolStatus::Stopped).then_some(name.as_str()) } else { None }).collect();
+                                let all_stopped = !live && ran.is_empty();
+                                let mut badges: Vec<(String, Color32, Color32)> = Vec::new();
+                                if stopped > 0 && !all_stopped {
+                                    badges.push((t.activity_stopped.replace("{n}", &stopped.to_string()), p.warn, p.warn.gamma_multiply(0.14)));
+                                }
+                                if failed > 0 {
+                                    badges.push((t.activity_failed.replace("{n}", &failed.to_string()), p.danger, p.danger_bg));
+                                }
                                 // From the first step's start to the last one's end.
                                 let first = group.iter().find_map(|i| if let Item::Tool { started_ms, .. } = i { Some(*started_ms) } else { None }).unwrap_or(0);
                                 let last_end = group.iter().filter_map(|i| if let Item::Tool { ended_ms, .. } = i { Some(*ended_ms) } else { None }).max().unwrap_or(0);
@@ -2270,11 +2289,17 @@ impl PunibotApp {
                                         Item::Tool { name, hint, status, .. } => Some((name.as_str(), hint.as_str(), *status == ToolStatus::Done)),
                                         _ => None,
                                     });
-                                    let line = crate::steps::digest(&names, crate::steps::changed_files(calls, steps_tr), steps_tr);
-                                    let line = if line.is_empty() { t.activity_steps.replace("{n}", &names.len().to_string()) } else { line };
+                                    let line = crate::steps::digest(&ran, crate::steps::changed_files(calls, steps_tr), steps_tr);
+                                    let line = match line.is_empty() {
+                                        true if all_stopped => t.activity_all_stopped.replace("{n}", &stopped.to_string()),
+                                        true => t.activity_steps.replace("{n}", &ran.len().to_string()),
+                                        false => line,
+                                    };
                                     egui::text::LayoutJob::simple_singleline(line, egui::FontId::proportional(13.0), p.body)
                                 };
-                                let tool_icons: Vec<Icon> = {
+                                let tool_icons: Vec<Icon> = if all_stopped {
+                                    vec![Icon::SHIELD_CHECK]
+                                } else {
                                     let mut v: Vec<Icon> = Vec::new();
                                     for n in names.iter().rev() {
                                         let ic = icons::for_tool(n);
@@ -2303,7 +2328,7 @@ impl PunibotApp {
                                     fold.set_open(want);
                                 }
                                 let openness = fold.openness(ui.ctx());
-                                let header = activity_header(ui, &tool_icons, title, failed_label.as_deref(), took.as_deref(), openness);
+                                let header = activity_header(ui, &tool_icons, title, &badges, took.as_deref(), openness);
                                 if scroll_target.is_some_and(|at| (idx..idx + len).contains(&at)) {
                                     ui.scroll_to_rect(header.rect, Some(egui::Align::TOP));
                                 }
@@ -2897,16 +2922,17 @@ impl PunibotApp {
         }
     }
 
-    /// Running and recent subagents of the open chat, above the composer.
     /// The rules of the app's chats, for what the helper dock may show.
     fn chat_guard(&mut self) -> Option<punibot_core::rules::Guard> {
         if !self.dock_guard.as_ref().is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3)) {
             let cfg = self.rt.block_on(async { self.state.config.read().await.clone() });
             self.dock_guard = Some((std::time::Instant::now(), punibot_core::rules::Settings::load(&cfg).guard(true)));
+            self.dock_fits.clear();
         }
         self.dock_guard.as_ref().and_then(|(_, g)| g.clone())
     }
 
+    /// Running and recent subagents of the open chat, above the composer.
     fn subagent_dock(&mut self, ui: &mut egui::Ui) {
         if self.chat.external || self.chat.key.is_empty() {
             return;
@@ -2964,32 +2990,33 @@ impl PunibotApp {
         });
         if let Some(open) = self.subagent_open.clone() {
             if let Some(s) = active.iter().find(|s| s["task_id"].as_str() == Some(open.as_str())) {
-                // A helper's words are not checked against the owner's rules
-                // (the answer made of them is): what breaks one is not shown,
-                // nor, while every answer is checked, the report itself.
-                let vi = punibot_core::island::ui_vi();
-                let hidden = if vi { "(không hiện: trái quy tắc của chủ máy)" } else { "(not shown: it breaks the owner's rules)" };
-                let breaks = |text: &str| guard.as_ref().is_some_and(|g| !punibot_core::rules::forbidden_in(text, &g.rules).is_empty());
-                let held = guard.as_ref().is_some_and(|g| g.check && g.holds());
+                // A helper's words are not held to the owner's rules (the
+                // answer made of them is): here they are put right the same
+                // way, and what still breaks one is not shown.
+                let hidden = if punibot_core::island::ui_vi() { "(không hiện: trái quy tắc của chủ máy)" } else { "(not shown: it breaks the owner's rules)" };
+                let mut fits = std::mem::take(&mut self.dock_fits);
+                let mut fit = |text: &str| {
+                    use punibot_core::rules::{broken, mend, Spot};
+                    let Some(g) = guard.as_ref() else { return text.to_string() };
+                    let shown = || {
+                        let mended = mend(text, &g.rules, "", Spot::Aside);
+                        if g.broken.is_some() || !broken(&mended, &g.rules, "", Spot::Aside).is_empty() { hidden.to_string() } else { mended }
+                    };
+                    fits.entry(text.to_string()).or_insert_with(shown).clone()
+                };
                 egui::Frame::new().stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                     let task = s["task_description"].as_str().unwrap_or("");
-                    ui.label(RichText::new(if breaks(task) { hidden } else { task }).size(12.5));
+                    ui.label(RichText::new(fit(task)).size(12.5));
                     for key in ["result", "error"] {
                         if let Some(v) = s[key].as_str().filter(|v| !v.is_empty()) {
-                            let v = if key == "result" && held {
-                                if vi { "Báo cáo được kiểm tra theo quy tắc cùng câu trả lời." } else { "The report is checked against the rules with the answer." }
-                            } else if breaks(v) {
-                                hidden
-                            } else {
-                                v
-                            };
-                            ui.add(egui::Label::new(RichText::new(v.chars().take(600).collect::<String>()).size(12.0).color(if key == "error" { p.danger } else { p.muted_fg })).wrap());
+                            ui.add(egui::Label::new(RichText::new(fit(v).chars().take(600).collect::<String>()).size(12.0).color(if key == "error" { p.danger } else { p.muted_fg })).wrap());
                         }
                     }
                     if matches!(s["state"].as_str(), Some("queued" | "running")) && ui.button(t.stop).clicked() {
                         cancel = Some(open.clone());
                     }
                 });
+                self.dock_fits = fits;
             }
         }
         if let Some(id) = cancel {
@@ -4062,9 +4089,10 @@ fn rail_node_with(ui: &mut egui::Ui, icon: Icon, icon_color: Color32, node_strok
 }
 
 /// The folded row of a group of steps: the newest tool icons, a line of
-/// what goes on or was done, the failed count, how long it took, and a
-/// chevron that turns as it opens. Its fill and border ease on hover.
-fn activity_header(ui: &mut egui::Ui, tool_icons: &[Icon], title: egui::text::LayoutJob, failed: Option<&str>, took: Option<&str>, openness: f32) -> egui::Response {
+/// what goes on or was done, how many steps the rules stopped or failed
+/// (`badges`: words, their colour, the fill), how long it took, and a chevron
+/// that turns as it opens. Its fill and border ease on hover.
+fn activity_header(ui: &mut egui::Ui, tool_icons: &[Icon], title: egui::text::LayoutJob, badges: &[(String, Color32, Color32)], took: Option<&str>, openness: f32) -> egui::Response {
     let p = style::palette(ui);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -4091,23 +4119,19 @@ fn activity_header(ui: &mut egui::Ui, tool_icons: &[Icon], title: egui::text::La
         ui.painter().galley(egui::pos2(right, y - g.size().y / 2.0), g, p.muted_fg);
         right -= 10.0;
     }
-    let mut badge_w = 0.0;
-    let badge = failed.map(|f| {
-        let g = ui.painter().layout_no_wrap(f.to_string(), egui::FontId::new(11.5, style::sb()), p.danger);
-        badge_w = g.size().x + 14.0 + 8.0;
-        g
-    });
+    let badges: Vec<_> = badges.iter().map(|(words, color, fill)| (ui.painter().layout_no_wrap(words.clone(), egui::FontId::new(11.5, style::sb()), *color), *color, *fill)).collect();
+    let badge_w: f32 = badges.iter().map(|(g, ..)| g.size().x + 14.0 + 8.0).sum();
     let mut title = title;
     title.wrap = egui::text::TextWrapping { max_width: (right - x - badge_w).max(40.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let galley = ui.painter().layout_job(title);
     let gw = galley.size().x;
     ui.painter().galley(egui::pos2(x, y - galley.size().y / 2.0), galley, p.body);
     x += gw + 8.0;
-    if let Some(fg) = badge {
-        let bw = fg.size().x + 14.0;
-        let br = egui::Rect::from_min_size(egui::pos2(x, y - 9.5), egui::vec2(bw, 19.0));
-        ui.painter().rect_filled(br, 9.5, p.danger_bg);
-        ui.painter().galley(egui::pos2(br.center().x - fg.size().x / 2.0, br.center().y - fg.size().y / 2.0), fg, p.danger);
+    for (g, color, fill) in badges {
+        let br = egui::Rect::from_min_size(egui::pos2(x, y - 9.5), egui::vec2(g.size().x + 14.0, 19.0));
+        ui.painter().rect_filled(br, 9.5, fill);
+        x += br.width() + 8.0;
+        ui.painter().galley(egui::pos2(br.center().x - g.size().x / 2.0, br.center().y - g.size().y / 2.0), g, color);
     }
     // The chevron turns as the group opens.
     style::paint_chevron(ui.painter(), egui::pos2(rect.right() - 16.0, y), 14.0, openness, style::mix(p.muted_fg, p.fg, ht));
@@ -4366,17 +4390,19 @@ fn draw_item(
                 ToolStatus::Running => (p.body, p.rail),
                 ToolStatus::Done => (p.muted_fg, p.rail),
                 ToolStatus::Error => (p.danger, p.danger),
+                ToolStatus::Stopped => (p.warn, p.warn),
             };
+            let icon = if *status == ToolStatus::Stopped { Icon::SHIELD_CHECK } else { icons::for_tool(name) };
             let step = crate::steps::describe(name, hint, st);
             // How long it took, when that says something (2 s or more); a
             // running step counts up.
-            let took = (ran_ms >= 2_000 && *status != ToolStatus::Error).then(|| elapsed_label(t, std::time::Duration::from_millis(ran_ms as u64)));
+            let took = (ran_ms >= 2_000 && !matches!(status, ToolStatus::Error | ToolStatus::Stopped)).then(|| elapsed_label(t, std::time::Duration::from_millis(ran_ms as u64)));
             if *status == ToolStatus::Running && ran_ms >= 1_000 {
                 style::repaint_next_second(ui.ctx(), std::time::Duration::from_millis(ran_ms as u64));
             }
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                rail_node_with(ui, icons::for_tool(name), icon_color, stroke, spin, 26.0);
+                rail_node_with(ui, icon, icon_color, stroke, spin, 26.0);
                 let tail = if took.is_some() { 72.0 } else { 0.0 };
                 let room = (ui.available_width() - tail).max(40.0);
                 // What is done, then to what in a quieter grey; the call itself
@@ -4812,6 +4838,26 @@ impl eframe::App for PunibotApp {
                     *at = Some(std::time::Instant::now());
                 }
                 ctx.request_repaint_after(std::time::Duration::from_secs(5));
+            }
+        }
+        // Debug builds: PUNIBOT_DEV_SHOT="6:C:/x/a.png|9:C:/x/b.png" saves a
+        // picture of the window at those seconds, also while it is hidden
+        // (`--minimized`), so that nobody at the PC is disturbed.
+        #[cfg(debug_assertions)]
+        if let Ok(spec) = std::env::var("PUNIBOT_DEV_SHOT") {
+            static DONE: Mutex<usize> = Mutex::new(0);
+            let mut done = DONE.lock().unwrap();
+            let next = spec.split('|').nth(*done).and_then(|s| s.split_once(':')).and_then(|(t, p)| Some((t.trim().parse::<f64>().ok()?, p.to_string())));
+            if let Some((at, path)) = next {
+                if ctx.input(|i| i.time) >= at {
+                    *done += 1;
+                    ctx.request_screenshot(move |image| {
+                        if let Err(e) = platform::save_png(std::path::Path::new(&path), &image) {
+                            eprintln!("dev: {path}: {e}");
+                        }
+                    });
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
         // Windows' "Animation effects": read again every few seconds, so a

@@ -75,7 +75,7 @@ pub fn paths_for(tool: &str, args: &Value, scope: &WorkspaceScope) -> Vec<PathBu
     };
     let mut out: Vec<PathBuf> = Vec::new();
     for p in raw {
-        if let Ok(abs) = crate::workspaces::resolve_scoped_path(p.trim(), scope) {
+        if let Ok(abs) = crate::workspaces::resolve_file(p.trim(), scope) {
             if !out.contains(&abs) {
                 out.push(abs);
             }
@@ -184,6 +184,7 @@ pub fn rewind_in(base: &Path, index: usize) -> Result<Vec<String>, String> {
     let mut restored = Vec::new();
     for (e, dir) in plan {
         let target = PathBuf::from(&e.path);
+        let _open = crate::rules::let_go(&target);
         let res = if e.existed {
             if let Some(parent) = target.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -246,6 +247,14 @@ mod tests {
         let p = paths_for("apply_patch", &serde_json::json!({ "edits": [{ "path": "a.txt" }, { "path": "a.txt" }, { "path": "c.txt" }] }), &scope);
         assert_eq!(p.len(), 2);
         assert!(paths_for("write_file", &serde_json::json!({ "path": "../outside.txt" }), &scope).is_empty());
+        // However a call writes a path: checkpoints, questions and rules see the file it changes.
+        if cfg!(windows) {
+            let there = fs::canonicalize(&a).unwrap();
+            let plain = crate::workspaces::clean_win_path(&there).replace('\\', "/");
+            let git_bash = format!("/{}{}", plain[..1].to_lowercase(), &plain[2..]);
+            assert_eq!(paths_for("write_file", &serde_json::json!({ "path": git_bash }), &scope), [there.clone()]);
+            assert_eq!(paths_for("apply_patch", &serde_json::json!({ "path": git_bash, "edits": [{ "old_text": "v1", "new_text": "v2" }, { "action": "?" }] }), &scope), [there]);
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -22,6 +22,7 @@ use crate::db::StoredMessage;
 use crate::goals::{self, Goal};
 use crate::model_limits;
 use crate::prompt::note;
+use crate::rules::proof::{self, ended_well, goes_on_in, Proofs, Question};
 use crate::providers::{ErrorKind, LlmResponse, LlmUsage, ProviderError, StreamChunk};
 use crate::runner::{call_with_recovery, model_chain_for};
 use crate::state::{ActiveTurn, AppState, WorkspaceScope};
@@ -74,6 +75,9 @@ pub struct TurnInput {
     pub attachments: Vec<String>,
     pub media_urls: Vec<Value>,
     pub origin: InputOrigin,
+    /// Scheduled work: what the owner said when he had it made
+    /// (`rules::order_of`).
+    pub owner: String,
     /// Spoken into the microphone: the answer is heard.
     pub spoken: bool,
     /// Told how the turn that read this input ended. Dropped without a word
@@ -90,6 +94,7 @@ impl TurnInput {
             attachments,
             media_urls,
             origin: InputOrigin::User,
+            owner: String::new(),
             spoken: false,
             ended: None,
         }
@@ -103,6 +108,7 @@ impl TurnInput {
             attachments: Vec::new(),
             media_urls: Vec::new(),
             origin,
+            owner: String::new(),
             spoken: false,
             ended: None,
         }
@@ -338,7 +344,10 @@ impl Emitter {
                 starts.remove(id)
             }
         };
-        let mut row = json!({ "id": id, "name": name, "status": status });
+        let mut row = json!({ "id": id, "name": name, "status": if status == "stopped" { "error" } else { status } });
+        if status == "stopped" {
+            row["by_rule"] = json!(true);
+        }
         if let Some(at) = started {
             row["started_ms"] = json!(at);
         }
@@ -354,6 +363,18 @@ impl Emitter {
             let _ = self.state.db.lock().unwrap().append_message(&self.session_key, &msg);
         }
     }
+
+    /// Keeps a note of the app for the model behind the newest message: a later
+    /// turn sends it again where it stood.
+    async fn keep_note(&self, text: &str) {
+        if self.temporary {
+            if let Some(m) = self.state.temporary_chats.write().await.get_mut(&self.chat_id).and_then(|tc| tc.model_messages.last_mut()) {
+                m.unseen.get_or_insert_with(Default::default).notes.push(text.to_string());
+            }
+        } else {
+            let _ = self.state.db.lock().unwrap().note_behind(&self.session_key, text);
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -361,7 +382,7 @@ fn now_ms() -> i64 {
 }
 
 fn message(role: &str, content: String) -> StoredMessage {
-    StoredMessage { role: role.into(), content, tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: now_ms() }
+    StoredMessage { role: role.into(), content, tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: now_ms(), unseen: None }
 }
 
 fn usage_json(u: &LlmUsage) -> Value {
@@ -389,6 +410,59 @@ async fn emit_pieces(em: &Emitter, stream_id: &str, pieces: Vec<crate::mood::Pie
     }
 }
 
+/// The pieces of an answer the owner's rules let through now. Feelings pass:
+/// they are no words.
+fn through(showing: &mut crate::rules::Show, pieces: Vec<crate::mood::Piece>, passed: &mut Option<String>) -> Vec<crate::mood::Piece> {
+    use crate::mood::Piece;
+    match showing {
+        crate::rules::Show::Free => pieces,
+        crate::rules::Show::Whole => Vec::new(),
+        crate::rules::Show::Through(f) => pieces
+            .into_iter()
+            .filter_map(|p| match p {
+                Piece::Text(t) => Some(f.push(&t)).filter(|t| !t.is_empty()).map(|t| {
+                    passed.get_or_insert_with(String::new).push_str(&t);
+                    Piece::Text(t)
+                }),
+                cue => Some(cue),
+            })
+            .collect(),
+    }
+}
+
+/// Steps the owner's rules stopped in a turn. Three files refused in one round
+/// are one refusal, and a step that worked in between is a new start: only a
+/// model that runs into the same rule round after round is stopped.
+#[derive(Default)]
+struct Refusals {
+    rounds: u32,
+    last: Option<String>,
+    total: usize,
+}
+
+impl Refusals {
+    /// Whether the model should be made to answer now.
+    fn round(&mut self, state: &AppState, done: &[Done]) -> bool {
+        // The rule and its sentence, up to what was wrong this time.
+        let rule = |text: &str| text.strip_prefix(crate::rules::REFUSED).map(|r| r.split("): ").next().unwrap_or(r).to_string());
+        // ... also of what was stopped or undone while a step ran.
+        let hidden = |v: &crate::rules::Violation| rule(&crate::rules::refusal(v));
+        let refused: Vec<String> = done.iter().flat_map(|d| if d.ran { d.told.broke.iter().filter_map(hidden).collect() } else { Vec::from_iter(rule(&d.output)) }).collect();
+        let acted = done.iter().any(|d| d.ran && !d.is_error && crate::rules::acts(state, &d.name, &d.args));
+        if refused.is_empty() {
+            if acted {
+                (self.rounds, self.last) = (0, None);
+            }
+            return false;
+        }
+        self.total += refused.len();
+        let same = self.last.as_ref().is_some_and(|l| refused.contains(l));
+        self.rounds = if same && !acted { self.rounds + 1 } else { 1 };
+        self.last = refused.into_iter().next();
+        self.rounds >= 3
+    }
+}
+
 /// Runs one turn to the end. The caller must have registered it with [`register`].
 /// Boxed because a turn can start the next one (inputs that arrived at its end).
 pub fn run_turn(
@@ -399,10 +473,36 @@ pub fn run_turn(
     Box::pin(run_turn_inner(state, req, cancel_rx))
 }
 
+/// What the owner himself said last in each chat, as far as this run of PUNI
+/// knows: a turn that a helper or a command brings back goes on with it, and a
+/// job made in it keeps it.
+static OWNER_SAID: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+pub fn owner_said(session_key: &str) -> String {
+    OWNER_SAID.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(session_key).cloned()).unwrap_or_default()
+}
+
+fn owner_says(session_key: &str, words: &str) {
+    let mut all = OWNER_SAID.lock().unwrap_or_else(|p| p.into_inner());
+    let all = all.get_or_insert_with(Default::default);
+    if words.is_empty() {
+        all.remove(session_key);
+        return;
+    }
+    // Chats are many over the weeks an app stays open.
+    if all.len() > 500 {
+        all.clear();
+    }
+    all.insert(session_key.to_string(), words.to_string());
+}
+
 /// Work nobody has just asked for.
 fn is_scheduled(origin: InputOrigin) -> bool {
     matches!(origin, InputOrigin::Cron | InputOrigin::Trigger | InputOrigin::Heartbeat)
 }
+
+/// How many earlier messages of the user the rules look back at.
+const ASKED_BEFORE: usize = 5;
 
 /// Everything one turn works with.
 struct Turn {
@@ -416,10 +516,12 @@ struct Turn {
     chain: Vec<ResolvedModelRuntime>,
     system: String,
     tools: Vec<Value>,
-    /// Estimated tokens of the system prompt and the tools.
-    fixed: usize,
+    /// Estimated tokens of the system prompt and of the tools ([`Turn::fixed`]).
+    fixed: (usize, usize),
     wire: Vec<Value>,
     archive: Archive,
+    /// What is new in the memory since this chat's last turn, not told yet.
+    news: Option<String>,
     meter: Meter,
     /// The mascot is on screen: the model decides what she feels.
     face: bool,
@@ -440,23 +542,57 @@ struct Turn {
     compact_failures: u32,
     /// Size after the last local condensing: it is not done again for every step.
     condensed_to: usize,
+    /// How often the conversation was made shorter in this turn.
+    cuts: u32,
+    /// The model whose thoughts of earlier turns go back to it.
+    mind: Option<String>,
+    /// Ids of all tool calls of the chat so far.
+    call_ids: std::collections::HashSet<String>,
     /// How long the model thought before its latest reply (`reasoning_end.ms`).
     thought: Duration,
     /// The owner's rules for this chat (`crate::rules`).
     guard: Option<crate::rules::Guard>,
+    /// The rules as the system prompt of this turn has them: it stays as it is
+    /// when the owner changes them meanwhile.
+    rules_at_top: String,
+    /// The reminder behind the messages when this turn began ([`Turn::sent`]).
+    reminder_at_top: Option<String>,
+    /// ... and as the model knows them by now.
+    rules_known: String,
     /// When the rule files and settings were last changed, as this turn read
     /// them: a rule saved while it works counts from its next step.
     rules_seen: Vec<Option<std::time::SystemTime>>,
     /// Whether the rules of the app's chats hold (a helper takes its chat's).
     rules_local: bool,
-    /// Context was condensed, compacted, or squeezed since the last anchored model call.
-    rules_compacted: bool,
+    /// How large the conversation was when the rules last stood near its end,
+    /// and how often they were put there again.
+    rules_near: (usize, u32),
+    /// The newest message somebody wrote: what an answer answers.
+    asked: String,
+    /// The ones before it, the newest first: "ngắn hơn" goes on with them.
+    asked_before: Vec<String>,
+    /// What the owner himself said last, in a chat of the app: "trừ khi tôi
+    /// yêu cầu" is met by nothing else (`rules::Guard::hear`). Not a customer
+    /// in a chat channel, not the task a model wrote for a helper.
+    owner: String,
     /// Drafts the rules sent back and the notes about them: never shown, and
     /// never summed up into what is kept of the conversation.
     rejected: Vec<String>,
+    /// The words of a request that ended before its reply did, if some of them
+    /// are on the screen.
+    unfinished: Option<String>,
     /// Tools not offered with every request: found with `tool_search`, called
     /// by name or through `call_tool` (`tools::offer`).
     deferred: Vec<Value>,
+}
+
+/// A question to the model that the user does not see. The answer may be "OK":
+/// then nobody sees that either, and the answer given before stands.
+struct Quiet {
+    note: Value,
+    /// It is about a step that was only announced, not about the whole work:
+    /// the checks at the end of the turn are still to come.
+    step: bool,
 }
 
 /// One answer of the model, with what was shown of it.
@@ -471,6 +607,10 @@ struct Reply {
     saw_reasoning: bool,
     /// The server read far less than was sent.
     cut_warning: Option<String>,
+    /// What the filter of the owner's rules let through, when one was at work.
+    passed: Option<String>,
+    /// What the model feels, taken out of its words and not shown yet.
+    cues: Vec<crate::mood::Cue>,
 }
 
 impl Turn {
@@ -478,8 +618,20 @@ impl Turn {
         *self.cancel.borrow()
     }
 
+    /// Tokens in front of the conversation for the model at `at` in the chain:
+    /// the system prompt, and the tools unless it takes none (then they are not
+    /// sent, `model_limits::refused`).
+    fn fixed(&self, at: usize) -> usize {
+        let (prompt, tools) = self.fixed;
+        prompt + if model_limits::refused(&self.chain[at]).contains("tools") { 0 } else { tools }
+    }
+
     fn size(&self) -> usize {
-        self.meter.size(self.fixed, &self.wire)
+        self.size_for(0)
+    }
+
+    fn size_for(&self, at: usize) -> usize {
+        self.meter.size(self.fixed(at), &self.wire)
     }
 
     /// Whose context tool results go into.
@@ -501,6 +653,11 @@ impl Turn {
         self.brief.is_none() && !self.joined && self.req.input.as_ref().is_some_and(|i| i.origin == InputOrigin::Cron)
     }
 
+    /// ... also the look at what there may be to do now and then.
+    fn may_say_nothing(&self) -> bool {
+        self.unattended() || self.brief.is_none() && !self.joined && self.req.input.as_ref().is_some_and(|i| i.origin == InputOrigin::Heartbeat)
+    }
+
     /// Who a usage row belongs to.
     fn source(&self) -> &'static str {
         if self.brief.is_some() || self.req.input.as_ref().is_some_and(|i| i.origin != InputOrigin::User) {
@@ -508,6 +665,55 @@ impl Turn {
         } else {
             "user"
         }
+    }
+
+    /// A note of the app for the model. Later turns send it again where it
+    /// stands, so they begin as this one does and the provider finds all of it
+    /// in its cache. What counts for this turn only is pushed without this.
+    async fn tell(&mut self, text: &str) {
+        let n = note(text);
+        if let Some(t) = n["content"].as_str() {
+            self.em.keep_note(t).await;
+        }
+        self.wire.push(n);
+    }
+
+    /// A message as it is stored: an answer with the thoughts before it, when
+    /// its model wants them back.
+    fn stored_answer(&self, r: &Reply, content: String) -> StoredMessage {
+        let mut m = message("assistant", content);
+        if let Some(by) = context::thinks_as(&self.chain[r.used]).filter(|_| !r.resp.reasoning.is_empty()) {
+            m.unseen = Some(crate::db::Unseen { thoughts: Some((by, r.resp.reasoning.clone())), ..Default::default() });
+        }
+        m
+    }
+
+    /// Gives calls whose id an earlier reply of the chat has used another one:
+    /// some servers count from zero in every reply. The new one is stored, so
+    /// the history built from it later is the same.
+    fn fresh_ids(&mut self, calls: &mut [crate::providers::ToolCall]) {
+        for c in calls {
+            while c.id.trim().is_empty() || !self.call_ids.insert(c.id.clone()) {
+                c.id = format!("{}_{}", if c.id.trim().is_empty() { "call" } else { c.id.trim() }, &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            }
+        }
+    }
+
+    fn planning(&self) -> bool {
+        self.plans() && crate::plan_mode::is_on(&self.state, &self.req.session_key)
+    }
+
+    /// What this chat has shown about its work (`rules::proof`), when a rule
+    /// wants a check before a commit or before work is done. A helper's steps
+    /// count for its chat.
+    fn proofs(&self) -> Option<Proofs> {
+        let key = self.brief.as_ref().map_or(&self.req.session_key, |b| &b.session_key);
+        Proofs::of(self.guard.as_ref(), key, &self.req.scope, &self.cfg.agents.defaults.workspace)
+    }
+
+    /// Helpers or commands of this chat are still at work.
+    async fn background(&self) -> bool {
+        self.brief.is_none() && (self.state.subagents.running_for_session(&self.req.session_key).await > 0 || self.state.exec_sessions.working_for(&self.req.session_key).await)
     }
 
     /// Records an input in the history and adds it to the request.
@@ -518,8 +724,14 @@ impl Turn {
             self.can_ask = self.req.session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
         }
         self.waiting.extend(input.ended.clone());
+        self.hear(input);
         match input.origin {
             InputOrigin::User | InputOrigin::Cron | InputOrigin::Trigger | InputOrigin::Heartbeat | InputOrigin::Session => {
+                let last = std::mem::replace(&mut self.asked, input.text.clone());
+                if !last.trim().is_empty() {
+                    self.asked_before.insert(0, last);
+                    self.asked_before.truncate(ASKED_BEFORE);
+                }
                 let mut ev = json!({
                     "event": "user_message",
                     "text": input.text,
@@ -534,32 +746,50 @@ impl Turn {
             }
             InputOrigin::Subagent | InputOrigin::Command => self.em.notice(&input.text).await,
         }
+        // A check that ended in the background has passed as well as any other.
+        if let (InputOrigin::Command, Some(p)) = (input.origin, self.proofs()) {
+            p.told(input.model_text.as_deref().unwrap_or(&input.text)).await;
+        }
         crate::workspaces::allow_reading(&input.attachments);
         let mut msg = message("user", input.model_content());
         msg.media = (!input.attachments.is_empty()).then(|| input.attachments.clone());
-        let mut wire = context::wire_message(&msg, self.face, true);
+        // How to talk, and what the memory says about this: for the model, not
+        // part of the chat. It stays behind this message in later turns.
+        let mut added: Vec<String> = Vec::new();
         if input.spoken {
-            // How to talk matters for this answer only: it is not stored.
-            let note = crate::tts::voice_note(&self.cfg.tts);
-            match wire.get_mut("content") {
-                Some(Value::String(s)) => s.push_str(&format!("\n\n{note}")),
-                Some(Value::Array(parts)) => parts.push(json!({ "type": "text", "text": note })),
+            added.push(crate::tts::voice_note(&self.cfg.tts));
+        }
+        if !self.req.temporary && self.brief.is_none() {
+            added.extend(crate::memory::vault::recall_note(Path::new(&self.cfg.agents.defaults.workspace), &input.text));
+        }
+        let unseen = crate::db::Unseen { added: added.join("\n\n"), pictures: context::picture_marks(&input.attachments), ..Default::default() };
+        msg.unseen = Some(unseen).filter(|u| !u.is_empty());
+        self.wire.push(context::wire_message(&msg, self.face, true));
+        self.em.store_message(msg).await;
+        self.tell_plan_mode().await;
+        if is_scheduled(input.origin) && !self.joined && !self.req.temporary && goals::read_goal(&self.state, &self.req.session_key).is_some_and(|g| g.is_active() || g.status == "blocked") {
+            self.tell(goals::NOT_HERE).await;
+        }
+    }
+
+    /// Whose words lift a rule that waits for the owner's: his own in a chat of
+    /// the app, and those he had a scheduled job made with. What a helper or a
+    /// command brings back goes on with what he said before; a trigger, the
+    /// heartbeat and other sessions bring nobody's.
+    fn hear(&mut self, input: &TurnInput) {
+        if self.brief.is_none() {
+            match input.origin {
+                InputOrigin::User => self.owner = if crate::rules::in_app(&self.req.session_key) { input.text.clone() } else { String::new() },
+                // It came into a turn the owner had begun.
+                InputOrigin::Cron if self.joined && !self.owner.is_empty() => self.owner = format!("{}\n{}", self.owner, input.owner),
+                InputOrigin::Cron => self.owner = input.owner.clone(),
                 _ => {}
             }
+            owner_says(&self.req.session_key, &self.owner);
         }
-        self.em.store_message(msg).await;
-        if !self.req.temporary && self.brief.is_none() {
-            // Relevant vault facts apply to this turn only: appended to `wire`, never stored.
-            if let Some(note) = crate::memory::vault::recall_note(Path::new(&self.cfg.agents.defaults.workspace), &input.text) {
-                match wire.get_mut("content") {
-                    Some(Value::String(s)) => s.push_str(&format!("\n\n{note}")),
-                    Some(Value::Array(parts)) => parts.push(json!({ "type": "text", "text": note })),
-                    _ => {}
-                }
-            }
+        if let Some(g) = &mut self.guard {
+            g.hear(&self.owner);
         }
-        self.wire.push(wire);
-        self.tell_plan_mode();
     }
 
     /// Plan mode is the user's business: scheduled work in the chat goes on.
@@ -569,7 +799,99 @@ impl Turn {
 
     /// A plan can be shown for a decision in this turn.
     fn presents(&self) -> bool {
-        self.tools.iter().chain(&self.deferred).any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some("present_plan"))
+        self.brief.is_none() && self.can_ask && self.offers("present_plan")
+    }
+
+    /// The model may call this tool in this turn, also one behind `tool_search`.
+    fn offers(&self, name: &str) -> bool {
+        self.tools.iter().chain(&self.deferred).any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some(name))
+    }
+
+    /// The last checks before work counts as done: what the owner's rules want
+    /// to have run, then the app's own check and the tests of the edited files.
+    /// Returns what goes back to the model. `closing`: it has no rounds left, so
+    /// only the rules' checks run, once, and the user hears how they went.
+    async fn last_checks(&self, edits: &mut crate::coding::verify::EditLog, record: &mut crate::coding::claims::Record, closing: bool) -> Option<String> {
+        use crate::coding::project_commands::{self, Belongs};
+        use crate::coding::verify::{gate_for, Wanted, WantedCommand};
+        let coding = &self.cfg.tools.coding;
+        let project = PathBuf::from(&self.req.scope.project_path);
+        let proofs = self.proofs();
+        let open = match &proofs {
+            Some(p) => p.open_work().await,
+            None => None,
+        };
+        if let Some(o) = &open {
+            o.files.iter().for_each(|f| edits.found(f, o.since));
+        }
+        let files = edits.files();
+        let changed = !files.is_empty() || open.is_some_and(|o| o.unseen);
+        // Said once in a chat: the rule may be one for every folder there is.
+        let said_once = |what: &str| crate::rules::once(format!("{}\n{}\n{what}", self.req.session_key, project.display()));
+        let mut wanted = Wanted { last: closing, ..Default::default() };
+        let mut seen = Vec::new();
+        for (command, rule) in self.guard.as_ref().filter(|_| changed).map(|g| g.before_end(&files)).unwrap_or_default() {
+            let (f, p, c) = (files.clone(), project.clone(), command.clone());
+            if !command.is_empty() {
+                match tokio::task::spawn_blocking(move || project_commands::belongs(&c, &f, &p)).await.unwrap_or(Belongs::To(vec![project.clone()])) {
+                    Belongs::To(places) => {
+                        for root in places {
+                            // What the agent has just run itself is not run again.
+                            match &proofs {
+                                Some(p) if p.has_passed(&command, &root, &mut seen).await => edits.note_wanted(&command),
+                                _ => wanted.commands.push(WantedCommand { command: command.clone(), root, tests: false }),
+                            }
+                        }
+                    }
+                    Belongs::Untouched => {}
+                    Belongs::Nowhere if said_once(&command) => self.em.notice(&say!("`{command}` was not run: this project has no such command (rule: “{rule}”)", "Không chạy `{command}`: dự án này không có lệnh đó (quy tắc: “{rule}”)")).await,
+                    Belongs::Nowhere => {}
+                }
+                continue;
+            }
+            if let Some(p) = &proofs {
+                if p.has_passed("", &project, &mut seen).await {
+                    edits.note_wanted("the tests");
+                    continue;
+                }
+            }
+            // Those that belong to the edited files run beside the app's own
+            // check; else those next to them, else the project's.
+            wanted.tests = true;
+            if edits.has_related_tests() {
+                continue;
+            }
+            let around = tokio::task::spawn_blocking(move || {
+                let near = crate::coding::related_tests::loose(&f, &p);
+                let whole = || if f.is_empty() { project_commands::tests(&p).map(|c| (p.clone(), c)) } else { project_commands::tests_around(&f, &p) };
+                if near.is_empty() { whole().into_iter().collect() } else { near }
+            });
+            let around: Vec<(PathBuf, String)> = around.await.unwrap_or_default();
+            if around.is_empty() && project_commands::has_programs(&files) && said_once("tests") {
+                self.em.notice(&say!("No tests were run: none were found for the changed files (rule: “{rule}”)", "Không chạy test: không tìm thấy test nào cho những file đã sửa (quy tắc: “{rule}”)")).await;
+            }
+            wanted.commands.extend(around.into_iter().map(|(root, command)| WantedCommand { command, root, tests: true }));
+        }
+        if coding.verify && !closing && edits.has_edits() || wanted.tests || !wanted.commands.is_empty() {
+            let host = CheckHost { t: self, passed: Default::default(), row: Default::default() };
+            let back = gate_for(edits, &wanted, coding, &project, &host).await;
+            let passed = host.passed.into_inner().unwrap();
+            for (c, _) in &passed {
+                record.built();
+                record.command(c);
+            }
+            if let Some(p) = &proofs {
+                p.ran(&passed).await;
+            }
+            // Stopped, or sent back: the work is still open.
+            if self.stopped() || back.is_some() {
+                return back;
+            }
+        }
+        if let Some(p) = &proofs {
+            p.settled(self.state.exec_sessions.working_for(&self.req.session_key).await).await;
+        }
+        None
     }
 
     /// Edits whose check had to wait because a helper still changes files: the
@@ -583,20 +905,32 @@ impl Turn {
         }
     }
 
-    fn tell_plan_mode(&mut self) {
-        if self.plans() {
-            if let Some(text) = crate::plan_mode::turn_note(&self.state, &self.req.session_key, self.presents()) {
-                self.wire.push(note(text));
-            }
+    /// What the model has to know about plan mode now and the conversation does
+    /// not say yet.
+    async fn tell_plan_mode(&mut self) {
+        if self.brief.is_some() {
+            return;
+        }
+        let said = crate::plan_mode::said(&self.wire);
+        let text = if self.plans() { crate::plan_mode::turn_note(&self.state, &self.req.session_key, self.presents(), said) } else { crate::plan_mode::scheduled_note(said) };
+        if let Some(text) = text {
+            self.tell(text).await;
         }
     }
 
     /// Makes the conversation shorter when it is getting too long for the
-    /// model at `at` in the chain. `must`: the provider has refused it.
-    async fn shrink(&mut self, at: usize, must: bool) {
-        let rt = self.chain[at.min(self.chain.len() - 1)].clone();
+    /// model at `at` in the chain. `refused`: the provider did not take one of
+    /// this size (first), and now it must not have more than that (second).
+    async fn shrink(&mut self, at: usize, refused: Option<(usize, usize)>) {
+        let mut rt = self.chain[at].clone();
+        let must = refused.is_some();
+        if let Some((size, _)) = refused {
+            rt.context_window_tokens = rt.context_window_tokens.min(size as u32);
+        }
         let b = context::budget(&rt);
-        let size = self.size();
+        let (most, room) = refused.map_or((b.input, b.input * 9 / 10), |(_, most)| (most, most));
+        let fixed = self.fixed(at);
+        let size = self.size_for(at);
         if size <= b.condense_at && !must {
             return;
         }
@@ -604,34 +938,84 @@ impl Turn {
         // provider's cache, so it has to be worth it.
         if must || size > self.condensed_to + b.input / 8 {
             let mut shorter = self.wire.clone();
-            if let Some(c) = crate::context_condense::condense(&mut shorter) {
+            // Where it is condensed is remembered: later turns send the same.
+            let mut marks = self.archive.condensed.clone();
+            if let Some(c) = crate::context_condense::condense_for(&mut shorter, self.meter.room(fixed, most), &mut marks) {
                 let gain = c.before - c.after;
-                if must || gain > (size / 12).max(2_000) {
+                if must || gain > (size / 12).max((b.input / 40).min(2_000)) {
                     context::drop_bound_reasoning(&mut shorter);
                     self.wire = shorter;
+                    self.archive.condensed = marks;
+                    context::remember_condensed(&self.state, &self.req.session_key, self.temporary_chat(), &self.archive.condensed).await;
                     self.meter.rewritten();
-                    self.rules_compacted = true;
+                    self.rules_near.0 = 0;
+                    self.cuts += 1;
                     crate::tools::file_state::context_cut(self.reader());
                     self.em.notice(&say!("Condensed older tool steps ({} → {} tokens)", "Đã rút gọn các bước cũ ({} → {} token)", c.before, c.after)).await;
                 }
             }
-            self.condensed_to = self.size();
+            self.condensed_to = self.size_for(at);
         }
-        if (self.size() > b.compact_at || must) && self.compact_failures < MAX_COMPACT_FAILURES && !self.stopped() {
-            self.compact(&rt, b.input, must).await;
+        if self.size_for(at) > if must { most } else { b.compact_at } && self.compact_failures < MAX_COMPACT_FAILURES && !self.stopped() {
+            self.compact(&rt, most, must).await;
         }
-        if self.size() > b.input {
-            let dropped = context::squeeze(&mut self.wire, self.fixed, b.input * 9 / 10, &mut self.meter);
+        if self.size_for(at) > most {
+            let dropped = context::squeeze(&mut self.wire, fixed, room, &mut self.meter);
             if dropped > 0 {
-                self.rules_compacted = true;
+                self.cuts += 1;
+                self.condensed_to = 0;
+                self.tell_plan_mode().await;
+                self.tell_rules().await;
                 crate::tools::file_state::context_cut(self.reader());
                 self.em.notice(&say!("Left out {dropped} older messages to fit the model's context", "Đã bỏ {dropped} tin nhắn cũ để vừa ngữ cảnh của model")).await;
             }
         }
     }
 
+    /// Makes a conversation shorter that the server has refused as too long or
+    /// too heavy. `named`: it said how much it takes. Returns whether that is
+    /// worth another try.
+    async fn cut_down(&mut self, at: usize, named: bool) -> bool {
+        for rt in &mut self.chain {
+            model_limits::refresh(rt);
+        }
+        let (size, fixed) = (self.size_for(at), self.meter.scaled(self.fixed(at)));
+        let words = size.saturating_sub(fixed);
+        let mut most = size * 8 / 10;
+        if named {
+            most = most.min(context::budget(&self.chain[at]).input);
+        } else {
+            // The prompt and the tools stay as they are. When they are most of
+            // it, half of the conversation is given up at a time, not all.
+            most = most.max(size - words / 2);
+        }
+        self.shrink(at, Some((size, most))).await;
+        self.size_for(at).saturating_sub(fixed) * 10 < words * 9
+    }
+
+    /// The conversation as it is sent: the rules' reminder stands behind every
+    /// message somebody wrote. On the way to the model only, never in the
+    /// history, and the same bytes in every request: where the owner changed
+    /// the rules in this turn, what stood there before that was told keeps the
+    /// reminder it was sent with.
+    fn sent<'a>(&self, wire: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
+        let now = self.guard.as_ref().and_then(|g| g.reminder.as_deref());
+        let with = |part: &[Value], r: Option<&str>| r.map_or_else(|| part.to_vec(), |r| crate::rules::with_reminders(part, r));
+        if now == self.reminder_at_top.as_deref() {
+            return now.map_or_else(|| wire.into(), |r| crate::rules::with_reminders(wire, r).into());
+        }
+        let told = wire.iter().rposition(crate::rules::notes::tells_a_change).unwrap_or(wire.len());
+        let (before, after) = wire.split_at(told);
+        [with(before, self.reminder_at_top.as_deref()), with(after, now)].concat().into()
+    }
+
     /// Lets the model replace the older part by a checkpoint.
     async fn compact(&mut self, rt: &ResolvedModelRuntime, input: usize, must: bool) {
+        let keep = Keep::Tail(context::kept_tail(input));
+        if !context::can_compact(&self.state, &self.req.session_key, self.temporary_chat(), keep).await {
+            self.compact_failures += 1;
+            return;
+        }
         self.em.notice(&say!("Summing up the older part of the conversation", "Đang tóm tắt phần cũ của cuộc trò chuyện")).await;
         let size = self.size();
         // By their words: condensing may have rewritten the messages around them.
@@ -644,13 +1028,15 @@ impl Turn {
             })
             .cloned()
             .collect();
+        // As the requests before it had them: the provider has read all of it.
+        let kept = self.sent(&kept);
         let done = context::compact(
             &self.state,
             rt,
             Compact {
                 session_key: &self.req.session_key,
                 temporary: self.temporary_chat(),
-                keep: Keep::Tail((input / 6).clamp(2_000, 30_000)),
+                keep,
                 live: (!must).then_some(Live { system: &self.system, tools: &self.tools, messages: &kept, size }),
                 focus: "",
                 cancel: self.cancel.clone(),
@@ -660,30 +1046,36 @@ impl Turn {
         match done {
             Ok(Some(archive)) => {
                 let (history, _) = context::load(&self.state, &self.req.session_key, self.temporary_chat()).await;
-                let notes = context::last_notes(&self.wire);
-                self.wire = context::wire_from(&history, &archive, self.face);
+                let mut notes = context::last_notes(&self.wire);
+                crate::rules::notes::drop_old(&mut notes, self.guard.as_ref());
+                let archive = archive.sent_to(&self.chain[0]);
+                (self.wire, _) = so_far(history, &archive, self.guard.as_ref(), self.face, self.mind.as_deref());
                 self.archive = archive;
                 self.meter.rewritten();
-                self.rules_compacted = true;
                 self.compact_failures = 0;
+                self.cuts += 1;
+                self.condensed_to = 0;
                 crate::tools::file_state::context_cut(self.reader());
                 // The list lives in the app, not in the messages.
                 let open = self.open_todos();
                 if !open.is_empty() {
-                    self.wire.push(note(&format!("Your task list as it stands:\n{}", open.join("\n"))));
+                    self.tell(&format!("Your task list as it stands:\n{}", open.join("\n"))).await;
                 }
                 if let Some(path) = crate::plan_mode::accepted_plan(&self.state, &self.req.session_key) {
-                    self.wire.push(note(&format!("The plan the user accepted is kept in {path}.")));
+                    self.tell(&format!("The plan the user accepted is kept in {path}.")).await;
                 }
-                // What was just told is not in the history.
-                let told_plan = notes.iter().any(|n| n["content"].as_str().is_some_and(|s| s.contains("# Plan mode")));
-                self.wire.extend(notes);
-                if !told_plan {
-                    self.tell_plan_mode();
+                // What was told for this turn only is not in the history.
+                for n in notes {
+                    if !self.wire.contains(&n) {
+                        self.wire.push(n);
+                    }
                 }
-                if self.spoken {
-                    self.wire.push(note(&crate::tts::voice_note(&self.cfg.tts)));
+                self.tell_plan_mode().await;
+                let voice = crate::tts::voice_note(&self.cfg.tts);
+                if self.spoken && !self.wire.contains(&note(&voice)) {
+                    self.tell(&voice).await;
                 }
+                self.tell_rules().await;
             }
             Ok(None) => self.compact_failures += 1,
             Err(e) => {
@@ -696,43 +1088,100 @@ impl Turn {
     }
 
     /// Reads the owner's rules again when a rule file, an approval or the
-    /// settings changed since this turn read them. The system prompt stays as
-    /// it was (for the provider's cache); the reminder and every check follow
-    /// the new rules.
-    async fn refresh_rules(&mut self) {
+    /// settings changed since this turn read them: every check follows them
+    /// from then on, also what the model has just asked for.
+    async fn reread_rules(&mut self) {
         let project = PathBuf::from(&self.req.scope.project_path);
         let now = crate::rules::stamp(&project);
         if now == self.rules_seen {
             return;
         }
+        let first = self.rules_seen.is_empty();
         self.rules_seen = now;
         let cfg = self.state.config.read().await.clone();
-        let g = crate::rules::Settings::load(&cfg).guard_for(self.rules_local, Some(&project));
-        self.guard = if self.brief.is_some() { g.map(|g| g.for_helper()) } else { g };
+        // What a new text adds counts at once; only the owner takes a rule back
+        // in the middle of a turn.
+        let r = crate::rules::renewed(&cfg, self.guard.as_ref().filter(|_| !first), self.rules_local, &project);
+        for n in &r.notices {
+            self.em.notice(n).await;
+        }
+        self.guard = r.guard;
+        if let Some(g) = &mut self.guard {
+            g.hear(&self.owner);
+        }
     }
 
-    /// Answers of this turn are compared with the owner's rules before
-    /// anyone sees them. A helper's report is not: the answer made of it is.
+    /// ... and tells the model of the change, where a note may stand: between
+    /// two rounds. The system prompt stays as it was, for the provider's cache.
+    async fn refresh_rules(&mut self) {
+        self.reread_rules().await;
+        let words = self.guard.as_ref().map(|g| g.prompt()).unwrap_or_default();
+        if words == self.rules_known {
+            return;
+        }
+        self.rules_known = words;
+        let text = self.guard.as_ref().map_or_else(|| crate::rules::notes::TAKEN_BACK.into(), |g| g.news());
+        self.tell(&text).await;
+        self.rules_near.0 = self.size();
+    }
+
+    /// The rules once more at the end of the conversation, where what is read
+    /// last weighs most: after it was made shorter. The note stays where it
+    /// is, so the provider's cache holds. When the owner has changed the rules
+    /// since the turn began, the prompt at the top has the old ones: that is
+    /// said again as well.
+    async fn tell_rules(&mut self) {
+        let text = match self.guard.as_ref().filter(|g| g.holds()) {
+            Some(g) if g.prompt() != self.rules_at_top => g.news(),
+            Some(g) if g.broken.is_none() => g.note(),
+            None if !self.rules_at_top.is_empty() => crate::rules::notes::TAKEN_BACK.into(),
+            _ => String::new(),
+        };
+        if !text.is_empty() {
+            self.tell(&text).await;
+        }
+        self.rules_near.0 = self.size();
+    }
+
+    /// After much work the rules only the model can keep are said again, a few
+    /// times in a turn at most; those about files when such a file is first
+    /// touched.
+    async fn remind_rules(&mut self, files: &[PathBuf]) {
+        /// Tokens that push the rules out of sight.
+        const FAR: usize = 24_000;
+        let Some(g) = self.guard.as_ref().filter(|g| !g.rules.is_empty()) else { return };
+        let told = g.told();
+        // The conversation says which of them it holds, from earlier turns too.
+        if let Some((_, text)) = g.note_for(files, &g.told_in(&self.wire)) {
+            self.tell(&text).await;
+            return;
+        }
+        let size = self.size();
+        if self.rules_near.0 == 0 {
+            self.rules_near.0 = size;
+        }
+        if size > self.rules_near.0 + FAR && self.rules_near.1 < 3 && told {
+            self.rules_near.1 += 1;
+            self.tell_rules().await;
+        }
+    }
+
+    /// Answers of this turn are held to the owner's rules before anyone sees
+    /// them. A helper's report is not: the answer made of it is.
     fn checks_rules(&self) -> bool {
-        self.brief.is_none() && self.guard.as_ref().is_some_and(|g| g.broken.is_some() || !g.rules.is_empty() && (g.check || crate::rules::has_code_checks(&g.rules)))
+        self.brief.is_none() && self.guard.as_ref().is_some_and(|g| g.holds())
     }
 
-    /// Code checks first (no model needed), then the separate check.
-    async fn check_rules(&self, content: &str) -> crate::rules::Outcome {
-        let Some(g) = self.guard.as_ref() else { return crate::rules::Outcome::Follows };
-        if let Some(e) = &g.broken {
-            return crate::rules::Outcome::Unchecked(say!("RULES.md could not be read: {e}", "không đọc được RULES.md: {e}"));
+    /// How an answer of this turn is shown while it is written.
+    fn showing(&self) -> crate::rules::Show {
+        match self.guard.as_ref().filter(|_| self.checks_rules()) {
+            Some(g) if g.broken.is_some() => crate::rules::Show::Whole,
+            Some(g) => {
+                let outside = !crate::rules::in_app(&self.req.session_key);
+                crate::rules::show(&g.rules, crate::rules::reply::Asked { now: &self.asked, before: &self.asked_before, outside }, outside)
+            }
+            None => crate::rules::Show::Free,
         }
-        let (text, _) = crate::mood::strip(content);
-        let found = crate::rules::code_violations(&text, &g.rules);
-        if !found.is_empty() {
-            return crate::rules::Outcome::Breaks(found);
-        }
-        if !g.check {
-            return crate::rules::Outcome::Follows;
-        }
-        let chain = g.checker(&self.cfg, &self.chain);
-        crate::rules::check(&self.state, &chain, &g.rules, &self.wire, &text, self.cancel.clone()).await
     }
 
     fn open_todos(&self) -> Vec<String> {
@@ -757,7 +1206,9 @@ impl Turn {
         let stream_id = format!("s_{}_{}", self.sequence, uuid::Uuid::new_v4().simple());
         let r_stream_id = format!("r_{}_{}", self.sequence, uuid::Uuid::new_v4().simple());
         let mut tries = 0;
-        let (res, saw_text, saw_reasoning) = loop {
+        // The size a server refused without saying how much it takes, and whose it is.
+        let mut refused: Option<(usize, usize)> = None;
+        let (res, saw_text, saw_reasoning, passed) = loop {
             let size = self.size();
             let mut chain = self.chain.clone();
             for rt in &mut chain {
@@ -768,11 +1219,12 @@ impl Turn {
             let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<StreamChunk>();
             let em = self.em.clone();
             let (sid, rsid) = (stream_id.clone(), r_stream_id.clone());
-            // Answers that are checked against the rules are shown once they
-            // passed: nothing of them is streamed (thoughts still are).
-            let hold = self.checks_rules();
+            // What the owner's rules let through while it is written; what it
+            // holds back is shown when the answer is complete and right.
+            let mut showing = self.showing();
             let fwd = tokio::spawn(async move {
                 let (mut saw_text, mut saw_reasoning) = (false, false);
+                let mut passed: Option<String> = matches!(showing, crate::rules::Show::Through(_)).then(String::new);
                 // How long the model thought: from its first thought to its
                 // first word (or the end of the reply).
                 let (mut thought_from, mut thought_to) = (None::<Instant>, None::<Instant>);
@@ -786,13 +1238,13 @@ impl Turn {
                             thought_from.get_or_insert_with(Instant::now);
                             em.emit(json!({ "event": "reasoning_delta", "turn_phase": "reasoning", "stream_id": rsid, "text": t }), false).await;
                         }
-                        StreamChunk::TextDelta(_) if hold => {}
                         StreamChunk::TextDelta(t) => {
-                            saw_text = true;
                             if thought_from.is_some() {
                                 thought_to.get_or_insert_with(Instant::now);
                             }
-                            emit_pieces(&em, &sid, filter.push(&t)).await;
+                            let pieces = through(&mut showing, filter.push(&t), &mut passed);
+                            saw_text |= !pieces.is_empty();
+                            emit_pieces(&em, &sid, pieces).await;
                         }
                         StreamChunk::Reset => {
                             // The thinking time starts again; whether a thought is
@@ -800,100 +1252,108 @@ impl Turn {
                             // (Gemini Web resets at the end of every reply).
                             (thought_from, thought_to) = (None, None);
                             filter = crate::mood::Filter::default();
+                            if let (crate::rules::Show::Through(f), Some(p)) = (&mut showing, &mut passed) {
+                                f.restart();
+                                p.clear();
+                            }
                             em.emit(json!({ "event": "stream_reset", "stream_ids": [sid, rsid] }), false).await;
                         }
                     }
                 }
-                emit_pieces(&em, &sid, filter.finish()).await;
+                let mut rest = through(&mut showing, filter.finish(), &mut passed);
+                if let (crate::rules::Show::Through(f), Some(p)) = (&mut showing, &mut passed) {
+                    let end = f.finish();
+                    p.push_str(&end);
+                    if !end.is_empty() {
+                        rest.push(crate::mood::Piece::Text(end));
+                    }
+                    if f.is_broken() {
+                        // It stopped somewhere: that is not all there was.
+                        passed = None;
+                    }
+                }
+                saw_text |= !rest.is_empty();
+                emit_pieces(&em, &sid, rest).await;
                 let thought = thought_from.map(|from| thought_to.unwrap_or_else(Instant::now).duration_since(from));
-                (saw_text, saw_reasoning, thought)
+                (saw_text, saw_reasoning, thought, passed)
             });
-            // The rules' reminder behind every message somebody wrote, and the
-            // turn-boundary rule anchor: on the way to the model only, never in
-            // the history.
-            let reminded;
-            let wire: &[Value] = match self.guard.as_ref().and_then(|g| g.reminder.as_deref()) {
-                Some(r) => {
-                    reminded = crate::rules::with_reminders(&self.wire, r);
-                    &reminded
-                }
-                None => &self.wire,
-            };
-            let anchored;
-            let mut did_anchor = false;
-            let wire: &[Value] = match self.guard.as_ref().filter(|g| g.reanchor) {
-                Some(g) => {
-                    anchored = crate::rules::with_turn_anchor(wire, &g.rules, self.rules_compacted);
-                    did_anchor = true;
-                    &anchored
-                }
-                None => wire,
-            };
             let res = call_with_recovery(
                 &self.state.http,
                 &self.state.model_health,
                 &chain,
                 &self.cfg.agents.defaults.provider_retry_mode,
                 &self.system,
-                wire,
+                &self.sent(&self.wire),
                 &self.tools,
+                &self.deferred,
                 chunk_tx,
                 self.cancel.clone(),
             )
             .await;
-            if did_anchor && res.is_ok() {
-                self.rules_compacted = false;
-            }
-            let (saw_text, saw_reasoning, thought) = fwd.await.unwrap_or((false, false, None));
+            let (saw_text, saw_reasoning, thought, passed) = fwd.await.unwrap_or((false, false, None, None));
             if let Some(d) = thought {
                 self.thought = d;
             }
-            let err = match res {
-                Err(e) if tries < 3 && !self.stopped() => e,
-                r => break (r, saw_text, saw_reasoning),
+            let mut err = match res {
+                Err(e) if !self.stopped() => e,
+                r => break (r, saw_text, saw_reasoning, passed),
             };
-            tries += 1;
-            let helped = match err.kind {
-                ErrorKind::Overflow => {
-                    let known = err.limit.is_some();
-                    for rt in &mut self.chain {
-                        model_limits::refresh(rt);
-                    }
-                    if !known {
-                        self.meter.grow();
-                    }
-                    self.shrink(err.at, true).await;
-                    // Whatever is left to do is done without asking.
-                    let target = context::budget(&self.chain[err.at.min(self.chain.len() - 1)]).input.min(size * 8 / 10);
-                    if self.size() > target {
-                        if context::squeeze(&mut self.wire, self.fixed, target, &mut self.meter) > 0 {
-                            self.rules_compacted = true;
-                        }
-                    }
-                    self.size() < size * 95 / 100
-                }
-                // Usually the pictures.
-                ErrorKind::TooLarge => {
-                    self.meter.rewritten();
-                    context::drop_old_images(&mut self.wire, if tries == 1 { 1 } else { 0 })
-                }
-                _ => false,
-            };
-            if !helped {
-                break (Err(err), saw_text, saw_reasoning);
+            let at = err.at.min(self.chain.len() - 1);
+            let pictures = context::has_pictures(&self.wire);
+            if err.kind == ErrorKind::TooLarge && !pictures {
+                // Too heavy without a picture in it: the conversation is too long.
+                err.kind = ErrorKind::Overflow;
             }
+            if err.kind == ErrorKind::Overflow && err.limit.is_none() {
+                refused = Some((at, self.size_for(at)));
+            }
+            tries += 1;
+            let helped = tries <= 3
+                && match err.kind {
+                    ErrorKind::Overflow => self.cut_down(at, err.limit.is_some()).await,
+                    // Usually the pictures. When they are not what is left to
+                    // give up and the error does not speak of them, the words.
+                    ErrorKind::TooLarge => {
+                        self.meter.rewritten();
+                        let about_pictures = ["image", "picture", "photo", "video", "pdf"].iter().any(|w| err.body.to_lowercase().contains(w));
+                        let weight = context::pictures_weigh(&self.wire);
+                        let lighter = context::lighten(&mut self.wire);
+                        if lighter {
+                            // The next message begins with less at once.
+                            model_limits::learn_heavy(&self.chain[at], weight);
+                        }
+                        lighter || !about_pictures && self.cut_down(at, false).await
+                    }
+                    _ => false,
+                };
+            if !helped {
+                break (Err(err), saw_text, saw_reasoning, passed);
+            }
+            self.book_lost(&err, None);
         };
         self.sequence += 1;
         match res {
             Ok((resp, used)) => {
-                // Compared before the count becomes the new measure.
-                let cut_warning = model_limits::cut_by_server(&self.chain[used], self.size(), resp.usage.prompt_tokens);
+                // Compared before the count becomes the new measure. Only with
+                // what was sent: a model that takes no tools got none.
+                let cut_warning = model_limits::cut_by_server(&self.chain[used], self.size_for(used), resp.usage.prompt_tokens);
+                let before = self.meter.ratio();
                 if cut_warning.is_none() {
-                    self.meter.record(self.fixed, &self.wire, &resp.usage);
+                    self.meter.record(self.fixed(used), &self.wire, &resp.usage);
                 }
-                Ok(Reply { resp, used, stream_id, r_stream_id, request_id, saw_text, saw_reasoning, cut_warning })
+                if let Some((at, size)) = refused.filter(|(at, _)| *at == used) {
+                    // In the provider's own count, now that it is known.
+                    self.learn_refused_size(at, (size as f32 * self.meter.ratio() / before) as usize);
+                }
+                Ok(Reply { resp, used, stream_id, r_stream_id, request_id, saw_text, saw_reasoning, cut_warning, passed, cues: Vec::new() })
             }
             Err(e) => {
+                if let Some((at, size)) = refused.filter(|_| !self.stopped()) {
+                    // The next turn begins shorter than this one ended, with a
+                    // shorter prompt when that is what stands in the way.
+                    self.learn_refused_size(at, size);
+                }
+                self.unfinished = saw_text.then_some(stream_id);
                 let phase = if e.kind == ErrorKind::Cancelled || self.stopped() { "cancelled" } else { "failed" };
                 self.em.emit(json!({ "event": "model_request", "turn_phase": "activity", "request_id": request_id, "run_id": self.run_id, "phase": phase }), false).await;
                 Err(e)
@@ -901,20 +1361,155 @@ impl Turn {
         }
     }
 
+    /// A server that refuses a size without naming its limit: what it refused
+    /// counts as its limit for a day. Else every later message would be refused
+    /// once, and the conversation cut again.
+    fn learn_refused_size(&mut self, at: usize, size: usize) {
+        /// No model that can hold a conversation reads less.
+        const LEAST: usize = 4_096;
+        let size = size.max(LEAST);
+        if size < self.chain[at].context_window_tokens as usize {
+            model_limits::learn_window(&self.chain[at], size as u64);
+            for rt in &mut self.chain {
+                model_limits::refresh(rt);
+            }
+        }
+    }
+
+    /// What a rule sent back, put right by force: what is wrong goes, or the
+    /// fallback stands in its place.
+    async fn force(&self, draft: &str) -> String {
+        use crate::rules::{names, reply};
+        let Some(g) = &self.guard else { return draft.to_string() };
+        let asked = reply::Asked { now: &self.asked, before: &self.asked_before, outside: !crate::rules::in_app(&self.req.session_key) };
+        let wrong = names(&reply::judge(draft, &g.rules, asked, crate::rules::Spot::Answer).wrong);
+        let f = reply::forced(draft, &g.rules, asked);
+        let told = match &f.text {
+            None => say!("The answer broke a rule and was replaced ({wrong})", "Câu trả lời trái quy tắc nên đã được thay ({wrong})"),
+            Some(_) if f.shortened => say!("What broke a rule was taken out of the answer ({wrong})", "Đã bỏ phần trái quy tắc khỏi câu trả lời ({wrong})"),
+            Some(_) => say!("The answer is not quite as a rule wants it ({})", "Câu trả lời chưa đúng hẳn quy tắc ({})", names(&f.left)),
+        };
+        if f.text.is_none() || f.shortened || !f.left.is_empty() {
+            self.em.notice(&told).await;
+        }
+        f.text.unwrap_or_else(|| g.fallback_text())
+    }
+
+    /// An answer that went back and never came again (the request failed, or the
+    /// user stopped it): it is shown without what was wrong in it, and kept.
+    async fn show_draft(&mut self, draft: &str) -> String {
+        if let Some(id) = self.unfinished.take() {
+            self.em.emit(json!({ "event": "stream_reset", "stream_ids": [id] }), false).await;
+        }
+        let text = self.force(draft).await;
+        let shown = if self.unattended() { crate::automation::report(&text).unwrap_or("") } else { &text };
+        if !shown.is_empty() {
+            self.em.emit(json!({ "event": "message", "turn_phase": "answer", "text": shown }), true).await;
+        }
+        self.em.store_message(message("assistant", text.clone())).await;
+        if !self.req.temporary {
+            let preview: String = text.chars().take(120).collect();
+            let _ = self.state.db.lock().unwrap().set_title_and_preview(&self.req.session_key, None, Some(&preview), now_ms());
+        }
+        text
+    }
+
+    /// Drafts the rules sent back, and what was said about them, leave the
+    /// conversation once the answer stands: the history has none of them, so
+    /// the next message would read everything behind them anew.
+    fn drop_drafts(&mut self, drafts: &mut Vec<Value>) -> bool {
+        let mut first = None;
+        for d in drafts.drain(..) {
+            if let Some(i) = self.wire.iter().rposition(|m| *m == d) {
+                self.wire.remove(i);
+                first = Some(first.map_or(i, |f: usize| f.min(i)));
+            }
+        }
+        if let Some(i) = first {
+            context::drop_bound_reasoning(&mut self.wire[i..]);
+            self.meter.rewritten();
+        }
+        first.is_some()
+    }
+
+    /// Takes a question back that nobody has to read any more.
+    fn take_back(&mut self, q: &Quiet) {
+        if let Some(i) = self.wire.iter().rposition(|m| *m == q.note) {
+            self.wire.remove(i);
+            self.meter.rewritten();
+        }
+    }
+
+    /// The question about a step that an answer only announces, when there is
+    /// reason to ask it. `own`: the answer as the model wrote it, `shown`: as it
+    /// is on screen. Not in chat channels and not in scheduled runs: whoever
+    /// reads there gets one answer, and it counts as it stands.
+    async fn step_question(&self, own: &str, shown: &str, worked: bool, ran: &std::collections::HashSet<String>) -> Option<Quiet> {
+        use crate::coding::claims::{self, Promise};
+        let chat = self.brief.as_ref().map_or(&self.req.session_key, |b| &b.session_key);
+        let scheduled = !self.joined && self.req.input.as_ref().is_some_and(|i| is_scheduled(i.origin));
+        // A model without tools can only talk about it.
+        let only_talks = self.tools.is_empty() || model_limits::refused(&self.chain[0]).contains("tools");
+        if !crate::rules::in_app(chat) || scheduled || only_talks || self.planning() {
+            return None;
+        }
+        let a = claims::announced(own, worked)?;
+        if !claims::holds(shown, &a.said) || !worked && claims::asks_for_words(&self.asked) {
+            return None;
+        }
+        // Some tools do what is announced for later, or have just done it.
+        let did = |tools: &[&str]| tools.iter().any(|t| ran.contains(*t));
+        let kept = match a.what {
+            Promise::Step => false,
+            Promise::Tell => did(&["message", "send_session_message", "memory", "cron", "island"]),
+            Promise::Later => !self.offers("cron") || did(&["cron", "island"]) || crate::cron_jobs::load_jobs(&self.cfg).iter().any(|j| j.enabled && j.session_key.as_ref() == Some(chat)),
+        };
+        // A goal goes on by itself, and so does what runs in the background.
+        let goal = !self.req.temporary && goals::read_goal(&self.state, chat).is_some_and(|g| g.is_active());
+        if kept || goal || self.background().await {
+            return None;
+        }
+        Some(Quiet { note: note(&claims::step_question(&a, self.brief.is_some())), step: true })
+    }
+
+    /// Books what a call used up that brought no reply. One that failed for good
+    /// (`failed`: after this long) counts even when it used up nothing.
+    fn book_lost(&mut self, e: &ProviderError, failed: Option<Duration>) {
+        self.total.add(&e.spent);
+        for (_, u) in &e.others {
+            self.total.add(u);
+        }
+        if !self.books_usage() {
+            return;
+        }
+        crate::runner::book(&self.state, self.source(), &self.chain, &e.others);
+        if failed.is_some() || !e.spent.is_empty() {
+            crate::runner::book_one(&self.state, self.source(), &self.chain[e.at.min(self.chain.len() - 1)], &e.spent, true, failed.unwrap_or_default());
+        }
+    }
+
     /// Books the usage of a reply and shows what was not shown yet.
-    /// `hidden`: an answer the rules' check turned down, never shown.
+    /// `hidden`: an answer the rules turned down, never shown.
     async fn publish(&mut self, r: &mut Reply, resuming: bool, took: Duration, hidden: bool) {
         let used = self.chain[r.used].clone();
         // Moods are events, not text: what is shown, stored and sent back has none.
-        let (clean, cues) = crate::mood::strip(&r.resp.content);
+        let (clean, mut cues) = crate::mood::strip(&r.resp.content);
+        cues.splice(0..0, std::mem::take(&mut r.cues));
         if !cues.is_empty() {
             r.resp.content = clean;
             if !r.saw_text && !hidden {
                 emit_pieces(&self.em, &r.stream_id, cues.into_iter().map(crate::mood::Piece::Cue).collect()).await;
             }
         }
+        // What was on screen of an answer that is not shown goes again.
+        if hidden && r.saw_text {
+            self.em.emit(json!({ "event": "stream_reset", "stream_ids": [r.stream_id] }), false).await;
+        }
         let mut paid = r.resp.usage.clone();
         paid.add(&r.resp.spent);
+        for (_, u) in &r.resp.others {
+            self.total.add(u);
+        }
         let u = &paid;
         self.total.prompt_tokens += u.prompt_tokens;
         self.total.completion_tokens += u.completion_tokens;
@@ -925,6 +1520,7 @@ impl Turn {
         ru["context_tokens"] = json!(r.resp.usage.prompt_tokens);
         self.round_usages.push(ru.clone());
         if self.books_usage() {
+            crate::runner::book(&self.state, self.source(), &self.chain, &r.resp.others);
             let _ = self.state.db.lock().unwrap().record_usage(
                 &used.provider_name,
                 &used.model,
@@ -984,6 +1580,7 @@ impl Turn {
             prompt,
             reader: self.reader(),
             tools: &self.tools,
+            guard: self.guard.as_ref(),
             can_ask: self.can_ask,
             temporary: self.req.temporary && b.is_none(),
             wakes: b.is_none(),
@@ -1000,6 +1597,10 @@ struct TurnHost<'a> {
     hint_len: usize,
     brief: Option<&'a Brief>,
     can_ask: bool,
+    /// The user talks: they look at no card, and the answer is the voice.
+    spoken: bool,
+    /// ... which also makes the sound they ask for (they want no file).
+    aloud: bool,
     /// Plan mode counts for this turn, and whether it can show a plan.
     plans: bool,
     presents: bool,
@@ -1007,25 +1608,73 @@ struct TurnHost<'a> {
     cancel: &'a watch::Receiver<bool>,
     /// The tools this turn holds back, for `tool_search`.
     deferred: &'a [Value],
-    /// The owner's rules, with what the checks need.
+    /// The owner's rules, and what the chat has shown about its work.
     guard: Option<&'a crate::rules::Guard>,
-    cfg: &'a Config,
-    chain: &'a [ResolvedModelRuntime],
-    wire: &'a [Value],
+    /// Whose rules they are (`Turn::rules_local`), when they were read, and
+    /// what they are by now if that is something else.
+    rules_local: bool,
+    rules_seen: std::sync::Mutex<Vec<Option<std::time::SystemTime>>>,
+    rules_now: std::sync::Mutex<Option<Arc<Option<crate::rules::Guard>>>>,
+    proofs: Option<Proofs>,
+    /// PUNI's own folder ([`Turn::proofs`]).
+    workspace: &'a str,
+    /// Calls the owner has to be asked about, found while they were judged.
+    questions: std::sync::Mutex<Vec<(String, Question)>>,
+    /// What the owner said last: a helper works under it too.
+    owner: &'a str,
 }
 
 impl TurnHost<'_> {
+    /// The rules as they are by now, when they are others than at the
+    /// beginning of the round.
+    fn now(&self) -> Option<Arc<Option<crate::rules::Guard>>> {
+        self.rules_now.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn held_to<'g>(&'g self, now: &'g Option<Arc<Option<crate::rules::Guard>>>) -> Option<&'g crate::rules::Guard> {
+        now.as_ref().map_or(self.guard, |g| (**g).as_ref())
+    }
+
+    /// What the chat has shown about its work, as the rules ask for it by now:
+    /// one that was saved during the round may be the first that wants a check.
+    fn proof(&self) -> Option<Proofs> {
+        let now = self.now();
+        if now.is_none() {
+            return self.proofs.clone();
+        }
+        let chat = self.brief.map_or(&self.em.session_key, |b| &b.session_key);
+        Proofs::of(self.held_to(&now), chat, self.scope, self.workspace)
+    }
+
     /// What a step shows: its name and first argument, or its name alone where
     /// that argument may be words nobody checked (a chat channel under rules,
-    /// a step the rules refused, a forbidden phrase in it).
+    /// a text the rules refused, a forbidden phrase in it). Of a command or a
+    /// file they stopped the owner sees which one it was.
     fn hint(&self, name: &str, args: &Value, refused: bool) -> String {
         let full = format_tool_hint(name, &args.to_string(), self.hint_len);
-        let Some(g) = self.guard else { return full };
+        let now = self.now();
+        let Some(g) = self.held_to(&now) else { return full };
         let channel = !crate::rules::in_app(&self.em.session_key) && g.holds();
-        if refused || channel || !crate::rules::forbidden_in(&full, &g.rules_for(name, args)).is_empty() {
+        let names_it = matches!(name, "exec" | "exec_session" | "git" | "run_cli_app" | "write_file" | "edit_file" | "read_file" | "list_dir" | "find_files" | "grep" | "web_fetch" | "web_search");
+        if refused && !(names_it && crate::tools::redact::secrets(&full).is_empty()) || channel || !crate::rules::forbidden_in(&full, &g.rules_for(name, args)).is_empty() {
             return name.to_string();
         }
         full
+    }
+
+    /// A commit a rule wants checked first, in a project that has nothing to
+    /// check it with: the owner decides, once for the chat if they like. Where
+    /// nobody can be asked there is nothing to wait for.
+    async fn unchecked_commit(&self, name: &str, args: &Value, q: Question) {
+        let chat = self.brief.map_or(&self.em.session_key, |b| &b.session_key);
+        if self.can_ask {
+            let allowed = crate::coding::approval::allowed_in(&self.em.state, chat);
+            if !q.remember.iter().any(|r| allowed.contains(r)) {
+                self.questions.lock().unwrap().push((format!("{name} {args}"), q));
+            }
+        } else {
+            self.em.notice(&say!("The commit goes ahead unchecked. {}", "Commit vẫn chạy dù chưa kiểm tra. {}", q.why)).await;
+        }
     }
 }
 
@@ -1033,14 +1682,31 @@ impl TurnHost<'_> {
 impl Host for TurnHost<'_> {
     async fn started(&self, id: &str, name: &str, args: &Value) {
         self.em.tool_row(id, name, &self.hint(name, args, false), "running").await;
+        if let Some(p) = self.proof() {
+            p.begins(id, crate::rules::acts(&self.em.state, name, args)).await;
+        }
     }
 
     async fn finished(&self, d: &Done) {
         if !d.file_edits.is_empty() {
             self.em.emit(json!({ "event": "file_edit", "turn_phase": "activity", "edits": d.file_edits }), true).await;
         }
-        let refused = !d.ran && d.output.starts_with(crate::rules::REFUSED);
-        self.em.tool_row(&d.id, &d.name, &self.hint(&d.name, &d.args, refused), if d.is_error { "error" } else { "done" }).await;
+        // Stopped before it ran, or something of it while it ran.
+        let refused = !d.ran && d.output.starts_with(crate::rules::REFUSED) || !d.told.broke.is_empty();
+        for n in &d.told.notices {
+            self.em.notice(n).await;
+        }
+        self.em.tool_row(&d.id, &d.name, &self.hint(&d.name, &d.args, refused), if !d.is_error { "done" } else if refused { "stopped" } else { "error" }).await;
+        if let Some(p) = self.proof() {
+            p.ended(d, crate::rules::acts(&self.em.state, &d.name, &d.args), self.scope).await;
+        }
+    }
+
+    async fn asks(&self, name: &str, args: &Value) -> Option<Question> {
+        let key = format!("{name} {args}");
+        let mut open = self.questions.lock().unwrap();
+        let i = open.iter().position(|(k, _)| *k == key)?;
+        Some(open.remove(i).1)
     }
 
     async fn own(&self, _id: &str, name: &str, args: &Value) -> Option<ToolExecutionResult> {
@@ -1054,13 +1720,18 @@ impl Host for TurnHost<'_> {
                 }
                 Some(if is_error { ToolExecutionResult::error(out) } else { crate::tools::ok(out) })
             }
+            "ask_user" | "present_plan" if self.brief.is_none() && !self.can_ask => {
+                Some(crate::tools::err("Nobody sits in front of this chat now. Decide it yourself: take the sensible choice and say in your answer which one."))
+            }
+            "ask_user" if self.brief.is_none() && self.spoken => Some(crate::tools::err("The user is talking with you and looks at no card. Ask your question aloud: write it as your answer, in one sentence.")),
+            "text_to_speech" if self.aloud => Some(crate::tools::err("The user is talking with you: the words of your answer are the voice. Write what they want to hear in the answer itself, in full.")),
             "ask_user" | "present_plan" if self.brief.is_none() => {
                 let (state, chat, cancel) = (&self.em.state, &self.em.chat_id, self.cancel.clone());
                 let r = if name == "ask_user" { crate::ask_user::run(state, chat, args, cancel).await } else { crate::plan_mode::present(state, chat, args, cancel).await };
                 Some(r.map_or_else(|e| crate::tools::err(&e), crate::tools::ok))
             }
             "spawn" if self.brief.is_none() => {
-                let c = Spawn { session_key: &self.em.session_key, chat_id: &self.em.chat_id, turn_id: &self.em.turn_id, scope: self.scope, can_ask: self.can_ask, planning: self.planning(), plans: self.plans, cancel: Some(self.cancel), args };
+                let c = Spawn { session_key: &self.em.session_key, chat_id: &self.em.chat_id, turn_id: &self.em.turn_id, scope: self.scope, can_ask: self.can_ask, planning: self.planning(), plans: self.plans, owner: self.owner, cancel: Some(self.cancel), args };
                 Some(match self.em.state.subagents.spawn(&self.em.state, c).await {
                     Ok(report) => crate::tools::ok(report),
                     Err(e) if e.starts_with('[') => ToolExecutionResult::error(e),
@@ -1071,18 +1742,38 @@ impl Host for TurnHost<'_> {
         }
     }
 
+    /// Read again when a rule file, an approval or the settings changed: what
+    /// the owner adds counts for the very next call.
+    async fn rules(&self) -> Option<Arc<Option<crate::rules::Guard>>> {
+        let project = PathBuf::from(&self.scope.project_path);
+        let stamp = crate::rules::stamp(&project);
+        let same = {
+            let mut seen = self.rules_seen.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *seen, stamp.clone()) == stamp
+        };
+        if !same {
+            let cfg = self.em.state.config.read().await.clone();
+            let before = self.now();
+            let r = crate::rules::renewed(&cfg, self.held_to(&before), self.rules_local, &project);
+            for n in &r.notices {
+                self.em.notice(n).await;
+            }
+            let mut g = r.guard;
+            if let Some(g) = &mut g {
+                g.hear(self.owner);
+            }
+            *self.rules_now.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(g));
+        }
+        self.now()
+    }
+
     async fn vetoes(&self, calls: &[(&str, &Value)]) -> Vec<Option<String>> {
-        let Some(g) = self.guard else { return Vec::new() };
+        let now = self.now();
+        let Some(g) = self.held_to(&now) else { return Vec::new() };
         let state = &self.em.state;
         // The rules could not be read: nothing that acts runs.
         if let Some(e) = &g.broken {
-            let v = crate::rules::Violation {
-                rule: say!("The owner's rules", "Quy tắc của chủ máy"),
-                quote: String::new(),
-                problem: format!("the owner's rule file could not be read ({e})"),
-                fix: "do nothing that changes something or sends something out; tell the user to fix RULES.md in Settings → Rules".into(),
-            };
-            let found: Vec<Option<String>> = calls.iter().map(|(n, a)| crate::rules::acts(state, n, a).then(|| crate::rules::unchecked(&v.problem))).collect();
+            let found: Vec<Option<String>> = calls.iter().map(|(n, a)| crate::rules::acts(state, n, a).then(|| crate::rules::unchecked(&format!("the owner's rule file could not be read: {e}")))).collect();
             if found.iter().any(Option::is_some) {
                 self.em.notice(&say!("A step was stopped: RULES.md could not be read", "Đã chặn một bước: không đọc được RULES.md")).await;
             }
@@ -1104,39 +1795,34 @@ impl Host for TurnHost<'_> {
             .collect();
         let calls: Vec<(&str, &Value)> = calls.iter().zip(&resolved).map(|((n, _), a)| (*n, a)).collect();
         let calls = &calls[..];
-        // What a rule forbids outright, in code: nothing of it runs. Text sent
+        // What a rule forbids, found in code: nothing of it runs. Text sent
         // into a chat channel follows the channels' rules too.
-        let mut found: Vec<Option<crate::rules::Violation>> = calls.iter().map(|(n, a)| crate::rules::veto(&g.rules_for(n, a), n, a, self.scope)).collect();
-        let mut unchecked: Vec<Option<String>> = vec![None; calls.len()];
-        // The rest that changes something or sends something out: one check for the round.
-        if g.check_actions {
-            let pending: Vec<usize> = (0..calls.len()).filter(|&i| found[i].is_none() && crate::rules::acts(state, calls[i].0, calls[i].1)).collect();
-            let into_channel = pending.iter().any(|&i| g.rules_for(calls[i].0, calls[i].1).len() > g.rules.len());
-            let rules = if into_channel { g.rules.iter().chain(&g.channel_rules).cloned().collect() } else { g.rules.clone() };
-            if !pending.is_empty() && !rules.is_empty() {
-                let list: Vec<(String, Value)> = pending.iter().map(|&i| (calls[i].0.to_string(), calls[i].1.clone())).collect();
-                let chain = g.checker(self.cfg, self.chain);
-                match crate::rules::check_actions(state, &chain, &rules, self.wire, &list, &self.scope.project_path, self.cancel.clone()).await {
-                    Ok(blocked) => {
-                        for (k, v) in blocked {
-                            found[pending[k]] = Some(v);
-                        }
-                    }
-                    // No verdict: nothing runs unchecked, as no answer is shown unchecked.
-                    Err(e) => {
-                        for &i in &pending {
-                            unchecked[i] = Some(crate::rules::unchecked(&e));
-                        }
-                        self.em.notice(&say!("The next step could not be checked against the rules ({e}), so it did not run", "Không kiểm tra được bước tiếp theo theo quy tắc ({e}) nên bước đó không chạy")).await;
-                    }
+        let mut found: Vec<Option<crate::rules::Violation>> = Vec::with_capacity(calls.len());
+        let proofs = self.proof();
+        for (n, a) in calls {
+            let rules = g.rules_for(n, a);
+            let mut stops = crate::rules::veto(&rules, n, a, self.scope);
+            if let Some(p) = proofs.as_ref().filter(|_| stops.is_none()) {
+                match p.commit(&rules, n, a, self.scope).await {
+                    Some(proof::Verdict::Refused(v)) => stops = Some(v),
+                    Some(proof::Verdict::Ask(q)) => self.unchecked_commit(n, a, q).await,
+                    None => {}
                 }
             }
+            found.push(stops);
         }
+        // Looking stays free of what is only told once more below.
         let blocked: Vec<crate::rules::Violation> = found.iter().flatten().cloned().collect();
         if !blocked.is_empty() {
             self.em.notice(&say!("A step was stopped because it breaks a rule ({})", "Đã chặn một bước vì trái quy tắc ({})", crate::rules::names(&blocked))).await;
         }
-        found.into_iter().zip(unchecked).map(|(v, u)| v.map(|v| crate::rules::refusal(&v)).or(u)).collect()
+        found.iter_mut().map(|v| v.take().map(|v| crate::rules::refusal(&v))).collect()
+    }
+
+    fn screen(&self, name: &str, output: &str) -> Option<String> {
+        // What tools print has gone through the same net on its way.
+        let now = self.now();
+        (name == "hook").then(|| crate::rules::withheld(&self.held_to(&now)?.rules, name, output, self.scope)).flatten()
     }
 
     fn refuses(&self, name: &str, args: &Value) -> Option<String> {
@@ -1242,18 +1928,25 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
     tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str).is_some_and(|n| !NOT_FOR_HELPERS.contains(&n) && brief.agent.allows(n)));
     // The rules of the chat the helper works for.
     let local_rules = crate::rules::in_app(&brief.session_key);
-    let guard = crate::rules::Settings::load(&cfg).guard_for(local_rules, Some(Path::new(&req.scope.project_path))).map(|g| g.for_helper());
-    let system = crate::prompt::for_agent(&cfg, &req.scope, &brief.agent, &crate::prompt::model_name(&primary), guard.as_ref().map(|g| g.prompt()).as_deref());
-    let fixed = context::estimate_tokens(&system) + tools.iter().map(|t| context::estimate_tokens(&t.to_string())).sum::<usize>();
+    let guard = crate::rules::Settings::load(&cfg).guard_for(local_rules, Some(Path::new(&req.scope.project_path)));
+    without_tools(&mut tools, guard.as_ref());
+    let rules_at_top = guard.as_ref().map(|g| g.prompt()).unwrap_or_default();
+    let system = crate::prompt::for_agent(&cfg, &req.scope, &brief.agent, &crate::prompt::model_name(&primary), guard.is_some().then_some(rules_at_top.as_str()), guard.as_ref().and_then(|g| g.closed.as_deref()));
+    let fixed = (context::estimate_tokens(&system), sizes(&tools));
     crate::tools::file_state::new_turn(&id);
+    // One that is asked again goes on where it was, with its thoughts.
     let (history, archive) = context::load(&state, &req.session_key, Some(&id)).await;
+    let mind = context::thinks_as(&primary);
+    let archive = archive.sent_to(&primary);
+    let (wire, call_ids) = so_far(history, &archive, guard.as_ref(), false, mind.as_deref());
     let mut t = Turn {
         meter: Meter::new(&primary),
-        wire: context::wire_from(&history, &archive, false),
+        wire,
         can_ask: brief.can_ask,
         joined: false,
         spoken: false,
         waiting: Vec::new(),
+        owner: brief.owner.clone(),
         brief: Some(brief),
         state,
         cfg,
@@ -1263,6 +1956,7 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
         tools,
         fixed,
         archive,
+        news: None,
         face: false,
         cancel,
         started: Instant::now(),
@@ -1273,17 +1967,65 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
         thought: Duration::ZERO,
         compact_failures: 0,
         condensed_to: 0,
+        cuts: 0,
+        mind,
+        call_ids,
+        reminder_at_top: guard.as_ref().and_then(|g| g.reminder.clone()),
         guard,
+        rules_known: rules_at_top.clone(),
+        rules_at_top,
         rules_seen: Vec::new(),
         rules_local: local_rules,
-        rules_compacted: false,
+        rules_near: (0, 0),
+        asked: String::new(),
+        asked_before: Vec::new(),
         rejected: Vec::new(),
+        unfinished: None,
         // A helper's tools are few already: all of them are offered.
         deferred: Vec::new(),
         req,
     };
     let (outcome, text, failure) = work(&mut t).await;
     (TurnResult { outcome: outcome.into(), text, failure }, usage_json(&t.total))
+}
+
+/// Tools that stand in front of `tool_search` in this chat: those `needed` now
+/// and those an earlier turn needed (plan mode, a goal, `/crew`). They stay
+/// there, so the list changes once and not with every turn.
+fn in_front(state: &AppState, session_key: &str, needed: &[&'static str]) -> Vec<&'static str> {
+    const KEY: &str = "tools_in_front";
+    const ALL: [&str; 5] = ["present_plan", "create_goal", "update_goal", "ui_theme", "crew"];
+    let before = crate::plan_mode::read(state, session_key);
+    let before: Vec<&str> = before.get(KEY).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let all: Vec<&'static str> = ALL.into_iter().filter(|t| needed.contains(t) || before.contains(t)).collect();
+    if all.len() > before.len() {
+        crate::plan_mode::change(state, session_key, |m| {
+            m.insert(KEY.into(), json!(all));
+        });
+    }
+    all
+}
+
+/// Leaves out the tools the owner's rules turn off: what is not there cannot
+/// be argued about (and [`crate::rules::veto`] stops a call by its name).
+fn without_tools(tools: &mut Vec<Value>, guard: Option<&crate::rules::Guard>) {
+    let off = guard.map(|g| g.tools_off()).unwrap_or_default();
+    if !off.is_empty() {
+        tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str).is_none_or(|n| !crate::rules::is_off(&off, n)));
+    }
+}
+
+/// Estimated tokens of tool definitions.
+fn sizes(tools: &[Value]) -> usize {
+    tools.iter().map(|t| context::estimate_tokens(&t.to_string())).sum()
+}
+
+/// A stored conversation as the next request has it, and the ids its calls have
+/// used. What an earlier turn was told about rules that are others now is left out.
+fn so_far(mut history: Vec<StoredMessage>, archive: &Archive, guard: Option<&crate::rules::Guard>, face: bool, mind: Option<&str>) -> (Vec<Value>, std::collections::HashSet<String>) {
+    crate::rules::notes::leave_out_old(&mut history, guard);
+    let ids = history.iter().filter_map(|m| m.tool_calls.as_ref()?.as_array()).flatten().filter_map(|c| c.get("id")?.as_str().map(str::to_string)).collect();
+    (context::wire_from(&history, archive, face, mind), ids)
 }
 
 /// Model, history, prompt and tools of the turn.
@@ -1357,23 +2099,22 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     for m in &history {
         crate::workspaces::allow_reading(m.media.as_deref().unwrap_or_default());
     }
-    let wire = context::wire_from(&history, &archive, face);
+    // (Not the reports of helpers and commands, not what a job or a trigger
+    // brought: nobody asked for anything there.)
+    let typed = |t: &str| !context::automatic(t) && !["[Scheduled task \"", "[Local trigger '"].iter().any(|b| t.starts_with(b));
+    let mut asked = history.iter().rev().filter(|m| m.role == "user" && typed(m.content.trim_start())).map(|m| m.content.clone());
+    let (asked, asked_before) = (asked.next().unwrap_or_default(), asked.take(ASKED_BEFORE).collect());
 
     let mut tools = tool_definitions_for_scope(&state, &cfg, Some(&req.scope)).await;
-    // In a spoken conversation the answer is the voice: a tool that makes audio
-    // files is only in the way, unless a file is what was asked for.
-    if voice && req.input.as_ref().is_some_and(|i| i.spoken && !crate::tts::wants_file(&i.text)) {
-        tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str) != Some("text_to_speech"));
-    }
     if !req.temporary {
         tools.extend(goals::tool_definitions());
     }
-    // Always both, also outside plan mode: the list of tools stays the same.
-    let asks = can_ask && crate::ask_user::offered(&req.session_key, true, req.input.as_ref().is_some_and(|i| i.spoken));
+    // In every turn of a chat somebody can sit in front of, also when nobody
+    // does now: a list of tools that changes costs the provider's cache of the
+    // whole chat. What does not fit a turn says so when it is called.
+    let asks = crate::ask_user::offered(&req.session_key);
     if asks {
         tools.extend([crate::ask_user::tool_definition(), crate::plan_mode::tool_definition()]);
-    } else if planning {
-        tools.push(crate::plan_mode::tool_definition());
     }
     let goal = if req.temporary { None } else { goals::read_goal(&state, &req.session_key) };
     // The owner's rules for a chat of the app or of a channel, and those of
@@ -1388,6 +2129,12 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         })
         .await;
     }
+    // A line of RULES.md that does nothing where it stands: said once.
+    if local && owner_rules.enabled && origin == InputOrigin::User {
+        if let Some(w) = crate::rules::warning() {
+            em.notice(&format!("RULES.md: {w}")).await;
+        }
+    }
     if let Some(f) = crate::rules::project_files(Path::new(&req.scope.project_path)).into_iter().find(|f| !f.trusted) {
         if crate::rules::first_mention(&req.session_key, &f) {
             let how = say!("approve it in Settings → Rules to make it count", "vào Cài đặt → Quy tắc để duyệt thì nó mới có hiệu lực");
@@ -1395,45 +2142,45 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
             em.notice(&format!("{} {} {what}; {how}.", say!("The rule file", "Tệp quy tắc"), f.path.display())).await;
         }
     }
-    let mut must: Vec<&'static str> = Vec::new();
+    let rules_at_top = guard.as_ref().map(|g| g.prompt()).unwrap_or_default();
+    let mind = context::thinks_as(&primary);
+    // What changes in the memory is told behind the chat, not in front of it.
+    let (memory, news) = if req.temporary {
+        (None, None)
+    } else {
+        let now = crate::memory::prompt_block(Path::new(&cfg.agents.defaults.workspace));
+        let (shown, news) = crate::memory::known::for_chat(&state.memory_known, &req.session_key, now, (archive.upto, history.len()), &crate::memory::known::own_calls(&history));
+        (Some(shown), news)
+    };
+    let archive = archive.sent_to(&primary);
+    let (wire, call_ids) = so_far(history, &archive, guard.as_ref(), face, mind.as_deref());
+    without_tools(&mut tools, guard.as_ref());
+    let mut needed: Vec<&'static str> = Vec::new();
     if planning {
-        must.extend(["present_plan", "ask_user"]);
+        needed.push("present_plan");
     }
     if req.goal_start_requested || goal.as_ref().is_some_and(Goal::is_active) {
-        must.extend(["create_goal", "update_goal"]);
+        needed.extend(["create_goal", "update_goal"]);
     }
-    if req.input.as_ref().is_some_and(|i| {
-        let model = i.model_text.as_deref().unwrap_or("");
-        i.text.trim_start().starts_with("[Theme]")
-            || model.trim_start().starts_with("[Theme]")
-            || i.text.contains("ui_theme")
-            || model.contains("ui_theme")
-    }) {
-        must.push("ui_theme");
-    }
-    if req.input.as_ref().is_some_and(|i| {
-        let model = i.model_text.as_deref().unwrap_or("");
-        i.text.trim_start().starts_with("[Crew]")
-            || model.trim_start().starts_with("[Crew]")
-            || i.text.contains("/crew")
-            || model.contains("/crew")
-            || i.text.contains("crew")
-            || model.contains("crew")
-    }) {
-        must.push("crew");
-    }
+    // `/theme` and `/crew` begin their request like this.
+    let begins = |tag: &str| req.input.as_ref().is_some_and(|i| [i.text.as_str(), i.model_text.as_deref().unwrap_or("")].iter().any(|t| t.trim_start().starts_with(tag)));
+    needed.extend([("[Theme]", "ui_theme"), ("[Crew]", "crew")].into_iter().filter(|(tag, _)| begins(tag)).map(|(_, tool)| tool));
+    let must = in_front(&state, &req.session_key, &needed);
     let opts = crate::prompt::Options {
         include_memory: !req.temporary,
-        // Scheduled work has its own task; the goal waits for the user.
-        goal_guidance: goals::runtime_guidance(goal.as_ref().filter(|_| !is_scheduled(origin)), req.goal_start_requested),
+        memory,
+        // Scheduled work has its own task, which a note says: a prompt with and
+        // without the goal would have the whole chat read anew each time.
+        goal_guidance: goals::runtime_guidance(goal.as_ref(), req.goal_start_requested),
         face,
         voice,
         can_ask: asks,
         mcp: crate::prompt::mcp_note(&state).await,
         model: crate::prompt::model_name(&primary),
         lean: None,
-        must: must.clone(),
-        rules: guard.as_ref().map(|g| g.prompt()),
+        must: needed,
+        rules: guard.is_some().then(|| rules_at_top.clone()),
+        closed: guard.as_ref().and_then(|g| g.closed.clone()),
     };
     let input = context::input_budget(&primary);
     // What every request carries; the rest waits behind tool_search.
@@ -1442,11 +2189,13 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     // MCP tools behind tool_search run as themselves, called by name or through call_tool.
     if mcp_held {
         offer.deferred.extend(state.mcp.openai_tool_definitions().await);
+        without_tools(&mut offer.deferred, guard.as_ref());
     }
-    let crate::prompt::Fixed { parts, tools, tokens: fixed } = crate::prompt::fit(&cfg, &req.scope, opts, offer.core, input);
+    let crate::prompt::Fixed { parts, tools, tokens } = crate::prompt::fit(&cfg, &req.scope, opts, offer.core, input);
     let system = crate::prompt::join(&parts);
+    let of_tools = sizes(&tools);
 
-    let mut t = Turn {
+    Turn {
         meter: Meter::new(&primary),
         brief: None,
         state,
@@ -1455,9 +2204,10 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         chain,
         system,
         tools,
-        fixed,
+        fixed: (tokens.saturating_sub(of_tools), of_tools),
         wire,
         archive,
+        news,
         face,
         can_ask,
         joined: false,
@@ -1472,26 +2222,24 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         thought: Duration::ZERO,
         compact_failures: 0,
         condensed_to: 0,
+        cuts: 0,
+        mind,
+        call_ids,
+        reminder_at_top: guard.as_ref().and_then(|g| g.reminder.clone()),
         guard,
+        rules_known: rules_at_top.clone(),
+        rules_at_top,
         rules_seen: Vec::new(),
         rules_local: crate::rules::in_app(&req.session_key),
-        rules_compacted: false,
+        rules_near: (0, 0),
+        asked,
+        asked_before,
+        owner: if matches!(req.input.as_ref().map(|i| i.origin), None | Some(InputOrigin::Subagent | InputOrigin::Command)) { owner_said(&req.session_key) } else { String::new() },
         rejected: Vec::new(),
+        unfinished: None,
         deferred: offer.deferred,
         req,
-    };
-    // After a pause the provider's cache is cold and all of this is paid for
-    // again anyway: the moment to leave out old tool work for nothing.
-    let cold = history.last().is_some_and(|m| now_ms() - m.created_at_ms > 6 * 60_000);
-    if cold && t.size() > (input * 35 / 100).min(60_000) {
-        if crate::context_condense::condense(&mut t.wire).is_some() {
-            crate::tools::file_state::context_cut(&t.req.session_key);
-            t.meter.rewritten();
-            t.rules_compacted = true;
-        }
-        t.condensed_to = t.size();
     }
-    t
 }
 
 /// The loop: ask, run tools, ask again, until there is nothing left to do.
@@ -1499,14 +2247,22 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
 async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     let mut final_text = String::new();
     if let Some(text) = opening_note(&t.state, &t.req.session_key) {
-        t.wire.push(note(&text));
+        if let Some(p) = t.proofs() {
+            p.told(&text).await;
+        }
+        t.tell(&text).await;
     }
     match t.req.input.clone() {
-        Some(input) => t.accept(&input).await,
+        Some(input) => {
+            t.accept(&input).await;
+            if let Some(n) = t.news.take() {
+                t.tell(&n).await;
+            }
+        }
         None => {
             t.em.notice(&say!("Resuming the interrupted turn", "Đang làm tiếp lượt bị ngắt")).await;
-            t.wire.push(note("The previous turn was interrupted before it was finished. Go on from where it stopped; do not repeat what has succeeded already."));
-            t.tell_plan_mode();
+            t.tell("The previous turn was interrupted before it was finished. Go on from where it stopped; do not repeat what has succeeded already.").await;
+            t.tell_plan_mode().await;
         }
     }
     let prompt = t.req.input.as_ref().map(|i| i.text.clone()).unwrap_or_default();
@@ -1522,13 +2278,23 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     let mut todo_poked = false;
     let mut record = crate::coding::claims::Record::default();
     let mut claim_poked = false;
+    // An answer that only announced the next step is asked about once; which
+    // tools have run (some do what was announced), and whether any did since
+    // the user wrote last.
+    let mut asked_step = false;
+    let mut ran: std::collections::HashSet<String> = Default::default();
+    let mut worked = false;
+    // What a helper had reported when it was asked about such a step.
+    let mut first_report: Option<String> = None;
     // The question whether everything is done: asked once, and only for work
     // that was large enough to forget a part of it.
     let mut asked_if_done = false;
-    // Steps the owner's rules stopped in this turn: a model that keeps looking
-    // for another way around a rule is made to answer instead.
-    let mut refused_by_rules = 0usize;
-    let mut quiet = false;
+    // Steps the owner's rules stopped: a model that keeps looking for another
+    // way around a rule is made to answer instead.
+    let mut refusals = Refusals::default();
+    // A last answer is written again: still without tools.
+    let mut closed = false;
+    let mut quiet: Option<Quiet> = None;
     let (mut rounds, mut file_changes) = (0u32, 0u32);
     let mut log = goals::WorkLog::default();
     let mut behind = Behind::default();
@@ -1537,8 +2303,15 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     log.input(true, &request_text);
     // Reviewed once for every time it was declared complete.
     let mut reviewed = true;
-    // Answers sent back because they broke one of the owner's rules, in a row.
+    // Answers sent back because they broke one of the owner's rules, in a row;
+    // the last of them, and what stands of it in the conversation.
     let mut rewrites = 0u32;
+    let mut draft: Option<String> = None;
+    let mut drafts: Vec<Value> = Vec::new();
+    // An answer was shown, and only the app has said something since; and the
+    // last step has sent words or a file to this very chat.
+    let mut answered = false;
+    let mut spoken_for = false;
 
     loop {
         if t.stopped() {
@@ -1546,7 +2319,15 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         }
         t.refresh_rules().await;
         // Messages sent while we were working are read before the next model call.
-        for input in take_pending(&t.state, &t.req.chat_id) {
+        let arrived = take_pending(&t.state, &t.req.chat_id);
+        if let Some(q) = quiet.take_if(|_| !arrived.is_empty()) {
+            // Not asked yet, and now something else is to be answered, in the open.
+            t.take_back(&q);
+            *(if q.step { &mut asked_step } else { &mut asked_if_done }) = false;
+        }
+        for input in arrived {
+            answered = false;
+            worked &= input.origin != InputOrigin::User;
             t.accept(&input).await;
             log.input(input.origin == InputOrigin::User, &input.text);
             if input.origin == InputOrigin::Command {
@@ -1556,10 +2337,12 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             }
             ledger.new_input();
         }
-        t.shrink(0, false).await;
+        let cuts = t.cuts;
+        t.shrink(0, None).await;
 
-        let closing = ledger.rounds_left() == 0 || force_answer.is_some();
-        if closing {
+        let again = std::mem::take(&mut closed);
+        let closing = again || ledger.rounds_left() == 0 || force_answer.is_some();
+        if closing && !again {
             let text = force_answer.take().unwrap_or_else(|| format!(
                 "You have used the {} tool rounds this request may have. Do not call tools any more. {}",
                 ledger.used(),
@@ -1570,17 +2353,37 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
 
         // --- model call ---
         let asked = Instant::now();
-        let was_quiet = std::mem::take(&mut quiet);
-        let mut r = match t.ask(closing, was_quiet || t.unattended()).await {
+        let was_quiet = quiet.take();
+        let spoke = std::mem::take(&mut spoken_for);
+        t.chain.iter_mut().for_each(|rt| rt.may_be_silent = spoke);
+        let mut r = match t.ask(closing, was_quiet.is_some() || t.unattended()).await {
             Ok(r) => r,
-            Err(e) if e.kind == ErrorKind::Cancelled || t.stopped() => return ("cancelled", final_text, None),
+            Err(e) if e.kind == ErrorKind::Cancelled || t.stopped() => {
+                t.book_lost(&e, None);
+                // Who does not want to wait for the better one keeps this one.
+                if let Some(d) = draft.take() {
+                    final_text = t.show_draft(&d).await;
+                }
+                return ("cancelled", final_text, None);
+            }
             Err(e) => {
                 let rt = t.chain[e.at.min(t.chain.len() - 1)].clone();
-                if t.books_usage() {
-                    let _ = t.state.db.lock().unwrap().record_usage(&rt.provider_name, &rt.model, t.source(), 0, 0, 0, 0, true, asked.elapsed().as_millis() as i64);
+                t.book_lost(&e, Some(asked.elapsed()));
+                if was_quiet.is_some() {
+                    // It was only to make sure: the answer is there already.
+                    t.leave_unchecked(&edits).await;
+                    return ("completed", final_text, None);
                 }
                 let label = crate::registry::find_provider_spec(&rt.provider_name).map(|s| s.label.to_string()).unwrap_or_else(|| rt.provider_name.clone());
                 let text = e.for_user(&label, &rt.model);
+                // The answer is there, only putting it right has failed: it is
+                // shown without what was wrong in it.
+                if let Some(d) = draft.take() {
+                    t.em.notice(&text).await;
+                    let text = t.show_draft(&d).await;
+                    t.leave_unchecked(&edits).await;
+                    return ("completed", text, None);
+                }
                 // A scheduled run is tried again; `cron_run` tells the user when that is no use.
                 if !t.unattended() {
                     t.em.emit(json!({ "event": "message", "turn_phase": "answer", "text": text, "render_as": "text" }), true).await;
@@ -1588,91 +2391,159 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 return ("failed", final_text, Some(text));
             }
         };
-        // The model's own time, without the rules' check that may follow.
         let took = asked.elapsed();
+        // The owner may have changed them while the model thought.
+        t.reread_rules().await;
+        if t.cuts != cuts {
+            // What was read before is gone: reading it again is no circle.
+            ledger.forgot();
+        }
+        t.fresh_ids(&mut r.resp.tool_calls);
         let prepared = turn_tools::prepare(&t.tools, &t.deferred, &mut r.resp.tool_calls, r.resp.finish_reason == "length");
         let has_tools = !r.resp.tool_calls.is_empty() && !closing;
-        // "OK": everything is done, and the answer given before stands.
-        let stands = was_quiet && !has_tools && (r.resp.content.trim().is_empty() || r.resp.content.trim().trim_matches(['.', '*', '`', '"']).eq_ignore_ascii_case("ok"));
-        if stands {
-            r.resp.content.clear();
-            r.saw_reasoning = false;
+        // "OK", or the same answer once more: the one given before stands, and
+        // the question goes with its answer. (A model with a face begins that
+        // with a mood as well: "[mood: calm] OK".)
+        let stands = was_quiet.is_some() && !has_tools && {
+            let said = crate::mood::strip(&r.resp.content).0;
+            crate::coding::claims::stands(&said) || crate::coding::claims::says_again(&said, &final_text)
+        };
+        if let Some(q) = &was_quiet {
+            if stands {
+                r.resp.content.clear();
+                r.saw_reasoning = false;
+                t.take_back(q);
+            } else {
+                t.em.keep_note(q.note["content"].as_str().unwrap_or("")).await;
+            }
         }
-        // The owner's rules: an answer is compared with them before anyone sees it.
-        if !has_tools && !stands && t.checks_rules() && !r.resp.content.trim().is_empty() {
-            match t.check_rules(&r.resp.content).await {
-                // Stopped meanwhile: what was not checked is not shown.
-                _ if t.stopped() => {
-                    t.publish(&mut r, false, took, true).await;
-                    return ("cancelled", final_text, None);
+        // The second try of an answer that went back brought nothing, or no more
+        // than "OK": then the first one is put right by force.
+        let last_try = !has_tools && !stands && draft.as_ref().is_some_and(|d| {
+            let said = crate::mood::strip(&r.resp.content).0;
+            let n = said.trim().chars().count();
+            n == 0 || n < 60 && n * 4 < d.chars().count() && crate::coding::claims::stands(&said)
+        });
+        if last_try {
+            r.resp.content = draft.take().unwrap_or_default();
+        } else if has_tools {
+            draft = None;
+        }
+        // Nothing to add to an answer that was shown already, or the same one once
+        // more: that one stands. (A model that says nothing then has not failed.)
+        let nothing = answered && !stands && !has_tools && !last_try && {
+            let (said, cues) = crate::mood::strip(&r.resp.content);
+            let n = said.trim().chars().count();
+            !cues.iter().any(|c| matches!(c, crate::mood::Cue::Wait | crate::mood::Cue::Bye)) && (n == 0 || n < 60 && crate::coding::claims::stands(&said) || crate::coding::claims::says_again(&said, &final_text))
+        };
+        if nothing {
+            r.resp.content.clear();
+            if std::mem::take(&mut r.saw_text) {
+                t.em.emit(json!({ "event": "stream_reset", "stream_ids": [r.stream_id] }), false).await;
+            }
+        }
+        let stands = stands || nothing;
+        answered &= !has_tools;
+        // As the model wrote it: the rules may put an ending behind it.
+        let own = if has_tools || stands { String::new() } else { crate::mood::strip(&r.resp.content).0 };
+        // The owner's rules: code puts an answer right, the model writes again
+        // what code cannot, and what is wrong after that is forced.
+        if t.checks_rules() && !stands && !r.resp.content.trim().is_empty() {
+            use crate::rules::{reply, Spot};
+            let (clean, cues) = crate::mood::strip(&r.resp.content);
+            (r.resp.content, r.cues) = (clean, cues);
+            // A run nobody watches may end with nothing to tell (`NO_REPLY`):
+            // that is no answer, and an opening in front of it would make it
+            // one. What a longer report says is looked at without the mark.
+            let silent = !has_tools && t.may_say_nothing() && match crate::automation::report(&r.resp.content).map(str::to_string) {
+                Some(told) => {
+                    r.resp.content = told;
+                    false
                 }
-                crate::rules::Outcome::Follows => rewrites = 0,
-                crate::rules::Outcome::Breaks(v) if rewrites < t.guard.as_ref().map_or(0, |g| g.max_rewrites) => {
+                None => true,
+            };
+            let g = t.guard.clone().expect("checked above");
+            let (now, before) = (t.asked.clone(), t.asked_before.clone());
+            let asked = reply::Asked { now: &now, before: &before, outside: !crate::rules::in_app(&t.req.session_key) };
+            if silent || r.resp.content.trim().is_empty() {
+                // Nothing is said: "[wait]" is a sign, not an answer.
+            } else if let Some(e) = &g.broken {
+                // Rules that cannot be read never count as none.
+                r.resp.content = if has_tools { String::new() } else { g.fallback_text() };
+                if !has_tools {
+                    t.em.notice(&say!("RULES.md could not be read ({e}), so the answer was not shown", "Không đọc được RULES.md ({e}) nên câu trả lời không được hiện")).await;
+                }
+            } else if has_tools {
+                // Words next to tool calls: put right, or as they were let
+                // through, and gone when something is left in them that must
+                // never be written. In a chat channel they would be sent as a
+                // message of their own, which no rule about answers has looked
+                // at: while there is one, none are.
+                let j = reply::judge(&r.resp.content, &g.rules, asked, Spot::Aside);
+                let dropped = !j.wrong.is_empty() || asked.outside && !matches!(t.showing(), crate::rules::Show::Free);
+                r.resp.content = if dropped { String::new() } else { r.passed.clone().filter(|_| r.saw_text).unwrap_or(j.text) };
+                if dropped && r.saw_text {
+                    t.em.emit(json!({ "event": "stream_reset", "stream_ids": [r.stream_id] }), false).await;
+                }
+            } else {
+                let j = reply::judge(&r.resp.content, &g.rules, asked, Spot::Answer);
+                if j.wrong.is_empty() {
+                    rewrites = 0;
+                    r.resp.content = j.text;
+                } else if rewrites < g.max_rewrites && !last_try && !t.stopped() {
                     rewrites += 1;
+                    // No more tools while a last answer is put right.
+                    closed = closing;
                     t.publish(&mut r, false, took, true).await;
-                    t.em.notice(&say!("The answer broke a rule ({}); it is being written again", "Câu trả lời chưa đúng quy tắc ({}); đang viết lại", crate::rules::names(&v))).await;
-                    let mut draft = r.resp.assistant_message();
-                    if let Some(o) = draft.as_object_mut() {
+                    t.em.notice(&say!("The answer broke a rule ({}); it is being written again", "Câu trả lời chưa đúng quy tắc ({}); đang viết lại", crate::rules::names(&j.wrong))).await;
+                    let mut said = r.resp.assistant_message();
+                    if let Some(o) = said.as_object_mut() {
                         o.remove("tool_calls");
                     }
-                    let told = note(&crate::rules::rewrite_note_for(&v, t.guard.as_ref().map(|g| g.rules.as_slice()).unwrap_or(&[])));
                     t.rejected.push(r.resp.content.clone());
-                    t.wire.push(draft);
-                    t.wire.push(told);
+                    draft = Some(r.resp.content.clone());
+                    for m in [said, note(&crate::rules::rewrite_note(&j.wrong))] {
+                        drafts.push(m.clone());
+                        t.wire.push(m);
+                    }
                     continue;
-                }
-                // Written again and still against a rule: it is never shown
-                // (a model told to keep a forbidden promise did keep it, December 2026).
-                crate::rules::Outcome::Breaks(v) => {
+                } else {
+                    // Written again and still against a rule: forced into it
+                    // (a model told to keep a forbidden promise did keep it,
+                    // December 2026). Work that is done is shown all the same.
                     rewrites = 0;
-                    r.resp.content = t.guard.as_ref().map(|g| g.fallback_text()).unwrap_or_default();
-                    // The rules' names only: the checker's words may quote the draft.
-                    t.em.notice(&say!("The answer still broke a rule and was replaced ({})", "Câu trả lời vẫn sai quy tắc nên đã được thay ({})", crate::rules::names(&v))).await;
-                }
-                // No verdict, even after asking again: an answer nobody could
-                // check is not shown or sent, in the app or a channel. The
-                // owner wanted the rules to hold every time (December 19, 2026).
-                crate::rules::Outcome::Unchecked(e) => {
-                    r.resp.content = t.guard.as_ref().map(|g| g.fallback_text()).unwrap_or_default();
-                    t.em.notice(&say!(
-                        "The answer could not be checked against the rules ({e}), so it was not shown. Another checking model can be chosen in Settings → Rules.",
-                        "Không kiểm tra được câu trả lời theo quy tắc ({e}) nên không hiện ra. Có thể chọn model kiểm tra khác trong Cài đặt → Quy tắc."
-                    ))
-                    .await;
+                    r.resp.content = t.force(&r.resp.content).await;
                 }
             }
         }
-        // Words that come with tool calls are shown and sent to channels too:
-        // a forbidden phrase in them never is, and a customer sees only
-        // answers that were checked.
-        if has_tools && t.checks_rules() && !r.resp.content.trim().is_empty() {
-            if let Some(g) = t.guard.as_ref() {
-                let (words, _) = crate::mood::strip(&r.resp.content);
-                if g.broken.is_some() || !crate::rules::forbidden_in(&words, &g.rules).is_empty() || (g.check && !crate::rules::in_app(&t.req.session_key)) {
-                    r.resp.content.clear();
-                }
-            }
-        }
+        // "[wait]", "[bye]": the sign is the whole reply, and it is given.
+        let sign = !has_tools && {
+            let (words, cues) = crate::mood::strip(&r.resp.content);
+            words.trim().is_empty() && cues.iter().chain(&r.cues).any(|c| matches!(c, crate::mood::Cue::Wait | crate::mood::Cue::Bye))
+        };
         t.publish(&mut r, has_tools, took, false).await;
-        if stands {
-            if !has_pending(&t.state, &t.req.chat_id) {
+        if stands || sign {
+            // New messages arrived meanwhile: answer them in this turn.
+            if has_pending(&t.state, &t.req.chat_id) {
+                continue;
+            }
+            if sign || was_quiet.is_some_and(|q| !q.step) {
                 t.leave_unchecked(&edits).await;
                 return (if t.stopped() { "cancelled" } else { "completed" }, final_text, None);
             }
-            continue;
         }
 
         if !has_tools {
-            // --- an answer ---
-            let mut text = r.resp.content.clone();
+            // --- an answer --- (or the one before, which stands)
+            let mut text = if stands { final_text.clone() } else { r.resp.content.clone() };
             if text.trim().is_empty() {
                 // Stopped by the owner's rules: never invite "continue", which
                 // would only send the model after the forbidden step again.
-                text = if refused_by_rules >= 3 {
+                text = if refusals.total >= 3 {
                     say!(
                         "This was not done: the owner's rules forbid it, and {} attempts were stopped before they ran. Nothing the rules forbid has been changed.",
                         "Việc này không được làm: quy tắc của chủ máy cấm, và {} lần thử đã bị chặn trước khi chạy. Không có gì trái quy tắc bị thay đổi.",
-                        refused_by_rules
+                        refusals.total
                     )
                 } else if closing {
                     say!("I stopped after {} tool rounds before the task was finished. Write \"continue\" to let me go on.", "Tôi dừng sau {} lượt công cụ mà chưa xong việc. Nhắn \"làm tiếp\" để tôi làm tiếp.", ledger.used())
@@ -1682,13 +2553,22 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 t.em.emit(json!({ "event": "message", "turn_phase": "answer", "text": text }), true).await;
             }
             final_text = text.clone();
-            let mut assistant = r.resp.assistant_message();
-            assistant["content"] = json!(text);
-            if let Some(o) = assistant.as_object_mut() {
-                o.remove("tool_calls");
+            answered = true;
+            draft = None;
+            let rewritten = t.drop_drafts(&mut drafts);
+            if !stands {
+                let mut assistant = r.resp.assistant_message();
+                assistant["content"] = json!(text);
+                if let Some(o) = assistant.as_object_mut() {
+                    o.remove("tool_calls");
+                    // (Claude's thoughts belong to the conversation they had.)
+                    if rewritten {
+                        o.remove("thinking_blocks");
+                    }
+                }
+                t.wire.push(assistant);
+                t.em.store_message(t.stored_answer(&r, text.clone())).await;
             }
-            t.wire.push(assistant);
-            t.em.store_message(message("assistant", text.clone())).await;
             if !t.req.temporary {
                 let preview: String = text.chars().take(120).collect();
                 let _ = t.state.db.lock().unwrap().set_title_and_preview(&t.req.session_key, None, Some(&preview), now_ms());
@@ -1697,9 +2577,20 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             if t.stopped() {
                 return ("cancelled", final_text, None);
             }
+            // "Để mình sửa tiếp phần còn lại:" and no call: the work would end
+            // there although the model means to go on. It is asked, unseen.
+            if !stands && !closing && !asked_step && !has_pending(&t.state, &t.req.chat_id) {
+                if let Some(q) = t.step_question(&own, &text, worked, &ran).await {
+                    asked_step = true;
+                    first_report = t.brief.is_some().then(|| text.clone());
+                    t.wire.push(q.note.clone());
+                    quiet = Some(q);
+                    continue;
+                }
+            }
             // A subagent is done with its report: the main agent checks the work.
             if t.brief.is_some() {
-                return ("completed", final_text, None);
+                return ("completed", whole_report(first_report, final_text), None);
             }
             for p in t.state.subagents.take_edits(&t.req.session_key).await {
                 edits.record_edit(&p, "");
@@ -1708,18 +2599,13 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             // Verify gate: the turn edited code; run the project's check and the
             // tests of those files before it ends.
             let writing = t.state.subagents.writing_for(&t.req.session_key).await;
-            if coding.verify && edits.has_edits() && !closing && !writing {
-                let host = CheckHost { t, passed: Default::default(), row: Default::default() };
-                let failed = crate::coding::verify::gate(&mut edits, &coding, Path::new(&t.req.scope.project_path), &host).await;
-                for c in host.passed.into_inner().unwrap() {
-                    record.built();
-                    record.command(&c);
-                }
+            if !writing {
+                let back = t.last_checks(&mut edits, &mut record, closing).await;
                 if t.stopped() {
                     return ("cancelled", final_text, None);
                 }
-                if let Some(text) = failed {
-                    t.wire.push(note(&text));
+                if let Some(text) = back {
+                    t.tell(&text).await;
                     ledger.grant(8);
                     continue;
                 }
@@ -1728,7 +2614,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             if coding.verify && !claim_poked && !closing {
                 if let Some(text) = crate::coding::claims::unproven(&text, &record) {
                     claim_poked = true;
-                    t.wire.push(note(&text));
+                    t.tell(&text).await;
                     continue;
                 }
             }
@@ -1737,10 +2623,11 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 let open = t.open_todos();
                 if !open.is_empty() {
                     todo_poked = true;
-                    t.wire.push(note(&format!(
+                    t.tell(&format!(
                         "Your task list still has open items:\n{}\nFinish them now, or bring the list up to date with todo_write: mark what is done, take out what no longer applies and say why.",
                         open.join("\n")
-                    )));
+                    ))
+                    .await;
                     continue;
                 }
             }
@@ -1749,13 +2636,14 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 continue;
             }
             let has_goal = !t.req.temporary && goals::read_goal(&t.state, &t.req.session_key).is_some_and(|g| g.is_active());
-            if coding.double_check && !asked_if_done && !closing && !writing && !has_goal && file_changes >= 3 && rounds >= 6 && !request_text.trim().is_empty() {
+            if coding.double_check && !asked_if_done && !closing && !writing && !has_goal && file_changes >= 3 && rounds >= 6 && !request_text.trim().is_empty() && edits.needs_second_look(&request_text) {
                 asked_if_done = true;
-                quiet = true;
                 let request: String = request_text.chars().take(2_000).collect();
-                t.wire.push(note(&format!(
-                    "Before you end, go through the request once more, point by point:\n\n{request}\n\nIs every part of it done, and shown by something other than your own words? Does it hold for other inputs than the one you tried? If something is missing, do it now. If everything holds, answer with the single word OK: the answer you gave stands."
-                )));
+                let q = note(&format!(
+                    "Before you end, go through the request once more, point by point:\n\n{request}\n\nIs every part of it done, and shown by something other than your own words? If something is missing, do it now. If everything holds, answer with the single word OK: the answer you gave stands. The user sees neither this question nor that OK; if your answer has to change, write it again in full."
+                ));
+                t.wire.push(q.clone());
+                quiet = Some(Quiet { note: q, step: false });
                 continue;
             }
             // Scheduled work does not take up what the user has on hold.
@@ -1777,7 +2665,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                     goals::Settled::Done(Some(line)) => t.em.notice(&line).await,
                     goals::Settled::GoOn { model, user } => {
                         t.em.notice(&user).await;
-                        t.wire.push(note(&model));
+                        t.tell(&model).await;
                         ledger.new_input();
                         continue;
                     }
@@ -1813,7 +2701,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                     goals::write_goal(&t.state, &t.req.session_key, Some(&g));
                     t.em.notice(&say!("Continuing goal: {}", "Làm tiếp mục tiêu: {}", g.label())).await;
                     let open: Vec<String> = t.open_todos().iter().map(|l| l.trim_start_matches("- ").to_string()).collect();
-                    t.wire.push(note(&goals::continuation_prompt(&g, &open)));
+                    t.tell(&goals::continuation_prompt(&g, &open)).await;
                     ledger.new_input();
                     continue;
                 }
@@ -1826,24 +2714,48 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         // Reasoning, thinking signatures and encrypted reasoning go back to the
         // model for the rest of this turn; history keeps only text and calls.
         let assistant = r.resp.assistant_message();
-        let mut stored = message("assistant", r.resp.content.clone());
+        let mut stored = t.stored_answer(&r, r.resp.content.clone());
         stored.tool_calls = assistant.get("tool_calls").cloned();
         t.wire.push(assistant);
         t.em.store_message(stored).await;
 
         // The name each call has in the history (`call_tool` for a held-back tool).
         let wire_names: std::collections::HashMap<String, String> = r.resp.tool_calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
-        let host = TurnHost { em: &t.em, hint_len: t.cfg.agents.defaults.tool_hint_max_length as usize, brief: t.brief.as_ref(), can_ask: t.can_ask, plans: t.plans(), presents: t.presents(), scope: &t.req.scope, cancel: &t.cancel, deferred: &t.deferred, guard: t.guard.as_ref(), cfg: &t.cfg, chain: &t.chain, wire: &t.wire };
+        let host = TurnHost { em: &t.em, hint_len: t.cfg.agents.defaults.tool_hint_max_length as usize, brief: t.brief.as_ref(), can_ask: t.can_ask, spoken: t.spoken, aloud: t.spoken && crate::tts::can_speak(&t.cfg.tts) && !crate::tts::wants_file(&t.asked), plans: t.plans(), presents: t.presents(), scope: &t.req.scope, cancel: &t.cancel, deferred: &t.deferred, guard: t.guard.as_ref(), rules_local: t.rules_local, rules_seen: std::sync::Mutex::new(t.rules_seen.clone()), rules_now: Default::default(), proofs: t.proofs(), workspace: &t.cfg.agents.defaults.workspace, questions: Default::default(), owner: &t.owner };
         let done = turn_tools::run_round(&t.worker(&prompt), &host, &r.resp.tool_calls, &prepared, &t.cancel).await;
+        // (The model hears of new ones before its next step, `refresh_rules`.)
+        let (now, seen) = (host.now(), host.rules_seen.lock().map(|s| s.clone()).unwrap_or_default());
+        drop(host);
+        if let Some(g) = now {
+            (t.guard, t.rules_seen) = ((*g).clone(), seen);
+        }
         rounds += 1;
+        worked = true;
+        // Words or a file sent to this very chat are an answer: whoever has
+        // nothing to add to them may say nothing.
+        let (channel, chat) = t.req.session_key.split_once(':').unwrap_or(("websocket", &t.req.chat_id));
+        let elsewhere = |d: &turn_tools::Done| [("channel", channel), ("chat_id", chat)].iter().any(|(k, own)| d.args.get(*k).and_then(Value::as_str).map(str::trim).is_some_and(|v| !v.is_empty() && v != *own));
+        if let Some(d) = done.last().filter(|d| d.name == "message" && !d.is_error && !elsewhere(d)) {
+            final_text = d.args.get("content").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if final_text.is_empty() {
+                // A file without a word: it is the answer.
+                let files = d.args.get("media").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+                final_text = files.map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f)).collect::<Vec<_>>().join(", ");
+            }
+            (answered, spoken_for) = (true, true);
+        }
         let mut images: Vec<(String, String)> = Vec::new();
         for d in &done {
             if !d.file_edits.is_empty() || !d.touched.is_empty() {
-                record.edited();
                 file_changes += 1;
             }
-            if d.name == "exec" && !d.is_error && d.output.contains("Exit code: 0") {
-                record.command(d.args.get("command").and_then(Value::as_str).unwrap_or(""));
+            let edited = d.file_edits.iter().filter_map(|e| e.get("path").and_then(Value::as_str)).map(PathBuf::from);
+            edited.chain(d.touched.iter().cloned()).for_each(|p| record.edited_file(&p));
+            if !d.is_error {
+                ran.insert(d.name.clone());
+            }
+            if let Some(well) = Some(d).filter(|d| d.name == "exec").and_then(|d| ended_well(&d.output)) {
+                record.ran(d.args.get("command").and_then(Value::as_str).unwrap_or(""), well);
             }
             if d.name == "exec" {
                 behind.started(d, &t.req.scope, file_changes);
@@ -1874,6 +2786,11 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 note_coding_tool(&t.em, &t.req.scope, d, &mut edits, &mut todos_written).await;
             }
         }
+        // The decision about a plan may have ended plan mode: that is said in a
+        // note of its own, as its beginning was.
+        if done.iter().any(|d| d.name == "present_plan") {
+            t.tell_plan_mode().await;
+        }
         // Images from tools (read_file, web_fetch) go to the model as one
         // user message after the results; history keeps only the text.
         if !images.is_empty() {
@@ -1881,11 +2798,12 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         }
         // What the project says about the files that were just opened or changed.
         if coding.project_instructions {
-            let files: Vec<PathBuf> = done.iter().filter(|d| !d.is_error).flat_map(|d| crate::coding::nested::files_of(&d.name, &d.args, &t.req.scope)).collect();
+            let files: Vec<PathBuf> = done.iter().filter(|d| !d.is_error || !d.file_edits.is_empty()).flat_map(|d| crate::coding::nested::files_of(&d.name, &d.args, &t.req.scope)).collect();
             if !files.is_empty() {
-                let (project, reader) = (PathBuf::from(&t.req.scope.project_path), t.reader().to_string());
-                if let Ok(Some(text)) = tokio::task::spawn_blocking(move || crate::coding::nested::for_files(&project, &reader, &files)).await {
-                    t.wire.push(note(&text));
+                let (project, told) = (PathBuf::from(&t.req.scope.project_path), crate::coding::nested::told_in(&t.wire));
+                let closed = t.guard.as_ref().and_then(|g| g.closed.clone());
+                if let Ok(Some(text)) = tokio::task::spawn_blocking(move || crate::coding::nested::for_files(&project, &told, &files, closed.as_deref())).await {
+                    t.tell(&text).await;
                 }
             }
         }
@@ -1903,18 +2821,31 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             .collect();
         match ledger.round(&outcomes) {
             Verdict::Ok => {}
-            Verdict::Nudge(text) => t.wire.push(note(&text)),
+            Verdict::Nudge(text) => t.tell(&text).await,
             Verdict::Stop(text) => {
                 t.em.notice(&say!("The work was going in circles; asking for an answer now", "Công việc đang lặp lại mà không có gì mới; yêu cầu trả lời ngay")).await;
                 force_answer = Some(text);
             }
         }
-        refused_by_rules += done.iter().filter(|d| !d.ran && d.output.starts_with(crate::rules::REFUSED)).count();
-        if refused_by_rules >= 3 && force_answer.is_none() {
+        if refusals.round(&t.state, &done) && force_answer.is_none() {
             force_answer = Some(format!(
-                "The owner's rules have stopped {refused_by_rules} of your steps in this turn. Stop looking for another way to do it: no command, tool or detour may do what a rule forbids. Tell the user in one or two sentences what the rules do not allow, and offer what they do."
+                "The owner's rules have stopped {} of your steps in this turn. Stop looking for another way to do it: no command, tool or detour may do what a rule forbids. Tell the user in one or two sentences what the rules do not allow, and offer what they do.",
+                refusals.total
             ));
+            refusals.rounds = 0;
         }
+        let touched: Vec<PathBuf> = done.iter().filter(|d| d.ran).flat_map(|d| crate::coding::nested::files_of(&d.name, &d.args, &t.req.scope)).collect();
+        t.remind_rules(&touched).await;
+    }
+}
+
+/// Of a helper only the last message is read. What it had reported before it was
+/// asked about a last step stands in front of what came then, unless that says
+/// it all again.
+fn whole_report(first: Option<String>, last: String) -> String {
+    match first {
+        Some(f) if last.chars().count() < f.chars().count() && f.trim() != last.trim() => format!("{}\n\n{}", f.trim(), last.trim()),
+        _ => last,
     }
 }
 
@@ -2010,20 +2941,20 @@ struct Behind(std::collections::HashMap<String, (String, PathBuf, u32)>);
 
 impl Behind {
     fn started(&mut self, d: &Done, scope: &WorkspaceScope, changes: u32) {
-        // The last one: the command's own output may say anything.
-        if let Some(id) = d.output.rsplit_once("Process running. session_id: ").and_then(|(_, r)| r.split_whitespace().next()) {
+        if let Some(id) = goes_on_in(&d.output).filter(|_| ended_well(&d.output).is_none()) {
             let command = d.args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
             self.0.insert(id.to_string(), (command, command_folder(d, scope), changes));
         }
     }
 
     fn ended(&mut self, id: &str, output: &str, changes: u32, record: &mut crate::coding::claims::Record, edits: &mut crate::coding::verify::EditLog) {
-        if !output.contains("Exit code: ") {
+        let Some(well) = ended_well(output) else { return };
+        let Some((command, cwd, before)) = self.0.remove(id) else { return };
+        if before != changes {
             return;
         }
-        let Some((command, cwd, before)) = self.0.remove(id) else { return };
-        if output.contains("Exit code: 0") && before == changes {
-            record.command(&command);
+        record.ran(&command, well);
+        if well {
             edits.note_command(&cwd, &command);
         }
     }
@@ -2047,7 +2978,7 @@ async fn note_coding_tool(em: &Emitter, scope: &WorkspaceScope, d: &Done, edits:
         }
         "exec" => {
             let cmd = d.args.get("command").and_then(Value::as_str).unwrap_or("");
-            if d.output.contains("Exit code: 0") {
+            if ended_well(&d.output) == Some(true) {
                 edits.note_command(&command_folder(d, scope), cmd);
             }
         }
@@ -2058,19 +2989,28 @@ async fn note_coding_tool(em: &Emitter, scope: &WorkspaceScope, d: &Done, edits:
 /// Lets the verify gate run its commands and show its steps in this turn.
 struct CheckHost<'a> {
     t: &'a Turn,
-    /// Commands that ended well.
-    passed: std::sync::Mutex<Vec<String>>,
+    /// Commands that ended well, and where.
+    passed: std::sync::Mutex<Vec<(String, PathBuf)>>,
     row: std::sync::Mutex<String>,
 }
 
 #[async_trait::async_trait]
 impl crate::coding::verify::GateHost for CheckHost<'_> {
     async fn run(&self, root: &Path, command: &str, secs: u64) -> crate::coding::verify::CheckRun {
-        let r = crate::coding::verify::run_check(&self.t.state, &self.t.cfg, root, command, secs, &self.t.cancel).await;
+        let mut r = crate::coding::verify::run_check(&self.t.state, &self.t.cfg, root, command, secs, &self.t.cancel).await;
         if r.code == Some(0) {
-            self.passed.lock().unwrap().push(command.to_string());
+            self.passed.lock().unwrap().push((command.to_string(), root.to_path_buf()));
+        }
+        // What fails goes to the model.
+        if let Some(c) = self.t.guard.as_ref().and_then(|g| g.closed.as_ref()) {
+            r.output = c.screened(r.output, vec![PathBuf::from(&self.t.req.scope.project_path), root.to_path_buf()], false).await;
         }
         r
+    }
+
+    async fn left(&self, command: &str, output: &str) {
+        let shown: String = output.trim().chars().take(2_000).collect();
+        self.t.state.add_note(&self.t.req.session_key, format!("The last turn ended with `{command}` failing, which a rule of the owner wants to pass before work is done. It is still open:\n```\n{shown}\n```"));
     }
 
     async fn step(&self, command: &str, status: &str) {
@@ -2186,6 +3126,7 @@ mod queue_tests {
     #[test]
     fn waits_that_overlap_count_once() {
         let chat = format!("w-{}", uuid::Uuid::new_v4().simple());
+        let from = Instant::now();
         let first = waiting(&chat);
         std::thread::sleep(Duration::from_millis(60));
         let second = waiting(&chat);
@@ -2194,8 +3135,9 @@ mod queue_tests {
         std::thread::sleep(Duration::from_millis(60));
         drop(second);
         let waited = take_waited(&chat);
-        // 180 ms of cards on screen, not 60 + 120 + 120.
-        assert!(waited >= Duration::from_millis(170) && waited < Duration::from_millis(280), "{waited:?}");
+        // The time cards were on screen, not 60 + 120 + 120 (on a busy PC
+        // every sleep takes longer).
+        assert!(waited >= Duration::from_millis(170) && waited <= from.elapsed(), "{waited:?}");
         assert_eq!(take_waited(&chat), Duration::ZERO);
     }
 }

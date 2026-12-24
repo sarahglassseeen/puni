@@ -448,6 +448,8 @@ pub fn add_job(
 ) -> Result<CronJobItem, String> {
     let item = CronJobItem { delete_after_run, ..new_job(name, message, schedule, session_key) };
     update_jobs(cfg, |jobs| jobs.push(item.clone()))?;
+    // Typed on the Automations page: the owner's own words.
+    crate::rules::keep_order(&item.id, &item.message, false);
     Ok(item)
 }
 
@@ -629,6 +631,7 @@ fn tool_with(cfg: &Config, args: &Value, session_key: Option<&str>, seen: Option
     let job_id = text_arg(args, "job_id").unwrap_or("");
     let on_change = args.get("only_on_change").and_then(Value::as_bool);
     let now = Utc::now().timestamp_millis();
+    let owner = session_key.map(crate::agent::owner_said).unwrap_or_default();
     match action {
         "list" => {
             let jobs: Vec<String> = read_store(cfg)?.jobs.iter().map(job_line).collect();
@@ -653,6 +656,9 @@ fn tool_with(cfg: &Config, args: &Value, session_key: Option<&str>, seen: Option
                     return Err(format!("there are {MAX_JOBS} jobs already, and more are not allowed. Ask the user which ones can go."));
                 }
                 jobs.push(item.clone());
+                // The message is the model's; what the owner said to have the
+                // job made is kept beside it, where no chat can write.
+                crate::rules::keep_order(&item.id, &owner, false);
                 Ok(format!("Created job `{}`.\n{}", item.id, job_line(&item)))
             })?
         }
@@ -664,6 +670,7 @@ fn tool_with(cfg: &Config, args: &Value, session_key: Option<&str>, seen: Option
                 match action {
                     "remove" => {
                         let j = jobs.remove(pos);
+                        crate::rules::keep_order(&j.id, "", false);
                         return Ok(format!("Removed job {} ({}).", j.name, j.id));
                     }
                     "history" => {
@@ -692,6 +699,9 @@ fn tool_with(cfg: &Config, args: &Value, session_key: Option<&str>, seen: Option
                             j.name = n.to_string();
                         }
                         if let Some(m) = text_arg(args, "message") {
+                            if j.message != m {
+                                crate::rules::keep_order(&j.id, &owner, true);
+                            }
                             j.message = m.to_string();
                         }
                         if args.get("check").is_some_and(Value::is_string) {
@@ -755,6 +765,12 @@ pub fn update_job(
     update_jobs(cfg, |jobs| {
         let j = jobs.iter_mut().find(|j| j.id == id).ok_or_else(|| format!("job {id} not found"))?;
         j.name = name;
+        // His own words when he wrote them, and for a job nobody's words are
+        // known of (an old one, one made in a chat channel): he has read them
+        // and pressed Save.
+        if j.message != message || crate::rules::order_of(&j.id).is_empty() {
+            crate::rules::keep_order(&j.id, &message, false);
+        }
         j.message = message;
         j.set_schedule(schedule);
         j.session_key = session_key;
@@ -779,6 +795,7 @@ pub fn remove_job(cfg: &Config, id: &str) -> Result<bool, String> {
     update_jobs(cfg, |jobs| {
         let before = jobs.len();
         jobs.retain(|j| j.id != id);
+        crate::rules::keep_order(id, "", false);
         jobs.len() != before
     })
 }
@@ -965,7 +982,7 @@ pub async fn draft_from_description(state: &Arc<AppState>, text: &str) -> Result
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::providers::StreamChunk>();
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
-    let res = crate::runner::call_with_recovery(&state.http, &state.model_health, &chain, "standard", DRAFT_SYSTEM, &messages, &[], tx, cancel_rx).await;
+    let res = crate::runner::call_with_recovery(&state.http, &state.model_health, &chain, "standard", DRAFT_SYSTEM, &messages, &[], &[], tx, cancel_rx).await;
     let _ = drain.await;
     let (resp, _) = res.map_err(|e| e.to_string())?;
     parse_draft(&resp.content, Utc::now().timestamp_millis())

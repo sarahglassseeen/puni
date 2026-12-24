@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use super::launchers::{self, Place};
+
 /// A check inside a command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
@@ -177,7 +179,7 @@ fn found(langs: &'static [&'static str], tests: bool) -> Vec<Check> {
 
 /// What a script or a target called `name` does: `Some(true)` runs tests,
 /// `Some(false)` builds or checks, `None` something else.
-fn script(name: &str) -> Option<bool> {
+pub(crate) fn script(name: &str) -> Option<bool> {
     let name = name.to_lowercase();
     let parts: Vec<&str> = name.split([':', '-', '_', '.', '/', '\\']).filter(|p| !p.is_empty()).collect();
     let any = |list: &[&str]| parts.iter().any(|p| list.contains(p));
@@ -225,15 +227,19 @@ fn values(args: &[String], flags: &[&str]) -> Vec<String> {
     out
 }
 
+/// Whether one command, taken apart into its words, is a check.
+pub(super) fn is_check(words: &[String]) -> bool {
+    !check(words).is_empty()
+}
+
 /// The checks one command (no chain) runs; several only behind `sh -c "…"`.
 fn check(words: &[String]) -> Vec<Check> {
-    let at = words
-        .iter()
-        .position(|w| {
-            let assigns = w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-            !(assigns || matches!(w.as_str(), "&" | "time" | "sudo" | "env" | "cross-env" | "nice" | "command" | "exec" | "winpty"))
-        })
-        .unwrap_or(words.len());
+    check_behind(words, 0)
+}
+
+/// `launchers`: so many stood in front of it.
+fn check_behind(words: &[String], launchers: usize) -> Vec<Check> {
+    let at = words.iter().position(|w| w != "&" && !launchers::is_assignment(w)).unwrap_or(words.len());
     let words = &words[at..];
     let Some(first) = words.first() else { return Vec::new() };
     let args = &words[1..];
@@ -241,11 +247,29 @@ fn check(words: &[String]) -> Vec<Check> {
     if has(&["--version", "--help", "-h", "-V", "--init", "--dry-run", "--list", "--collect-only", "--watch", "--watchAll"]) {
         return Vec::new();
     }
+    // `npx x`, `uv run x`, `timeout 60 x`: what it starts, when the launcher
+    // ends with its exit code and the files are those of this PC.
+    let texts: Vec<&str> = words.iter().map(String::as_str).collect();
+    if let Some(s) = launchers::start(&texts).filter(|s| !s.or_script) {
+        if !s.waits || s.place == Place::Away || launchers > 12 {
+            return Vec::new();
+        }
+        let dir = s.dir.map(PathBuf::from).unwrap_or_default();
+        let rest = &words[s.at..];
+        let found = if !s.texts.is_empty() {
+            s.texts.iter().flat_map(|t| checks_in(t)).collect()
+        } else if s.sure {
+            check_behind(rest, launchers + 1)
+        } else {
+            // Behind an option nobody knows: the first word that is a check.
+            let own = |i: &usize| launchers::start(&texts[s.at + i..]).is_none();
+            (0..rest.len().min(12)).filter(own).map(|i| check(&rest[i..])).find(|c| !c.is_empty()).unwrap_or_default()
+        };
+        return found.into_iter().map(|c| Check { dir: dir.join(&c.dir), ..c }).collect();
+    }
     let name = program(first);
     let one = |langs, tests| found(langs, tests);
     let none = Vec::new();
-    // The first word that is a known check program, for wrappers with their own flags.
-    let behind = |args: &[String]| (0..args.len().min(12)).map(|i| check(&args[i..])).find(|c| !c.is_empty()).unwrap_or_default();
     let sub = plain(args, &[]).first().copied().unwrap_or("").to_lowercase();
     match name.as_str() {
         "cargo" => {
@@ -297,9 +321,6 @@ fn check(words: &[String]) -> Vec<Check> {
         "mypy" | "pyright" | "basedpyright" | "pytype" | "pylint" | "flake8" | "pyflakes" | "compileall" | "py_compile" => one(PYTHON, false),
         "ruff" | "ty" | "pyre" if sub == "check" => one(PYTHON, false),
         "python" | "python3" | "py" | "pypy" | "coverage" => {
-            if let Some(m) = args.iter().position(|a| a == "-m") {
-                return check(&args[m + 1..]);
-            }
             let words = plain(args, &["-X", "-W", "-c"]);
             match (words.first().map(|w| program(w)).as_deref(), words.get(1)) {
                 (Some("manage.py" | "setup.py"), Some(&"test")) => one(PYTHON, true),
@@ -309,8 +330,6 @@ fn check(words: &[String]) -> Vec<Check> {
             }
         }
         "hatch" | "rye" if sub == "test" => one(PYTHON, true),
-        "npx" | "bunx" | "pnpx" | "uvx" | "dotenv" | "c8" | "nyc" => behind(args),
-        "uv" | "poetry" | "pipenv" | "pdm" | "hatch" | "rye" | "pixi" | "conda" | "mamba" | "pipx" | "bundle" => args.iter().position(|a| a == "run" || a == "exec").map_or(none, |i| behind(&args[i + 1..])),
         "mvn" | "mvnw" => {
             let builds = plain(args, &["-f", "-pl", "-P"]).iter().any(|g| matches!(*g, "compile" | "test-compile" | "test" | "package" | "verify" | "install"));
             let tests = !args.iter().any(|a| a.starts_with("-DskipTests"));
@@ -398,13 +417,14 @@ mod tests {
             "coverage run -m pytest", "python manage.py test shop", r".venv\Scripts\python.exe -m pytest", r"& 'C:\My Py\python.exe' -m pytest", "just test", "make check", "make", "make -j8 all", "make -C lib test", "task build", r".\gradlew test", r".\gradlew.bat :app:compileDebugKotlin", "./gradlew build -x lint",
             "mvn -q test", "./mvnw verify", "cmake --build build", "ctest", "composer test", "vendor/bin/phpunit", "php -l index.php", "bundle exec rspec", "flutter analyze", "swift build", "bash -lc 'cd web && npm test'", "cmd /c npm test", "powershell -Command \"cargo check\"",
             r".\build.ps1 -Release", "./scripts/test.sh", "bash scripts/ci.sh", "cd web; npm test", "cd web && npm ci && npm run build", "RUST_BACKTRACE=1 cargo test", "$env:CI='1'; cargo test", "cross-env CI=1 jest", "cargo test;",
+            "timeout 60 cargo test", "timeout -k 5 60s npm test", "env CI=1 npm test", "nice -n 10 cargo check", "time cargo test", "npx dotenv -e .env -- npm test", "xvfb-run -a npx playwright test", "poetry run python -m pytest", "command cargo test", "uv run -m pytest", "corepack pnpm test",
         ] {
             assert!(is_check_command(c), "{c}");
         }
         for c in [
             "git status", "cargo run", "cargo fmt --check", "cargo add serde", "cargo --version", "cargo test -- --list", "cargo help test", "npm install", "npm ci", "npm run dev", "npm start", "npm run test:watch", "npm run lint", "npm run clean", "npx prettier --write .", "npx create-vite app", "yarn add jest", "npm init",
             "tsc --init", "tsc --watch", "npx vitest --watch", "python app.py", "python test.py", "pip install pytest", "uv pip install mypy", "uv sync", "uv add --dev pytest", "make clean", "make install", "just", "just --list", "go run .", "go mod tidy", "go get example.com/test", "dotnet run", "dotnet restore", "echo cargo test", "grep -rn 'cargo test' .", "cat build.sh",
-            "Get-Content test.ps1", "docker compose run app pytest", "gradle tasks", "mvn dependency:tree", "ls tests", "", "\"", "cargo",
+            "Get-Content test.ps1", "docker compose run app pytest", "docker exec web npm test", "ssh h cargo test", "kubectl exec p -- pytest", "watch -n 5 cargo test", "trap 'cargo test' EXIT", "tmux new -d 'cargo test'", "command -v pytest", "gradle tasks", "mvn dependency:tree", "ls tests", "", "\"", "cargo",
         ] {
             assert!(!is_check_command(c), "{c}");
         }

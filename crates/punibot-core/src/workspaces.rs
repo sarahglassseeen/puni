@@ -1,8 +1,10 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 use crate::config::{webui_dir, Config};
 use crate::state::WorkspaceScope;
@@ -253,14 +255,63 @@ fn read_roots() -> Vec<PathBuf> {
     out
 }
 
-/// Like [`resolve_scoped_path`] for reading: what is in [`read_roots`] may be
-/// read even in a restricted scope.
+/// Text with every accent in one piece with its letter, as it is typed on
+/// Windows. Files from a Mac, and some PDFs, have them in two; both look the
+/// same.
+pub fn composed(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes { Cow::Borrowed(text) } else { Cow::Owned(text.nfc().collect()) }
+}
+
+/// The path of what is there when names on disk have their accents in two
+/// pieces and `path` has not; `None` when that is not so. An exact name wins.
+fn on_disk(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_ascii() || path.exists() {
+        return None;
+    }
+    let same = |name: &std::ffi::OsStr| composed(&name.to_string_lossy()).to_lowercase();
+    let mut out = PathBuf::new();
+    let mut found = false;
+    let mut left = path.components();
+    for c in left.by_ref() {
+        let next = out.join(c);
+        if next.exists() {
+            out = next;
+            continue;
+        }
+        let want = same(c.as_os_str());
+        let mut like = fs::read_dir(&out).ok()?.flatten().map(|e| e.file_name()).filter(|n| same(n) == want);
+        match (like.next(), like.next()) {
+            (Some(name), None) => out.push(name),
+            _ => {
+                out = next;
+                break;
+            }
+        }
+        found = true;
+    }
+    // What is not there yet stays as it was written.
+    found.then(|| out.join(left.as_path()))
+}
+
+/// [`resolve_scoped_path`] for a tool that opens the file: it is found, too,
+/// when its name is written with the other kind of accents (see [`composed`]).
+pub fn resolve_file(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf, (u16, String)> {
+    let path = resolve_scoped_path(raw, scope)?;
+    match on_disk(&path) {
+        // (Looked at again: that folder may lead out of the workspace.)
+        Some(there) => resolve_scoped_path(&there.to_string_lossy(), scope).or(Ok(path)),
+        None => Ok(path),
+    }
+}
+
+/// Like [`resolve_file`] for reading: what is in [`read_roots`] may be read even
+/// in a restricted scope.
 pub fn resolve_read_path(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf, (u16, String)> {
-    match resolve_scoped_path(raw, scope) {
+    match resolve_file(raw, scope) {
         Err((403, msg)) => {
             let mut open = scope.clone();
             open.restrict_to_workspace = false;
-            let path = resolve_scoped_path(raw, &open)?;
+            let path = resolve_file(raw, &open)?;
             let allowed = read_roots().into_iter().any(|r| path_is_within(&fs::canonicalize(&r).unwrap_or(r), &path));
             if allowed {
                 Ok(path)
@@ -272,18 +323,104 @@ pub fn resolve_read_path(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf, (
     }
 }
 
+/// The user's temp folder as Git Bash names it.
+fn is_tmp(path: &str) -> bool {
+    path == "/tmp" || path.starts_with("/tmp/")
+}
+
+/// A path as Windows writes it, from the spellings a shell prints and a model
+/// passes on: `/c/x` (Git Bash), `/mnt/c/x` (WSL), `/cygdrive/c/x`, `~/x`, and
+/// `/tmp/x`, which is the user's temp folder in Git Bash.
+pub fn native_path(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with(['/', '\\'])) {
+        if let Some(home) = dirs::home_dir() {
+            return format!("{}{rest}", home.display());
+        }
+    }
+    if !cfg!(windows) || !t.starts_with('/') {
+        return t.to_string();
+    }
+    if is_tmp(t) {
+        return format!("{}{}", std::env::temp_dir().display(), &t[4..]);
+    }
+    for mount in ["/mnt/", "/cygdrive/", "/"] {
+        let Some(rest) = t.strip_prefix(mount) else { continue };
+        if let [drive, tail @ ..] = rest.as_bytes() {
+            if drive.is_ascii_alphabetic() && matches!(tail.first(), None | Some(b'/' | b'\\')) {
+                return format!("{}:/{}", drive.to_ascii_uppercase() as char, rest[1..].trim_start_matches(['/', '\\']));
+            }
+        }
+    }
+    t.to_string()
+}
+
+/// `path` with links, junctions and short names resolved as far as it exists;
+/// the part that does not exist yet stays as it is.
+fn canonical(path: &Path) -> PathBuf {
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut at = path.to_path_buf();
+    let mut links = 0;
+    // A server that is away is asked once, not for every folder of the path.
+    let network = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::DeviceNS(_)));
+    loop {
+        if let Ok(mut found) = fs::canonicalize(&at) {
+            found.extend(rest.iter().rev());
+            return found;
+        }
+        // A link to something that is not there yet: writing would create it.
+        if let Some(to) = fs::read_link(&at).ok().filter(|_| links < 8) {
+            links += 1;
+            at = at.parent().unwrap_or(&at).join(to);
+            continue;
+        }
+        match (at.file_name().map(ToOwned::to_owned), at.parent().map(Path::to_path_buf)) {
+            (Some(name), Some(parent)) if !network && !parent.as_os_str().is_empty() => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Why Windows would make something else of a path than a file with that name,
+/// and what to write instead: `note: a.md` is a hidden part of a file `note`,
+/// `nul.txt` leads nowhere, and `con` waits for somebody to type.
+fn not_a_file_name(raw: &str, path: &Path) -> Option<String> {
+    // (`C://x` is a path.)
+    if raw.split_once("://").is_some_and(|(scheme, _)| scheme.len() > 1 && scheme.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return Some(format!("{raw} is an address, not the path of a file"));
+    }
+    for c in path.components() {
+        let Component::Normal(name) = c else { continue };
+        let name = name.to_string_lossy();
+        let base = name.split([':', '.']).next().unwrap_or("").trim_end();
+        let low = base.to_lowercase();
+        let port = low.strip_prefix("com").or_else(|| low.strip_prefix("lpt")).is_some_and(|n| n.chars().count() == 1 && n.contains(|c: char| c.is_ascii_digit() || "¹²³".contains(c)));
+        if port || matches!(low.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$") {
+            return Some(format!("\"{name}\" cannot be a file: Windows keeps the name \"{base}\", with any ending, for a device. Use another name, such as \"_{}\"", name.replace(':', "-")));
+        }
+        let Some((front, behind)) = name.split_once(':') else { continue };
+        // `app.rs:12`, `app.rs:12:5`
+        let line = behind.split(':').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let line = if line { format!(" If a line is meant, give the path only up to \"{front}\" and the line by itself (read_file: offset).") } else { String::new() };
+        return Some(format!("\"{name}\" cannot be a file name: on Windows what follows the ':' would go into a hidden part of the file \"{front}\". Use a name such as \"{}\".{line}", name.replace(": ", " - ").replace(':', "-")));
+    }
+    None
+}
+
+/// The file a path of a tool call means, seen from the chat's folder. In a
+/// restricted scope it has to lie in that folder, or in the user's temp folder:
+/// scratch files go there, and commands write there anyway. (A chat whose own
+/// folder lies in the temp folder reaches the rest of it only as `/tmp/x`.)
 pub fn resolve_scoped_path(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf, (u16, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err((400, "missing path".to_string()));
     }
     let root = PathBuf::from(&scope.project_path);
-    let candidate = PathBuf::from(trimmed);
-    let joined = if candidate.is_absolute() {
-        candidate
-    } else {
-        root.join(candidate)
-    };
+    let joined = root.join(native_path(trimmed));
     let mut normalized = PathBuf::new();
     for comp in joined.components() {
         match comp {
@@ -294,14 +431,29 @@ pub fn resolve_scoped_path(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf,
             other => normalized.push(other),
         }
     }
-    let resolved = fs::canonicalize(&normalized).unwrap_or(normalized);
-    if scope.restrict_to_workspace {
-        let canon_root = fs::canonicalize(&root).unwrap_or(root);
-        if !path_is_within(&canon_root, &resolved) {
-            return Err((403, "Path is outside the workspace boundary".to_string()));
+    // Before anything looks at the disk: to open `con` never returns.
+    if cfg!(windows) {
+        if let Some(why) = not_a_file_name(trimmed, &normalized) {
+            return Err((400, why));
         }
     }
-    Ok(resolved)
+    // "C:x" is seen from whatever folder this program runs in.
+    let nowhere = matches!(normalized.components().next(), Some(Component::Prefix(_))) && !normalized.has_root();
+    if scope.restrict_to_workspace {
+        // A new file in a folder that leads elsewhere is outside, too.
+        let (home, real, temp) = (canonical(&root), canonical(&normalized), canonical(&std::env::temp_dir()));
+        let scratch = path_is_within(&temp, &real) && (is_tmp(trimmed) || !path_is_within(&temp, &home));
+        if nowhere || !path_is_within(&home, &real) && !scratch {
+            return Err((
+                403,
+                format!("Path is outside the workspace boundary: {}. In this chat you may only use files below {}, and /tmp for scratch files.", clean_win_path(&real), clean_win_path(&home)),
+            ));
+        }
+    }
+    if nowhere && normalized.components().nth(1).is_some() {
+        return Err((400, format!("{trimmed} would be a file on the drive {}, in whatever folder is open there. Leave out the ':' if it belongs to the name, or write the whole path", trimmed.get(..2).unwrap_or(trimmed))));
+    }
+    Ok(fs::canonicalize(&normalized).unwrap_or(normalized))
 }
 
 /// True when `candidate` is `root` or inside it. Compares whole path components,
@@ -351,6 +503,149 @@ mod boundary_tests {
         assert!(resolve_scoped_path("../outside.txt", &open).is_ok());
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&sibling);
+    }
+
+    /// `C:\Users\x` the way Git Bash prints it.
+    #[cfg(windows)]
+    fn unix(p: &Path) -> String {
+        let s = clean_win_path(p).replace('\\', "/");
+        format!("/{}{}", s[..1].to_lowercase(), &s[2..])
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_of_other_shells_are_the_same_files() {
+        let dir = std::env::temp_dir().join(format!("punibot-native-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "x").unwrap();
+        let scope = WorkspaceScope::new(&dir.to_string_lossy(), true);
+        let want = fs::canonicalize(dir.join("a.txt")).unwrap();
+        let git_bash = unix(&dir.join("a.txt"));
+        for spelled in [git_bash.clone(), format!("/mnt{git_bash}"), format!("/cygdrive{git_bash}"), "./a.txt".into()] {
+            assert_eq!(resolve_scoped_path(&spelled, &scope).unwrap(), want, "{spelled}");
+        }
+        assert_eq!(native_path("/c"), "C:/");
+        assert_eq!(native_path("/d/x y/z.rs"), "D:/x y/z.rs");
+        assert_eq!(native_path("~/a"), format!("{}/a", dirs::home_dir().unwrap().display()));
+        for other in ["src/c/x", "/usr/bin/x", "/code/x", "~user/x", "/tmpx/a", r"C:\x", r"\\server\c\x"] {
+            assert_eq!(native_path(other), other);
+        }
+        // Refused, and it says where the chat may work.
+        let (code, why) = resolve_scoped_path("/c/Windows/win.ini", &scope).unwrap_err();
+        assert!(code == 403 && why.contains(r"C:\Windows\win.ini") && why.contains(&clean_win_path(&fs::canonicalize(&dir).unwrap())), "{why}");
+        assert!(resolve_read_path("/c/Windows/win.ini", &scope).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_windows_reads_otherwise_are_refused_at_once() {
+        let dir = std::env::temp_dir().join(format!("punibot-names-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let full = clean_win_path(&fs::canonicalize(&dir).unwrap());
+        for restricted in [true, false] {
+            let scope = WorkspaceScope::new(&dir.to_string_lossy(), restricted);
+            for (name, instead) in [
+                ("Báo cáo: tháng 12.md", "\"Báo cáo - tháng 12.md\""),
+                ("sub/họp 10:30.md", "\"họp 10-30.md\""),
+                ("a.txt::$DATA", "\"a.txt--$DATA\""),
+                ("note:x/y.md", "\"note-x\""),
+                ("a.txt:12", "up to \"a.txt\""),
+                ("a.txt:12:5", "offset"),
+                ("con", "\"_con\""),
+                ("sub/AUX.md", "\"_AUX.md\""),
+                ("nul.tar.gz", "\"_nul.tar.gz\""),
+                ("com1.txt", "device"),
+                ("lpt9", "device"),
+                ("nul .txt", "device"),
+                ("https://a.b/c.md", "address"),
+            ] {
+                for spelled in [name.to_string(), format!("{full}\\{name}"), format!(r"\\?\{full}\{}", name.replace('/', "\\"))] {
+                    let (code, why) = resolve_scoped_path(&spelled, &scope).unwrap_err();
+                    assert!(code == 400 && (why.contains(instead) || spelled != name && instead == "address"), "{spelled}: {why}");
+                }
+            }
+            for fine in ["console.log", "com10.txt", "common", "null", "auxiliary/x", "prnt.md", "a.con", "com.md", "nul-1"] {
+                assert!(resolve_scoped_path(fine, &scope).is_ok(), "{fine}");
+            }
+            for fine in [format!("{full}\\x.txt"), format!("{}/x.txt", full.replace('\\', "/")), full.replacen(":\\", "://", 1), format!(r"\\?\{full}\x.txt")] {
+                assert!(resolve_scoped_path(&fine, &scope).is_ok(), "{fine}");
+            }
+            assert_eq!(resolve_scoped_path("D: kế hoạch.md", &scope).unwrap_err().0, if restricted { 403 } else { 400 });
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_with_accents_in_two_pieces_are_found() {
+        let dir = std::env::temp_dir().join(format!("punibot-accents-{}", uuid::Uuid::new_v4().simple()));
+        let apart = |t: &str| t.nfd().collect::<String>();
+        fs::create_dir_all(dir.join(apart("Tài liệu"))).unwrap();
+        fs::write(dir.join(apart("Tài liệu")).join(apart("kế hoạch.txt")), "x").unwrap();
+        let scope = WorkspaceScope::new(&dir.to_string_lossy(), true);
+        let there = |raw: &str| resolve_file(raw, &scope).unwrap();
+        assert_eq!(fs::read_to_string(there("Tài liệu/kế hoạch.txt")).unwrap(), "x");
+        assert_eq!(resolve_read_path("Tài liệu/kế hoạch.txt", &scope).unwrap(), there("Tài liệu/kế hoạch.txt"));
+        if cfg!(windows) {
+            assert!(there("tài liệu/KẾ HOẠCH.txt").exists());
+        }
+        // A new file goes into the folder that is there, with the name it was given.
+        let new = there("Tài liệu/báo cáo/tháng 1.md");
+        assert!(new.ends_with(Path::new(&apart("Tài liệu")).join("báo cáo").join("tháng 1.md")), "{}", new.display());
+        // The exact name wins.
+        fs::write(dir.join("Tài liệu").with_extension("txt"), "1").unwrap();
+        fs::write(dir.join(apart("Tài liệu.txt")), "2").unwrap();
+        assert_eq!((fs::read_to_string(there("Tài liệu.txt")).unwrap(), fs::read_to_string(there(&apart("Tài liệu.txt"))).unwrap()), ("1".into(), "2".into()));
+        assert!(!there("Tài liệu/không có.txt").exists() && !there("không/có.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_temp_folder_is_scratch_space_and_nothing_else_opens() {
+        let temp = std::env::temp_dir();
+        // A chat whose folder is elsewhere; it need not exist.
+        let scope = WorkspaceScope::new(if cfg!(windows) { r"C:\punibot-no-such-project\app" } else { "/punibot-no-such-project/app" }, true);
+        let name = format!("punibot-{}.py", uuid::Uuid::new_v4().simple());
+        for spelled in [format!("/tmp/{name}"), temp.join(&name).to_string_lossy().to_string(), format!("/tmp/new folder/../{name}")] {
+            let p = resolve_scoped_path(&spelled, &scope).unwrap();
+            assert!(path_is_within(&temp, &p) && p.ends_with(&name), "{spelled}: {}", p.display());
+        }
+        assert!(resolve_scoped_path("src/new.rs", &scope).is_ok());
+        let up = temp.parent().unwrap().join("x.txt").to_string_lossy().to_string();
+        for outside in ["/tmp/../x.txt", "/tmp/a/../../x.txt", "../other/x.txt", "~/x.txt", "../app2/x.txt", &up, &format!("{}2/x.txt", temp.to_string_lossy().trim_end_matches(['/', '\\']))] {
+            assert_eq!(resolve_scoped_path(outside, &scope).unwrap_err().0, 403, "{outside}");
+        }
+        if cfg!(windows) {
+            for outside in [r"\\localhost\C$\Windows\x", r"\\?\C:\Windows\x", r"\\.\C:\Windows\x", r"C:\punibot-no-such-project\app.\..\x", r"C:\punibot-no-such-project\app..\x", r"C:x.txt", "/c", "C:/"] {
+                assert!(resolve_scoped_path(outside, &scope).is_err(), "{outside}");
+            }
+        }
+        // A chat that works in the temp folder does not reach its neighbours by going up.
+        let inside = WorkspaceScope::new(&temp.join("punibot-no-such-chat").to_string_lossy(), true);
+        assert!(resolve_scoped_path(&format!("../{name}"), &inside).is_err() && resolve_scoped_path(&temp.join(&name).to_string_lossy(), &inside).is_err());
+        assert!(resolve_scoped_path(&format!("/tmp/{name}"), &inside).is_ok());
+    }
+
+    /// A junction inside the workspace leads out of it, for files that are
+    /// there and for new ones.
+    #[cfg(windows)]
+    #[test]
+    fn junctions_do_not_lead_out() {
+        let base = std::env::temp_dir().join(format!("punibot-junction-{}", uuid::Uuid::new_v4().simple()));
+        let (ws, other) = (base.join("ws"), base.join("other"));
+        fs::create_dir_all(ws.join("real")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("there.txt"), "x").unwrap();
+        let link = |name: &str, to: &Path| std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(ws.join(name)).arg(to).output().unwrap().status.success();
+        assert!(link("out", &other) && link("in", &ws.join("real")));
+        let scope = WorkspaceScope::new(&ws.to_string_lossy(), true);
+        for p in ["out/there.txt", "out/new.txt", "out/deep/new.txt", "out./new.txt", "OUT/new.txt", "real/../out/new.txt"] {
+            assert_eq!(resolve_scoped_path(p, &scope).unwrap_err().0, 403, "{p}");
+        }
+        assert!(resolve_scoped_path("in/new.txt", &scope).is_ok() && resolve_scoped_path("real/deep/new.txt", &scope).is_ok());
+        let _ = fs::remove_dir(ws.join("out"));
+        let _ = fs::remove_dir(ws.join("in"));
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

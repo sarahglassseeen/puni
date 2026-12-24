@@ -53,7 +53,9 @@ pub struct Waiting {
     pub tool: String,
     /// What the call will do, in one line (or the whole command).
     pub summary: String,
-    /// Why it is asked although the mode asks little: what would be lost.
+    /// Why it is asked although the mode asks little: what would be lost
+    /// ("deletes a folder"), or a whole sentence when a rule of the owner wants
+    /// it. That one begins with a capital letter.
     pub why: String,
     /// What "allow for this chat" would cover ("cargo test"); empty when this
     /// has to be asked every time.
@@ -96,14 +98,15 @@ pub fn is_read_only_command(cmd: &str, shell: Option<&str>) -> bool {
 /// Files whose change reaches beyond the task: they decide what runs later,
 /// who may sign in, or how PUNI itself behaves.
 pub fn protected_path(path: &Path) -> Option<&'static str> {
-    let clean = crate::workspaces::clean_win_path(path).replace('/', "\\").to_lowercase();
+    // (`\\localhost\C$\…` and a short name are the same file.)
+    let clean = crate::workspaces::clean_win_path(&crate::rules::real_path(path)).replace('/', "\\").to_lowercase();
     let data = crate::workspaces::clean_win_path(&crate::config::data_dir()).replace('/', "\\").to_lowercase();
     if let Some(rest) = clean.strip_prefix(&data).and_then(|r| r.strip_prefix('\\')) {
         if rest == "config.json" || rest == "desktop.json" || rest.starts_with("auth\\") || rest.starts_with("plugin-data\\") {
             return Some("changes PUNI's own settings or sign-ins");
         }
         // The owner's rules and which project rules they approved: changed in Settings only.
-        if rest == "rules.md" || rest == "rules-trust.json" {
+        if rest == "rules.md" || rest == "rules-trust.json" || rest == "rules-held.md" {
             return Some("changes the owner's rules");
         }
     }
@@ -189,7 +192,14 @@ pub fn decide(g: &Gate, tool: &str, args: &Value) -> Decision {
         if !is_read_only_command(command, s("shell")) {
             let dialect = crate::tools::shell_pick::pick(command, s("shell")).map(|p| p.dialect()).unwrap_or(command_risk::Dialect::PowerShell);
             let cwd = s("working_dir").filter(|d| !d.trim().is_empty()).and_then(|d| crate::workspaces::resolve_scoped_path(d.trim(), g.scope).ok()).unwrap_or_else(|| std::path::PathBuf::from(&g.scope.project_path));
-            if let Some(why) = command_risk::touched_paths(command, dialect, Some(&cwd)).iter().find_map(|p| protected_path(&crate::rules::real_path(p))) {
+            let touched = command_risk::touched_paths(command, dialect, Some(&cwd));
+            // A wildcard also stands for what it matches: `<data>/*.json`.
+            let until = std::time::Instant::now() + super::command_files::LOOK;
+            let mut each = touched.iter().flat_map(|p| {
+                let itself = p.to_string_lossy().contains(['*', '?']).then(|| super::command_files::resolved(p));
+                itself.into_iter().chain(super::command_files::real_until(p, true, false, until).0)
+            });
+            if let Some(why) = each.find_map(|p| protected_path(&p)) {
                 return final_ask(why);
             }
         }
@@ -289,19 +299,19 @@ pub fn detail(tool: &str, args: &Value) -> String {
         d.lines().enumerate().filter_map(|(i, l)| if l.starts_with("@@ -") { (i > 0).then(|| "@@".to_string()) } else { Some(l.to_string()) }).collect()
     };
     let lines = match tool {
+        // The second call of a write that was turned down holds no text.
+        "write_file" if args.get("content").is_none() && args.get("confirm").and_then(Value::as_bool) == Some(true) => vec![say!("(the text of the call before, which was held back because the whole file would be replaced)", "(nội dung của lần gọi trước, bị giữ lại vì sẽ thay toàn bộ tệp)")],
         "write_file" => diff("", text(args, &["content"])),
         "edit_file" => diff(text(args, &["old_text"]), text(args, &["new_text"])),
-        "apply_patch" => match args.get("edits").and_then(Value::as_array) {
-            Some(edits) => edits
-                .iter()
-                .flat_map(|e| {
-                    let to = text(e, &["new_path"]);
-                    let head = format!("@@ {} {}{}", text(e, &["action"]), text(e, &["path"]), if to.is_empty() { String::new() } else { format!(" → {to}") });
-                    std::iter::once(head).chain(diff(text(e, &["old_text"]), text(e, &["new_text"])))
-                })
-                .collect(),
-            None => text(args, &["patch"]).lines().map(str::to_string).collect(),
-        },
+        // (Both may be given, and both are done.)
+        "apply_patch" => {
+            let edits = args.get("edits").and_then(Value::as_array).into_iter().flatten().flat_map(|e| {
+                let to = text(e, &["new_path"]);
+                let head = format!("@@ {} {}{}", text(e, &["action"]), text(e, &["path"]), if to.is_empty() { String::new() } else { format!(" → {to}") });
+                std::iter::once(head).chain(diff(text(e, &["old_text"]), text(e, &["new_text"])))
+            });
+            text(args, &["patch", "input", "diff", "patch_text"]).lines().map(str::to_string).chain(edits).collect()
+        }
         _ => Vec::new(),
     };
     shown(lines.join("\n"))
@@ -326,11 +336,8 @@ pub fn summary(tool: &str, args: &Value) -> String {
         "edit_file" => format!("Edit {}", s("path")),
         "apply_patch" => {
             let dir = s("working_dir");
-            let mut paths: Vec<String> = args.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|e| e.get("path").and_then(Value::as_str).map(str::to_string)).collect();
-            paths.dedup();
-            if paths.is_empty() {
-                paths = s("patch").lines().filter_map(|l| l.strip_prefix("*** ").and_then(|r| r.split_once("File: ")).map(|(_, p)| p.to_string())).collect();
-            }
+            // As the tool itself reads it.
+            let paths = crate::tools::patch::paths(args);
             format!("Patch {}", paths.iter().map(|p| if dir.is_empty() { p.clone() } else { Path::new(&dir).join(p).to_string_lossy().into_owned() }).collect::<Vec<_>>().join(", "))
         }
         "coding_agent" => format!("Hand to {}: {}", s("agent"), s("task")),
@@ -553,6 +560,10 @@ mod tests {
         let d = detail("edit_file", &json!({ "path": "a.rs", "old_text": "fn a() {\n    1\n}", "new_text": "fn a() {\n    2\n}" }));
         assert_eq!(d, " fn a() {\n-    1\n+    2\n }");
         assert_eq!(detail("write_file", &json!({ "path": "a.txt", "content": "một\nhai\n" })), "+một\n+hai");
+        // Both parts of a call are done, and both are shown.
+        let both = json!({ "patch": "*** Begin Patch\n*** Delete File: quan-trong.txt\n*** End Patch", "edits": [{ "path": "ghi-chu.txt", "action": "replace", "old_text": "hai", "new_text": "HAI" }] });
+        assert_eq!(summary("apply_patch", &both), "Patch quan-trong.txt, ghi-chu.txt");
+        assert!(detail("apply_patch", &both).contains("*** Delete File: quan-trong.txt") && detail("apply_patch", &both).contains("+HAI"));
         let d = detail("apply_patch", &json!({ "edits": [{ "path": "a.rs", "action": "replace", "old_text": "x", "new_text": "y" }, { "path": "b.rs", "action": "move", "new_path": "c.rs" }, { "path": "d.rs", "action": "delete" }] }));
         assert_eq!(d, "@@ replace a.rs\n-x\n+y\n@@ move b.rs → c.rs\n@@ delete d.rs");
         assert_eq!(detail("apply_patch", &json!({ "patch": "*** Begin Patch\n*** Delete File: a\n*** End Patch" })).lines().count(), 3);
@@ -572,6 +583,38 @@ mod tests {
         call.abort();
         assert!(call.await.is_err() && pending(&chat).is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_command_reaches_what_matters_more_in_every_shape() {
+        let scope = WorkspaceScope::new(r"C:\work\app", true);
+        let ex = ExecToolConfig::default();
+        let data = crate::config::data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("config.json"), "{}").unwrap();
+        let dir = data.to_string_lossy().replace('\\', "/");
+        let asks = |c: &str| matches!(decide(&gate("auto", &scope, &ex, &[], true), "exec", &json!({ "command": c.replace("DATA", &dir), "shell": "bash" })), Decision::Ask { why, .. } if !why.is_empty());
+        for c in ["> DATA/RULES.md", "for f in DATA/*.json; do : > \"$f\"; done", "D=DATA; echo x > $D/config.json", "GIT_PAGER=cat git push -uf origin x", "FOO=1 git reset --hard", "bash <<'EOF'\nrm -rf src\nEOF", "echo 'rm -rf src' | sh"] {
+            assert!(asks(c), "{c}");
+        }
+        // Behind a wildcard there may be a link to them.
+        if cfg!(windows) {
+            let dir = std::env::temp_dir().join(format!("puni-link-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let link = dir.join("j");
+            let mut made = std::process::Command::new("cmd");
+            crate::proc::hide_std(&mut made);
+            // (cmd.exe takes a slash in a path for a switch.)
+            assert!(made.args(["/c", "mklink", "/J"]).arg(&link).arg(data.to_string_lossy().replace('/', "\\")).output().unwrap().status.success());
+            let c = format!("sed -i s/a/b/ {}/*/config.json", dir.to_string_lossy().replace('\\', "/"));
+            let asked = asks(&c);
+            let _ = std::fs::remove_dir(&link);
+            let _ = std::fs::remove_dir(&dir);
+            assert!(asked, "{c}");
+        }
+        for c in ["cat DATA/RULES.md", "echo x > DATA/workspace/a.md", "FOO=1 npm test", "bash <<'EOF'\nls\nEOF", "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; ls \"$tmp\"", "timeout 60 npm test", "npx concurrently 'npm run dev' 'npm run api'"] {
+            assert!(!asks(c), "{c}");
+        }
     }
 
     #[test]

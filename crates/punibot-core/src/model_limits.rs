@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -108,12 +108,33 @@ struct Entry {
     /// Request fields the model refused.
     refused: BTreeSet<String>,
     refused_ms: i64,
+    /// Pictures of this weight (bytes) were too heavy for the server, and when.
+    heavy: u64,
+    heavy_ms: i64,
+    /// Tools, pictures or a thinking level were refused, and when. Relays send
+    /// one model to several servers, and one of them may be set up wrongly: this
+    /// is kept in memory only and forgotten after an hour.
+    #[serde(skip)]
+    briefly: BTreeMap<String, i64>,
+    /// The thinking level that was found instead of a refused one.
+    #[serde(skip)]
+    instead: BTreeMap<String, String>,
+    /// Output that worked after more was refused without a word why, and when.
+    /// In memory and for an hour as well: it may have been something else.
+    #[serde(skip)]
+    guess: (u32, i64),
     /// A server of the user's own: kept in memory only.
     #[serde(skip)]
     local: bool,
 }
 
 const DAY_MS: i64 = 86_400_000;
+const HOUR_MS: i64 = 3_600_000;
+/// What a model can hardly do without, and what the user chose: see
+/// [`Entry::briefly`]. `effort:<level>` is one thinking level.
+fn is_brief(field: &str) -> bool {
+    matches!(field, "tools" | "images" | "reasoning_effort" | "reasoning") || field.starts_with("effort:")
+}
 
 impl Entry {
     /// Limits change (plans, server settings): what is old is asked again.
@@ -126,6 +147,15 @@ impl Entry {
         }
         if now - self.refused_ms > 14 * DAY_MS {
             self.refused.clear();
+        }
+        if now - self.heavy_ms > DAY_MS {
+            self.heavy = 0;
+        }
+        // Earlier versions wrote these down for two weeks.
+        self.refused.retain(|f| !is_brief(f));
+        self.briefly.retain(|_, at| now - *at <= HOUR_MS);
+        if now - self.guess.1 > HOUR_MS {
+            self.guess = (0, 0);
         }
         self
     }
@@ -219,11 +249,54 @@ pub fn learn_output(rt: &ResolvedModelRuntime, tokens: u64) {
     });
 }
 
+/// The server refused a request with pictures of this weight.
+pub fn learn_heavy(rt: &ResolvedModelRuntime, bytes: u64) {
+    let less = Some(entry(rt).heavy).filter(|h| *h > 0).map_or(bytes, |h| h.min(bytes));
+    change(&rt.model, &rt.api_base, false, |e| {
+        e.heavy = less;
+        e.heavy_ms = now();
+    });
+}
+
+/// Less than this is sent to it in pictures; 0: nothing was refused lately.
+pub fn heavy(rt: &ResolvedModelRuntime) -> u64 {
+    entry(rt).heavy
+}
+
+/// This much output worked where more was refused without a word why.
+pub fn guess_output(rt: &ResolvedModelRuntime, tokens: u32) {
+    change(&rt.model, &rt.api_base, true, |e| e.guess = (tokens, now()));
+}
+
+/// The server does not take this thinking level; `instead` is what was found
+/// for it. Kept for an hour, and only for this level.
+pub fn learn_level(rt: &ResolvedModelRuntime, level: &str, instead: Option<&str>) {
+    learn_refused(rt, &format!("effort:{level}"));
+    change(&rt.model, &rt.api_base, true, |e| {
+        match instead {
+            Some(i) => e.instead.insert(level.to_string(), i.to_string()),
+            None => e.instead.remove(level),
+        };
+    });
+}
+
+/// `None`: this thinking level was not refused lately. Else what was found
+/// instead, when something was.
+pub fn instead_of_level(rt: &ResolvedModelRuntime, level: &str) -> Option<Option<String>> {
+    let (e, level) = (entry(rt), level.to_lowercase());
+    e.briefly.contains_key(&format!("effort:{level}")).then(|| e.instead.get(&level).cloned())
+}
+
 /// The model or the server refused a request field (see
 /// [`crate::model_errors::refused_field`]). Returns false when that was known,
-/// so a field is dropped once and not for ever.
+/// so a field is dropped once and not for ever. Tools, pictures and thinking
+/// levels are kept for an hour and never written down.
 pub fn learn_refused(rt: &ResolvedModelRuntime, field: &str) -> bool {
     let mut fresh = false;
+    if is_brief(field) {
+        change(&rt.model, &rt.api_base, true, |e| fresh = e.briefly.insert(field.to_string(), now()).is_none_or(|at| now() - at > HOUR_MS));
+        return fresh;
+    }
     change(&rt.model, &rt.api_base, false, |e| {
         fresh = e.refused.insert(field.to_string());
         e.refused_ms = now();
@@ -231,8 +304,29 @@ pub fn learn_refused(rt: &ResolvedModelRuntime, field: &str) -> bool {
     fresh
 }
 
+/// The model took after all what it had refused.
+pub fn forget_refused(rt: &ResolvedModelRuntime, field: &str) {
+    if refused(rt).contains(field) {
+        change(&rt.model, &rt.api_base, is_brief(field), |e| {
+            e.refused.remove(field);
+            e.briefly.remove(field);
+        });
+    }
+}
+
 pub fn refused(rt: &ResolvedModelRuntime) -> BTreeSet<String> {
-    entry(rt).refused
+    let e = entry(rt);
+    e.refused.into_iter().chain(e.briefly.into_keys()).collect()
+}
+
+/// Whether a model is known to call tools: a server that says otherwise is set
+/// up wrongly or was the wrong one.
+pub fn surely_takes_tools(model: &str) -> bool {
+    const NAMES: [&str; 20] = [
+        "deepseek-v3", "deepseek-v4", "deepseek-flash", "gpt-4", "gpt-5", "gpt-6", "claude", "gemini-2", "gemini-3", "qwen3", "qwen4", "glm-4", "glm-5", "kimi-k2", "kimi-k3", "minimax-m", "grok-4", "mistral-large", "devstral", "gpt-oss",
+    ];
+    let m = plain(model);
+    NAMES.iter().any(|n| m.contains(n))
 }
 
 // ---------------------------------------------------------------- the limits of a call
@@ -269,6 +363,9 @@ pub fn refresh(rt: &mut ResolvedModelRuntime) {
     } else if e.output > 0 {
         rt.max_tokens = rt.max_tokens.min(e.output);
     }
+    if e.guess.0 > 0 && rt.max_tokens > 0 {
+        rt.max_tokens = rt.max_tokens.min(e.guess.0);
+    }
 }
 
 /// How much output to ask for when the user has not said: room for thinking
@@ -281,7 +378,16 @@ fn auto_output(rt: &ResolvedModelRuntime, most: Option<u32>) -> u32 {
     }
     let thinks_long = matches!(rt.reasoning_effort.as_deref().map(str::to_lowercase).as_deref(), Some("high" | "xhigh" | "max"));
     let claude = plain(&rt.model).contains("claude");
-    let want = if thinks_long || claude { 64_000 } else { 32_000 };
+    let quiet = rt.reasoning_effort.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("none"));
+    let want = if crate::providers::is_deepseek_v4(&rt.model) && !quiet {
+        // Its thinking counts as output and can take most of 64,000: DeepSeek
+        // itself asks for this much.
+        256_000
+    } else if thinks_long || claude {
+        64_000
+    } else {
+        32_000
+    };
     let cap = most.unwrap_or(DEFAULT_OUTPUT);
     want.min(cap).min((rt.context_window_tokens / 2).max(1_024))
 }
@@ -293,7 +399,9 @@ pub fn larger_output(rt: &ResolvedModelRuntime) -> Option<u32> {
         return None;
     }
     let e = entry(rt);
-    let most = [e.output, e.listed_output, known(&rt.model).map_or(0, |t| t.1)].into_iter().find(|o| *o > 0).unwrap_or(32_000);
+    // A small guess may be far too low: up to what most servers allow is tried.
+    let guess = if e.guess.0 > 0 { e.guess.0.saturating_mul(4).min(64_000).max(e.guess.0) } else { 0 };
+    let most = [guess, e.output, e.listed_output, known(&rt.model).map_or(0, |t| t.1)].into_iter().find(|o| *o > 0).unwrap_or(32_000);
     let next = rt.max_tokens.saturating_mul(4).max(32_000).min(most).min(rt.context_window_tokens / 2);
     (next > rt.max_tokens + rt.max_tokens / 4).then_some(next)
 }
@@ -550,10 +658,66 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_of_tools_is_kept_for_an_hour_and_in_memory() {
+        let r = rt("m", "https://brief.example/v1", None);
+        assert!(learn_refused(&r, "tools") && !learn_refused(&r, "tools"));
+        assert!(refused(&r).contains("tools"));
+        let e = entry(&r);
+        assert!(!serde_json::to_string(&e).unwrap().contains("tools"), "never written down");
+        assert!(e.fresh(now() + HOUR_MS + 1_000).briefly.is_empty());
+        forget_refused(&r, "tools");
+        assert!(refused(&r).is_empty() && learn_refused(&r, "tools"));
+        // What an earlier version wrote down for two weeks.
+        let old: Entry = serde_json::from_value(json!({ "refused": ["temperature", "tools"], "refusedMs": now() })).unwrap();
+        assert_eq!(old.fresh(now()).refused, ["temperature".to_string()].into());
+        for (model, yes) in [("deepseek-ai/deepseek-v4.1-flash-1017", true), ("deepseek-v4-1-flash-1017", true), ("Qwen/Qwen3-Coder", true), ("gemma:2b", false), ("llama3:8b", false)] {
+            assert_eq!(surely_takes_tools(model), yes, "{model}");
+        }
+    }
+
+    #[test]
+    fn deepseek_gets_room_to_think() {
+        let of = |effort: Option<&str>| rt("deepseek-ai/deepseek-v4.1-flash-1017", "https://relay.example/v1", effort);
+        assert_eq!((of(None).max_tokens, of(Some("max")).max_tokens, of(Some("none")).max_tokens), (256_000, 256_000, 32_000));
+        assert!(crate::context::input_budget(&of(Some("max"))) >= 970_000, "the conversation keeps its room");
+        assert_eq!(rt("gpt-5.2", "https://relay.example/v1", Some("max")).max_tokens, 64_000);
+        assert_eq!(rt("deepseek-chat", "https://relay.example/v1", None).max_tokens, 32_000);
+    }
+
+    #[test]
+    fn a_refused_level_and_a_guess_last_an_hour_and_are_never_written_down() {
+        let mut c = crate::config::Config::default();
+        c.agents.defaults.provider = "box".into();
+        c.agents.defaults.model = "deepseek-v4.1-flash".into();
+        let base = format!("https://relay-{}.example/v1", uuid::Uuid::new_v4().simple());
+        c.providers.insert("box".into(), crate::config::ProviderConfig { api_key: Some("k".into()), api_base: Some(base.clone()), ..Default::default() });
+        let mut rt = crate::config::resolve_model_runtime(&c, None);
+        assert_eq!((rt.max_tokens, instead_of_level(&rt, "xhigh")), (256_000, None));
+        learn_level(&rt, "xhigh", Some("high"));
+        learn_level(&rt, "max", None);
+        guess_output(&rt, 64_000);
+        assert_eq!((instead_of_level(&rt, "XHigh"), instead_of_level(&rt, "max"), instead_of_level(&rt, "low")), (Some(Some("high".into())), Some(None), None));
+        assert!(refused(&rt).contains("effort:xhigh") && !refused(&rt).contains("reasoning_effort"));
+        refresh(&mut rt);
+        assert_eq!((rt.max_tokens, larger_output(&rt)), (64_000, None), "not more than what worked");
+        guess_output(&rt, 8_000);
+        refresh(&mut rt);
+        assert_eq!((rt.max_tokens, larger_output(&rt)), (8_000, Some(32_000)), "it was only a guess");
+        let e = entry(&rt);
+        let written = serde_json::to_string(&e).unwrap();
+        assert!(!written.contains("xhigh") && !written.contains("8000"), "{written}");
+        let later = e.fresh(now() + HOUR_MS + 1_000);
+        assert!(later.briefly.is_empty() && later.guess == (0, 0));
+        // What the server named counts for the day.
+        learn_output(&rt, 65_536);
+        assert!(serde_json::to_string(&entry(&rt)).unwrap().contains("65536"));
+    }
+
+    #[test]
     fn old_knowledge_is_dropped() {
-        let e = Entry { window: 5, output: 6, learned_ms: 0, listed_window: 7, listed_output: 8, listed_ms: 10 * DAY_MS, refused: ["x".to_string()].into(), refused_ms: 0, local: false };
+        let e = Entry { window: 5, output: 6, listed_window: 7, listed_output: 8, listed_ms: 10 * DAY_MS, refused: ["x".to_string()].into(), briefly: [("tools".to_string(), 0)].into(), guess: (9, 0), ..Default::default() };
         let f = e.fresh(15 * DAY_MS);
-        assert_eq!((f.window, f.listed_window, f.refused.len()), (0, 7, 0));
+        assert_eq!((f.window, f.listed_window, f.refused.len(), f.briefly.len(), f.guess), (0, 7, 0, 0, (0, 0)));
     }
 
     #[test]

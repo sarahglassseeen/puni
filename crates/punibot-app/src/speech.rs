@@ -327,12 +327,27 @@ pub struct Heard(tokio::sync::mpsc::UnboundedReceiver<Job>, Arc<Shared>);
 
 #[cfg(test)]
 impl Heard {
-    /// The lines since the last call; after it they have been said.
+    /// The lines since the last call that were not stopped; after it they have been said.
     pub fn take(&mut self) -> Vec<String> {
+        self.jobs().into_iter().map(|(text, _)| text).collect()
+    }
+
+    /// The same with what is shown while they are said.
+    pub fn captions(&mut self) -> Vec<String> {
+        self.jobs().into_iter().filter_map(|(_, caption)| caption).collect()
+    }
+
+    fn jobs(&mut self) -> Vec<(String, Option<String>)> {
         let mut out = Vec::new();
-        while let Ok(Job::Say { text, .. } | Job::Line { text, .. }) = self.0.try_recv() {
+        while let Ok(job) = self.0.try_recv() {
             self.1.pending.fetch_sub(1, Ordering::SeqCst);
-            out.push(text);
+            let (Job::Say { generation, .. } | Job::Line { generation, .. }) = job;
+            if generation == self.1.generation.load(Ordering::SeqCst) {
+                out.push(match job {
+                    Job::Say { text, caption, .. } => (text, caption),
+                    Job::Line { text, .. } => (text, None),
+                });
+            }
         }
         out
     }

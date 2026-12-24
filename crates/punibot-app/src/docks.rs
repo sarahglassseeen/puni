@@ -183,7 +183,9 @@ impl Docks {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     icons::show(ui, Icon::ALERT, 16.0, p.warn);
-                    ui.add(egui::Label::new(RichText::new(t.approval_why.replace("{x}", &approval_vi::why(&w.why))).size(13.0).color(p.body)).wrap());
+                    let whole = w.why.starts_with(char::is_uppercase);
+                    let why = if whole { ended(&w.why) } else { t.approval_why.replace("{x}", &approval_vi::why(&w.why)) };
+                    ui.add(egui::Label::new(RichText::new(why).size(13.0).color(p.body)).wrap());
                 });
             }
             ui.add_space(12.0);
@@ -622,9 +624,26 @@ pub fn demo(rt: &punibot_core::runtime::Runtime, state: &std::sync::Arc<punibot_
     }
 }
 
+/// A sentence with the stop it needs: none behind one that ends with a quoted
+/// sentence ("… wants you to be asked first: “Ask before you delete files.”").
+fn ended(sentence: &str) -> String {
+    let bare = sentence.trim_end_matches('.');
+    match bare.strip_suffix(['”', '"']) {
+        Some(inner) if inner.ends_with(['.', '!', '?', '…']) => bare.to_string(),
+        _ => format!("{bare}."),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_stop_ends_a_sentence() {
+        for (said, shown) in [("Quy tắc “Tệp” muốn hỏi: “Hỏi tôi trước.”", "Quy tắc “Tệp” muốn hỏi: “Hỏi tôi trước.”"), ("Quy tắc “Tệp” muốn hỏi: “Hỏi tôi”", "Quy tắc “Tệp” muốn hỏi: “Hỏi tôi”."), ("Đổi 3 file.", "Đổi 3 file."), ("Đổi 3 file", "Đổi 3 file.")] {
+            assert_eq!(ended(said), shown);
+        }
+    }
 
     fn waiting(tool: &str, summary: &str) -> Waiting {
         Waiting { tool: tool.into(), summary: summary.into(), ..Default::default() }

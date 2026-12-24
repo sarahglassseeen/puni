@@ -279,7 +279,7 @@ impl Client {
             cmd.current_dir(cwd);
         }
         crate::proc::hide(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start '{}': {e}", opts.program))?;
+        let mut child = crate::proc::spawn(&mut cmd).map_err(|e| format!("cannot start '{}': {e}", opts.program))?;
         let job = crate::proc::Job::assign(&child);
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;

@@ -31,6 +31,7 @@ async fn main() {
         punibot_core::mood::set_active(true);
     }
     let scope = WorkspaceScope::new(&folder, false);
+    let guard = punibot_core::rules::Settings::load(&cfg).guard_for(true, Some(std::path::Path::new(&folder)));
     let opts = prompt::Options {
         include_memory: true,
         can_ask: true,
@@ -39,7 +40,8 @@ async fn main() {
         mcp: prompt::mcp_note(&state).await,
         model: "a model".into(),
         lean: args.iter().any(|a| a == "lean").then_some(1_500),
-        rules: punibot_core::rules::Settings::load(&cfg).guard_for(true, Some(std::path::Path::new(&folder))).map(|g| g.prompt()),
+        rules: guard.as_ref().map(|g| g.prompt()),
+        closed: guard.as_ref().and_then(|g| g.closed.clone()),
         ..Default::default()
     };
     for round in ["first", "second"] {
@@ -69,6 +71,6 @@ async fn main() {
     let held: Vec<String> = offer.deferred.iter().map(|d| format!("{} ({})", d["function"]["name"].as_str().unwrap_or("?"), estimate_tokens(&d.to_string()))).collect();
     println!("===== {} tools behind tool_search: {}\n", held.len(), held.join(", "));
     for a in agent_defs::all(std::path::Path::new(&folder), &home) {
-        println!("===== agent {} ({} tokens)", a.name, estimate_tokens(&prompt::for_agent(&cfg, &scope, &a, "a model", None)));
+        println!("===== agent {} ({} tokens)", a.name, estimate_tokens(&prompt::for_agent(&cfg, &scope, &a, "a model", None, None)));
     }
 }

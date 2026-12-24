@@ -245,6 +245,10 @@ pub fn runtime_guidance(goal: Option<&Goal>, start_requested: bool) -> Option<St
     Some(text)
 }
 
+/// What a scheduled run is told in a chat with a goal: the goal stands in the
+/// system prompt, which stays the same for the provider's cache.
+pub const NOT_HERE: &str = "This scheduled run is not about the sustained goal: do only what the message above asks, and leave the goal as it is. It waits for the user.";
+
 fn bullets(items: &[String]) -> String {
     items.iter().map(|m| format!("- {m}")).collect::<Vec<_>>().join("\n")
 }

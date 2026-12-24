@@ -16,10 +16,20 @@ const MAX_SHEET_TEXT: usize = 64 * 1024 * 1024;
 
 /// One extracted line with a source locator such as `page=3,line=2`,
 /// `sheet='Data',row=7` or `slide=2`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DocLine {
     pub text: String,
     pub locator: String,
+    /// What is shown in front of it where a document is read, not where it is
+    /// searched: the number of a row in its sheet.
+    pub front: String,
+}
+
+impl DocLine {
+    /// The line as it is read.
+    pub fn shown(&self) -> String {
+        format!("{}{}", self.front, self.text)
+    }
 }
 
 pub fn is_office(ext: &str) -> bool {
@@ -139,7 +149,7 @@ fn docx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
         if p.trim().is_empty() {
             continue;
         }
-        out.push(DocLine { text: p, locator: format!("paragraph={}", i + 1) });
+        out.push(DocLine { text: p, locator: format!("paragraph={}", i + 1), ..Default::default() });
     }
     Ok(out)
 }
@@ -156,20 +166,142 @@ fn pptx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
     let mut out = Vec::new();
     for (num, name) in slides {
         let Some(xml) = read_part(zip, &name) else { continue };
-        out.push(DocLine { text: format!("--- Slide {num} ---"), locator: format!("slide={num}") });
+        out.push(DocLine { text: format!("--- Slide {num} ---"), locator: format!("slide={num}"), ..Default::default() });
         for p in paragraphs(&xml) {
             if !p.trim().is_empty() {
-                out.push(DocLine { text: p, locator: format!("slide={num}") });
+                out.push(DocLine { text: p, locator: format!("slide={num}"), ..Default::default() });
             }
         }
     }
     Ok(out)
 }
 
+/// How a number is shown: Excel keeps a date as the days since 1900.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Shown {
+    #[default]
+    Number,
+    Date,
+    Time,
+    DateTime,
+    /// Hours that go on behind 24: `[h]:mm`.
+    Hours,
+}
+
+/// What a number format makes of a number.
+fn shown_as(code: &str) -> Shown {
+    let mut plain = String::new();
+    let mut hours = false;
+    let mut chars = code.split(';').next().unwrap_or("").chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => _ = chars.by_ref().find(|c| *c == '"'),
+            '\\' | '_' | '*' => _ = chars.next(),
+            '[' => {
+                let inner: String = chars.by_ref().take_while(|c| *c != ']').collect();
+                hours |= !inner.is_empty() && inner.chars().all(|c| matches!(c.to_ascii_lowercase(), 'h' | 'm' | 's'));
+            }
+            c => plain.push(c.to_ascii_lowercase()),
+        }
+    }
+    if hours {
+        return Shown::Hours;
+    }
+    if plain.contains("general") {
+        return Shown::Number;
+    }
+    let time = plain.contains(['h', 's']);
+    let date = plain.contains(['y', 'd']) || plain.contains('m') && !time;
+    match (date, time) {
+        (true, true) => Shown::DateTime,
+        (true, false) => Shown::Date,
+        (false, true) => Shown::Time,
+        _ => Shown::Number,
+    }
+}
+
+/// How the numbers of each cell style are shown (`xl/styles.xml`).
+fn styles_of(xml: &str) -> Vec<Shown> {
+    let mut custom: HashMap<String, Shown> = HashMap::new();
+    let mut out = Vec::new();
+    let mut in_cells = false;
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
+                b"numFmt" => {
+                    if let (Some(id), Some(code)) = (attr(&e, b"numFmtId"), attr(&e, b"formatCode")) {
+                        custom.insert(id, shown_as(&code));
+                    }
+                }
+                b"cellXfs" => in_cells = true,
+                b"xf" if in_cells => {
+                    let id = attr(&e, b"numFmtId").unwrap_or_default();
+                    out.push(custom.get(&id).copied().unwrap_or_else(|| match id.parse().unwrap_or(0) {
+                        14..=17 | 27..=31 | 36 | 50..=58 => Shown::Date,
+                        18..=21 | 32..=35 | 45 | 47 => Shown::Time,
+                        22 => Shown::DateTime,
+                        46 => Shown::Hours,
+                        _ => Shown::Number,
+                    }));
+                }
+                _ => {}
+            },
+            Ok(Event::End(e)) if local(e.name().as_ref()) == b"cellXfs" => break,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A number as its cell shows it, dates as 2026-12-31. `old`: the days are
+/// counted from 1904.
+fn as_shown(val: &str, how: Shown, old: bool) -> String {
+    let Ok(n) = val.trim().parse::<f64>() else { return val.to_string() };
+    let clock = |secs: i64| {
+        let (h, m, s) = (secs / 3_600, secs / 60 % 60, secs % 60);
+        if s == 0 { format!("{h:02}:{m:02}") } else { format!("{h:02}:{m:02}:{s:02}") }
+    };
+    let (mut days, mut secs) = (n.floor() as i64, ((n - n.floor()) * 86_400.0).round() as i64);
+    if secs >= 86_400 {
+        (days, secs) = (days + 1, 0);
+    }
+    // (Excel takes 1900 for a leap year: its days before March are one off.)
+    let from = if old { chrono::NaiveDate::from_ymd_opt(1904, 1, 1) } else { chrono::NaiveDate::from_ymd_opt(1899, 12, if days < 60 { 31 } else { 30 }) };
+    let date = || (0..2_958_466).contains(&days).then(|| from?.checked_add_signed(chrono::Duration::days(days))).flatten().map(|d| d.format("%Y-%m-%d").to_string());
+    let shown = match how {
+        Shown::Number => None,
+        Shown::Hours => (n >= 0.0).then(|| clock(days * 86_400 + secs)),
+        Shown::Time if days == 0 => Some(clock(secs)),
+        Shown::Date if secs == 0 => date(),
+        Shown::Time | Shown::Date | Shown::DateTime => date().map(|d| if secs == 0 { d } else { format!("{d} {}", clock(secs)) }),
+    };
+    shown.unwrap_or_else(|| {
+        // 0.30000000000000004: Excel shows fifteen figures.
+        let long = val.chars().filter(char::is_ascii_digit).count() > 15 && val.contains('.') && !val.contains(['e', 'E']);
+        if long { format!("{:.*}", 14usize.saturating_sub(n.abs().log10().max(0.0) as usize), n).trim_end_matches('0').trim_end_matches('.').to_string() } else { val.trim().to_string() }
+    })
+}
+
+/// `0` is A, `27` is AB.
+fn col_name(mut i: usize) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push(b'A' + (i % 26) as u8);
+        if i < 26 {
+            break;
+        }
+        i = i / 26 - 1;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
 fn col_index(cell_ref: &str) -> usize {
     let mut n = 0usize;
     for c in cell_ref.chars().take_while(|c| c.is_ascii_alphabetic()) {
-        n = n * 26 + (c.to_ascii_uppercase() as usize - 'A' as usize + 1);
+        n = n.saturating_mul(26).saturating_add(c.to_ascii_uppercase() as usize - 'A' as usize + 1);
     }
     n.saturating_sub(1)
 }
@@ -226,6 +358,8 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
             }
         }
     }
+    let styles = read_part(zip, "xl/styles.xml").map(|x| styles_of(&x)).unwrap_or_default();
+    let mut from_1904 = false;
     let mut sheets: Vec<(String, String)> = Vec::new();
     if let Some(xml) = read_part(zip, "xl/workbook.xml") {
         let mut reader = Reader::from_str(&xml);
@@ -236,7 +370,11 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                     idx += 1;
                     let name = attr(&e, b"name").unwrap_or_else(|| format!("Sheet{idx}"));
                     let part = attr(&e, b"id").and_then(|id| rels.get(&id).cloned()).unwrap_or_else(|| format!("xl/worksheets/sheet{idx}.xml"));
-                    sheets.push((name, part));
+                    let hidden = attr(&e, b"state").is_some_and(|s| s.to_ascii_lowercase().contains("hidden"));
+                    sheets.push((if hidden { format!("{name} (hidden)") } else { name }, part));
+                }
+                Ok(Event::Empty(e)) | Ok(Event::Start(e)) if local(e.name().as_ref()) == b"workbookPr" => {
+                    from_1904 = attr(&e, b"date1904").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                 }
                 Ok(Event::Eof) | Err(_) => break,
                 _ => {}
@@ -247,7 +385,14 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
     let mut size = 0;
     for (name, part) in sheets {
         let Some(xml) = read_part(zip, &part) else { continue };
-        out.push(DocLine { text: format!("--- Sheet: {name} ---"), locator: format!("sheet={name:?}") });
+        out.push(DocLine { text: format!("--- Sheet: {name} ---"), locator: format!("sheet={name:?}"), ..Default::default() });
+        // Which column is which, once the rows are known.
+        let head = out.len();
+        let mut widest = 0;
+        // The first formula, how many there are, and the ones others share.
+        let (mut first, mut formulas) = (None::<String>, 0usize);
+        let mut shared_formulas: HashMap<String, String> = HashMap::new();
+        let (mut in_f, mut formula, mut share, mut cell_ref, mut style) = (false, String::new(), None::<String>, String::new(), 0usize);
         let mut reader = Reader::from_str(&xml);
         let mut row: Vec<String> = Vec::new();
         let mut row_num = 0u32;
@@ -258,17 +403,33 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                 Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                     b"row" => {
                         row.clear();
-                        row_num = attr(&e, b"r").and_then(|r| r.parse().ok()).unwrap_or(row_num + 1);
+                        row_num = attr(&e, b"r").and_then(|r| r.parse().ok()).unwrap_or(row_num.saturating_add(1));
                     }
                     b"c" => {
-                        cell_col = attr(&e, b"r").map(|r| col_index(&r)).unwrap_or(row.len());
+                        cell_ref = attr(&e, b"r").unwrap_or_default();
+                        cell_col = if cell_ref.is_empty() { row.len() } else { col_index(&cell_ref) };
                         cell_type = attr(&e, b"t").unwrap_or_default();
+                        style = attr(&e, b"s").and_then(|s| s.parse().ok()).unwrap_or(0);
                         val.clear();
+                        formula.clear();
+                        share = None;
+                    }
+                    b"f" => {
+                        in_f = true;
+                        share = attr(&e, b"si");
                     }
                     b"v" => in_v = true,
                     b"t" => in_is_t = true,
                     _ => {}
                 },
+                Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"f" => {
+                    formula = attr(&e, b"si").and_then(|s| shared_formulas.get(&s).cloned()).unwrap_or_default();
+                }
+                Ok(Event::Text(t)) if in_f => {
+                    if let Ok(s) = t.unescape() {
+                        formula.push_str(&s);
+                    }
+                }
                 Ok(Event::Text(t)) if in_v || in_is_t => {
                     if let Ok(s) = t.unescape() {
                         val.push_str(&s);
@@ -277,10 +438,23 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                 Ok(Event::End(e)) => match local(e.name().as_ref()) {
                     b"v" => in_v = false,
                     b"t" => in_is_t = false,
+                    b"f" => {
+                        in_f = false;
+                        if let Some(s) = share.take().filter(|_| !formula.is_empty()) {
+                            shared_formulas.insert(s, format!("{formula} (from {cell_ref})"));
+                        }
+                    }
                     b"c" => {
+                        if !formula.is_empty() {
+                            formulas += 1;
+                            first.get_or_insert_with(|| format!("{cell_ref}: ={formula}"));
+                        }
                         let text = match cell_type.as_str() {
+                            // Never calculated: a program wrote it, and nobody has opened it since.
+                            _ if val.trim().is_empty() && !formula.is_empty() => format!("={formula}"),
                             "s" => val.trim().parse::<usize>().ok().and_then(|i| shared.get(i).cloned()).unwrap_or_default(),
                             "b" => if val.trim() == "1" { "TRUE".into() } else { "FALSE".into() },
+                            "" | "n" => as_shown(&val, styles.get(style).copied().unwrap_or_default(), from_1904),
                             _ => val.clone(),
                         };
                         if cell_col < 16_384 {
@@ -300,7 +474,8 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                             if size > MAX_SHEET_TEXT {
                                 return Ok(out);
                             }
-                            out.push(DocLine { text, locator: format!("sheet={name:?},row={row_num}") });
+                            widest = widest.max(row.len());
+                            out.push(DocLine { text, locator: format!("sheet={name:?},row={row_num}"), front: format!("{row_num}\t") });
                         }
                     }
                     _ => {}
@@ -308,6 +483,14 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                 Ok(Event::Eof) | Err(_) => break,
                 _ => {}
             }
+        }
+        if widest > 0 {
+            let columns: Vec<String> = (0..widest.min(60)).map(col_name).collect();
+            out.insert(head, DocLine { front: format!("row\t{}{}", columns.join("\t"), if widest > 60 { "\t…" } else { "" }), ..Default::default() });
+        }
+        if let Some(f) = first {
+            let what = if formulas == 1 { "1 cell holds a formula".to_string() } else { format!("{formulas} cells hold formulas, the first") };
+            out.push(DocLine { front: format!("({what}: {f})"), ..Default::default() });
         }
     }
     Ok(out)
@@ -350,7 +533,16 @@ pub fn parse_page_range(spec: Option<&str>, total: usize, max_pages: usize) -> R
 }
 
 fn load_pdf(path: &Path) -> Result<lopdf::Document, String> {
-    lopdf::Document::load(path).map_err(|e| format!("failed to open PDF: {e}"))
+    unlocked(lopdf::Document::load(path).map_err(|e| format!("failed to open PDF: {e}"))?)
+}
+
+/// A PDF nobody can read without its password has no pages here: that is not
+/// the same as an empty one.
+fn unlocked(doc: lopdf::Document) -> Result<lopdf::Document, String> {
+    if doc.trailer.has(b"Encrypt") && !doc.was_encrypted() {
+        return Err("it is locked with a password, or in a way PUNI cannot read: ask the user for a copy without a password".into());
+    }
+    Ok(doc)
 }
 
 /// Text of each page in the range, as `(page_index, text)`.
@@ -373,7 +565,7 @@ pub fn pdf_page_texts(path: &Path, pages: Option<&str>, max_pages: usize) -> Res
 /// The text of every page of a PDF in memory, as far as it can be read before
 /// `until`, and how many pages it has.
 pub fn pdf_texts_in(bytes: &[u8], until: Instant) -> Result<(Vec<String>, usize), String> {
-    let doc = lopdf::Document::load_mem(bytes).map_err(|e| format!("failed to open PDF: {e}"))?;
+    let doc = unlocked(lopdf::Document::load_mem(bytes).map_err(|e| format!("failed to open PDF: {e}"))?)?;
     let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
     let mut out = Vec::new();
     for n in &pages {
@@ -420,6 +612,45 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[test]
+    fn a_workbook_is_read_as_people_see_it() {
+        let path = std::env::temp_dir().join(format!("puni-xlsx-{}.xlsx", uuid::Uuid::new_v4().simple()));
+        // Styles: plain, a date, a date of the owner's own, a time, both, hours
+        // that go on, money.
+        let styles = r##"<styleSheet><numFmts><numFmt numFmtId="164" formatCode="[$-42A]dd/mm/yyyy;@"/><numFmt numFmtId="165" formatCode="[h]:mm"/><numFmt numFmtId="166" formatCode="#,##0\ &quot;đồng&quot;"/></numFmts><cellStyleXfs><xf numFmtId="14"/></cellStyleXfs><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="20"/><xf numFmtId="22"/><xf numFmtId="165"/><xf numFmtId="166"/></cellXfs></styleSheet>"##;
+        let sheet = r#"<worksheet><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>Ngày</t></is></c><c r="B1" t="inlineStr"><is><t>Tiền</t></is></c></row>
+<row r="4"><c r="A4" s="1"><v>46387</v></c><c r="B4" s="6"><v>150000.5</v></c><c r="C4" s="3"><v>0.354166666666667</v></c><c r="D4" s="4"><v>46379.354166666664</v></c><c r="E4" s="5"><v>1.25</v></c></row>
+<row r="5"><c r="A5" s="2"><v>31412</v></c><c r="B5"><f>SUM(B2:B4)</f><v>300001</v></c><c r="C5"><f t="shared" ref="C5:C6" si="0">A5*2</f></c><c r="D5"><v>0.30000000000000004</v></c><c r="E5" t="b"><v>1</v></c></row>
+<row r="6"><c r="C6"><f t="shared" si="0"/></c><c r="D6" t="e"><v>#DIV/0!</v></c></row>
+</sheetData></worksheet>"#;
+        make_zip(&path, &[
+            ("xl/workbook.xml", r#"<workbook xmlns:r="r"><sheets><sheet name="Sổ" sheetId="1" r:id="rId1"/><sheet name="Nháp" sheetId="2" state="hidden" r:id="rId2"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>"#),
+            ("xl/styles.xml", styles),
+            ("xl/worksheets/sheet1.xml", sheet),
+            ("xl/worksheets/sheet2.xml", "<worksheet><sheetData/></worksheet>"),
+        ]);
+        let shown: Vec<String> = office_lines(&path).unwrap().iter().map(DocLine::shown).collect();
+        assert_eq!(shown, [
+            "--- Sheet: Sổ ---",
+            "row\tA\tB\tC\tD\tE",
+            "1\tNgày\tTiền",
+            "4\t2026-12-31\t150000.5\t08:30\t2026-12-23 08:30\t30:00",
+            "5\t1985-12-31\t300001\t=A5*2\t0.3\tTRUE",
+            "6\t\t\t=A5*2 (from C5)\t#DIV/0!",
+            "(3 cells hold formulas, the first: B5: =SUM(B2:B4))",
+            "--- Sheet: Nháp (hidden) ---",
+        ]);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((as_shown("61", Shown::Date, false), as_shown("59", Shown::Date, false), as_shown("0", Shown::Date, true)), ("1900-03-01".into(), "1900-02-28".into(), "1904-01-01".into()));
+        assert_eq!((as_shown("-1", Shown::Date, false).as_str(), as_shown("abc", Shown::Date, false).as_str(), as_shown("1E+20", Shown::Number, false).as_str()), ("-1", "abc", "1E+20"));
+        assert_eq!([0, 25, 26, 27, 701, 702].map(col_name), ["A", "Z", "AA", "AB", "ZZ", "AAA"].map(String::from));
+        for (code, how) in [("General", Shown::Number), ("0.00E+00", Shown::Number), ("#,##0.00 [$₫-42A]", Shown::Number), ("_-* #,##0\\ _₫_-", Shown::Number), ("d-mmm-yy", Shown::Date), ("mm:ss.0", Shown::Time), ("h:mm AM/PM", Shown::Time), ("yyyy-mm-dd hh:mm", Shown::DateTime), ("[Red]0%", Shown::Number), ("0 \"ngày\"", Shown::Number), ("[mm]:ss", Shown::Hours)] {
+            assert_eq!(shown_as(code), how, "{code}");
+        }
+    }
+
     fn make_zip(path: &Path, parts: &[(&str, &str)]) {
         let f = std::fs::File::create(path).unwrap();
         let mut z = zip::ZipWriter::new(f);
@@ -447,9 +678,9 @@ mod tests {
             ("xl/worksheets/sheet1.xml", r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1"><v>42</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2" t="inlineStr"><is><t>x</t></is></c></row></sheetData></worksheet>"#),
         ]);
         let lines = office_lines(&xlsx).unwrap();
-        let texts: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(texts, vec!["--- Sheet: Data ---", "Name\t\t42", "Ann\tx"]);
-        assert_eq!(lines[2].locator, "sheet=\"Data\",row=2");
+        let shown: Vec<_> = lines.iter().map(DocLine::shown).collect();
+        assert_eq!(shown, vec!["--- Sheet: Data ---", "row\tA\tB\tC", "1\tName\t\t42", "2\tAnn\tx"]);
+        assert_eq!((lines[3].locator.as_str(), lines[3].text.as_str(), lines[1].text.as_str()), ("sheet=\"Data\",row=2", "Ann\tx", ""));
 
         let pptx = dir.join("c.pptx");
         make_zip(&pptx, &[

@@ -810,7 +810,7 @@ async fn adopt_cookies(acc: &Account, sent: &str, cookies: &[SetCookie]) {
     }
 }
 
-/// The models of the account behind `rt` (Settings → Model's list).
+/// The models of the account behind `rt` (the list in Settings → Providers).
 pub async fn list_models(http: &reqwest::Client, rt: &ResolvedModelRuntime) -> Result<Vec<String>, String> {
     let acc = Account::from_runtime(rt).map_err(|e| e.message)?;
     let http = client_for(http, rt.proxy.as_deref()).map_err(|e| e.message)?;

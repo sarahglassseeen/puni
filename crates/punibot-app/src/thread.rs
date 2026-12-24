@@ -11,6 +11,8 @@ pub enum ToolStatus {
     Running,
     Done,
     Error,
+    /// A rule of the owner stopped it.
+    Stopped,
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +397,7 @@ impl Thread {
                     for te in tool_events.iter().filter(|te| !asks_the_user(&te.name)) {
                         let status = match te.status.as_str() {
                             "running" => ToolStatus::Running,
+                            "error" if te.by_rule => ToolStatus::Stopped,
                             "error" => ToolStatus::Error,
                             _ => ToolStatus::Done,
                         };
@@ -688,6 +691,18 @@ mod tests {
         // Told twice that it runs: still one row.
         t.apply(&tool("3", "read_file", "running", "read c again"));
         assert_eq!(t.items.len(), 3);
+    }
+
+    #[test]
+    fn a_step_a_rule_stopped_is_no_failure() {
+        let mut t = Thread::default();
+        t.apply(&tool("1", "exec", "running", "git push"));
+        t.apply(&ev(json!({"event": "message", "kind": "tool_hint", "text": "git push", "tool_events": [{"id": "1", "name": "exec", "status": "error", "by_rule": true}]})));
+        assert_eq!(rows(&t), [("git push".into(), ToolStatus::Stopped)]);
+        // As it is read from the history: only the end is stored.
+        let stored = json!({"event": "message", "kind": "tool_hint", "text": "npm i", "tool_events": [{"id": "2", "name": "exec", "status": "error", "started_ms": 5, "by_rule": true}]});
+        t.apply(&ev(stored));
+        assert_eq!(rows(&t)[1].1, ToolStatus::Stopped);
     }
 
     #[test]

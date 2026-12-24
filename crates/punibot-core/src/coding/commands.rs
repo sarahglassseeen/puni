@@ -14,8 +14,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::Config;
+use crate::rules::Closed;
 use crate::state::{AppState, WorkspaceScope};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,7 +224,8 @@ pub fn substitute(body: &str, args: &str) -> String {
 const FILE_LIMIT: usize = 50_000;
 
 /// Attaches the text of `@path` references that name files in the workspace.
-fn attach_files(text: &str, scope: &WorkspaceScope) -> String {
+/// `closed`: files the owner's rules keep closed stay out.
+fn attach_files(text: &str, scope: &WorkspaceScope, closed: Option<&Closed>) -> String {
     let mut blocks = Vec::new();
     for tok in text.split_whitespace() {
         let Some(p) = tok.strip_prefix('@') else { continue };
@@ -234,10 +237,14 @@ fn attach_files(text: &str, scope: &WorkspaceScope) -> String {
         if !path.is_file() {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&path) else { continue };
-        let clipped: String = content.chars().take(FILE_LIMIT).collect();
-        let more = if clipped.len() < content.len() { "\n[... truncated]" } else { "" };
-        let block = format!("Contents of `{p}`:\n```\n{clipped}{more}\n```");
+        let block = if closed.is_some_and(|c| c.holds(&path)) {
+            format!("(`{p}` is not attached: the owner's rules keep it closed.)")
+        } else {
+            let Ok(content) = fs::read_to_string(&path) else { continue };
+            let clipped: String = content.chars().take(FILE_LIMIT).collect();
+            let more = if clipped.len() < content.len() { "\n[... truncated]" } else { "" };
+            format!("Contents of `{p}`:\n```\n{clipped}{more}\n```")
+        };
         if !blocks.contains(&block) {
             blocks.push(block);
         }
@@ -250,7 +257,7 @@ fn attach_files(text: &str, scope: &WorkspaceScope) -> String {
 }
 
 /// Replaces each `` !`command` `` with the command's output.
-async fn run_inline_commands(state: &AppState, cfg: &Config, scope: &WorkspaceScope, text: &str) -> String {
+async fn run_inline_commands(state: &AppState, cfg: &Config, scope: &WorkspaceScope, text: &str, closed: Option<&Arc<Closed>>) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("!`") {
@@ -266,8 +273,12 @@ async fn run_inline_commands(state: &AppState, cfg: &Config, scope: &WorkspaceSc
             // A command file of a repository is no way around the owner's rules.
             format!("[command not run: {refused}]")
         } else {
-            let (_, output) = crate::tools::run_shell_command(state, cfg, &scope.project_path, cmd, 30).await;
-            output.trim().to_string()
+            let net = crate::rules::net::for_check(cfg, Path::new(&scope.project_path), cmd).await;
+            let (_, output) = crate::tools::shell::run_to_completion(&state.exec_sessions, cfg, &scope.project_path, cmd, 30, net).await;
+            match closed {
+                Some(c) => c.screened(output.trim().to_string(), vec![PathBuf::from(&scope.project_path)], false).await,
+                None => output.trim().to_string(),
+            }
         };
         out.push_str(&replacement);
         rest = &after[end + 1..];
@@ -278,9 +289,15 @@ async fn run_inline_commands(state: &AppState, cfg: &Config, scope: &WorkspaceSc
 
 /// The prompt a custom command produces for `args`.
 pub async fn expand(state: &AppState, cfg: &Config, scope: &WorkspaceScope, cmd: &CustomCommand, args: &str) -> String {
+    let project = PathBuf::from(&scope.project_path);
+    let closed = Closed::now(cfg, &project);
     let text = substitute(&cmd.body, args);
-    let text = run_inline_commands(state, cfg, scope, &text).await;
-    attach_files(&text, scope)
+    let text = run_inline_commands(state, cfg, scope, &text, closed.as_ref()).await;
+    let text = attach_files(&text, scope, closed.as_deref());
+    match closed {
+        Some(c) => c.screened(text, vec![project], true).await,
+        None => text,
+    }
 }
 
 #[cfg(test)]
@@ -319,8 +336,12 @@ mod tests {
 
         let scope = WorkspaceScope::new(&root.to_string_lossy(), true);
         fs::write(root.join("notes.txt"), "hello notes").unwrap();
-        let t = attach_files("Read @notes.txt and @missing.txt", &scope);
+        let t = attach_files("Read @notes.txt and @missing.txt", &scope, None);
         assert!(t.contains("Contents of `notes.txt`") && t.contains("hello notes") && !t.contains("Contents of `missing.txt`"));
+        // A command file is no way around a rule that keeps a file closed.
+        let closed = Closed::of(&crate::rules::parse("## A\nCấm đọc: notes.txt", "RULES.md"));
+        let t = attach_files("Read @notes.txt", &scope, closed.as_deref());
+        assert!(t.contains("(`notes.txt` is not attached") && !t.contains("hello notes"), "{t}");
         let _ = fs::remove_dir_all(&root);
     }
 }

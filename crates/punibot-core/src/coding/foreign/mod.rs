@@ -1508,7 +1508,7 @@ fn write_messages(db: &crate::db::DbStore, key: &str, msgs: &[Msg], base_ms: i64
         });
         db.append_message(
             key,
-            &StoredMessage { role: m.role.clone(), content: m.content.clone(), tool_calls, tool_call_id: m.call_id.clone(), name: m.name.clone(), media: None, created_at_ms: at },
+            &StoredMessage { role: m.role.clone(), content: m.content.clone(), tool_calls, tool_call_id: m.call_id.clone(), name: m.name.clone(), media: None, created_at_ms: at, unseen: None },
         )
         .map_err(|e| e.to_string())?;
         match m.role.as_str() {

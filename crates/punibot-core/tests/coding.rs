@@ -336,7 +336,7 @@ async fn custom_commands_and_project_instructions_reach_the_model() {
     assert!(user.contains("Say hello to Bob") && user.contains("Contents of `hello.txt`"), "{user}");
     let sys = system(&log[0]);
     assert!(sys.contains("# Project instructions") && sys.contains("## CLAUDE.md") && sys.contains("Always answer in French."), "{sys}");
-    assert!(sys.contains("branch `dev`") && sys.contains("# Code\n"));
+    assert!(!sys.contains("branch `dev`") && sys.contains("- Git repository: `") && sys.contains("# Code\n"));
     let tools: Vec<String> = log[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect();
     assert!(tools.contains(&"git".to_string()) && tools.contains(&"todo_write".to_string()), "{tools:?}");
     let _ = std::fs::remove_dir_all(root);
@@ -467,7 +467,7 @@ async fn syncing_an_imported_chat_keeps_what_was_said_here() {
     };
     let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
     let say_here = |key: &str, role: &str, text: &str| {
-        let m = StoredMessage { role: role.into(), content: text.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis() };
+        let m = StoredMessage { role: role.into(), content: text.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis(), unseen: None };
         state.db.lock().unwrap().append_message(key, &m).unwrap();
     };
 
@@ -624,6 +624,7 @@ async fn live_coding_agent_with_opencode_free_model() {
         Some(&model),
         Duration::from_secs(300),
         None,
+        None,
         move |p| s2.lock().unwrap().push(p.to_string()),
     )
     .await
@@ -640,8 +641,8 @@ async fn live_coding_agent_with_opencode_free_model() {
 async fn rewind_puts_edited_files_back() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let script: Script = Arc::new(|i, _| match i {
-        // Not read yet: refused, so nothing is lost by mistake.
-        0 => tool_call("c0", "write_file", json!({ "path": "hello.txt", "content": "blind" })),
+        // Not read yet and more than a few lines: refused, so nothing is lost by mistake.
+        0 => tool_call("c0", "write_file", json!({ "path": "long.txt", "content": "blind" })),
         1 => tool_call("c1", "read_file", json!({ "path": "hello.txt" })),
         2 => tool_call("c2", "write_file", json!({ "path": "hello.txt", "content": "changed" })),
         3 => tool_call("c3", "write_file", json!({ "path": "new.txt", "content": "fresh" })),
@@ -650,18 +651,20 @@ async fn rewind_puts_edited_files_back() {
     let (state, root) = test_state(&fake_server(script, log.clone()).await);
     state.config.write().await.tools.coding.verify = false;
     let ws = root.join("workspace");
+    std::fs::write(ws.join("long.txt"), "a line\n".repeat(50)).unwrap();
     let mut bus = state.subscribe();
     let chat = sessions::new_chat(&state, None).await;
     send(&state, &chat, "change the files").await;
     let (_e, outcome) = until_turn_end(&mut bus, &chat).await;
     assert_eq!(outcome, "completed");
     let refused = log.lock().unwrap()[1]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
-    assert!(refused.contains("have not read it"), "{refused}");
+    assert!(refused.contains("have not read it") && refused.contains("Nothing was written"), "{refused}");
+    assert_eq!(std::fs::read_to_string(ws.join("long.txt")).unwrap().lines().count(), 50);
     assert_eq!(std::fs::read_to_string(ws.join("hello.txt")).unwrap(), "changed");
     assert!(ws.join("new.txt").exists());
     let cps = punibot_core::coding::checkpoint::list(&local_session_key(&chat));
     assert_eq!(cps.len(), 1);
-    assert_eq!(cps[0].manifest.files.len(), 2);
+    assert_eq!(cps[0].manifest.files.len(), 3);
     assert_eq!(send(&state, &chat, "/rewind 1").await, Submitted::Command);
     assert_eq!(std::fs::read_to_string(ws.join("hello.txt")).unwrap(), "hi");
     assert!(!ws.join("new.txt").exists());

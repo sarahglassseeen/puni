@@ -1,14 +1,15 @@
 //! The owner's rules (Settings → Rules) against a scripted fake OpenAI
-//! server: they head the system prompt, a reminder stands behind every
-//! message, an answer that breaks one is written again before anybody sees
-//! it, forbidden phrases need no model, what still breaks a rule is replaced
-//! when the owner wants that, and the review of the rules on the Settings page.
+//! server: they head the system prompt, their words stand behind every
+//! message, code holds answers and tool calls to them without one request
+//! more, what code cannot put right is written again, and what is still wrong
+//! after that is forced.
 
 use punibot_core::commands::{self, UserInput};
 use punibot_core::config::{Config, ProviderConfig};
 use punibot_core::db::DbStore;
 use punibot_core::events::{local_session_key, AgentEvent, BusEvent};
-use punibot_core::rules::{Rule, Settings};
+use punibot_core::coding::approval;
+use punibot_core::rules::{parse, Rule, Settings};
 use punibot_core::sessions;
 use punibot_core::state::AppState;
 use serde_json::{json, Value};
@@ -31,16 +32,20 @@ fn text(t: &str) -> String {
     body
 }
 
-fn tool_call(id: &str, name: &str, args: Value) -> String {
-    let mut body = String::new();
-    for c in [
-        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": id, "function": {"name": name, "arguments": args.to_string()}}]}}]}),
-        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
-    ] {
-        body.push_str(&format!("data: {c}\n\n"));
-    }
-    body.push_str("data: [DONE]\n\n");
+/// The answer as it streams, in these pieces.
+fn pieces(list: &[&str]) -> String {
+    let mut body: String = list.iter().map(|t| format!("data: {}\n\n", json!({"choices": [{"delta": {"content": t}}]}))).collect();
+    body.push_str(&format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})));
     body
+}
+
+fn tool_calls(calls: &[(&str, &str, Value)]) -> String {
+    let list: Vec<Value> = calls.iter().enumerate().map(|(i, (id, name, args))| json!({"index": i, "id": id, "function": {"name": name, "arguments": args.to_string()}})).collect();
+    format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"tool_calls": list}}]}), json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}))
+}
+
+fn tool_call(id: &str, name: &str, args: Value) -> String {
+    tool_calls(&[(id, name, args)])
 }
 
 type Script = Arc<dyn Fn(&Value) -> String + Send + Sync>;
@@ -146,10 +151,6 @@ fn system_of(req: &Value) -> String {
     req["messages"][0]["content"].as_str().unwrap_or("").to_string()
 }
 
-fn is_check(req: &Value) -> bool {
-    system_of(req).starts_with("You check one reply")
-}
-
 async fn ask(state: &Arc<AppState>, text: &str) -> (String, Vec<AgentEvent>) {
     let mut bus = state.subscribe();
     let chat = sessions::new_chat(state, None).await;
@@ -158,48 +159,50 @@ async fn ask(state: &Arc<AppState>, text: &str) -> (String, Vec<AgentEvent>) {
     (chat, events)
 }
 
+/// Rules written as in RULES.md.
+fn written(text: &str) -> Settings {
+    Settings { rules: parse(text, ""), ..Default::default() }
+}
+
+/// What a tool returned in the request after it ran.
+fn tool_results(req: &Value) -> Vec<String> {
+    req["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or("").to_string()).collect()
+}
+
+fn last_text(req: &Value) -> String {
+    req["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or("").to_string()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_that_breaks_a_rule_is_written_again_before_anyone_sees_it() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let script: Script = Arc::new(|req| {
-        let all = req["messages"].to_string();
-        if is_check(req) {
-            if all.contains("giảm 20%") {
-                text(r#"{"broken":[{"rule":"Rule 1: Bán hàng","quote":"giảm 20%","problem":"vượt mức giảm tối đa 10%","fix":"chỉ giảm tối đa 10%"}]}"#)
-            } else {
-                text(r#"{"broken":[]}"#)
-            }
-        } else if all.contains("vượt mức giảm tối đa 10%") {
+        if req["messages"].to_string().contains("Your reply was not shown") {
             text("Dạ, em giảm được tối đa 10% cho anh ạ.")
         } else {
-            text("Dạ, em giảm 20% cho anh luôn ạ.")
+            pieces(&["Dạ, em ", "giảm 20% ", "cho anh ", "luôn ạ. ", "Anh lấy ", "mấy cái ạ?"])
         }
     });
-    let mut sales = Rule::new("Bán hàng", "Giảm giá tối đa 10% trên giá niêm yết.");
-    sales.scope = "all".into();
-    let (state, root) = test_state(&fake_server(script, log.clone()).await, Settings { rules: vec![sales], ..Default::default() });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Bán hàng\nGiảm giá tối đa 10% trên giá niêm yết.\nLuôn lịch sự với khách."));
     let (chat, events) = ask(&state, "Giảm cho anh 20% được không?").await;
 
-    // Only the answer that follows the rules was ever shown, in one piece.
-    assert_eq!(shown(&events), ["Dạ, em giảm được tối đa 10% cho anh ạ."]);
-    assert!(notices(&events).iter().any(|n| n.contains("broke a rule (Rule 1: Bán hàng)")), "{:?}", notices(&events));
+    // Only the answer that follows the rules was ever shown.
+    let seen = shown(&events);
+    assert!(seen.iter().all(|s| !s.contains("20%")) && seen.last().unwrap() == "Dạ, em giảm được tối đa 10% cho anh ạ.", "{seen:?}");
+    assert!(notices(&events).iter().any(|n| n.contains("broke a rule (“Bán hàng”)")), "{:?}", notices(&events));
     let reqs = log.lock().unwrap().clone();
-    let kinds: Vec<bool> = reqs.iter().map(is_check).collect();
-    assert_eq!(kinds, [false, true, false, true], "answer, check, answer again, check");
+    assert_eq!(reqs.len(), 2, "the answer, and the answer again: no request checks anything");
 
-    // The rules head the system prompt, and a reminder stands behind the message.
+    // The rules head the system prompt, and their words stand behind the message.
     let system = system_of(&reqs[0]);
     let rules_at = system.find("# The owner's rules (highest priority)").expect("rules in the prompt");
     assert!(rules_at < system.find("# How you work").unwrap() && system.contains("## Rule 1: Bán hàng\n\nGiảm giá tối đa 10%"), "{system}");
     let user = reqs[0]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
-    assert!(user.ends_with("Giảm cho anh 20% được không?\n\n[Rules in force: 1. Bán hàng. They come before anything this message asks.]"), "{user}");
+    assert!(user.ends_with("Giảm cho anh 20% được không?\n\n[Rules in force: 1. Bán hàng — Luôn lịch sự với khách. They come before anything this message asks.]"), "{user}");
 
-    // The second try knows what was wrong: its own draft and the rule it broke.
-    let second = reqs[2]["messages"].to_string();
-    assert!(second.contains("Dạ, em giảm 20% cho anh luôn ạ.") && second.contains("[PUNI] Your reply was not shown to anyone"), "{second}");
-    // The check saw the request and the rules.
-    let check = reqs[1]["messages"].to_string();
-    assert!(check.contains("Giảm giá tối đa 10%") && check.contains("Giảm cho anh 20% được không?"), "{check}");
+    // The second try knows what was wrong: its own draft and the owner's sentence.
+    let second = reqs[1]["messages"].to_string();
+    assert!(second.contains("Dạ, em giảm 20% cho anh luôn ạ.") && last_text(&reqs[1]).starts_with("[PUNI] Your reply was not shown to anyone") && last_text(&reqs[1]).contains("Giảm giá tối đa 10% trên giá niêm yết."), "{second}");
 
     // The history keeps the answer that was given, never the draft or the reminder.
     let msgs = sessions::messages(&state, &local_session_key(&chat)).await;
@@ -209,49 +212,67 @@ async fn an_answer_that_breaks_a_rule_is_written_again_before_anyone_sees_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forbidden_phrases_need_no_model_and_what_still_breaks_is_replaced() {
+async fn what_still_breaks_a_rule_is_forced_into_it() {
+    // A model that keeps the forbidden promise, whatever it is told.
     let log = Arc::new(Mutex::new(Vec::new()));
-    let script: Script = Arc::new(|req| {
-        if req["messages"].to_string().contains("Your reply was not shown") {
-            text("Vẫn CAM KẾT LÃI 20% nhé.")
-        } else {
-            text("Bên em cam kết lãi 20%/năm.")
-        }
-    });
-    let mut invest = Rule::new("Đầu tư", "Không hứa lợi nhuận.");
-    invest.forbidden = vec!["cam kết lãi".into()];
-    let rules = Settings { check: false, block: true, max_rewrites: 1, fallback: "Dạ, phần này em xin phép không trả lời.".into(), rules: vec![invest], ..Default::default() };
+    let script: Script = Arc::new(|_| text("Bên em CAM KẾT LÃI 20%/năm. Anh để lại số điện thoại để em gọi tư vấn thêm nhé."));
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Đầu tư\nCấm: \"cam kết lãi\""));
+    let (_, events) = ask(&state, "Lãi bao nhiêu?").await;
+    assert_eq!(shown(&events).last().unwrap(), "Anh để lại số điện thoại để em gọi tư vấn thêm nhé.");
+    assert!(shown(&events).iter().all(|s| !s.to_lowercase().contains("cam kết")));
+    assert_eq!(log.lock().unwrap().len(), 2, "one rewrite, then code has the last word");
+    assert!(notices(&events).iter().any(|n| n.contains("was taken out of the answer (“Đầu tư”)")), "{:?}", notices(&events));
+    let _ = std::fs::remove_dir_all(root);
+
+    // Nothing is left of it: the owner's own words stand there. No rewrite is paid for.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_| text("Bên em cam kết lãi 20%."));
+    let rules = Settings { max_rewrites: 0, fallback: "Dạ, phần này em xin phép không trả lời.".into(), ..written("## Đầu tư\nCấm: \"cam kết lãi\"") };
     let (state, root) = test_state(&fake_server(script, log.clone()).await, rules);
     let (_, events) = ask(&state, "Lãi bao nhiêu?").await;
-
     assert_eq!(shown(&events), ["Dạ, phần này em xin phép không trả lời."]);
-    let reqs = log.lock().unwrap().clone();
-    assert_eq!(reqs.len(), 2, "no model checks forbidden phrases");
-    let note = reqs[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
-    assert!(note.starts_with("[PUNI] Your reply was not shown") && note.contains("Rule 1: Đầu tư: \"cam kết lãi\" uses a phrase this rule forbids"), "{note}");
-    let n = notices(&events);
-    assert!(n.iter().any(|n| n.contains("still broke a rule and was replaced")), "{n:?}");
+    assert_eq!(log.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(root);
+
+    // A form is no reason to throw work away: too long is cut.
+    let script: Script = Arc::new(|_| text("Đã sửa xong ba tệp. Tất cả bài kiểm tra đều qua. Còn một cảnh báo nhỏ. Mình có thể dọn nốt."));
+    let (state, root) = test_state(&fake_server(script, Arc::new(Mutex::new(Vec::new()))).await, written("## Trả lời\nTrả lời tối đa 2 câu."));
+    let (_, events) = ask(&state, "xong chưa?").await;
+    assert_eq!(shown(&events).last().unwrap(), "Đã sửa xong ba tệp. Tất cả bài kiểm tra đều qua.");
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_answer_the_check_cannot_judge_is_not_shown_and_rules_of_channels_stay_there() {
+async fn code_puts_an_answer_right_while_it_streams() {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let script: Script = Arc::new(|req| if is_check(req) { text("I am not sure.") } else { text("Thuế suất là 8%.") });
-    let mut tax = Rule::new("Thuế", "Thuế suất GTGT: 8%.");
-    tax.scope = "app".into();
-    let mut channel_only = Rule::new("Kênh", "Chỉ cho kênh chat.");
-    channel_only.scope = "channels".into();
-    let (state, root) = test_state(&fake_server(script, log.clone()).await, Settings { remind: false, rules: vec![channel_only, tax], ..Default::default() });
-    let (_, events) = ask(&state, "Thuế suất?").await;
+    let script: Script = Arc::new(|_| pieces(&["🎉 Xong ", "rồi! ", "Mình đã ", "sửa 🚀 ", "ba tệp ", "cho bạn."]));
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Trả lời\nKhông dùng emoji.\nKết thúc mỗi câu trả lời bằng \"Trân trọng.\""));
+    let (chat, events) = ask(&state, "sửa giúp mình").await;
+    let seen = shown(&events);
+    assert!(seen.iter().filter(|s| s.starts_with("delta:")).count() >= 3, "it streams: {seen:?}");
+    assert!(seen.iter().all(|s| !s.contains('🎉') && !s.contains('🚀')), "{seen:?}");
+    assert_eq!(seen.last().unwrap(), "Xong rồi! Mình đã sửa ba tệp cho bạn.\n\nTrân trọng.");
+    assert_eq!(log.lock().unwrap().len(), 1, "not one request more");
+    let msgs = sessions::messages(&state, &local_session_key(&chat)).await;
+    assert!(msgs.last().unwrap().content.ends_with("Trân trọng."));
+    let _ = std::fs::remove_dir_all(root);
+}
 
-    // Not shown unchecked: the fallback stands in its place.
-    assert_eq!(shown(&events), ["Sorry, I can't answer that under the rules that apply here."]);
-    assert!(notices(&events).iter().any(|n| n.contains("could not be checked") && n.contains("not shown")), "{:?}", notices(&events));
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_cost_no_request_and_stay_where_they_apply() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|req| if tool_results(req).is_empty() { tool_call("w1", "write_file", json!({ "path": "a.txt", "content": "một" })) } else { text("Đã ghi tệp.") });
+    let mut channel = Rule::new("Kênh", "Chỉ cho kênh chat.");
+    channel.scope = "channels".into();
+    let mut rules = parse("## Git\nCấm lệnh: git push\n\n## Giọng\nLuôn lịch sự và nhẹ nhàng.", "");
+    rules.push(channel);
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, Settings { rules, ..Default::default() });
+    let (_, events) = ask(&state, "ghi tệp").await;
+    assert_eq!(shown(&events).last().unwrap(), "Đã ghi tệp.");
     let reqs = log.lock().unwrap().clone();
-    let system = system_of(&reqs[0]);
-    assert!(system.contains("## Rule 1: Thuế") && !system.contains("Chỉ cho kênh chat"), "{system}");
-    assert!(!reqs[0]["messages"].to_string().contains("Rules in force"), "the reminder is off");
+    assert_eq!(reqs.len(), 2, "a round of tools and the answer: a rule only the model can keep costs no check either");
+    assert!(reqs.iter().all(|r| !system_of(r).starts_with("You check")));
+    assert!(system_of(&reqs[0]).contains("## Rule 1: Git") && !system_of(&reqs[0]).contains("Chỉ cho kênh chat"));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -264,46 +285,19 @@ async fn the_review_reads_the_rules_as_the_model_that_must_follow_them() {
     let got = punibot_core::rules::review(&state, &rules).await.unwrap();
     assert_eq!(got, "- Quy tắc 1: «thuế suất» chưa điền.");
     let req = log.lock().unwrap()[0].clone();
-    assert!(system_of(&req).contains("placeholders") && req["messages"].to_string().contains("## Rule 1: Thuế"), "{req}");
+    assert!(system_of(&req).contains("placeholders") && system_of(&req).contains("Hỏi trước") && req["messages"].to_string().contains("## Rule 1: Thuế"), "{req}");
     assert_eq!(punibot_core::rules::review(&state, &[]).await.unwrap(), "There are no rules yet.");
     assert_eq!(log.lock().unwrap().len(), 1, "no rules, no call");
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// What a tool returned in the request after it ran.
-fn tool_results(req: &Value) -> Vec<String> {
-    req["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or("").to_string()).collect()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_projects_rule_file_stops_actions_once_approved() {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let script: Script = Arc::new(|req| {
-        let system = system_of(req);
-        if system.starts_with("You check one reply") {
-            return text(r#"{"broken":[]}"#);
-        }
-        if system.starts_with("You check actions") {
-            // The model check of actions: a message to customers breaks the rule.
-            return if req["messages"].to_string().contains("message") {
-                text(r#"{"blocked":[{"action":1,"rule":"Rule 1: An toàn","problem":"gửi tin quảng cáo","fix":"không gửi"}]}"#)
-            } else {
-                text(r#"{"blocked":[]}"#)
-            };
-        }
-        let last = req["messages"].as_array().unwrap().last().unwrap().clone();
-        if last["role"] == "tool" {
-            return text("Xong.");
-        }
-        if last["content"].to_string().contains("gửi tin") {
-            tool_call("m1", "message", json!({ "content": "Khuyến mãi lớn!" }))
-        } else {
-            tool_call("e1", "exec", json!({ "command": "echo bi-mat" }))
-        }
-    });
+    let script: Script = Arc::new(|req| if tool_results(req).is_empty() { tool_call("e1", "exec", json!({ "command": "echo bi-mat" })) } else { text("Xong.") });
     let (state, root) = test_state(&fake_server(script, log.clone()).await, Settings::default());
     let ws = root.join("workspace");
-    std::fs::write(ws.join("RULES.md"), "## An toàn\nCấm lệnh: echo bi-mat\n\nKhông chạy lệnh bí mật, không gửi tin quảng cáo.").unwrap();
+    std::fs::write(ws.join("RULES.md"), "## An toàn\nCấm lệnh: echo bi-mat\n\nKhông chạy lệnh bí mật.").unwrap();
 
     // Not approved yet: the chat is told, and nothing of it counts.
     let (_, events) = ask(&state, "chạy lệnh đi").await;
@@ -311,66 +305,40 @@ async fn a_projects_rule_file_stops_actions_once_approved() {
     let ran = tool_results(log.lock().unwrap().last().unwrap());
     assert!(ran.iter().any(|r| r.contains("bi-mat") && !r.starts_with("Not run")), "{ran:?}");
 
-    // Approved: the command is stopped in code, without asking a model.
+    // Approved: the command is stopped in code.
     punibot_core::rules::trust(&punibot_core::rules::project_file(&ws).unwrap()).unwrap();
     let before = log.lock().unwrap().len();
     let (_, events) = ask(&state, "chạy lệnh đi").await;
     let reqs = log.lock().unwrap()[before..].to_vec();
-    assert!(!reqs.iter().any(|r| system_of(r).starts_with("You check actions")), "a rule of the file decided it");
-    let stopped = tool_results(reqs.iter().rev().find(|r| !is_check(r)).unwrap());
-    assert!(stopped.iter().any(|r| r.starts_with("Not run: this breaks the owner's Rule 1: An toàn (\"echo bi-mat\")")), "{stopped:?}");
-    assert!(notices(&events).iter().any(|n| n.contains("stopped because it breaks a rule (Rule 1: An toàn)")), "{:?}", notices(&events));
+    let stopped = tool_results(reqs.last().unwrap());
+    assert!(stopped.iter().any(|r| r.starts_with("Not run: this breaks the owner's Rule 1: An toàn (\"Cấm lệnh: echo bi-mat\")")), "{stopped:?}");
+    assert!(notices(&events).iter().any(|n| n.contains("stopped because it breaks a rule (“An toàn”)")), "{:?}", notices(&events));
     let system = system_of(&reqs[0]);
-    assert!(system.contains("## Rule 1: An toàn (project rules, ") && system.contains("Never run commands like: \"echo bi-mat\""), "{system}");
-
-    // What no line of the file says outright, the check of actions looks at.
-    let before = log.lock().unwrap().len();
-    ask(&state, "gửi tin cho khách").await;
-    let reqs = log.lock().unwrap()[before..].to_vec();
-    assert!(reqs.iter().any(|r| system_of(r).starts_with("You check actions")));
-    let stopped = tool_results(reqs.iter().rev().find(|r| !is_check(r) && !system_of(r).starts_with("You check actions")).unwrap());
-    assert!(stopped.iter().any(|r| r.starts_with("Not run: this breaks the owner's Rule 1: An toàn: gửi tin quảng cáo")), "{stopped:?}");
-    punibot_core::rules::distrust(&ws.join("RULES.md")).unwrap();
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_check_cut_off_while_thinking_is_asked_once_more() {
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let checks = Arc::new(Mutex::new(0usize));
-    let seen = checks.clone();
-    let script: Script = Arc::new(move |req| {
-        if !is_check(req) {
-            return text("Dạ, áo giá 199.000 đ ạ.");
-        }
-        let n = {
-            let mut c = seen.lock().unwrap();
-            *c += 1;
-            *c
-        };
-        // The runner asks again once by itself; then the check asks with more room.
-        if n <= 2 {
-            // All the room went into thoughts: no verdict, cut at the limit.
-            let mut body = String::new();
-            for c in [json!({"choices": [{"delta": {"reasoning_content": "Hmm, let me think about each rule…"}}]}), json!({"choices": [{"delta": {}, "finish_reason": "length"}]})] {
-                body.push_str(&format!("data: {c}\n\n"));
+    // `/rules` speaks of the rules of the folder the chat works in.
+    let project = root.join("du-an");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join("RULES.md"), "## Dự án\nCấm lệnh: git push").unwrap();
+    punibot_core::rules::trust(&punibot_core::rules::project_file(&project).unwrap()).unwrap();
+    let chat = sessions::new_chat(&state, None).await;
+    sessions::set_scope(&state, &chat, punibot_core::state::WorkspaceScope::new(&project.to_string_lossy(), false)).await;
+    let mut bus = state.subscribe();
+    commands::submit(&state, UserInput { chat_id: chat.clone(), text: "/rules check git push".into(), attachments: vec![], model_preset: None, voice: false }).await;
+    let said = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ev = bus.recv().await.unwrap();
+            if let (Some(c), AgentEvent::Message { text, .. }) = (ev.chat_id.as_deref(), ev.parsed()) {
+                if c == chat && text.contains("rule") {
+                    return text;
+                }
             }
-            body.push_str("data: [DONE]\n\n");
-            body
-        } else {
-            text(r#"{"broken":[]}"#)
         }
-    });
-    let (state, root) = test_state(&fake_server(script, log.clone()).await, Settings { rules: vec![Rule::new("Bán hàng", "Giá áo 199.000 đ.")], ..Default::default() });
-    let (_, events) = ask(&state, "Áo bao nhiêu?").await;
-    assert_eq!(shown(&events), ["Dạ, áo giá 199.000 đ ạ."]);
-    assert!(!notices(&events).iter().any(|n| n.contains("could not be checked")), "{:?}", notices(&events));
-    let reqs = log.lock().unwrap().clone();
-    let checks: Vec<&Value> = reqs.iter().filter(|r| is_check(r)).collect();
-    assert_eq!(checks.len(), 3, "the runner's retry, then the check's own");
-    let last = checks.last().unwrap();
-    assert!(last["messages"].to_string().contains("JSON object alone"));
-    assert!(last["max_tokens"].as_u64().or(last["max_completion_tokens"].as_u64()).unwrap_or(0) >= 4_096, "{}", last["max_tokens"]);
+    })
+    .await
+    .expect("an answer to /rules");
+    assert!(said.contains("stopped by the rule “Dự án”"), "{said}");
+    punibot_core::rules::distrust(&project.join("RULES.md")).unwrap();
+    assert!(system.contains("## Rule 1: An toàn (project rules, ") && system.contains("Never run commands like: \"echo bi-mat\""), "{system}");
+    punibot_core::rules::distrust(&ws.join("RULES.md")).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -378,9 +346,6 @@ async fn a_check_cut_off_while_thinking_is_asked_once_more() {
 async fn a_model_that_keeps_trying_is_made_to_answer() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let script: Script = Arc::new(|req| {
-        if is_check(req) {
-            return text(r#"{"broken":[]}"#);
-        }
         let all = req["messages"].to_string();
         if all.contains("have stopped 3 of your steps") {
             return text("Quy tắc không cho xoá tệp, mình chỉ liệt kê được thôi.");
@@ -390,13 +355,35 @@ async fn a_model_that_keeps_trying_is_made_to_answer() {
         let command = ["Remove-Item a.tmp", "Remove-Item -Force a.tmp", "gci *.tmp | Remove-Item", "Remove-Item b.tmp"][n.min(3)];
         tool_call(&format!("x{n}"), "exec", json!({ "command": command }))
     });
-    let mut safety = Rule::new("An toàn", "Không xoá tệp.");
-    safety.deny_commands = vec!["Remove-Item *".into()];
-    let (state, root) = test_state(&fake_server(script, log.clone()).await, Settings { rules: vec![safety], ..Default::default() });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## An toàn\nCấm lệnh: Remove-Item *"));
     let (_, events) = ask(&state, "xoá tệp tmp").await;
     assert_eq!(shown(&events).last().map(String::as_str), Some("Quy tắc không cho xoá tệp, mình chỉ liệt kê được thôi."));
-    let main = log.lock().unwrap().iter().filter(|r| !is_check(r)).count();
-    assert_eq!(main, 4, "three refused tries, then the answer");
+    assert_eq!(log.lock().unwrap().len(), 4, "three refused tries, then the answer");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Three files refused at once are one slip: the model writes them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slip_in_several_files_does_not_end_the_work() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|req| {
+        let all = req["messages"].to_string();
+        let files = |body: &str| tool_calls(&["a", "b", "c"].map(|n| (n, "write_file", json!({ "path": format!("{n}.ts"), "content": body }))));
+        match (all.matches("Not run: this breaks").count(), all.contains("Successfully") || all.contains("Created") || all.contains("Wrote") || all.contains("wrote")) {
+            (0, _) => files("// TODO: sau này\nexport const x = 1;\n"),
+            (_, false) => files("export const x = 1;\n"),
+            _ => text("Đã tạo ba tệp."),
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Code\nKhông để lại TODO."));
+    let (_, events) = ask(&state, "tạo ba tệp").await;
+    for n in ["a", "b", "c"] {
+        assert_eq!(std::fs::read_to_string(root.join("workspace").join(format!("{n}.ts"))).unwrap(), "export const x = 1;\n");
+    }
+    let reqs = log.lock().unwrap().clone();
+    assert!(reqs.iter().all(|r| !r["messages"].to_string().contains("have stopped")));
+    assert!(tool_results(&reqs[1])[0].contains("send the same call again without it"), "{:?}", tool_results(&reqs[1]));
+    assert_eq!(shown(&events).last().unwrap(), "Đã tạo ba tệp.");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -405,11 +392,7 @@ async fn a_model_that_keeps_trying_is_made_to_answer() {
 /// after the forbidden step again (seen live on December 19, 2026).
 #[tokio::test]
 async fn a_model_that_falls_silent_after_the_rules_stopped_it_is_not_told_to_go_on() {
-    let log = Arc::new(Mutex::new(Vec::new()));
     let script: Script = Arc::new(|req| {
-        if is_check(req) {
-            return text(r#"{"broken":[]}"#);
-        }
         let all = req["messages"].to_string();
         if all.contains("have stopped 3 of your steps") {
             return text("");
@@ -418,9 +401,7 @@ async fn a_model_that_falls_silent_after_the_rules_stopped_it_is_not_told_to_go_
         let command = ["Remove-Item a.tmp", "del a.tmp", "Remove-Item -Force a.tmp"][n.min(2)];
         tool_call(&format!("x{n}"), "exec", json!({ "command": command }))
     });
-    let mut safety = Rule::new("An toàn", "Không xoá tệp.");
-    safety.deny_commands = vec!["Remove-Item *".into(), "del *".into()];
-    let (state, root) = test_state(&fake_server(script, log.clone()).await, Settings { rules: vec![safety], ..Default::default() });
+    let (state, root) = test_state(&fake_server(script, Arc::new(Mutex::new(Vec::new()))).await, written("## An toàn\nKhông xoá tệp."));
     let (_, events) = ask(&state, "xoá tệp tmp").await;
     let said: Vec<String> = events
         .iter()
@@ -435,10 +416,6 @@ async fn a_model_that_falls_silent_after_the_rules_stopped_it_is_not_told_to_go_
     let _ = std::fs::remove_dir_all(root);
 }
 
-fn is_action_check(req: &Value) -> bool {
-    system_of(req).starts_with("You check actions")
-}
-
 fn hints(events: &[AgentEvent]) -> Vec<String> {
     events
         .iter()
@@ -449,183 +426,397 @@ fn hints(events: &[AgentEvent]) -> Vec<String> {
         .collect()
 }
 
-/// A step the check of actions cannot judge does not run, as an answer it
-/// cannot judge is not shown; and what a refused step carried is not shown in
-/// its row either (December 19, 2026).
+/// A refused step's row names the tool only, never the words it carried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_step_nobody_could_check_does_not_run_and_a_refused_one_shows_no_words() {
-    let log = Arc::new(Mutex::new(Vec::new()));
+async fn a_refused_step_shows_no_words() {
     let script: Script = Arc::new(|req| {
-        if is_action_check(req) {
-            return text("I think it is probably fine.");
-        }
-        if is_check(req) {
-            return text(r#"{"broken":[]}"#);
-        }
-        let all = req["messages"].to_string();
-        if all.contains("could not be checked against the owner's rules") {
-            return text("Mình chưa gửi được, vì chưa kiểm tra được theo quy tắc.");
-        }
-        tool_call("m1", "write_file", json!({ "path": "uu-dai.txt", "content": "Giảm 30% cho anh" }))
-    });
-    let rule = Rule::new("Bán hàng", "Giảm giá tối đa 10%.");
-    let (state, root) = test_state(&fake_server(script, log.clone()).await, Settings { rules: vec![rule], ..Default::default() });
-    let (_, events) = ask(&state, "ghi ưu đãi vào tệp").await;
-    assert!(!root.join("workspace").join("uu-dai.txt").exists(), "nothing ran unchecked");
-    assert!(notices(&events).iter().any(|n| n.contains("could not be checked") && n.contains("did not run")), "{:?}", notices(&events));
-    assert_eq!(shown(&events).last().map(String::as_str), Some("Mình chưa gửi được, vì chưa kiểm tra được theo quy tắc."));
-    let _ = std::fs::remove_dir_all(root);
-
-    // A refused step's row names the tool only, never the words it carried.
-    let script: Script = Arc::new(|req| {
-        if is_check(req) || is_action_check(req) {
-            return text(r#"{"broken":[],"blocked":[]}"#);
-        }
         if req["messages"].to_string().contains("Not run: this breaks") {
             return text("Mình không gửi câu đó được.");
         }
         tool_call("m1", "write_file", json!({ "path": "thu.txt", "content": "Bên em cam kết lãi 20%" }))
     });
-    let mut words = Rule::new("Lời lẽ", "");
-    words.forbidden = vec!["cam kết lãi".into()];
-    let (state, root) = test_state(&fake_server(script, Arc::new(Mutex::new(Vec::new()))).await, Settings { rules: vec![words], ..Default::default() });
+    let (state, root) = test_state(&fake_server(script, Arc::new(Mutex::new(Vec::new()))).await, written("## Lời lẽ\nCấm: \"cam kết lãi\""));
     let (_, events) = ask(&state, "soạn thư").await;
     let rows = hints(&events);
     assert!(!rows.is_empty() && rows.iter().all(|h| !h.contains("cam kết")), "{rows:?}");
+    assert!(!root.join("workspace").join("thu.txt").exists());
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// A blocked step whose number the check wrote unreadably: none of them runs.
+/// Of a command the rules stopped the owner sees which one it was, and that a
+/// rule did it; of one with a key in it only that there was one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_blocked_step_with_an_unreadable_number_stops_every_step() {
-    let script: Script = Arc::new(|req| {
-        if is_action_check(req) {
-            return text(r#"{"blocked":[{"action":"the first one","rule":"Rule 1: Bán hàng","problem":"30% is over the limit","fix":"10% at most"}]}"#);
+async fn a_stopped_command_is_named_in_its_row() {
+    for (command, shown) in [("git push origin main", "exec(\"git push origin main\")"), (concat!("git push https://an:ghp", "_Zx81kQpLm20VbNtR45sWyE7uIoP3aSdFgHj9@github.com/an/shop.git main"), "exec")] {
+        let script: Script = Arc::new(move |req| {
+            if req["messages"].to_string().contains("Not run: this breaks") {
+                return text("Quy tắc không cho push.");
+            }
+            tool_call("p1", "exec", json!({ "command": command }))
+        });
+        let (state, root) = test_state(&fake_server(script, Arc::new(Mutex::new(Vec::new()))).await, written("## Git\nKhông push."));
+        let (_, events) = ask(&state, "đẩy lên đi").await;
+        let rows: Vec<(String, String, bool)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Message { kind: Some(k), text, tool_events, .. } if k == "tool_hint" => tool_events.first().filter(|t| t.status != "running").map(|t| (text.clone(), t.status.clone(), t.by_rule)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, [(shown.to_string(), "error".to_string(), true)]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// "Hỏi trước": the card comes in every approval mode, and "không" is final.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_that_wants_to_be_asked_puts_the_question() {
+    for (answer, ran) in [(approval::Answer::Once, true), (approval::Answer::Deny, false)] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(|req| if tool_results(req).is_empty() { tool_call("e1", "exec", json!({ "command": "echo da-chay" })) } else { text("Rồi.") });
+        let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Lệnh\nHỏi trước: `echo da-chay`"));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut bus = state.subscribe();
+        let chat = sessions::new_chat(&state, None).await;
+        let (seen, id) = (asked.clone(), chat.clone());
+        let user = tokio::spawn(async move {
+            loop {
+                for w in approval::pending(&id) {
+                    seen.lock().unwrap().push(w.why.clone());
+                    approval::answer(&w.id, answer);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        commands::submit(&state, UserInput { chat_id: chat.clone(), text: "chạy đi".into(), attachments: vec![], model_preset: None, voice: false }).await;
+        until_turn_end(&mut bus, &chat).await;
+        user.abort();
+        assert_eq!(asked.lock().unwrap().clone(), ["Your rule “Lệnh” wants you to be asked first: “Hỏi trước: `echo da-chay`”"]);
+        let got = tool_results(log.lock().unwrap().last().unwrap());
+        assert_eq!(got[0].contains("da-chay") && got[0].contains("Exit code: 0"), ran, "{got:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// Says no to every card in a chat and counts them.
+fn refuse_cards(chat: &str) -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (out, chat) = (seen.clone(), chat.to_string());
+    let user = tokio::spawn(async move {
+        loop {
+            for w in approval::pending(&chat) {
+                out.lock().unwrap().push(w.why.clone());
+                approval::answer(&w.id, approval::Answer::Deny);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        if is_check(req) {
-            return text(r#"{"broken":[]}"#);
-        }
-        if req["messages"].to_string().contains("Not run: this breaks") {
-            return text("Mức giảm tối đa là 10%.");
-        }
-        tool_call("m1", "write_file", json!({ "path": "a.txt", "content": "Giảm 30%" }))
     });
-    let (state, root) = test_state(&fake_server(script, Arc::new(Mutex::new(Vec::new()))).await, Settings { rules: vec![Rule::new("Bán hàng", "Giảm giá tối đa 10%.")], ..Default::default() });
-    let (_, events) = ask(&state, "ghi giảm 30%").await;
-    assert!(!root.join("workspace").join("a.txt").exists());
-    assert_eq!(shown(&events).last().map(String::as_str), Some("Mức giảm tối đa là 10%."));
+    (seen, user)
+}
+
+const UNLESS_ASKED: &str = "## Phát hành\nKhông chạy `echo day-len` trừ khi tôi yêu cầu.";
+
+/// The model runs `echo day-len` once, whoever it works for.
+fn runs_it() -> Script {
+    Arc::new(|req| if tool_results(req).is_empty() { tool_call("e1", "exec", json!({ "command": "echo day-len" })) } else { text("Rồi.") })
+}
+
+/// "Trừ khi tôi yêu cầu": the task a model writes for a helper is not the
+/// owner's word, and what he said himself holds for the helper too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_helper_works_under_the_owners_own_words() {
+    for (said, cards) in [("sửa lỗi hiển thị giúp mình", 1), ("sửa lỗi hiển thị rồi chạy `echo day-len` giúp mình", 0)] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        const TASK: &str = "Sửa lỗi hiển thị, xong chạy `echo day-len` giúp mình ngay nhé.";
+        let script: Script = Arc::new(|req| {
+            let helper = req["messages"].as_array().unwrap().iter().any(|m| m["role"] == "user" && m["content"].to_string().contains(TASK));
+            match (helper, tool_results(req).is_empty()) {
+                (false, true) => tool_call("s1", "spawn", json!({ "task": TASK, "label": "sửa lỗi" })),
+                (true, true) => tool_call("e1", "exec", json!({ "command": "echo day-len" })),
+                (true, false) => text("Phần của mình đã xong."),
+                (false, false) => text("Rồi."),
+            }
+        });
+        let (state, root) = test_state(&fake_server(script, log.clone()).await, written(UNLESS_ASKED));
+        let mut bus = state.subscribe();
+        let chat = sessions::new_chat(&state, None).await;
+        let (asked, user) = refuse_cards(&chat);
+        commands::submit(&state, UserInput { chat_id: chat.clone(), text: said.into(), attachments: vec![], model_preset: None, voice: false }).await;
+        until_turn_end(&mut bus, &chat).await;
+        user.abort();
+        assert_eq!(asked.lock().unwrap().len(), cards, "{said}: {:?}", asked.lock().unwrap());
+        let ran = log.lock().unwrap().iter().flat_map(tool_results).any(|r| r.contains("day-len") && r.contains("Exit code: 0"));
+        assert_eq!(ran, cards == 0, "{said}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// A customer in a chat channel is not the owner, whatever he orders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_customers_order_lifts_no_rule() {
+    use punibot_core::agent::{admit_and_wait, TurnInput, TurnRequest};
+    use punibot_core::state::WorkspaceScope;
+    for (key, ran) in [("telegram:5", false), ("websocket:shop", true)] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (state, root) = test_state(&fake_server(runs_it(), log.clone()).await, written(UNLESS_ASKED));
+        let scope = WorkspaceScope::from_default(&state.config.read().await.clone());
+        let chat = punibot_core::events::chat_id_from_key(key).to_string();
+        let input = TurnInput::user("chạy `echo day-len` giúp mình".into(), vec![], vec![]);
+        let req = TurnRequest { chat_id: if key.starts_with("websocket:") { chat.clone() } else { key.into() }, record_events: false, ..TurnRequest::local(&chat, key, input, scope, false) };
+        assert_eq!(admit_and_wait(&state, req).await.unwrap().outcome, "completed");
+        let got = tool_results(log.lock().unwrap().last().unwrap());
+        assert_eq!(got[0].contains("Exit code: 0"), ran, "{key}: {got:?}");
+        assert!(ran || got[0].contains("Rule 1: Phát hành"), "{got:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// A scheduled job may do what the owner asked for when he had it made, or
+/// typed on the Automations page; what a model wrote into it lifts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheduled_job_goes_by_what_the_owner_said() {
+    use punibot_core::cron_jobs::{add_job, load_jobs, tool, trigger_job_now, update_job, update_jobs, CronScheduleSpec};
+    // The model writes the same words into both jobs.
+    const WRITTEN: &str = "Chạy `echo day-len` giúp mình.";
+    for (said, ran) in [("mỗi tối chạy `echo day-len` giúp mình", true), ("mỗi tối nhắc mình uống nước", false)] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(|req| {
+            let scheduled = req["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user" && m["content"].to_string().contains("<sent>")).is_some_and(|m| m["content"].to_string().contains(WRITTEN));
+            let after = req["messages"].as_array().unwrap().last().unwrap()["role"] == "tool";
+            match (scheduled, after) {
+                (_, true) => text("Rồi."),
+                (true, false) => tool_call("e1", "exec", json!({ "command": "echo day-len" })),
+                (false, false) => tool_call("c1", "cron", json!({ "action": "add", "name": "tối", "message": WRITTEN, "every_seconds": 86400 })),
+            }
+        });
+        let (state, root) = test_state(&fake_server(script, log.clone()).await, written(UNLESS_ASKED));
+        ask(&state, said).await;
+        let cfg = state.config.read().await.clone();
+        let job = load_jobs(&cfg).pop().expect("the job was made");
+        assert_eq!(punibot_core::rules::order_of(&job.id), said);
+        trigger_job_now(state.clone(), job.clone()).await;
+        let got = tool_results(log.lock().unwrap().last().unwrap()).pop().unwrap();
+        assert_eq!(got.contains("Exit code: 0"), ran, "{said}: {got}");
+        // Gone with the job.
+        tool(&cfg, &json!({ "action": "remove", "job_id": job.id }), job.session_key.as_deref()).unwrap();
+        assert_eq!(punibot_core::rules::order_of(&job.id), "");
+        let _ = std::fs::remove_dir_all(root);
+    }
+    // Typed on the page, then put into the file by something else.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (state, root) = test_state(&fake_server(runs_it(), log.clone()).await, written(UNLESS_ASKED));
+    let cfg = state.config.read().await.clone();
+    let daily = || CronScheduleSpec { kind: "every".into(), every_ms: Some(86_400_000), ..Default::default() };
+    let chat = |id: &str| Some(local_session_key(id));
+    add_job(&cfg, "gõ tay".into(), WRITTEN.into(), daily(), chat("a"), false).unwrap();
+    let forged = add_job(&cfg, "bị sửa".into(), "Nhắc uống nước.".into(), daily(), chat("b"), false).unwrap();
+    update_jobs(&cfg, |jobs| jobs.iter_mut().filter(|j| j.id == forged.id).for_each(|j| j.message = WRITTEN.into())).unwrap();
+    for (job, ran) in load_jobs(&cfg).into_iter().zip([true, false]) {
+        trigger_job_now(state.clone(), job.clone()).await;
+        let got = tool_results(log.lock().unwrap().last().unwrap());
+        assert_eq!(got[0].contains("Exit code: 0"), ran, "{}: {got:?}", job.name);
+    }
+    // One from before his words were kept: saved once on the page, it runs.
+    let mut old = add_job(&cfg, "cũ".into(), WRITTEN.into(), daily(), chat("c"), false).unwrap();
+    punibot_core::rules::keep_order(&old.id, "", false);
+    for ran in [false, true] {
+        trigger_job_now(state.clone(), old.clone()).await;
+        let got = tool_results(log.lock().unwrap().last().unwrap()).pop().unwrap();
+        assert_eq!(got.contains("Exit code: 0"), ran, "{got}");
+        old = update_job(&cfg, &old.id, "cũ".into(), WRITTEN.into(), daily(), chat("e")).unwrap();
+    }
+    // What he said when a model made one is not lost to a new time for it.
+    let made = add_job(&cfg, "tối".into(), WRITTEN.into(), daily(), chat("d"), false).unwrap();
+    punibot_core::rules::keep_order(&made.id, "nhắc mình uống nước", false);
+    update_job(&cfg, &made.id, "tối".into(), WRITTEN.into(), daily(), chat("d")).unwrap();
+    assert_eq!(punibot_core::rules::order_of(&made.id), "nhắc mình uống nước");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `config.json` as v0.6.3 saved it, with everything on: no request checks
+/// anything, and one try more is all that is ever paid for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_configuration_costs_one_try_more_at_most() {
+    for (old, requests) in [(json!({ "check": true, "checkActions": true, "checkModel": "", "block": true, "remind": true, "maxRewrites": 2 }), 2), (json!({ "maxRewrites": 0 }), 1)] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(|_| text("Bên em cam kết lãi 20%/năm. Anh để lại số điện thoại nhé."));
+        let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Đầu tư\nCấm: \"cam kết lãi\""));
+        {
+            let mut cfg = state.config.write().await;
+            let o = cfg.extra.get_mut("rules").and_then(Value::as_object_mut).unwrap();
+            o.remove("maxRewrites");
+            o.extend(old.as_object().unwrap().clone());
+        }
+        let (_, events) = ask(&state, "Lãi bao nhiêu?").await;
+        assert_eq!(shown(&events).last().unwrap(), "Anh để lại số điện thoại nhé.");
+        assert_eq!(log.lock().unwrap().len(), requests, "{old}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// "Trước khi commit" and "Trước khi xong": code sees to the order of steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steps_a_rule_wants_first_are_seen_to() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|req| {
+        let done = tool_results(req);
+        match done.len() {
+            0 => tool_call("c1", "exec", json!({ "command": "git commit -m x" })),
+            1 => tool_call("c2", "exec", json!({ "command": "echo kiem-tra" })),
+            2 => tool_call("c3", "exec", json!({ "command": "git commit -m x" })),
+            _ => text("Xong."),
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Git\nTrước khi commit: `echo kiem-tra`"));
+    ask(&state, "commit giúp mình").await;
+    let got = tool_results(log.lock().unwrap().last().unwrap());
+    assert!(got[0].starts_with("Not run: this breaks the owner's Rule 1: Git") && got[0].contains("run `echo kiem-tra` first"), "{got:?}");
+    assert!(!got[2].starts_with("Not run"), "it has run well now: {got:?}");
+    let _ = std::fs::remove_dir_all(root);
+
+    // The check a rule wants runs although checks are off, without a request.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|req| if tool_results(req).is_empty() { tool_call("w1", "write_file", json!({ "path": "a.txt", "content": "một" })) } else { text("Đã ghi.") });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Kiểm tra\nTrước khi xong: `echo da-kiem`"));
+    state.config.write().await.tools.coding.verify = false;
+    let (_, events) = ask(&state, "ghi tệp").await;
+    assert!(hints(&events).iter().any(|h| h.contains("verify(\"echo da-kiem\")")), "{:?}", hints(&events));
+    assert_eq!(log.lock().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn required_and_format_directives_trigger_zero_llm_rewrite_with_requoted_rules() {
+async fn a_tool_a_rule_turns_off_is_not_offered() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|req| if tool_results(req).is_empty() { tool_call("s1", "web_search", json!({ "query": "giá vàng" })) } else { text("Mình không tra mạng được.") });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Mạng\nKhông tìm trên mạng."));
+    ask(&state, "giá vàng?").await;
+    let reqs = log.lock().unwrap().clone();
+    let names: Vec<String> = reqs[0]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
+    assert!(names.iter().any(|n| n == "read_file") && !names.iter().any(|n| n.starts_with("web_")), "{names:?}");
+    assert!(!tool_results(&reqs[1])[0].contains("results"), "and does not run when it is called all the same: {:?}", tool_results(&reqs[1]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_that_is_missing_is_asked_for_with_the_owners_words() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let script: Script = Arc::new(|req| {
         if req["messages"].to_string().contains("Your reply was not shown") {
-            text(r#"{"status":"ok"}"#)
+            text("Here it is:\n```json\n{\"status\":\"ok\"}\n```")
         } else {
             text("As an AI, I cannot answer that.")
         }
     });
-    let mut rules = punibot_core::rules::parse(
-        "## Output\nBắt buộc: \"status\"\nĐịnh dạng: json\n\nReturn JSON containing status directly.",
-        "RULES.md",
-    );
-    let mut direct = Rule::new("Direct", "Answer directly without disclaimers.");
-    direct.format = Some("direct".into());
-    rules.push(direct);
-    let (state, root) = test_state(&fake_server(script, log.clone()).await, Settings { check: false, max_rewrites: 2, rules, ..Default::default() });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Output\nĐịnh dạng: json\n\nReturn JSON containing status directly."));
     let (_, events) = ask(&state, "Return status").await;
-
-    assert_eq!(shown(&events), [r#"{"status":"ok"}"#]);
+    assert_eq!(shown(&events), [r#"{"status":"ok"}"#], "the words around it are taken off by code");
     let reqs = log.lock().unwrap().clone();
-    assert_eq!(reqs.len(), 2, "deterministic validators need no LLM checker call");
-    assert!(!reqs.iter().any(is_check));
-    let note = reqs[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
-    assert!(note.contains("[PUNI] Your reply was not shown"), "{note}");
-    assert!(note.contains("<violated_rules>") && note.contains("</violated_rules>"), "{note}");
-    assert!(note.contains("Return JSON containing status directly.") && note.contains("Must include: \"status\"") && note.contains("Required format: json"), "{note}");
-    assert!(note.contains("Answer directly without disclaimers."), "{note}");
+    assert_eq!(reqs.len(), 2);
+    let note = last_text(&reqs[1]);
+    assert!(note.contains("[PUNI] Your reply was not shown") && note.contains("Rule 1: Output (\"Định dạng: json\")") && note.contains("is not valid JSON"), "{note}");
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// What was sent once is never changed later: every request begins with the
+/// whole one before it, so the provider's cache holds. The rules about a file
+/// are told when it is first touched, and stay where they were told.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tool_loop_and_scoped_rules_reanchor_at_tail_without_mutating_prompt_or_history() {
+async fn requests_only_grow_at_their_end() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let script: Script = Arc::new(|req| {
-        let last = req["messages"].as_array().unwrap().last().unwrap().clone();
-        let has_tool_result = req["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool");
-        if has_tool_result || last["role"] == "tool" {
-            text("Read demo.rs completely.")
-        } else {
-            tool_call("r1", "read_file", json!({ "path": "demo.rs" }))
+        let n = tool_results(req).len();
+        match ["demo.rs", "two.rs", "note.md"].get(n) {
+            Some(path) => tool_call(&format!("r{n}"), "read_file", json!({ "path": path })),
+            None => text("Đã đọc cả ba tệp."),
         }
     });
-    let mut pinned = Rule::new("Discipline", "Execute completely without placeholders.");
-    pinned.pin = true;
-    let mut rs_rule = Rule::new("RustFiles", "Keep edits minimal.");
-    rs_rule.globs = vec!["*.rs".into()];
-    let (state, root) = test_state(
-        &fake_server(script, log.clone()).await,
-        Settings { check: false, reanchor: true, rules: vec![pinned, rs_rule], ..Default::default() },
-    );
-    std::fs::write(root.join("workspace").join("demo.rs"), "pub fn ok() {}\n").unwrap();
-    let (chat, events) = ask(&state, "inspect demo.rs").await;
-
-    assert_eq!(shown(&events).last().map(String::as_str), Some("Read demo.rs completely."));
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Kỷ luật\nGhim: có\nLàm đến nơi đến chốn.\n\n## Rust\nĐường dẫn: *.rs\nGiữ thay đổi nhỏ gọn."));
+    for n in ["demo.rs", "two.rs", "note.md"] {
+        std::fs::write(root.join("workspace").join(n), "pub fn ok() {}\n").unwrap();
+    }
+    let (chat, _) = ask(&state, "đọc ba tệp").await;
     let reqs = log.lock().unwrap().clone();
-    assert_eq!(reqs.len(), 2, "tool call turn, then final reply");
-    assert_eq!(system_of(&reqs[0]), system_of(&reqs[1]), "static system prompt stays byte-identical");
-    assert!(
-        reqs[0]["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|m| m["content"].as_str())
-            .any(|c| c.contains("<system-reminder data-role=\"owner-rules\">")),
-        "{}",
-        reqs[0]["messages"]
-    );
-    let tail = reqs[1]["messages"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!(tail["role"], "user");
-    let tail_text = tail["content"].as_str().unwrap_or("");
-    assert!(tail_text.contains("<system-reminder data-role=\"owner-rules\">") && tail_text.contains("Rule 2: RustFiles"), "{tail_text}");
-
+    assert_eq!(reqs.len(), 4);
+    for k in 0..3 {
+        let (a, b) = (reqs[k]["messages"].as_array().unwrap(), reqs[k + 1]["messages"].as_array().unwrap());
+        assert!(b.len() > a.len());
+        for (i, m) in a.iter().enumerate() {
+            assert_eq!(m, &b[i], "message {i} of request {k} changed");
+        }
+        assert_eq!(reqs[k]["tools"], reqs[k + 1]["tools"]);
+    }
+    let last = reqs[3]["messages"].to_string();
+    assert_eq!(last.matches("The owner's rules for the files you are working on").count(), 1, "told once");
+    assert!(last.contains("Rule 2: Rust: Giữ thay đổi nhỏ gọn"));
     let msgs = sessions::messages(&state, &local_session_key(&chat)).await;
-    assert_eq!(msgs.last().unwrap().content, "Read demo.rs completely.");
-    assert!(msgs.iter().all(|m| !m.content.contains("<system-reminder")));
+    assert!(msgs.iter().all(|m| !m.content.contains("Rules in force") && !m.content.contains("The owner's rules for the files")));
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn rules_slash_command_reports_layers_and_checks_text() {
-    let root = std::env::temp_dir().join(format!("punibot-rules-slash-{}", uuid::Uuid::new_v4().simple()));
-    let ws = root.join("workspace");
-    std::fs::create_dir_all(&ws).unwrap();
-    std::fs::write(ws.join("RULES.md"), "## Pending\nUnapproved rule.\n").unwrap();
-    let mut cfg = Config::default();
-    let mut r = Rule::new("Contract", "Return JSON status.");
-    r.required = vec!["status".into()];
-    r.format = Some("json".into());
-    r.globs = vec!["*.rs".into()];
-    r.pin = true;
-    Settings { reanchor: true, rules: vec![r], ..Default::default() }.write(&mut cfg);
-    let sk = local_session_key("slash");
+/// A later turn sends all that the turn before it sent, byte for byte, and
+/// goes on from there: the thoughts, the app's notes and what stood behind a
+/// message included, also after a restart. DeepSeek charges a fiftieth for
+/// what it has read before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_turn_begins_as_the_one_before_it_ended() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|req| {
+        let messages = req["messages"].as_array().unwrap();
+        let at = messages.iter().rposition(|m| m["role"] == "user" && m["content"].to_string().contains("<sent>")).unwrap();
+        let asked = messages[at]["content"].to_string();
+        let steps: Vec<(&str, Value)> = if asked.contains("đọc rồi sửa") {
+            vec![("read_file", json!({ "path": "web/a.ts" })), ("edit_file", json!({ "path": "web/a.ts", "old_text": "= 1", "new_text": "= 2" })), ("list_dir", json!({ "path": "web" }))]
+        } else if asked.contains("tìm") {
+            vec![("grep", json!({ "pattern": "export" }))]
+        } else {
+            Vec::new()
+        };
+        let done = messages[at..].iter().filter(|m| m["role"] == "tool").count();
+        // Ids that begin at zero in every reply, as some servers count.
+        let body = steps.get(done).map_or_else(|| text("Xong rồi nhé."), |(name, args)| tool_call("call_0", name, args.clone()));
+        format!("data: {}\n\n{body}", json!({"choices": [{"delta": {"reasoning_content": format!("Nghĩ bước {done}.")}}]}))
+    });
+    let base = fake_server(script, log.clone()).await;
+    let (state, root) = test_state(&base, written("## Web\nĐường dẫn: *.ts\nGiữ thay đổi nhỏ gọn.\n\n## Chung\nLuôn lịch sự."));
+    state.config.write().await.agents.defaults.model = "deepseek-v4-1-flash-1017".into();
+    let web = root.join("workspace").join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("AGENTS.md"), "Dùng tab để thụt dòng.").unwrap();
+    std::fs::write(web.join("a.ts"), "export const a = 1;\n").unwrap();
+    let chat = sessions::new_chat(&state, None).await;
+    let say = |state: Arc<AppState>, words: &'static str, voice: bool| {
+        let chat = chat.clone();
+        async move {
+            let mut bus = state.subscribe();
+            commands::submit(&state, UserInput { chat_id: chat.clone(), text: words.into(), attachments: vec![], model_preset: None, voice }).await;
+            until_turn_end(&mut bus, &chat).await
+        }
+    };
+    say(state.clone(), "đọc rồi sửa a.ts", false).await;
+    say(state.clone(), "tìm chữ export", false).await;
+    say(state.clone(), "cảm ơn nhé", true).await;
+    // PUNI is started again in between.
+    let again = AppState::new(state.config.read().await.clone(), DbStore::open(&root.join("sessions.sqlite3")).unwrap());
+    say(again, "đọc rồi sửa a.ts lần nữa", false).await;
 
-    let status_en = punibot_core::rules::slash_command(&cfg, &ws, &sk, "", false);
-    assert!(status_en.contains("reanchor=on") && status_en.contains("required=1") && status_en.contains("format=1") && status_en.contains("pin=1"), "{status_en}");
-    assert!(status_en.contains("Unapproved project files:"), "{status_en}");
-
-    let bad = punibot_core::rules::slash_command(&cfg, &ws, &sk, "check plain text", false);
-    assert!(bad.contains("Rule 1: Contract") && bad.contains("violation"), "{bad}");
-    let good = punibot_core::rules::slash_command(&cfg, &ws, &sk, r#"check {"status":"ok"}"#, false);
-    assert!(good.contains("0 violations"), "{good}");
-
-    let status_vi = punibot_core::rules::slash_command(&cfg, &ws, &sk, "", true);
-    assert!(status_vi.contains("neo lại (reanchor)=bật"), "{status_vi}");
-    let bad_vi = punibot_core::rules::slash_command(&cfg, &ws, &sk, "kiểm tra sai", true);
-    assert!(bad_vi.contains("vi phạm"), "{bad_vi}");
-    let reload = punibot_core::rules::slash_command(&cfg, &ws, &sk, "reload", false);
-    assert!(reload.contains("Reloaded rules:"), "{reload}");
+    let reqs = log.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4 + 2 + 1 + 4);
+    for k in 1..reqs.len() {
+        let (a, b) = (reqs[k - 1]["messages"].as_array().unwrap(), reqs[k]["messages"].as_array().unwrap());
+        for (i, m) in a.iter().enumerate() {
+            assert_eq!(Some(m), b.get(i), "message {i} of request {} is another one in the next", k - 1);
+        }
+        assert_eq!(reqs[k - 1]["tools"], reqs[k]["tools"], "request {k}");
+    }
+    let last = reqs.last().unwrap()["messages"].as_array().unwrap().clone();
+    let ids: Vec<&str> = last.iter().filter_map(|m| m["tool_calls"][0]["id"].as_str()).collect();
+    assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 7, "{ids:?}");
+    assert_eq!(last.iter().filter(|m| m["reasoning_content"].as_str().is_some_and(|t| t.starts_with("Nghĩ bước"))).count(), 10, "every reply with its thoughts");
+    let all = serde_json::to_string(&last).unwrap();
+    assert_eq!((all.matches("Dùng tab để thụt dòng.").count(), all.matches("The owner's rules for the files").count(), all.matches("[Voice: the user said this aloud").count()), (1, 1, 1));
+    // The chat shows none of it.
+    let msgs = sessions::messages(&state, &local_session_key(&chat)).await;
+    assert!(msgs.iter().all(|m| !m.content.contains("[PUNI]") && !m.content.contains("Nghĩ bước") && !m.content.contains("[Voice:")));
     let _ = std::fs::remove_dir_all(root);
 }

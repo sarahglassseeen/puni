@@ -10,7 +10,9 @@
 //! - a conversation that is too long: back to the caller, who shortens it.
 //!
 //! A reply can fail too: empty, only reasoning, cut off in the middle of a
-//! sentence or of a tool call. Those are asked for again or continued.
+//! sentence or of a tool call, or with a call that arrived as text and may only
+//! be shown. Those are asked for again or continued. What they cost is booked
+//! all the same ([`LlmResponse::spent`], [`ProviderError::spent`]).
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -19,14 +21,19 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::config::{resolve_for_chat, Config, ResolvedModelRuntime};
+use crate::context;
 use crate::model_errors::Limit;
 use crate::model_limits;
-use crate::providers::{stream_chat, ErrorKind, LlmResponse, LlmUsage, ProviderError, StreamChunk};
-use crate::sieve::Sieve;
+use crate::providers::{effort_levels, sends_effort_none, stream_chat, takes_reasoning_back, wire_effort, ErrorKind, LlmResponse, LlmUsage, ProviderError, StreamChunk, Unclear, NO_EFFORT_NONE, WANTS_REASONING};
+use crate::sieve::{Offer, Sieve};
 
 const MAX_PERSISTENT_IDENTICAL: u32 = 10;
 const MAX_EMPTY_RETRIES: u32 = 2;
 const MAX_LENGTH_CONTINUATIONS: u32 = 4;
+/// How often in a row a call that arrived as broken markup is asked for again.
+const MAX_LOST_CALLS: u32 = 2;
+/// How often a model that is known to take tools is asked again with them.
+const TOOL_REFUSALS: u32 = 2;
 const FAILURES_BEFORE_REST: u32 = 3;
 const REST: Duration = Duration::from_secs(60);
 /// A pause longer than this goes to the next model, if there is one.
@@ -38,6 +45,9 @@ const CONTINUE_LENGTH: &str = "Your previous reply was cut off by the output lim
 const CONTINUE_CUT: &str = "The connection broke while you were answering. Continue exactly where your reply stopped, without repeating anything.";
 const ANSWER_NOW: &str = "Your turn ended without a reply. Go on from here: take the next step, or write the answer now if the work is done. Do not repeat finished work.";
 const STOPPED_REPEATING: &str = "Your previous reply got stuck repeating one passage and was stopped. Go back to the request: take the next step or write the answer, without that passage and without repeating finished work.";
+const CALL_AGAIN: &str = "No tool ran: your last tool call arrived as broken text. Make the call again through the tool interface, as a real tool call, not as markup in your reply.";
+const CALL_OR_TEXT: &str = "No tool ran: the reply above holds a tool call as plain text. If you meant it, make the call again through the tool interface and write nothing behind it. If you only wanted to show it, write the whole answer again with the markup in a code block.";
+const WORDS_ONLY: &str = "No tool ran, and no more tools can be used now. Write the answer in plain words, without tool call markup.";
 const ANSWER_AFTER_THINKING: &str = "You thought about it but wrote no reply. Write the answer now, or make the tool call you were planning.";
 
 /// How the models are doing, shared by every turn: one that keeps failing, or
@@ -150,6 +160,7 @@ fn short_error(err: &ProviderError) -> String {
         ErrorKind::Quota => say!("Allowance used up ({first})", "Hết hạn mức ({first})"),
         ErrorKind::Auth => say!("Key or sign-in refused ({first})", "Khóa hoặc đăng nhập bị từ chối ({first})"),
         ErrorKind::NoModel => say!("Model not available ({first})", "Không dùng được model này ({first})"),
+        _ if err.lost_calls => say!("The tool calls arrive as broken text", "Lệnh gọi công cụ đến ở dạng chữ hỏng"),
         ErrorKind::Refused => say!("Declined by the model's safety filter", "Bộ lọc an toàn của model từ chối"),
         _ => first,
     }
@@ -170,7 +181,11 @@ struct Call<'a> {
     /// Another model is there when this one fails.
     others: bool,
     system_prompt: &'a str,
+    /// The conversation as the caller sent it, without what an attempt adds.
+    messages: &'a [Value],
     tools: &'a [Value],
+    /// Tools the turn holds back: a call that came as text may name them.
+    held: &'a [Value],
     chunk_tx: &'a mpsc::UnboundedSender<StreamChunk>,
 }
 
@@ -197,52 +212,163 @@ fn drop_replay(messages: &mut [Value]) -> bool {
     any
 }
 
+/// What the user hears when a request goes out without its tools or pictures.
+fn left_out(rt: &ResolvedModelRuntime, field: &str) -> String {
+    match field {
+        "tools" => say!("{} takes no tools: it can only talk here", "{} không dùng được công cụ: ở đây nó chỉ trò chuyện được", model_label(rt)),
+        _ => say!("{} does not see pictures: they were left out", "{} không xem được ảnh: đã bỏ ảnh khỏi yêu cầu", model_label(rt)),
+    }
+}
+
+/// What was refused in another turn is said again at the start of a new one:
+/// "it only talks" looks like a fault otherwise.
+fn say_what_is_left_out(call: &Call, rt: &ResolvedModelRuntime, messages: &[Value]) {
+    let Some(last) = messages.last().filter(|m| m["role"] == "user" && !rt.background) else { return };
+    let begins_turn = !messages.iter().rev().take_while(|m| m["role"] != "assistant").any(|m| m["role"] == "tool") && !just_read(std::slice::from_ref(last)).starts_with("[PUNI]");
+    if !begins_turn {
+        return;
+    }
+    let refused = model_limits::refused(rt);
+    let picture = last["content"].as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "image_url"));
+    for (field, sent) in [("tools", !call.tools.is_empty()), ("images", picture)] {
+        if sent && refused.contains(field) {
+            call.notice(left_out(rt, field));
+        }
+    }
+}
+
+/// How much output a server allows, when it did not say it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Guess {
+    /// The refusal was about the output.
+    Output,
+    /// It gave no reason, or one that passes.
+    Blind,
+}
+
+/// Asks for less output when that is what is wrong, or may be. `None`: it is
+/// not. With a [`Guess`] nobody said how much is allowed: what then works is
+/// worth remembering. `blind`: less was tried before without a reason; `again`:
+/// the server says the same for the second time.
+fn ask_for_less(call: &Call, rt: &mut ResolvedModelRuntime, messages: &[Value], err: &ProviderError, blind: bool, again: bool) -> Option<Option<Guess>> {
+    /// What most servers allow.
+    const USUAL: [u32; 7] = [64_000, 32_000, 16_000, 8_000, 4_000, 2_000, 1_000];
+    let now = if rt.max_tokens == 0 { u32::MAX } else { rt.max_tokens };
+    let blind_may_help = || rt.output_auto && !wire_effort(rt).is_some_and(|sent| err.refused_level(&sent).is_some());
+    let fits = |n: u64| (256..now as u64).contains(&n).then_some(n as u32);
+    let (next, guess) = match err.kind {
+        ErrorKind::OutputCap => {
+            // So that the next request fits at once.
+            if let Some(n) = err.named_window().filter(|_| matches!(err.limit, Some(Limit::Room(_)))) {
+                model_limits::learn_window(rt, n);
+            }
+            let named = match err.limit {
+                Some(Limit::Output(n)) => fits(n).inspect(|n| model_limits::learn_output(rt, *n as u64)),
+                Some(Limit::Room(n)) => fits(n.saturating_sub(64)),
+                _ => None,
+            };
+            let guess = if matches!(err.limit, Some(Limit::Room(_))) { Guess::Blind } else { Guess::Output };
+            match named {
+                Some(n) => (n, None),
+                None => (USUAL.into_iter().find(|n| *n < now)?, Some(guess)),
+            }
+        }
+        // The window (or the tokens of a minute) holds the conversation, only
+        // not so much output next to it.
+        ErrorKind::Overflow => {
+            let Some(Limit::Window(n)) = err.limit else { return None };
+            let input = request_size(call, rt, messages);
+            let room = fits(n.checked_sub(input + input / 4 + 256)?).filter(|r| *r >= 1_024)?;
+            model_limits::learn_window(rt, n);
+            (room, None)
+        }
+        // A relay takes the price of the whole output from the balance first.
+        ErrorKind::Quota if err.charges_ahead() && rt.max_tokens > 0 => (USUAL.into_iter().find(|n| *n < now && *n >= 4_000)?, Some(Guess::Blind)),
+        // Relays hide why their server refuses. More output than is usual, asked
+        // for by nobody but us, is the first thing to go without.
+        ErrorKind::BadRequest if err.gives_no_reason() && rt.max_tokens > if blind { USUAL[3] } else { USUAL[0] } && blind_may_help() => (if blind { USUAL[3] } else { USUAL[0] }, Some(Guess::Blind)),
+        // Some of them answer 500 to everything.
+        ErrorKind::Server if again && err.status == Some(500) && rt.max_tokens > USUAL[0] && blind_may_help() => (USUAL[0], Some(Guess::Blind)),
+        _ => return None,
+    };
+    rt.max_tokens = next;
+    Some(guess)
+}
+
+/// Tokens of a request with these messages, about.
+fn request_size(call: &Call, rt: &ResolvedModelRuntime, messages: &[Value]) -> u64 {
+    let fixed = context::estimate_tokens(call.system_prompt) + call.tools.iter().map(|t| context::estimate_tokens(&t.to_string())).sum::<usize>();
+    context::Meter::new(rt).size(fixed, messages) as u64
+}
+
+/// Request fields that hold the thinking level.
+const LEVEL_FIELDS: [&str; 3] = ["reasoning_effort", "reasoning", "output_config"];
+
+/// The server does not take the thinking level that was sent: the nearest one
+/// it names (`named`), else the preset's, else the nearest other one. Kept for
+/// this level only and for an hour, since a relay may ask another server the
+/// next time. The user hears it once.
+fn other_level(call: &Call, rt: &mut ResolvedModelRuntime, sent: &str, named: &[&'static str]) -> bool {
+    let level = rt.reasoning_effort.clone().unwrap_or_default();
+    let refused = model_limits::refused(rt);
+    // Thinking is not switched off for it.
+    let free = |l: &&'static str| *l != "none" && *l != sent && !refused.contains(&format!("effort:{l}"));
+    let own = rt.preset_effort.as_deref().and_then(|e| crate::effort::normalize(e).ok().flatten()).filter(|l| free(l));
+    let choice: Vec<&'static str> = named.iter().copied().filter(|l| free(l)).collect();
+    let next = if !choice.is_empty() {
+        crate::effort::fit(&level, &choice)
+    } else if rt.chat_effort && own.is_some() {
+        own
+    } else {
+        crate::effort::fit(&level, &effort_levels(rt).into_iter().filter(|l| free(l)).collect::<Vec<_>>())
+    };
+    model_limits::learn_level(rt, sent, next);
+    rt.reasoning_effort = next.map(str::to_string);
+    rt.chat_effort = false;
+    call.notice(match next {
+        Some(next) => say!("{} does not take the thinking level \"{sent}\": it thinks at \"{next}\" for now", "{} không nhận mức suy luận \"{sent}\": tạm dùng mức \"{next}\"", model_label(rt)),
+        None => say!("{} does not take the thinking level \"{sent}\": it thinks at its own setting", "{} không nhận mức suy luận \"{sent}\": dùng mức của model", model_label(rt)),
+    });
+    true
+}
+
 /// Changes the request after an error that says what is wrong with it.
 /// Returns false when there is nothing to change.
 fn repair(call: &Call, rt: &mut ResolvedModelRuntime, messages: &mut Vec<Value>, err: &ProviderError) -> bool {
     match err.kind {
-        ErrorKind::OutputCap => {
-            let now = if rt.max_tokens == 0 { u32::MAX } else { rt.max_tokens };
-            let next = match err.limit {
-                Some(Limit::Output(n)) => {
-                    model_limits::learn_output(rt, n);
-                    n.min(u32::MAX as u64) as u32
-                }
-                Some(Limit::Room(n)) => n.saturating_sub(64).min(u32::MAX as u64) as u32,
-                // No number given: half of it.
-                _ if rt.max_tokens > 2_048 => rt.max_tokens / 2,
-                _ => return false,
-            };
-            if next >= now || next < 256 {
-                return false;
-            }
-            rt.max_tokens = next;
-            true
+        ErrorKind::BadRequest | ErrorKind::Other | ErrorKind::Server if err.wants_reasoning() => {
+            let had = takes_reasoning_back(rt);
+            // The request is built with an empty one wherever it is missing.
+            model_limits::forget_refused(rt, "reasoning_content");
+            model_limits::learn_refused(rt, WANTS_REASONING);
+            !had && takes_reasoning_back(rt)
         }
         ErrorKind::BadRequest | ErrorKind::Other | ErrorKind::Server if err.replay_rejected() => drop_replay(messages),
         ErrorKind::BadRequest => {
-            let Some(field) = err.refused_field() else { return false };
-            // The chat's own level, not the field, is what the model does not
-            // take: back to the preset's level, and that level is not offered
-            // for this model any more (`providers::effort_levels`).
-            if rt.chat_effort && matches!(field, "reasoning_effort" | "reasoning" | "output_config" | "thinking" | "thinking.enabled" | "thinking.disabled" | "enable_thinking" | "reasoning_split") {
-                let level = rt.reasoning_effort.clone().unwrap_or_default();
-                model_limits::learn_refused(rt, &format!("effort:{level}"));
-                rt.reasoning_effort = rt.preset_effort.clone();
-                rt.chat_effort = false;
-                call.notice(say!(
-                    "{} does not take the thinking level \"{level}\": it thinks at its own setting",
-                    "{} không nhận mức suy luận \"{level}\": dùng mức của model",
-                    model_label(rt)
-                ));
-                return true;
+            let field = err.refused_field();
+            // Only the word "none", which a call behind the scenes sends: the
+            // field stays for the chat's level.
+            if (field == Some("reasoning_effort") || err.gives_no_reason()) && sends_effort_none(rt) {
+                return model_limits::learn_refused(rt, NO_EFFORT_NONE);
+            }
+            if field.is_none_or(|f| LEVEL_FIELDS.contains(&f)) {
+                if let Some((sent, named)) = wire_effort(rt).and_then(|sent| err.refused_level(&sent).map(|n| (sent, n))) {
+                    return other_level(call, rt, &sent, &named);
+                }
+            }
+            let Some(field) = field else { return false };
+            // A switch that goes with the chat's own level: back to the preset's.
+            if rt.chat_effort && matches!(field, "output_config" | "thinking" | "thinking.enabled" | "thinking.disabled" | "enable_thinking" | "reasoning_split") {
+                return other_level(call, rt, &rt.reasoning_effort.clone().unwrap_or_default(), &[]);
             }
             if !model_limits::learn_refused(rt, field) {
                 return false;
             }
             match field {
-                "tools" => call.notice(say!("{} takes no tools: it can only talk here", "{} không dùng được công cụ: ở đây nó chỉ trò chuyện được", model_label(rt))),
-                "images" => call.notice(say!("{} does not see pictures: they were left out", "{} không xem được ảnh: đã bỏ ảnh khỏi yêu cầu", model_label(rt))),
+                "tools" | "images" => call.notice(left_out(rt, field)),
+                "reasoning_effort" | "reasoning" if rt.reasoning_effort.is_some() && !rt.background => {
+                    call.notice(say!("{} knows no thinking levels: it thinks at its own setting", "{} không có mức suy luận để chọn: dùng mức của model", model_label(rt)));
+                }
                 _ => {}
             }
             true
@@ -260,15 +386,40 @@ fn just_read(messages: &[Value]) -> String {
     }).collect::<Vec<_>>().join("\n")
 }
 
-/// One model until it answers, with pauses between the attempts.
-async fn call_one(call: &Call<'_>, rt: &mut ResolvedModelRuntime, messages: &[Value], cancel_rx: &mut watch::Receiver<bool>) -> Result<LlmResponse, ProviderError> {
+/// Everything the model has read for this call: its instructions, the messages,
+/// what tools returned, and what it wrote into calls of its own. A call that
+/// stands in there as text is quoted when it comes back. Half an answer or a
+/// nudge an attempt adds does not count.
+fn has_read(call: &Call) -> String {
+    let mut out = call.system_prompt.to_string();
+    for m in call.messages {
+        if m["role"] != "assistant" {
+            out.push('\n');
+            out.push_str(&just_read(std::slice::from_ref(m)));
+        }
+        for c in m["tool_calls"].as_array().into_iter().flatten() {
+            out.push('\n');
+            out.push_str(c.pointer("/function/arguments").and_then(Value::as_str).unwrap_or(""));
+        }
+    }
+    out
+}
+
+/// One model until it answers, with pauses between the attempts. `so_far`: the
+/// answer up to here, when the rest of it is asked for; the reply then holds
+/// the whole.
+async fn call_one(call: &Call<'_>, rt: &mut ResolvedModelRuntime, messages: &[Value], so_far: &str, cancel_rx: &mut watch::Receiver<bool>) -> Result<LlmResponse, ProviderError> {
     let mut messages = std::borrow::Cow::Borrowed(messages);
-    let (mut attempt, mut identical, mut repairs) = (0u32, 0u32, 0u32);
+    let (mut attempt, mut identical, mut repairs, mut tool_refusals) = (0u32, 0u32, 0u32, 0u32);
     let mut last_msg = String::new();
+    // Less output than was asked for at first, and why it is thought to help.
+    let mut less: Option<(u32, Guess)> = None;
+    let read = || has_read(call);
     loop {
         let (tx, rx) = mpsc::unbounded_channel::<StreamChunk>();
         let stuck = Arc::new(Notify::new());
-        let sieve = tokio::spawn(Sieve::new(call.chunk_tx.clone(), stuck.clone()).run(rx));
+        let sieve = Sieve::new(call.chunk_tx.clone(), stuck.clone());
+        let sieve = tokio::spawn(if so_far.is_empty() { sieve } else { sieve.behind(so_far) }.run(rx));
         // Stopped by the user, or because the reply only repeats itself.
         let (stop, stop_rx) = watch::channel(false);
         let res = {
@@ -285,16 +436,38 @@ async fn call_one(call: &Call<'_>, rt: &mut ResolvedModelRuntime, messages: &[Va
         };
         let Ok(sieve) = sieve.await else { return Err(ProviderError::new(ErrorKind::Other, "The reply could not be read.")) };
         let streamed = sieve.streamed;
-        let err = match res {
+        let whole = |more: &str| {
+            let mut all = so_far.to_string();
+            join(&mut all, more);
+            all
+        };
+        let mut err = match res {
             Ok(mut r) => {
+                if r.cut && !r.broken && never_ends(rt) {
+                    r.cut = false;
+                }
                 // The bridge to Gemini's web app has its own form of calls.
-                if rt.backend != "gemini_web" {
-                    sieve.settle(&mut r, call.tools, &just_read(&messages));
+                if rt.backend == "gemini_web" {
+                    r.content = whole(&r.content);
+                } else {
+                    sieve.settle(&mut r, &Offer { tools: call.tools, held: call.held, words_only: rt.no_tool_calls, so_far, read: &read });
+                }
+                if !r.tool_calls.is_empty() {
+                    model_limits::forget_refused(rt, "tools");
+                }
+                match less {
+                    Some((_, Guess::Output)) => model_limits::learn_output(rt, rt.max_tokens as u64),
+                    Some((_, Guess::Blind)) => model_limits::guess_output(rt, rt.max_tokens),
+                    None => {}
                 }
                 return Ok(r);
             }
-            Err(e) if e.kind == ErrorKind::Cancelled && !*cancel_rx.borrow() => match sieve.stuck_reply() {
-                Some(r) => return Ok(r),
+            Err(e) if e.kind == ErrorKind::Cancelled && !*cancel_rx.borrow() => match sieve.stuck_reply(&Offer { tools: call.tools, held: call.held, words_only: rt.no_tool_calls, so_far, read: &read }) {
+                Some(mut r) => {
+                    r.spent.prompt_tokens = request_size(call, rt, &messages) as i64;
+                    r.content = whole(&r.content);
+                    return Ok(r);
+                }
                 None => e,
             },
             Err(e) => e,
@@ -302,12 +475,29 @@ async fn call_one(call: &Call<'_>, rt: &mut ResolvedModelRuntime, messages: &[Va
         if err.kind == ErrorKind::Cancelled || *cancel_rx.borrow() {
             return Err(ProviderError::cancelled());
         }
-        if repairs < 8 && repair(call, rt, messages.to_mut(), &err) {
+        // A relay asks several servers for the same model, and one of them is set
+        // up without tools. Only when it goes on like that, and no other model
+        // is there, the model has to do without them.
+        if err.kind == ErrorKind::BadRequest && err.refused_field() == Some("tools") && model_limits::surely_takes_tools(&rt.model) && (call.others || tool_refusals < TOOL_REFUSALS) {
+            tool_refusals += 1;
+            err.kind = ErrorKind::Server;
+        }
+        let asked = less.map_or(rt.max_tokens, |(n, _)| n);
+        let again = identical == 1 && err.message == last_msg;
+        let lowered = if repairs < 8 { ask_for_less(call, rt, &messages, &err, matches!(less, Some((_, Guess::Blind))), again) } else { None };
+        if let Some(guess) = lowered {
+            less = guess.map(|g| (asked, g));
+        }
+        if lowered.is_some() || (repairs < 8 && repair(call, rt, messages.to_mut(), &err)) {
             repairs += 1;
             if streamed {
                 call.reset();
             }
             continue;
+        }
+        // It was not that.
+        if let Some((n, _)) = less.take() {
+            rt.max_tokens = n;
         }
         if let (ErrorKind::Overflow, Some(Limit::Window(n))) = (err.kind, err.limit) {
             model_limits::learn_window(rt, n);
@@ -356,10 +546,11 @@ fn add_usage(total: &mut LlmResponse, r: &LlmResponse) {
     total.usage.completion_tokens += r.usage.completion_tokens;
     total.usage.cache_write_tokens += r.usage.cache_write_tokens;
     total.spent.add(&LlmUsage { completion_tokens: 0, cache_write_tokens: 0, ..r.usage.clone() });
+    total.spent.add(&r.spent);
 }
 
 /// Appends a continuation without the words it repeats from the end of `text`.
-fn join(text: &mut String, more: &str) {
+pub(crate) fn join(text: &mut String, more: &str) {
     let tail_from = text.char_indices().rev().nth(400).map_or(0, |(i, _)| i);
     let tail = &text[tail_from..];
     let repeated = tail
@@ -382,47 +573,93 @@ fn calls_complete(r: &LlmResponse) -> bool {
     r.tool_calls.last().is_none_or(|c| c.arguments.trim().is_empty() || serde_json::from_str::<Value>(&c.arguments).is_ok())
 }
 
-/// A chat's own level that this model refused before (`repair` learned it):
-/// the preset's level from the start. A turn resolves its models once, and
-/// `repair` changes only the copy of one call, so without this every later
-/// call of the turn would be refused, repaired and told about again.
+/// A level this model refused within the last hour (`other_level` learned it):
+/// what was found instead, from the start. A turn resolves its models once, and
+/// `repair` changes only the copy of one call, so without this every later call
+/// would be refused, repaired and told about again.
 fn drop_refused_effort(rt: &mut ResolvedModelRuntime) {
-    if rt.chat_effort && rt.reasoning_effort.as_deref().is_some_and(|l| model_limits::refused(rt).contains(&format!("effort:{l}"))) {
-        rt.reasoning_effort = rt.preset_effort.clone();
+    // What was found instead may have been refused later.
+    for _ in 0..crate::effort::LEVELS.len() {
+        let Some(level) = rt.reasoning_effort.clone() else { return };
+        let Some(found) = model_limits::instead_of_level(rt, &level) else { return };
+        let refused = model_limits::refused(rt);
+        let free = |l: &&'static str| *l != "none" && *l != level && !refused.contains(&format!("effort:{l}"));
+        let own = rt.preset_effort.as_deref().filter(|_| rt.chat_effort).and_then(|e| crate::effort::normalize(e).ok().flatten()).filter(|l| free(l));
+        let near = || crate::effort::fit(&level, &effort_levels(rt).into_iter().filter(|l| free(l)).collect::<Vec<_>>());
+        let next = found.or_else(|| own.or_else(near).map(str::to_string));
+        rt.reasoning_effort = next;
         rt.chat_effort = false;
     }
 }
 
-/// One model until there is a reply worth having: asks again for empty ones,
-/// with more room for cut tool calls, and puts cut texts together.
-async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, messages: &[Value], cancel_rx: &mut watch::Receiver<bool>) -> Result<LlmResponse, ProviderError> {
+/// The thinking of a reply that has no words, as a message for the next try.
+/// `None` for models that do not take it back.
+fn thinking_of(rt: &ResolvedModelRuntime, r: &LlmResponse) -> Option<Value> {
+    (!r.reasoning.trim().is_empty() && takes_reasoning_back(rt)).then(|| json!({ "role": "assistant", "content": "", "reasoning_content": r.reasoning }))
+}
+
+/// The same for a reply the next try has to speak of: with its words.
+fn words_of(rt: &ResolvedModelRuntime, r: &LlmResponse, text: &str) -> Value {
+    let mut m = thinking_of(rt, r).unwrap_or_else(|| json!({ "role": "assistant" }));
+    m["content"] = json!(text);
+    m
+}
+
+/// One model until there is a reply worth having (`reply_worth_having`). What
+/// the replies cost that were given up comes along, also with an error.
+async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, cancel_rx: &mut watch::Receiver<bool>) -> Result<LlmResponse, ProviderError> {
+    let mut spent = LlmUsage::default();
+    let mut res = reply_worth_having(call, rt, &mut spent, cancel_rx).await;
+    match &mut res {
+        Ok(r) => r.spent.add(&spent),
+        Err(e) => e.spent.add(&spent),
+    }
+    res
+}
+
+/// Asks again for empty replies, with more room for cut tool calls, and for
+/// calls that came as text; puts cut texts together.
+async fn reply_worth_having(call: &Call<'_>, rt: &ResolvedModelRuntime, spent: &mut LlmUsage, cancel_rx: &mut watch::Receiver<bool>) -> Result<LlmResponse, ProviderError> {
+    let messages = call.messages;
     let mut rt = rt.clone();
     drop_refused_effort(&mut rt);
-    let (mut empties, mut broken, mut loops) = (0u32, 0u32, 0u32);
-    // For this call only: never stored, gone with the next request.
+    let (mut empties, mut broken, mut loops, mut lost) = (0u32, 0u32, 0u32, 0u32);
+    // Asked whether a call was meant or shown.
+    let mut asked = false;
+    // For this call only: never stored, gone with the next request. The thinking
+    // of the attempt before goes along where the model takes it back: it has
+    // been paid for, and the nudge speaks of it.
     let mut nudge: Option<&str> = None;
-    let mut spent = LlmUsage::default();
+    let mut thought: Option<Value> = None;
+    let given_up = |spent: &mut LlmUsage, r: &LlmResponse| {
+        spent.add(&r.usage);
+        spent.add(&r.spent);
+    };
+    say_what_is_left_out(call, &rt, messages);
     let mut resp = loop {
         let with_nudge;
         let msgs: &[Value] = match nudge {
             Some(text) => {
-                with_nudge = [messages, &[json!({ "role": "user", "content": text })]].concat();
+                with_nudge = messages.iter().cloned().chain(thought.clone()).chain([json!({ "role": "user", "content": text })]).collect::<Vec<_>>();
                 &with_nudge
             }
             None => messages,
         };
-        let mut r = call_one(call, &mut rt, msgs, cancel_rx).await?;
-        if r.cut && never_ends(&rt) {
-            r.cut = false;
-        }
+        let mut r = match call_one(call, &mut rt, msgs, "", cancel_rx).await {
+            Ok(r) => r,
+            // A reply without words may be what this server does not take.
+            Err(e) if e.kind == ErrorKind::BadRequest && thought.take().is_some() => continue,
+            Err(e) => return Err(e),
+        };
         if r.finish_reason == "refusal" && r.content.trim().is_empty() && r.tool_calls.is_empty() {
+            given_up(spent, &r);
             return Err(ProviderError::new(ErrorKind::Refused, say!("The model declined without an answer.", "Model từ chối và không trả lời.")));
         }
         if r.finish_reason == "loop" || (r.finish_reason == "length" && crate::stream_text::repeats_itself(&r.content)) {
             loops += 1;
             if loops == 1 {
-                nudge = Some(STOPPED_REPEATING);
-                spent.add(&r.usage);
+                (nudge, thought) = (Some(STOPPED_REPEATING), None);
+                given_up(spent, &r);
                 call.reset();
                 call.notice(say!("The model got stuck repeating itself — asking again", "Model bị lặp đi lặp lại một đoạn — đang hỏi lại"));
                 continue;
@@ -432,6 +669,57 @@ async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, messages: &[Valu
             break r;
         }
         let limit = r.finish_reason == "length";
+        // Words were asked for, and only a call came. Once more, then the
+        // caller says what there is to say.
+        if rt.no_tool_calls && (r.leaked || !r.tool_calls.is_empty()) && r.content.trim().is_empty() {
+            lost += 1;
+            if lost == 1 {
+                nudge = Some(WORDS_ONLY);
+                thought = thinking_of(&rt, &r);
+                given_up(spent, &r);
+                call.reset();
+                continue;
+            }
+            (r.leaked, r.finish_reason) = (false, "stop".into());
+            break r;
+        }
+        // The reply says that it calls a tool, and there is none: the server's
+        // parser lost it.
+        let vanished = r.finish_reason == "tool_calls" && r.tool_calls.is_empty() && !call.tools.is_empty();
+        if (r.leaked || vanished) && !rt.no_tool_calls {
+            lost += 1;
+            if lost <= MAX_LOST_CALLS && !(asked && r.unclear.is_some()) {
+                if let Some(n) = model_limits::larger_output(&rt).filter(|_| limit && !rt.background) {
+                    rt.max_tokens = n;
+                }
+                given_up(spent, &r);
+                call.reset();
+                match &r.unclear {
+                    // It may be an answer about calls, or one that was meant.
+                    Some(u) => {
+                        asked = true;
+                        (nudge, thought) = (Some(CALL_OR_TEXT), Some(words_of(&rt, &r, &u.text)));
+                        call.notice(say!("The reply holds a tool call as plain text — asking whether it was meant", "Câu trả lời có lệnh gọi công cụ viết dạng chữ — đang hỏi lại xem có phải lệnh thật không"));
+                    }
+                    None => {
+                        (nudge, thought) = (Some(CALL_AGAIN), thinking_of(&rt, &r));
+                        call.notice(say!("The model's tool call arrived as broken text — asking again", "Lệnh gọi công cụ của model đến ở dạng chữ hỏng — đang hỏi lại"));
+                    }
+                }
+                continue;
+            }
+            if let Some(u) = r.unclear.take() {
+                take_as_text(call, &mut r, u);
+                break r;
+            }
+            if r.leaked || r.content.trim().is_empty() {
+                given_up(spent, &r);
+                return Err(ProviderError::lost_calls(lost));
+            }
+            r.finish_reason = "stop".into();
+        }
+        // What is left are the words beside the markup.
+        r.leaked = false;
         if !r.tool_calls.is_empty() {
             if !(limit || r.cut) {
                 break r;
@@ -448,7 +736,7 @@ async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, messages: &[Valu
                 if let Some(n) = roomier {
                     rt.max_tokens = n;
                 }
-                spent.add(&r.usage);
+                given_up(spent, &r);
                 call.reset();
                 call.notice(say!("The model's step was cut off before it was complete — asking again", "Bước làm của model bị cắt giữa chừng — đang hỏi lại"));
                 continue;
@@ -456,7 +744,11 @@ async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, messages: &[Valu
             r.finish_reason = "length".into();
             break r;
         }
-        if !r.content.trim().is_empty() {
+        // (A mood alone is a face without words.)
+        if crate::mood::says_something(&r.content) {
+            break r;
+        }
+        if rt.may_be_silent && !limit && !r.cut {
             break r;
         }
         // Nothing to show. Thinking may have eaten all the room. A call behind
@@ -479,55 +771,96 @@ async fn call_model(call: &Call<'_>, rt: &ResolvedModelRuntime, messages: &[Valu
             break r;
         }
         empties += 1;
-        spent.add(&r.usage);
+        given_up(spent, &r);
         // The first time as it is, then with a word about it.
-        let thought = !r.reasoning.trim().is_empty();
-        if empties > 1 || (thought && !limit) {
-            nudge = Some(if thought { ANSWER_AFTER_THINKING } else { ANSWER_NOW });
+        let has_thought = !r.reasoning.trim().is_empty();
+        if empties > 1 || (has_thought && !limit) {
+            nudge = Some(if has_thought { ANSWER_AFTER_THINKING } else { ANSWER_NOW });
+            thought = thinking_of(&rt, &r);
         }
-        if thought {
+        if has_thought {
             call.reset();
         }
         call.notice(say!("The model returned an empty reply — asking again", "Model trả lời rỗng — đang hỏi lại"));
     };
 
-    resp.spent = spent;
-
     let mut more = 0;
+    // The rest came as a call nobody could read.
+    let mut again = false;
     let continuations = if rt.background { 1 } else { MAX_LENGTH_CONTINUATIONS };
     while (resp.finish_reason == "length" || resp.cut) && resp.tool_calls.is_empty() && !resp.content.trim().is_empty() && more < continuations {
         more += 1;
-        let was_cut = resp.cut;
+        let (was_cut, was_broken) = (resp.cut, resp.broken);
         let mut msgs = messages.to_vec();
-        msgs.push(json!({ "role": "assistant", "content": resp.content }));
-        msgs.push(json!({ "role": "user", "content": if was_cut { CONTINUE_CUT } else { CONTINUE_LENGTH } }));
-        let next = match call_one(call, &mut rt, &msgs, cancel_rx).await {
+        let mut said = json!({ "role": "assistant", "content": resp.content });
+        if !resp.reasoning.is_empty() && takes_reasoning_back(&rt) {
+            said["reasoning_content"] = json!(resp.reasoning);
+        }
+        msgs.push(said);
+        msgs.push(json!({ "role": "user", "content": if again { CALL_AGAIN } else if was_cut { CONTINUE_CUT } else { CONTINUE_LENGTH } }));
+        // Read together with what stands before it: a code block that was open
+        // there is still open.
+        let mut next = match call_one(call, &mut rt, &msgs, &resp.content, cancel_rx).await {
             Ok(n) => n,
-            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            Err(e) if e.kind == ErrorKind::Cancelled => {
+                given_up(spent, &resp);
+                return Err(e);
+            }
             // What is there already is better than an error.
-            Err(_) => break,
+            Err(e) => {
+                resp.spent.add(&e.spent);
+                break;
+            }
         };
-        join(&mut resp.content, &next.content);
-        resp.reasoning.push_str(&next.reasoning);
         add_usage(&mut resp, &next);
+        if let Some(u) = next.unclear.take() {
+            take_as_text(call, &mut next, u);
+        }
+        resp.content = next.content;
+        resp.reasoning.push_str(&next.reasoning);
+        again = next.leaked && !rt.no_tool_calls;
+        if again {
+            lost += 1;
+            if lost > MAX_LOST_CALLS || more == continuations {
+                given_up(spent, &resp);
+                return Err(ProviderError::lost_calls(lost));
+            }
+            resp.cut = true;
+            continue;
+        }
         resp.tool_calls = next.tool_calls;
         resp.finish_reason = next.finish_reason;
         resp.replay = next.replay;
         resp.cut = next.cut;
-        if was_cut && next.cut {
+        resp.broken = next.broken;
+        if was_cut && next.cut && !was_broken && !next.broken {
             // Twice in a row: this server just does not say when it is done.
             NO_END.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert(rt.api_base.clone());
             resp.cut = false;
         }
     }
-    resp.cut = false;
+    (resp.cut, resp.broken) = (false, false);
     Ok(resp)
+}
+
+/// A reply with a call that may only be shown is an answer after all: nothing
+/// of it was run, and the user hears that.
+fn take_as_text(call: &Call, r: &mut LlmResponse, u: Unclear) {
+    let _ = call.chunk_tx.send(StreamChunk::TextDelta(u.rest));
+    r.content = u.text;
+    r.leaked = false;
+    // One the limit cut off goes on.
+    if r.finish_reason != "length" {
+        r.finish_reason = "stop".into();
+    }
+    call.notice(say!("The tool call in this answer is only text: nothing was run", "Lệnh gọi công cụ trong câu trả lời này chỉ là chữ: PUNI không chạy gì"));
 }
 
 /// Calls the first healthy model in `chain`, falling back to the next one on
 /// failure. Returns the response and the index in `chain` of the model used.
 /// A conversation that is too long for a model comes back as `Overflow`, with
-/// the index in `ProviderError::at`: the caller has to shorten it.
+/// the index in `ProviderError::at`: the caller has to shorten it. `held`: tools
+/// the caller can run although the request does not list them.
 #[allow(clippy::too_many_arguments)]
 pub async fn call_with_recovery(
     http: &reqwest::Client,
@@ -537,10 +870,13 @@ pub async fn call_with_recovery(
     system_prompt: &str,
     messages: &[Value],
     tools: &[Value],
+    held: &[Value],
     chunk_tx: mpsc::UnboundedSender<StreamChunk>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(LlmResponse, usize), ProviderError> {
     let mut last_err: Option<ProviderError> = None;
+    // Used up by models that did not make it.
+    let mut others: Vec<(usize, LlmUsage)> = Vec::new();
     let n = chain.len();
     for (idx, rt) in chain.iter().enumerate() {
         // A model at rest is skipped unless nothing else is left to try.
@@ -551,18 +887,23 @@ pub async fn call_with_recovery(
             let _ = chunk_tx.send(StreamChunk::Reset);
             let _ = chunk_tx.send(StreamChunk::Notice(say!("{} — switching to {}", "{} — chuyển sang {}", short_error(prev), model_label(rt))));
         }
-        let call = Call { http, persistent: retry_mode == "persistent", others: idx + 1 < n, system_prompt, tools, chunk_tx: &chunk_tx };
-        match call_model(&call, rt, messages, &mut cancel_rx).await {
-            Ok(resp) => {
+        let call = Call { http, persistent: retry_mode == "persistent", others: idx + 1 < n, system_prompt, messages, tools, held, chunk_tx: &chunk_tx };
+        match call_model(&call, rt, &mut cancel_rx).await {
+            Ok(mut resp) => {
                 health.record_success(rt);
+                resp.others = others;
                 return Ok((resp, idx));
             }
             Err(mut e) => {
                 e.at = idx;
+                e.others = others.clone();
                 if matches!(e.kind, ErrorKind::Cancelled | ErrorKind::Overflow | ErrorKind::TooLarge) {
                     return Err(e);
                 }
                 health.record_failure(rt, &e);
+                if !e.spent.is_empty() {
+                    others.push((idx, e.spent.clone()));
+                }
                 last_err = Some(e);
             }
         }
@@ -583,7 +924,7 @@ pub async fn ask(
 ) -> Result<(LlmResponse, usize), ProviderError> {
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamChunk>();
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    let r = call_with_recovery(http, health, chain, "standard", system_prompt, messages, tools, tx, cancel_rx).await;
+    let r = call_with_recovery(http, health, chain, "standard", system_prompt, messages, tools, &[], tx, cancel_rx).await;
     let _ = drain.await;
     r
 }
@@ -613,17 +954,30 @@ pub async fn ask_counted_as(
 ) -> Result<(LlmResponse, usize), ProviderError> {
     let started = Instant::now();
     let r = ask(&state.http, &state.model_health, chain, system_prompt, messages, tools, cancel_rx).await;
-    let (mut u, at) = match &r {
-        Ok((resp, i)) => (resp.usage.clone(), *i),
-        Err(e) => (LlmUsage::default(), e.at),
+    let (mut u, spent, others, at) = match &r {
+        Ok((resp, i)) => (resp.usage.clone(), &resp.spent, &resp.others, *i),
+        Err(e) => (LlmUsage::default(), &e.spent, &e.others, e.at),
     };
-    if let Ok((resp, _)) = &r {
-        u.add(&resp.spent);
-    }
+    u.add(spent);
+    book(state, source, chain, others);
     if let Some(rt) = chain.get(at) {
-        let _ = state.db.lock().unwrap().record_usage(&rt.provider_name, &rt.model, source, u.prompt_tokens, u.completion_tokens, u.cache_read_tokens, u.cache_write_tokens, r.is_err(), started.elapsed().as_millis() as i64);
+        book_one(state, source, rt, &u, r.is_err(), started.elapsed());
     }
     r
+}
+
+/// Writes down what models used up that another one had to stand in for
+/// ([`LlmResponse::others`]).
+pub fn book(state: &crate::state::AppState, source: &str, chain: &[ResolvedModelRuntime], others: &[(usize, LlmUsage)]) {
+    for (i, u) in others {
+        if let Some(rt) = chain.get(*i) {
+            book_one(state, source, rt, u, true, Duration::ZERO);
+        }
+    }
+}
+
+pub fn book_one(state: &crate::state::AppState, source: &str, rt: &ResolvedModelRuntime, u: &LlmUsage, failed: bool, took: Duration) {
+    let _ = state.db.lock().unwrap().record_usage(&rt.provider_name, &rt.model, source, u.prompt_tokens, u.completion_tokens, u.cache_read_tokens, u.cache_write_tokens, failed, took.as_millis() as i64);
 }
 
 #[cfg(test)]
@@ -680,7 +1034,7 @@ mod tests {
         let held = rt.clone();
         let http = reqwest::Client::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let call = Call { http: &http, persistent: false, others: false, system_prompt: "", tools: &[], chunk_tx: &tx };
+        let call = Call { http: &http, persistent: false, others: false, system_prompt: "", messages: &[], tools: &[], held: &[], chunk_tx: &tx };
         let body = json!({"error": {"message": "Unsupported value: 'reasoning_effort' does not support 'xhigh' with this model. Supported values are: 'low', 'medium', and 'high'.", "type": "invalid_request_error", "param": "reasoning_effort", "code": "unsupported_value"}}).to_string();
         let err = ProviderError { body: body.clone(), ..ProviderError::new(ErrorKind::BadRequest, "Unsupported value") };
         assert!(repair(&call, &mut rt, &mut Vec::new(), &err));
@@ -699,9 +1053,11 @@ mod tests {
         let mut low = resolve_for_chat(&c, None, Some("low"));
         drop_refused_effort(&mut low);
         assert_eq!((low.reasoning_effort.as_deref(), low.chat_effort), (Some("low"), true), "a level the model takes stays");
-        // Refused again at the preset's own level: then the field goes, as before.
+        // The preset's own level is refused as well: the next one it names, and
+        // the field stays.
         assert!(repair(&call, &mut rt, &mut Vec::new(), &err));
-        assert!(model_limits::refused(&rt).contains("reasoning_effort"));
+        assert_eq!(rt.reasoning_effort.as_deref(), Some("medium"));
+        assert!(!model_limits::refused(&rt).contains("reasoning_effort"));
     }
 
     #[test]
@@ -743,7 +1099,8 @@ mod tests {
 
     type Log = std::sync::Arc<Mutex<Vec<Value>>>;
 
-    /// Answers request `i` with `script(i, body)`: a status and a body (an SSE body when 200).
+    /// Answers request `i` with `script(i, body)`: a status and a body (an SSE
+    /// body when 200). One that begins with "HOLD " never ends.
     async fn server(script: impl Fn(usize, &Value) -> (u16, String) + Send + Sync + 'static) -> (String, Log) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -766,6 +1123,12 @@ mod tests {
                 let i = seen.lock().unwrap().len();
                 seen.lock().unwrap().push(body.clone());
                 let (status, text) = script(i, &body);
+                if let Some(text) = text.strip_prefix("HOLD ") {
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{text}").as_bytes()).await;
+                    // Until the other side has had enough.
+                    while s.read(&mut tmp).await.is_ok_and(|n| n > 0) {}
+                    continue;
+                }
                 let kind = if status == 200 { "text/event-stream" } else { "application/json" };
                 let _ = s.write_all(format!("HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len()).as_bytes()).await;
                 let _ = s.shutdown().await;
@@ -797,11 +1160,147 @@ mod tests {
     }
 
     async fn run(chain: &[ResolvedModelRuntime]) -> Result<(LlmResponse, usize), ProviderError> {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        watched(chain, &[]).await.0
+    }
+
+    /// With what is on the screen in the end, and what the user is told.
+    /// `more`: messages behind the usual ones.
+    async fn watched(chain: &[ResolvedModelRuntime], more: &[Value]) -> (Result<(LlmResponse, usize), ProviderError>, String, Vec<String>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let (_keep, cancel) = watch::channel(false);
         let tools = [json!({"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}})];
-        let msgs = [json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": "x", "thinking_blocks": [1]}), json!({"role": "user", "content": "go"})];
-        call_with_recovery(&reqwest::Client::new(), &ModelHealth::default(), chain, "auto", "s", &msgs, &tools, tx, cancel).await
+        let msgs: Vec<Value> = [json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": "x", "thinking_blocks": [1]}), json!({"role": "user", "content": "go"})].into_iter().chain(more.iter().cloned()).collect();
+        let r = call_with_recovery(&reqwest::Client::new(), &ModelHealth::default(), chain, "auto", "s", &msgs, &tools, &[], tx, cancel).await;
+        let (mut shown, mut told) = (String::new(), Vec::new());
+        while let Ok(c) = rx.try_recv() {
+            match c {
+                StreamChunk::TextDelta(t) => shown.push_str(&t),
+                StreamChunk::Reset => shown.clear(),
+                StreamChunk::Notice(n) => told.push(n),
+                StreamChunk::ReasoningDelta(_) => {}
+            }
+        }
+        (r, shown, told)
+    }
+
+    /// The same server under a name that does not count as one on this PC.
+    fn relay(base: &str, model: &str) -> ResolvedModelRuntime {
+        let mut c = Config::default();
+        c.agents.defaults.provider = "box".into();
+        c.agents.defaults.model = model.into();
+        c.providers.insert("box".into(), crate::config::ProviderConfig { api_key: Some("k".into()), api_base: Some(base.replace("127.0.0.1", "127.1")), ..Default::default() });
+        resolve_model_runtime(&c, None)
+    }
+
+    fn field(log: &Log, name: &str) -> Vec<Value> {
+        log.lock().unwrap().drain(..).map(|b| b[name].clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_message_works_whatever_output_the_server_allows() {
+        const OPENAI: &str = r#"{"error":{"message":"Invalid 'max_tokens': integer above maximum value. Expected a value <= 65536, but got 256000 instead.","param":"max_tokens","code":"integer_above_max_value"}}"#;
+        const PYDANTIC: &str = r#"{"detail":[{"type":"less_than_equal","loc":["body","max_tokens"],"msg":"Input should be less than or equal to 65536","input":256000,"ctx":{"le":65536}}]}"#;
+        const NO_NUMBER: &str = r#"{"code":20015,"message":"The parameter is invalid. Please check again. max_tokens is too large","data":null}"#;
+        const NO_REASON: &str = r#"{"error":{"message":"bad response status code 400 (request id: 2026)","type":"upstream_error","code":"bad_response_status_code"}}"#;
+        const AHEAD: &str = r#"{"error":{"message":"预扣费额度失败, 用户剩余额度: ＄0.5, 需要预扣费额度: ＄2.0","type":"new_api_error","code":"insufficient_user_quota"}}"#;
+        for (status, error, allows, sent) in [
+            (400, OPENAI, 65_536, vec![256_000, 65_536]),
+            (500, OPENAI, 65_536, vec![256_000, 65_536]),
+            (422, PYDANTIC, 65_536, vec![256_000, 65_536]),
+            (400, NO_NUMBER, 65_536, vec![256_000, 64_000]),
+            (400, NO_NUMBER, 5_000, vec![256_000, 64_000, 32_000, 16_000, 8_000, 4_000]),
+            (400, NO_REASON, 65_536, vec![256_000, 64_000]),
+            (400, NO_REASON, 8_192, vec![256_000, 64_000, 8_000]),
+            (403, AHEAD, 40_000, vec![256_000, 64_000, 32_000]),
+        ] {
+            let (base, log) = server(move |_, b| if b["max_tokens"].as_u64() > Some(allows) { (status, error.into()) } else { says("Chào bạn!", "stop") }).await;
+            let mut rt = relay(&base, FLASH);
+            let (r, _, told) = watched(&[rt.clone()], &[]).await;
+            assert_eq!(r.expect(error).0.content, "Chào bạn!");
+            assert_eq!((field(&log, "max_tokens"), told), (sent.iter().map(|n| json!(n)).collect(), vec![]), "{status} {error}");
+            // Remembered: the next message goes through at once.
+            model_limits::refresh(&mut rt);
+            run(&[rt]).await.unwrap();
+            assert_eq!(field(&log, "max_tokens"), [json!(sent.last())], "{status} {error}");
+        }
+        // It was something else: the error is told, and nothing is remembered.
+        let (base, log) = server(|_, _| (400, NO_REASON.into())).await;
+        let mut rt = relay(&base, FLASH);
+        assert_eq!(run(&[rt.clone()]).await.unwrap_err().kind, ErrorKind::BadRequest);
+        assert_eq!(field(&log, "max_tokens"), [256_000, 64_000, 8_000]);
+        model_limits::refresh(&mut rt);
+        assert_eq!(rt.max_tokens, 256_000);
+        // What the user set is not touched without a reason.
+        rt.output_auto = false;
+        assert!(run(&[rt]).await.is_err() && log.lock().unwrap().len() == 1);
+        // A 500 is tried once more as it is, and then with less.
+        let (base, log) = server(|_, b| if b["max_tokens"].as_u64() > Some(65_536) { (500, r#"{"error":{"message":"openai_error","type":"bad_response_status_code"}}"#.into()) } else { says("ok", "stop") }).await;
+        run(&[relay(&base, FLASH)]).await.unwrap();
+        assert_eq!(field(&log, "max_tokens"), [256_000, 256_000, 64_000]);
+        // The input takes its share of the window: the rest is asked for, and the conversation stays.
+        let (base, log) = server(|_, b| {
+            let max = b["max_tokens"].as_u64().unwrap();
+            if max + 5_200 > 131_072 { (422, format!(r#"{{"error":"Input validation error: `inputs` tokens + `max_new_tokens` must be <= 131072. Given: 5200 `inputs` tokens and {max} `max_new_tokens`","error_type":"validation"}}"#)) } else { says("ok", "stop") }
+        }).await;
+        let mut rt = relay(&base, FLASH);
+        run(&[rt.clone()]).await.unwrap();
+        assert_eq!(field(&log, "max_tokens"), [256_000, 125_808]);
+        model_limits::refresh(&mut rt);
+        assert_eq!((rt.context_window_tokens, rt.max_tokens), (131_072, 65_536));
+    }
+
+    #[tokio::test]
+    async fn a_refused_level_gives_way_to_the_nearest_one() {
+        for error in [
+            r#"{"error":{"message":"Failed to deserialize the JSON body into the target type: reasoning_effort: unknown variant `xhigh`, expected one of `low`, `medium`, `high`, `max` at line 1 column 20"}}"#,
+            r#"{"error":{"message":"Unsupported value: 'xhigh' is not supported with the 'deepseek-v4-1-flash' model. Supported values are: 'low', 'medium', and 'high'.","param":"reasoning_effort","code":"unsupported_value"}}"#,
+            r#"{"object":"error","message":"1 validation error:\n  {'type': 'literal_error', 'loc': ('body', 'reasoning_effort'), 'msg': \"Input should be 'low', 'medium' or 'high'\", 'input': 'xhigh'}","code":400}"#,
+            // The field stands beside the text, or nowhere.
+            r#"{"error":{"message":"Invalid value: 'xhigh'. Supported values are: 'low', 'medium', and 'high'.","param":"reasoning_effort","code":"invalid_value"}}"#,
+            r#"{"error":{"message":"Invalid value: 'xhigh'. Supported values are: 'low', 'medium', and 'high'. (request id: 2026)","param":"","type":"upstream_error"}}"#,
+            r#"{"error":{"message":"invalid reasoning_effort: xhigh"}}"#,
+        ] {
+            let (base, log) = server(move |_, b| if b["reasoning_effort"] == "xhigh" { (400, error.into()) } else { says("ok", "stop") }).await;
+            let mut rt = relay(&base, FLASH);
+            (rt.reasoning_effort, rt.preset_effort) = (Some("xhigh".into()), Some("xhigh".into()));
+            let (r, _, told) = watched(&[rt.clone()], &[]).await;
+            r.unwrap();
+            assert!(log.lock().unwrap().iter().all(|b| b["max_tokens"] == 256_000), "it is not about the output: {error}");
+            assert_eq!(field(&log, "reasoning_effort"), ["xhigh", "high"], "{error}");
+            assert!(told.len() == 1 && told[0].contains("xhigh") && told[0].contains("high\""), "{told:?}");
+            // For the hour: at once, and without a word.
+            let (r, _, told) = watched(&[rt.clone()], &[]).await;
+            r.unwrap();
+            assert_eq!((field(&log, "reasoning_effort"), told), (vec![json!("high")], vec![]));
+            // Only this level is left out.
+            assert!(!model_limits::refused(&rt).contains("reasoning_effort"));
+            rt.reasoning_effort = Some("low".into());
+            run(&[rt]).await.unwrap();
+            assert_eq!(field(&log, "reasoning_effort"), ["low"]);
+        }
+        // One after the other: the turn's own chain still holds the first.
+        let (base, log) = server(|_, b| match b["reasoning_effort"].as_str() {
+            Some(l @ ("xhigh" | "high" | "max")) => (400, format!(r#"{{"error":{{"message":"reasoning_effort {l} is not available on this server"}}}}"#)),
+            _ => says("ok", "stop"),
+        })
+        .await;
+        let mut rt = relay(&base, FLASH);
+        (rt.reasoning_effort, rt.preset_effort) = (Some("xhigh".into()), Some("xhigh".into()));
+        run(&[rt.clone()]).await.unwrap();
+        let sent = field(&log, "reasoning_effort");
+        assert!(sent.len() <= 5 && sent.last().is_some_and(|l| l != "none"), "{sent:?}");
+        run(&[rt]).await.unwrap();
+        assert_eq!(field(&log, "reasoning_effort"), [sent.last().unwrap().clone()]);
+        // The field itself is unknown: without it, and the user hears that.
+        let (base, log) = server(|_, b| if b.get("reasoning_effort").is_some() { (400, r#"{"error":{"message":"Unknown parameter: 'reasoning_effort'.","param":"reasoning_effort","code":"unknown_parameter"}}"#.into()) } else { says("ok", "stop") }).await;
+        let mut rt = relay(&base, FLASH);
+        (rt.reasoning_effort, rt.preset_effort) = (Some("xhigh".into()), Some("xhigh".into()));
+        let (r, _, told) = watched(&[rt.clone()], &[]).await;
+        r.unwrap();
+        assert_eq!((field(&log, "reasoning_effort"), told.len()), (vec![json!("xhigh"), Value::Null], 1));
+        let (r, _, told) = watched(&[rt], &[]).await;
+        r.unwrap();
+        assert_eq!((field(&log, "reasoning_effort"), told.len()), (vec![Value::Null], 0));
     }
 
     #[tokio::test]
@@ -903,5 +1402,315 @@ mod tests {
         let (base, log) = server(|i, _| if i == 0 { (400, r#"{"error":{"message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#.into()) } else { says("ok", "stop") }).await;
         assert_eq!(run(&[runtime(&base, "m")]).await.unwrap().0.content, "ok");
         assert_eq!(log.lock().unwrap().len(), 2);
+    }
+
+    /// What a leaked call of DeepSeek V4.1 looks like, whole or broken.
+    const LEAK: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">a.txt</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    const BROKEN_LEAK: &str = "I write it.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=write_file>\na.txt";
+    const FLASH: &str = "deepseek-ai/deepseek-v4.1-flash-1017";
+
+    fn thinks(thought: &str, text: &str) -> (u16, String) {
+        sse(&[json!({"choices": [{"delta": {"reasoning_content": thought}}]}), json!({"choices": [{"delta": {"content": text}}]}), json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})])
+    }
+
+    fn messages(log: &Log, i: usize) -> Vec<Value> {
+        log.lock().unwrap()[i]["messages"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_leaked_call_is_run_or_asked_for_again() {
+        let (base, log) = server(|_, _| says(LEAK, "stop")).await;
+        let (r, _) = run(&[runtime(&base, FLASH)]).await.unwrap();
+        assert_eq!((r.tool_calls[0].name.as_str(), r.content.as_str(), log.lock().unwrap().len()), ("write_file", "", 1));
+        // Broken once: the model hears that nothing ran, behind what was sent before.
+        let (base, log) = server(|i, _| if i == 0 { thinks("I need the file.", BROKEN_LEAK) } else { calls("{\"path\": \"a\"}", "tool_calls") }).await;
+        let (r, _) = run(&[runtime(&base, FLASH)]).await.unwrap();
+        assert_eq!((r.tool_calls.len(), r.leaked), (1, false));
+        let (first, second) = (messages(&log, 0), messages(&log, 1));
+        assert_eq!(second[..first.len()], first[..], "the prefix stays as it was");
+        assert_eq!(second[first.len()..], [json!({"role": "assistant", "content": "", "reasoning_content": "I need the file."}), json!({"role": "user", "content": CALL_AGAIN})]);
+        // Always broken: the user hears whose fault it is, and the next model gets its chance.
+        let (base, log) = server(|_, b| if b["model"] == FLASH { says(BROKEN_LEAK, "stop") } else { says("from backup", "stop") }).await;
+        let e = run(&[runtime(&base, FLASH)]).await.unwrap_err();
+        assert!(e.lost_calls && log.lock().unwrap().len() == 3, "{e}");
+        assert!(e.for_user("Relay", FLASH).contains("tool parser"));
+        assert_eq!(run(&[runtime(&base, FLASH), runtime(&base, "rich")]).await.unwrap().0.content, "from backup");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_may_only_be_shown_is_asked_about() {
+        let answer = format!("V4.1 viết lệnh gọi như sau:\n\n{LEAK}\n\nCòn V4 thì không có dấu cách.");
+        // It was meant: the call comes again, as a real one.
+        let a = answer.clone();
+        let (base, log) = server(move |i, _| if i == 0 { thinks("I show it.", &a) } else { calls("{\"path\": \"a\"}", "tool_calls") }).await;
+        assert_eq!(run(&[runtime(&base, FLASH)]).await.unwrap().0.tool_calls.len(), 1);
+        let (first, second) = (messages(&log, 0), messages(&log, 1));
+        assert_eq!(second[..first.len()], first[..], "the prefix stays as it was");
+        assert_eq!(second[first.len()..], [json!({"role": "assistant", "content": answer, "reasoning_content": "I show it."}), json!({"role": "user", "content": CALL_OR_TEXT})]);
+        // It was shown, and comes in a code block.
+        let fenced = answer.replace("<｜DSML｜ calls>\n<", "```\n<｜DSML｜ calls>\n<").replace("</｜DSML｜ calls>", "</｜DSML｜ calls>\n```");
+        let (a, f) = (answer.clone(), fenced.clone());
+        let (base, _) = server(move |i, _| says(if i == 0 { &a } else { &f }, "stop")).await;
+        let (r, shown, _) = watched(&[runtime(&base, FLASH)], &[]).await;
+        assert_eq!((r.unwrap().0.content, shown), (fenced.clone(), fenced));
+        // The same again: it stands as text, and the user hears that nothing ran.
+        let a = answer.clone();
+        let (base, log) = server(move |_, _| says(&a, "stop")).await;
+        let (r, shown, told) = watched(&[runtime(&base, FLASH)], &[]).await;
+        let r = r.unwrap().0;
+        assert_eq!((r.content.as_str(), shown.as_str(), r.tool_calls.len(), r.finish_reason.as_str()), (answer.as_str(), answer.as_str(), 0, "stop"));
+        // One the limit cut off is told to go on.
+        let a = answer.clone();
+        let (base, log2) = server(move |i, _| if i < 2 { says(&a, "length") } else { says(" Hết.", "stop") }).await;
+        assert_eq!((run(&[runtime(&base, FLASH)]).await.unwrap().0.content, log2.lock().unwrap().len()), (format!("{answer} Hết."), 3));
+        assert!(log.lock().unwrap().len() == 2 && told.len() == 2 && (told[1].contains("nothing was run") || told[1].contains("không chạy gì")), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_was_read_is_not_made() {
+        let numbered = format!("1| line 1\n{}8| line 3\n", LEAK.lines().enumerate().map(|(i, l)| format!("{}| {l}\n", i + 2)).collect::<String>());
+        let read = [
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"log.txt\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "1", "content": numbered}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"other.txt\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "2", "content": "1| xyz\n"}),
+        ];
+        let answer = format!("Tệp chứa đoạn này:\n\n{LEAK}\n\nTôi không chạy nó.");
+        let whole = |a: &str| (a.to_string(), vec![]);
+        // At once, after a reply without words, and in the rest of a cut one.
+        let a = answer.clone();
+        let (base, log) = server(move |_, _| says(&a, "stop")).await;
+        let (r, shown, told) = watched(&[runtime(&base, FLASH)], &read).await;
+        assert_eq!((r.unwrap().0.tool_calls.len(), (shown, told), log.lock().unwrap().len()), (0, whole(&answer), 1));
+        let a = answer.clone();
+        let (base, _) = server(move |i, _| if i == 0 { thinks("The file holds a call.", "") } else { says(&a, "stop") }).await;
+        let (r, shown, _) = watched(&[runtime(&base, FLASH)], &read).await;
+        assert_eq!((r.unwrap().0.tool_calls.len(), shown), (0, answer.clone()));
+        let (base, _) = server(|i, _| if i == 0 { says("Tệp chứa đoạn này:", "length") } else { says(&format!("\n\n{LEAK}\n\nTôi không chạy nó."), "stop") }).await;
+        let (r, shown, _) = watched(&[runtime(&base, FLASH)], &read).await;
+        assert_eq!((r.unwrap().0.tool_calls.len(), shown), (0, answer.clone()));
+        // Its own call with other words is made, whatever was read.
+        let (base, _) = server(|_, _| says(&LEAK.replace("a.txt", "b.txt"), "stop")).await;
+        assert_eq!(watched(&[runtime(&base, FLASH)], &read).await.0.unwrap().0.tool_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_example_that_goes_on_behind_the_cut_is_not_run() {
+        let cut = |t: &str| (200, format!("data: {}\n\n", json!({"choices": [{"delta": {"content": t}}]})));
+        for by_limit in [true, false] {
+            let (base, log) = server(move |i, _| match i {
+                0 if by_limit => says("Ví dụ một lệnh gọi:\n\n```xml\n", "length"),
+                0 => cut("Ví dụ một lệnh gọi:\n\n```xml\n"),
+                _ => says(&format!("{LEAK}\n```\nHết."), "stop"),
+            })
+            .await;
+            let (r, shown, _) = watched(&[runtime(&base, FLASH)], &[]).await;
+            let (r, want) = (r.unwrap().0, format!("Ví dụ một lệnh gọi:\n\n```xml\n{LEAK}\n```\nHết."));
+            assert_eq!((r.tool_calls.len(), r.content.as_str(), shown.as_str(), log.lock().unwrap().len()), (0, want.as_str(), want.as_str(), 2));
+        }
+        // A call behind the cut that is meant is made.
+        let (base, _) = server(|i, _| if i == 0 { says("Mình ghi", "length") } else { says(&format!(" tệp.\n\n{LEAK}"), "stop") }).await;
+        let r = run(&[runtime(&base, FLASH)]).await.unwrap().0;
+        assert_eq!((r.tool_calls.len(), r.content.as_str()), (1, "Mình ghi tệp."));
+        // Cut right between two arguments: asked for again, with more room.
+        let half = LEAK.split("\n</｜DSML｜ invoke>").next().unwrap();
+        let (base, log) = server(move |i, _| if i == 0 { says(half, "length") } else { says(LEAK, "stop") }).await;
+        assert_eq!(run(&[runtime(&base, FLASH)]).await.unwrap().0.tool_calls.len(), 1);
+        let sent = field(&log, "max_tokens");
+        assert!(sent.len() == 2 && sent[1].as_u64() > sent[0].as_u64(), "{sent:?}");
+    }
+
+    /// A reply with what it cost: 100 tokens in, 10 out.
+    fn paid(text: &str, finish: &str) -> (u16, String) {
+        sse(&[json!({"choices": [{"delta": {"content": text}}]}), json!({"choices": [{"delta": {}, "finish_reason": finish}]}), json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10}})])
+    }
+
+    #[tokio::test]
+    async fn what_was_given_up_is_counted() {
+        let tokens = |u: &LlmUsage| (u.prompt_tokens, u.completion_tokens);
+        // Broken again and again, alone and with another model behind it.
+        let (base, _) = server(|_, b| if b["model"] == FLASH { paid(BROKEN_LEAK, "stop") } else { paid("from backup", "stop") }).await;
+        let e = run(&[runtime(&base, FLASH)]).await.unwrap_err();
+        assert_eq!((tokens(&e.spent), e.others.len()), ((300, 30), 0));
+        let (r, at) = run(&[runtime(&base, FLASH), runtime(&base, "rich")]).await.unwrap();
+        assert_eq!((at, tokens(&r.usage), tokens(&r.spent)), (1, (100, 10), (0, 0)));
+        assert_eq!(r.others.iter().map(|(i, u)| (*i, tokens(u))).collect::<Vec<_>>(), [(0, (300, 30))]);
+        // Good in the end: the first tries belong to it.
+        for first in [BROKEN_LEAK, "", "I write it now."] {
+            let (base, _) = server(move |i, _| if i == 0 { paid(first, if first.ends_with("now.") { "tool_calls" } else { "stop" }) } else { paid("Done.", "stop") }).await;
+            let r = run(&[runtime(&base, FLASH)]).await.unwrap().0;
+            assert_eq!((r.content.as_str(), tokens(&r.usage), tokens(&r.spent)), ("Done.", (100, 10), (100, 10)), "{first}");
+        }
+        // The rest of a cut answer: its words count, its prompt was paid once more.
+        let (base, _) = server(|i, _| if i == 0 { paid("One", "length") } else { paid(" two.", "stop") }).await;
+        let r = run(&[runtime(&base, FLASH)]).await.unwrap().0;
+        assert_eq!((r.content.as_str(), tokens(&r.usage), tokens(&r.spent)), ("One two.", (100, 20), (100, 0)));
+        // Refused in the end.
+        let (base, _) = server(|i, _| if i == 0 { paid(BROKEN_LEAK, "stop") } else { (400, r#"{"error":{"message":"messages: something is wrong"}}"#.into()) }).await;
+        assert_eq!(tokens(&run(&[runtime(&base, FLASH)]).await.unwrap_err().spent), (100, 10));
+        // Broken off by us, because it only repeated itself: nobody says what it cost.
+        let stuck = format!("HOLD {}", format!("data: {}\n\n", json!({"choices": [{"delta": {"content": "I should check the file again to be sure. "}}]})).repeat(1_000));
+        let (base, _) = server(move |i, _| if i == 0 { (200, stuck.clone()) } else { paid("Done.", "stop") }).await;
+        let r = run(&[runtime(&base, FLASH)]).await.unwrap().0;
+        assert!(r.content == "Done." && r.spent.prompt_tokens > 0 && r.spent.completion_tokens > 3_000, "{:?}", r.spent);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_may_not_call_is_asked_for_words() {
+        for call in [LEAK, "<｜DSML｜ calls>\n<｜DSML｜ invoke name=x>"] {
+            let (base, log) = server(move |i, _| if i == 0 { says(call, "stop") } else { says("Here is what I found.", "stop") }).await;
+            let mut rt = runtime(&base, FLASH);
+            rt.no_tool_calls = true;
+            assert_eq!(run(&[rt]).await.unwrap().0.content, "Here is what I found.");
+            assert_eq!(messages(&log, 1).last().unwrap()["content"], WORDS_ONLY);
+            // It does not listen: the caller has its own words for that.
+            let (base, log) = server(move |_, _| says(call, "stop")).await;
+            let mut rt = runtime(&base, FLASH);
+            rt.no_tool_calls = true;
+            assert_eq!((run(&[rt]).await.unwrap().0.content.as_str(), log.lock().unwrap().len()), ("", 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_the_server_lost_is_asked_for_again() {
+        let (base, log) = server(|i, _| if i == 0 { says("I write the file now.", "tool_calls") } else { calls("{}", "tool_calls") }).await;
+        assert_eq!(run(&[runtime(&base, FLASH)]).await.unwrap().0.tool_calls.len(), 1);
+        assert_eq!(messages(&log, 1).last().unwrap()["content"], CALL_AGAIN);
+        // It goes on like that: the words stand, as before.
+        let (base, log) = server(|_, _| says("Done.", "tool_calls")).await;
+        assert_eq!(run(&[runtime(&base, FLASH)]).await.unwrap().0.content, "Done.");
+        assert_eq!(log.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn thinking_without_a_reply_is_not_lost() {
+        let (base, log) = server(|_, _| thinks(&format!("I will write it.\n{LEAK}"), "")).await;
+        let (r, _) = run(&[runtime(&base, FLASH)]).await.unwrap();
+        assert_eq!((r.tool_calls.len(), r.reasoning.as_str(), log.lock().unwrap().len()), (1, "I will write it.", 1));
+        let (base, log) = server(|i, _| if i == 0 { thinks("Plan: grep first", "") } else { says("ok", "stop") }).await;
+        run(&[runtime(&base, FLASH)]).await.unwrap();
+        let sent = messages(&log, 1);
+        assert_eq!(sent[sent.len() - 2]["reasoning_content"], "Plan: grep first");
+        assert_eq!(sent[sent.len() - 1]["content"], ANSWER_AFTER_THINKING);
+        // A server that takes no reply without words, and a model that does not get its thinking back.
+        let (base, log) = server(|i, b| match i {
+            0 => thinks("Plan", ""),
+            _ if b["messages"].as_array().unwrap().iter().any(|m| m["reasoning_content"] == "Plan") => (400, r#"{"error":{"message":"Invalid assistant message: content or tool_calls must be set"}}"#.into()),
+            _ => says("ok", "stop"),
+        })
+        .await;
+        assert_eq!(run(&[runtime(&base, FLASH)]).await.unwrap().0.content, "ok");
+        assert_eq!(log.lock().unwrap().len(), 3);
+        let (base, log) = server(|i, _| if i == 0 { thinks("Plan", "") } else { says("ok", "stop") }).await;
+        run(&[runtime(&base, "m")]).await.unwrap();
+        assert!(!messages(&log, 1).iter().any(|m| m["reasoning_content"] == "Plan"));
+        // The rest of a cut answer is asked for with the thinking behind it.
+        let (base, log) = server(|i, _| if i == 0 { (200, format!("data: {}\n\n", json!({"choices": [{"delta": {"reasoning_content": "Count.", "content": "One two"}}]}))) } else { says(" three.", "stop") }).await;
+        assert_eq!(run(&[runtime(&base, FLASH)]).await.unwrap().0.content, "One two three.");
+        let sent = messages(&log, 1);
+        assert_eq!(sent[sent.len() - 2], json!({"role": "assistant", "content": "One two", "reasoning_content": "Count."}));
+    }
+
+    #[tokio::test]
+    async fn a_reply_the_server_broke_off_goes_on() {
+        let (base, log) = server(|i, _| if i == 0 { says("One two", "insufficient_system_resource") } else { says(" three.", "stop") }).await;
+        assert_eq!(run(&[runtime(&base, "m")]).await.unwrap().0.content, "One two three.");
+        assert_eq!(log.lock().unwrap().len(), 2);
+        // Twice in a row it still says when a reply is complete.
+        let (base, _) = server(|i, _| match i {
+            0 => says("One", "error"),
+            1 => says(" two", "error"),
+            _ => says(" three.", "stop"),
+        })
+        .await;
+        let rt = runtime(&base, "m");
+        assert_eq!(run(&[rt.clone()]).await.unwrap().0.content, "One two three.");
+        assert!(!never_ends(&rt));
+        // Nothing came: the server gets a moment.
+        let (base, _) = server(|i, _| if i == 0 { says("", "insufficient_system_resource") } else { says("here", "stop") }).await;
+        let t = Instant::now();
+        assert_eq!(run(&[runtime(&base, "m")]).await.unwrap().0.content, "here");
+        assert!(t.elapsed() >= Duration::from_millis(800));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_wants_the_reasoning_back_gets_it() {
+        let strict = |_: usize, b: &Value| {
+            let all = b["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").all(|m| m["reasoning_content"].is_string());
+            if all { says("fine", "stop") } else { (400, r#"{"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#.into()) }
+        };
+        // By its name at once, a model of another name after the first refusal.
+        let (base, log) = server(strict).await;
+        assert_eq!(run(&[runtime(&base, FLASH)]).await.unwrap().0.content, "fine");
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let rt = runtime(&base, "house-model");
+        assert_eq!(run(&[rt.clone()]).await.unwrap().0.content, "fine");
+        assert!(log.lock().unwrap().len() == 3 && takes_reasoning_back(&rt));
+        run(&[rt]).await.unwrap();
+        assert_eq!(log.lock().unwrap().len(), 4, "remembered");
+    }
+
+    #[tokio::test]
+    async fn a_refused_none_does_not_cost_the_chat_its_level() {
+        let (base, log) = server(|_, b| if b["reasoning_effort"] == "none" { (400, r#"{"error":{"message":"reasoning_effort: unknown variant `none`, expected one of `low`, `high`, `max`"}}"#.into()) } else { says("ok", "stop") }).await;
+        let mut chat = runtime(&base, FLASH);
+        (chat.reasoning_effort, chat.preset_effort) = (Some("xhigh".into()), Some("xhigh".into()));
+        run(&[crate::config::background_runtime(&chat, 1_000)]).await.unwrap();
+        run(&[chat.clone()]).await.unwrap();
+        run(&[crate::config::background_runtime(&chat, 1_000)]).await.unwrap();
+        let sent: Vec<(Value, Value)> = log.lock().unwrap().iter().map(|b| (b["reasoning_effort"].clone(), b["thinking"]["type"].clone())).collect();
+        assert_eq!(sent, [(json!("none"), json!("disabled")), (Value::Null, json!("disabled")), (json!("xhigh"), Value::Null), (Value::Null, json!("disabled"))]);
+        assert_eq!(crate::providers::effort_levels(&chat), crate::effort::LEVELS, "nothing is missing in the menu");
+        // A relay that keeps the reason to itself.
+        let (base, log) = server(|_, b| if b["reasoning_effort"] == "none" { (400, r#"{"error":{"message":"bad response status code 400"}}"#.into()) } else { says("ok", "stop") }).await;
+        run(&[crate::config::background_runtime(&runtime(&base, FLASH), 1_000)]).await.unwrap();
+        let sent: Vec<(Value, Value)> = log.lock().unwrap().iter().map(|b| (b["reasoning_effort"].clone(), b["thinking"]["type"].clone())).collect();
+        assert_eq!(sent, [(json!("none"), json!("disabled")), (Value::Null, json!("disabled"))]);
+    }
+
+    const NO_PARSER: &str = r#"{"object":"error","message":"\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set"}"#;
+
+    #[tokio::test]
+    async fn one_odd_server_does_not_take_the_tools_away() {
+        let (base, log) = server(|i, _| if i == 0 { (400, NO_PARSER.into()) } else { calls("{}", "tool_calls") }).await;
+        let rt = runtime(&base, FLASH);
+        assert_eq!(run(&[rt.clone()]).await.unwrap().0.tool_calls.len(), 1);
+        assert!(log.lock().unwrap()[1].get("tools").is_some() && model_limits::refused(&rt).is_empty());
+        // Another model is there: it gets the work, with its tools.
+        let (base, log) = server(|_, b| if b["model"] == FLASH { (400, NO_PARSER.into()) } else { calls("{}", "tool_calls") }).await;
+        let (r, at) = run(&[runtime(&base, FLASH), runtime(&base, "backup")]).await.unwrap();
+        assert_eq!((r.tool_calls.len(), at), (1, 1));
+        assert!(log.lock().unwrap().iter().all(|b| b.get("tools").is_some()));
+        // It goes on, and there is no other: better words than nothing.
+        let (base, log) = server(|_, b| if b.get("tools").is_some() { (400, NO_PARSER.into()) } else { says("hello", "stop") }).await;
+        let rt = runtime(&base, FLASH);
+        assert_eq!(run(&[rt.clone()]).await.unwrap().0.content, "hello");
+        assert_eq!(log.lock().unwrap().len(), 4);
+        // The next turn says so again.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let http = reqwest::Client::new();
+        let call = Call { http: &http, persistent: false, others: false, system_prompt: "", messages: &[], tools: &[json!({})], held: &[], chunk_tx: &tx };
+        say_what_is_left_out(&call, &rt, &[json!({"role": "user", "content": "hi"})]);
+        assert!(matches!(rx.try_recv(), Ok(StreamChunk::Notice(_))));
+        for later in [json!({"role": "tool", "content": "r"}), json!({"role": "user", "content": "[PUNI] note"})] {
+            say_what_is_left_out(&call, &rt, &[json!({"role": "user", "content": "hi"}), later]);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_smaller_window_is_learned_from_too_much_output() {
+        let (base, log) = server(|_, b| if b["max_tokens"].as_u64() > Some(700) { (400, r#"{"error":{"message":"This model's maximum context length is 262144 tokens. However, you requested 262444 tokens (261400 in the messages, 1044 in the completion)."}}"#.into()) } else { says("ok", "stop") }).await;
+        let mut rt = runtime(&base, FLASH);
+        rt.max_tokens = 256_000;
+        // Too little room is an overflow, not a matter of output.
+        assert_eq!(run(&[rt.clone()]).await.unwrap_err().kind, ErrorKind::Overflow);
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let (base, _) = server(|_, b| if b["max_tokens"].as_u64() > Some(252_144) { (400, r#"{"error":{"message":"This model's maximum context length is 262144 tokens. However, you requested 266000 tokens (10000 in the messages, 256000 in the completion)."}}"#.into()) } else { says("ok", "stop") }).await;
+        let mut rt = runtime(&base, FLASH);
+        rt.max_tokens = 256_000;
+        run(&[rt.clone()]).await.unwrap();
+        model_limits::refresh(&mut rt);
+        assert_eq!(rt.context_window_tokens, 262_144);
     }
 }

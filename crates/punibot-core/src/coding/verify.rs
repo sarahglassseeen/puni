@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 use super::check_output as output;
@@ -25,7 +25,8 @@ pub use super::check_output::{clip_output, shape_output, toolchain_missing};
 
 /// Seconds the tests of the edited files may take, all commands together.
 pub const TEST_SECONDS: u64 = 180;
-/// [`ProjectKind::lang`] of the user's own check command.
+/// [`ProjectKind::lang`] of the user's own check command, and of commands the
+/// owner's rules want.
 const CUSTOM: &str = "custom";
 /// Runs out of time in a row after which a project's tests are left alone
 /// until PUNI starts again (the first one may only have been a cold build).
@@ -58,7 +59,8 @@ struct Settled {
     packages: Vec<String>,
     /// The tests too.
     tests: bool,
-    /// What the agent ran; empty for the gate's own checks.
+    /// What the agent ran, or the user's own command; empty for the gate's own
+    /// checks.
     command: String,
     seq: u64,
 }
@@ -77,6 +79,30 @@ pub struct EditLog {
     told: bool,
     /// Every check of this turn and how it went.
     report: Vec<(u64, String)>,
+    /// When a check last passed; `None` after one that failed.
+    passed: Option<u64>,
+    /// When what happened here happened, to place a change that is only found
+    /// afterwards.
+    clock: Vec<(u64, SystemTime)>,
+}
+
+/// What the owner's rules want to run before work is done.
+#[derive(Debug, Default, Clone)]
+pub struct Wanted {
+    pub commands: Vec<WantedCommand>,
+    /// The tests of the changed files, whatever the settings say.
+    pub tests: bool,
+    /// The turn is over: each of them runs once, and what fails is only told.
+    pub last: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WantedCommand {
+    pub command: String,
+    /// Where it runs.
+    pub root: PathBuf,
+    /// It runs tests.
+    pub tests: bool,
 }
 
 /// How a command ended.
@@ -102,6 +128,9 @@ pub trait GateHost: Send + Sync {
     fn allowed(&self, _command: &str, _root: &Path) -> bool {
         true
     }
+    /// A check failed when there was no round left to put it right: `output`
+    /// tells the next turn what is open.
+    async fn left(&self, _command: &str, _output: &str) {}
     /// The user pressed Stop.
     fn stopped(&self) -> bool;
 }
@@ -158,13 +187,40 @@ fn module_name(path: &Path) -> Option<String> {
 impl EditLog {
     /// A file the agent changed, with the diff of the change (`file_edit`).
     pub fn record_edit(&mut self, path: &Path, diff: &str) {
-        self.seq += 1;
+        self.tick();
         let gone: String = diff.lines().filter_map(|l| l.strip_prefix('-')).flat_map(|l| [l, "\n"]).collect();
         let mut removed = defined(&gone);
         if let Some(i) = self.edits.iter().position(|e| e.path == path) {
             removed.extend(self.edits.remove(i).removed);
         }
         self.edits.push(Edit { path: path.to_path_buf(), seq: self.seq, removed });
+    }
+
+    fn tick(&mut self) {
+        self.seq += 1;
+        self.clock.push((self.seq, SystemTime::now()));
+    }
+
+    /// A file that was changed without a tool saying so (`sed -i`, a script, a
+    /// helper's command), found when the work ends. It takes the place it had
+    /// by its time: a check that ran after it has seen it. `since`: when the
+    /// work began; a file that says it is older was put there as it is.
+    pub fn found(&mut self, path: &Path, since: SystemTime) {
+        let when = std::fs::metadata(path).and_then(|m| m.modified()).ok().map(|m| m + crate::rules::proof::COARSE).filter(|m| *m >= since);
+        let known = self.edits.iter().position(|e| crate::workspaces::path_is_within(&e.path, path) && crate::workspaces::path_is_within(path, &e.path));
+        let seq = match when {
+            Some(m) => self.clock.iter().rev().find(|(_, t)| *t <= m).map_or(0, |(s, _)| *s),
+            // Gone, or with a time that tells nothing: after everything.
+            None if known.is_some() => return,
+            None => {
+                self.tick();
+                self.seq
+            }
+        };
+        match known {
+            Some(i) => self.edits[i].seq = self.edits[i].seq.max(seq),
+            None => self.edits.push(Edit { path: path.to_path_buf(), seq, removed: HashSet::new() }),
+        }
     }
 
     /// Edited files no check has looked at since.
@@ -176,9 +232,24 @@ impl EditLog {
         !self.edits.is_empty()
     }
 
+    /// Every file that was edited.
+    pub fn files(&self) -> Vec<PathBuf> {
+        self.edits.iter().map(|e| e.path.clone()).collect()
+    }
+
     /// A shell command of the agent ended well in `cwd`. When it was a check,
     /// what it covers needs no other one. Returns whether it was.
     pub fn note_command(&mut self, cwd: &Path, cmd: &str) -> bool {
+        let was = self.settle_by(cwd, cmd);
+        if was {
+            self.passed = Some(self.seq);
+            self.log(format!("`{}` (run by the agent): passed", cmd.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>()));
+        }
+        was
+    }
+
+    /// What this command covers, when it is a check, needs no other one.
+    fn settle_by(&mut self, cwd: &Path, cmd: &str) -> bool {
         let checks = super::check_commands::checks_in(cmd);
         let was = !checks.is_empty();
         let command = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -194,19 +265,43 @@ impl EditLog {
                     p => root.push(p),
                 }
             }
-            self.seq += 1;
+            self.tick();
             self.settled.push(Settled { root, langs: c.langs.to_vec(), packages: c.packages, tests: c.tests, command: command.clone(), seq: self.seq });
-        }
-        if was {
-            self.log(format!("`{}` (run by the agent): passed", command.chars().take(200).collect::<String>()));
         }
         was
     }
 
+    /// A check a rule wants has passed, run by the agent itself.
+    pub fn note_wanted(&mut self, command: &str) {
+        let line = format!("`{command}` (run by the agent, wanted by a rule): passed");
+        self.tick();
+        self.passed = Some(self.seq);
+        if !self.report.last().is_some_and(|(_, l)| *l == line) {
+            self.log(line);
+        }
+    }
+
+    /// The owner's commands that have not run since the last change.
+    fn wanted(&self, w: &Wanted) -> Vec<PendingCheck> {
+        let newest = self.edits.iter().map(|e| e.seq).max().unwrap_or(0);
+        let same = |a: &Path, b: &Path| plain(a) == plain(b);
+        w.commands
+            .iter()
+            .filter(|c| !self.settled.iter().any(|s| s.seq > newest && s.langs.contains(&CUSTOM) && s.command == c.command && same(&s.root, &c.root)))
+            .map(|c| PendingCheck { kind: custom(&c.command, c.root.clone()), command: c.command.clone(), files: self.files(), tests: c.tests })
+            .collect()
+    }
+
+    /// Whether the tests of some edited file can be told ([`related_tests`]).
+    pub fn has_related_tests(&self) -> bool {
+        self.edits.iter().any(|e| project::kind_for_file(&e.path).is_some_and(|k| !related_tests::commands(&k, std::slice::from_ref(&e.path)).is_empty()))
+    }
+
     /// The gate is done with a build system until something in it is edited again.
     fn settle(&mut self, kind: &ProjectKind, tests: bool) {
-        self.seq += 1;
-        self.settled.push(Settled { root: kind.root.clone(), langs: vec![kind.lang], packages: Vec::new(), tests, command: String::new(), seq: self.seq });
+        self.tick();
+        let command = if kind.lang == CUSTOM { kind.check.clone().unwrap_or_default() } else { String::new() };
+        self.settled.push(Settled { root: kind.root.clone(), langs: vec![kind.lang], packages: Vec::new(), tests, command, seq: self.seq });
     }
 
     fn log(&mut self, line: String) {
@@ -221,11 +316,26 @@ impl EditLog {
         self.report[from..].iter().map(|(seq, l)| if *seq < last_edit { format!("{l} (files were edited after it)") } else { l.clone() }).collect::<Vec<_>>().join("\n")
     }
 
+    /// A check or test run has passed since the last edit, and none has failed
+    /// after it.
+    pub fn proven(&self) -> bool {
+        let last_edit = self.edits.iter().map(|e| e.seq).max().unwrap_or(0);
+        self.passed.is_some_and(|at| at >= last_edit)
+    }
+
+    /// Whether the question "is everything done?" is worth a model call over
+    /// the whole conversation: when nothing has shown that the work holds, or
+    /// when `request` asks for several things and several files were changed,
+    /// so that one may be forgotten.
+    pub fn needs_second_look(&self, request: &str) -> bool {
+        !self.proven() || (self.edits.len() >= 3 && super::claims::has_parts(request))
+    }
+
     fn covered(&self, kind: &ProjectKind, edit: u64, tests: bool) -> bool {
         self.settled.iter().any(|s| {
             s.seq > edit
                 && (s.tests || !tests)
-                && (s.langs.is_empty() || s.langs.contains(&kind.lang) || (kind.lang == CUSTOM && kind.check.as_deref().is_some_and(|c| s.command.contains(c))))
+                && (s.langs.is_empty() || if kind.lang == CUSTOM { kind.check.as_deref().is_some_and(|c| s.command.contains(c)) } else { s.langs.contains(&kind.lang) })
                 && (crate::workspaces::path_is_within(&s.root, &kind.root) || crate::workspaces::path_is_within(&kind.root, &s.root))
                 && (s.packages.is_empty() || related_tests::cargo_package(&kind.root).is_some_and(|p| s.packages.contains(&p)))
         })
@@ -237,7 +347,7 @@ impl EditLog {
     pub fn pending(&self, cfg: &CodingToolsConfig, project: &Path) -> Vec<PendingCheck> {
         let custom = cfg.verify_command.trim();
         if !custom.is_empty() {
-            let kind = ProjectKind { lang: CUSTOM, label: "Custom check", root: project::git_root(project).unwrap_or_else(|| project.to_path_buf()), check: Some(custom.to_string()), exts: &[] };
+            let kind = self::custom(custom, project::git_root(project).unwrap_or_else(|| project.to_path_buf()));
             let newest = self.edits.iter().map(|e| e.seq).max();
             return match newest {
                 Some(n) if !self.covered(&kind, n, false) => vec![PendingCheck { kind, command: custom.to_string(), files: self.edits.iter().map(|e| e.path.clone()).collect(), tests: false }],
@@ -248,7 +358,8 @@ impl EditLog {
         let mut groups: Vec<(ProjectKind, Vec<PathBuf>, Vec<PathBuf>)> = Vec::new();
         for e in &self.edits {
             let Some(kind) = project::kind_for_file(&e.path) else { continue };
-            let check = kind.check.is_some() && !self.covered(&kind, e.seq, false);
+            // (With the check switched off only a rule asks, and only for tests.)
+            let check = cfg.verify && kind.check.is_some() && !self.covered(&kind, e.seq, false);
             let tests = !self.covered(&kind, e.seq, true);
             let at = groups.iter().position(|g| g.0.root == kind.root && g.0.lang == kind.lang).unwrap_or_else(|| {
                 groups.push((kind, Vec::new(), Vec::new()));
@@ -337,6 +448,7 @@ impl EditLog {
         // pytest says 5 when there was nothing to run.
         if run.code == Some(0) || (check.tests && cmd.contains("-m pytest") && run.code == Some(5)) {
             self.log(format!("`{cmd}`: passed"));
+            self.passed = Some(self.seq);
             self.failed.remove(&check.key());
             return Verdict { passed: true, ..Default::default() };
         }
@@ -377,6 +489,7 @@ impl EditLog {
         }
         prints.sort_unstable();
         self.log(format!("`{cmd}`: failed, {} problem(s)", all.len().max(1)));
+        self.passed = None;
         let names = self.names();
         if !check.tests && !all.is_empty() && !all.iter().any(|p| self.concerns(p, &names, root)) {
             let old = KNOWN.lock().unwrap().insert(plain(root), prints.iter().copied().collect()).is_some_and(|k| prints.iter().all(|p| k.contains(p)));
@@ -452,6 +565,11 @@ impl EditLog {
     }
 }
 
+/// A command that is no build system's: it runs as it is written.
+fn custom(command: &str, root: PathBuf) -> ProjectKind {
+    ProjectKind { lang: CUSTOM, label: "Custom check", root, check: Some(command.to_string()), exts: &[] }
+}
+
 /// A project as a key: the same folder is written with and without `\\?\`.
 fn plain(root: &Path) -> PathBuf {
     PathBuf::from(crate::workspaces::clean_win_path(root))
@@ -472,7 +590,8 @@ fn headlines(problems: &[&str], max: usize) -> String {
 
 impl PendingCheck {
     fn key(&self) -> String {
-        format!("{}|{}|{}", self.kind.root.display(), self.kind.lang, self.tests)
+        let command = if self.kind.lang == CUSTOM { self.command.as_str() } else { "" };
+        format!("{}|{}|{}|{command}", self.kind.root.display(), self.kind.lang, self.tests)
     }
 }
 
@@ -491,63 +610,125 @@ struct Verdict {
 /// Runs what the edits of the turn still need. Returns a message for the model
 /// when something failed that it should look at; `None` when the turn may end.
 pub async fn gate(edits: &mut EditLog, cfg: &CodingToolsConfig, project: &Path, host: &dyn GateHost) -> Option<String> {
+    gate_for(edits, &Wanted::default(), cfg, project, host).await
+}
+
+/// What failed and goes back to the model.
+#[derive(Default)]
+struct Back {
+    prompts: Vec<String>,
+    /// Some of it is the agent's own doing: it costs a fix round.
+    own: bool,
+    keys: HashSet<String>,
+}
+
+/// [`gate`] with what the owner's rules want: their commands run first, and
+/// what they have checked (`cargo clippy`, `pnpm test`) the app does not check
+/// again. Its own check and the tests of the edited files run beside them.
+pub async fn gate_for(edits: &mut EditLog, wanted: &Wanted, cfg: &CodingToolsConfig, project: &Path, host: &dyn GateHost) -> Option<String> {
     let mut until: Option<Instant> = None;
-    // The check, then the tests; more rounds than that are not possible.
-    for _ in 0..4 {
-        let mut checks = edits.pending(cfg, project);
-        // What the owner's rules forbid never runs, a check neither.
-        let (allowed, forbidden): (Vec<PendingCheck>, Vec<PendingCheck>) = checks.into_iter().partition(|c| host.allowed(&c.command, &c.kind.root));
-        checks = allowed;
-        for c in &forbidden {
-            host.notice(&say(format!("Not run, the owner's rules forbid it: {}", c.command), format!("Không chạy vì quy tắc của chủ máy cấm: {}", c.command))).await;
-        }
-        checks.retain(|c| !c.tests || (host.may_run(&c.command) && SLOW.lock().unwrap().get(&plain(&c.kind.root)).is_none_or(|n| *n < MAX_SLOW)));
-        if checks.is_empty() {
-            return None;
-        }
-        let (mut prompts, mut own, mut back) = (Vec::new(), false, HashSet::new());
-        let mut settled: Vec<(&PendingCheck, bool)> = Vec::new();
-        for check in &checks {
-            let secs = if check.tests {
-                until.get_or_insert_with(|| Instant::now() + Duration::from_secs(TEST_SECONDS)).saturating_duration_since(Instant::now()).as_secs().max(5)
-            } else {
-                cfg.verify_timeout.max(10) as u64
-            };
-            host.step(&check.command, "running").await;
-            let run = host.run(&check.kind.root, &check.command, secs).await;
-            if host.stopped() {
-                host.step(&check.command, "error").await;
+    let mut back = Back::default();
+    let first = allowed(edits.wanted(wanted), host).await;
+    if !run_all(edits, &first, wanted, cfg, host, &mut until, &mut back).await {
+        return None;
+    }
+    let mut asked: Vec<CodingToolsConfig> = Vec::new();
+    if cfg.verify && !wanted.last {
+        asked.push(CodingToolsConfig { verify_tests: if wanted.tests { "related".into() } else { cfg.verify_tests.clone() }, ..cfg.clone() });
+    }
+    // The tests alone, where the app's own check does not bring them along.
+    if wanted.tests && (wanted.last || !cfg.verify || !cfg.verify_command.trim().is_empty()) {
+        asked.push(CodingToolsConfig { verify: false, verify_command: String::new(), verify_tests: "related".into(), ..cfg.clone() });
+    }
+    let mut told = false;
+    for cfg in asked {
+        // The check, then the tests; more rounds than that are not possible.
+        for _ in 0..4 {
+            let mut checks = allowed(edits.pending(&cfg, project), host).await;
+            let slow = |c: &PendingCheck| SLOW.lock().unwrap().get(&plain(&c.kind.root)).is_some_and(|n| *n >= MAX_SLOW);
+            if wanted.tests && !told && checks.iter().any(|c| c.tests && slow(c)) {
+                told = true;
+                host.notice(&say("A rule wants the tests to run, but they did not finish in time twice; they were left out".into(), "Quy tắc muốn chạy test, nhưng test đã hai lần không xong kịp nên được bỏ qua".into())).await;
+            }
+            checks.retain(|c| !c.tests || (wanted.tests || host.may_run(&c.command)) && !slow(c));
+            if checks.is_empty() {
+                break;
+            }
+            let before = back.prompts.len();
+            if !run_all(edits, &checks, wanted, &cfg, host, &mut until, &mut back).await {
                 return None;
             }
-            let v = edits.judge(check, &run, secs, cfg.verify_fix_rounds);
-            host.step(&check.command, if v.failed { "error" } else { "done" }).await;
-            if !v.notice.is_empty() {
-                host.notice(&v.notice).await;
+            if back.prompts.len() > before {
+                break;
             }
-            if let Some(p) = v.prompt {
-                prompts.push(p);
-                own |= v.own;
-                if v.own {
-                    back.insert(check.key());
-                }
-            }
-            settled.push((check, v.passed));
-        }
-        for (check, passed) in settled {
-            // What goes back for a fix is open until the next edit or check.
-            if back.contains(&check.key()) {
-                continue;
-            }
-            // Tests of a project that does not compile would only say so again.
-            let no_tests = check.tests || (!passed && matches!(check.kind.lang, "rust" | "go" | "dotnet"));
-            edits.settle(&check.kind, no_tests);
-        }
-        if !prompts.is_empty() {
-            edits.fix_rounds += u32::from(own);
-            return Some(prompts.join("\n\n---\n\n"));
         }
     }
-    None
+    if back.prompts.is_empty() {
+        return None;
+    }
+    edits.fix_rounds += u32::from(back.own);
+    Some(back.prompts.join("\n\n---\n\n"))
+}
+
+/// What the owner's rules forbid never runs, a check neither.
+async fn allowed(checks: Vec<PendingCheck>, host: &dyn GateHost) -> Vec<PendingCheck> {
+    let (allowed, forbidden): (Vec<PendingCheck>, Vec<PendingCheck>) = checks.into_iter().partition(|c| host.allowed(&c.command, &c.kind.root));
+    for c in &forbidden {
+        host.notice(&say(format!("Not run, the owner's rules forbid it: {}", c.command), format!("Không chạy vì quy tắc của chủ máy cấm: {}", c.command))).await;
+    }
+    allowed
+}
+
+/// Runs checks one after the other. False when the user pressed Stop.
+async fn run_all(edits: &mut EditLog, checks: &[PendingCheck], wanted: &Wanted, cfg: &CodingToolsConfig, host: &dyn GateHost, until: &mut Option<Instant>, back: &mut Back) -> bool {
+    let mut settled: Vec<(&PendingCheck, bool)> = Vec::new();
+    for check in checks {
+        let secs = if check.tests {
+            until.get_or_insert_with(|| Instant::now() + Duration::from_secs(TEST_SECONDS)).saturating_duration_since(Instant::now()).as_secs().max(5)
+        } else {
+            cfg.verify_timeout.max(10) as u64
+        };
+        host.step(&check.command, "running").await;
+        let run = host.run(&check.kind.root, &check.command, secs).await;
+        if host.stopped() {
+            host.step(&check.command, "error").await;
+            return false;
+        }
+        // At the end of a turn nothing is sent back any more.
+        let v = edits.judge(check, &run, secs, if wanted.last { 0 } else { cfg.verify_fix_rounds });
+        host.step(&check.command, if v.failed { "error" } else { "done" }).await;
+        let notice = match (wanted.last, v.passed, v.failed) {
+            (true, true, _) => say(format!("Checked before the end, as a rule wants: `{}` passed", check.command), format!("Đã kiểm tra trước khi dừng theo quy tắc: `{}` đạt", check.command)),
+            (true, _, true) => say(format!("`{}`, which a rule wants before work is done, fails; the work is not finished", check.command), format!("`{}` mà quy tắc yêu cầu trước khi xong đang báo lỗi; việc này chưa xong", check.command)),
+            _ => v.notice,
+        };
+        if !notice.is_empty() {
+            host.notice(&notice).await;
+        }
+        if wanted.last && v.failed {
+            host.left(&check.command, &shape_output(&run.output)).await;
+        } else if let Some(p) = v.prompt.filter(|_| !wanted.last) {
+            back.prompts.push(p);
+            back.own |= v.own;
+            if v.own {
+                back.keys.insert(check.key());
+            }
+        }
+        settled.push((check, v.passed));
+    }
+    for (check, passed) in settled {
+        // What goes back for a fix is open until the next edit or check.
+        if back.keys.contains(&check.key()) {
+            continue;
+        }
+        // Tests of a project that does not compile would only say so again.
+        let no_tests = check.tests || (!passed && matches!(check.kind.lang, "rust" | "go" | "dotnet"));
+        edits.settle(&check.kind, no_tests);
+        if passed && check.kind.lang == CUSTOM {
+            edits.settle_by(&check.kind.root, &check.command);
+        }
+    }
+    true
 }
 
 /// Runs a check for [`GateHost::run`]. Stop ends it at once, and everything it
@@ -569,6 +750,7 @@ pub async fn run_check(state: &AppState, cfg: &Config, root: &Path, command: &st
         idle_terminate: false,
         keep_stdin: false,
         owner: String::new(),
+        net: crate::rules::net::for_check(cfg, root, command).await,
     };
     let sessions = &state.exec_sessions;
     let id = match sessions.start(spec).await {
@@ -587,7 +769,11 @@ pub async fn run_check(state: &AppState, cfg: &Config, root: &Path, command: &st
         _ = stop => sessions.terminate(&id).await,
     };
     match done {
-        Ok(p) => CheckRun { code: p.exit_code, timed_out: p.reason == "max_runtime" || !p.done, output: clip_output(&p.output, 200_000) },
+        Ok(p) => CheckRun {
+            code: p.exit_code,
+            timed_out: p.reason == "max_runtime" || !p.done,
+            output: [clip_output(&p.output, 200_000)].into_iter().chain(p.told.lines).collect::<Vec<_>>().join("\n\n"),
+        },
         Err(e) => failed(e),
     }
 }
@@ -905,5 +1091,26 @@ mod tests {
         b.edit(&mut log, "a.txt");
         let p = gate(&mut log, &cfg, &b.root, &b).await.unwrap();
         assert!(p.contains("ok.txt is missing") && p.contains("Fix round 1 of 2") && p.contains("`check.cmd`"), "{p}");
+    }
+
+    #[tokio::test]
+    async fn a_second_look_is_for_work_nothing_has_shown() {
+        let b = Bench::new(CRATE, |_| passed());
+        let (one, many) = ("fix a.rs", "1. fix a.rs\n2. fix b.rs\n3. tell me why");
+        let mut log = EditLog::default();
+        b.edit(&mut log, "src/a.rs");
+        assert!(!log.proven() && log.needs_second_look(one));
+        assert_eq!(b.gate(&mut log).await, None);
+        assert!(log.proven() && !log.needs_second_look(one) && !log.needs_second_look(many), "one file, checked");
+        b.edit(&mut log, "src/b.rs");
+        b.edit(&mut log, "src/z.rs");
+        assert!(log.needs_second_look(one), "edited after the check");
+        log.note_command(&b.root, "cargo test");
+        assert!(!log.needs_second_look(one) && log.needs_second_look(many), "three files for three wishes");
+        // The check passes, the tests do not: that shows nothing.
+        b.answers(|c| if c == CHECK { passed() } else { fails("test a::t ... FAILED\nerror: test failed\n") });
+        b.edit(&mut log, "src/a.rs");
+        assert!(b.gate(&mut log).await.is_some());
+        assert!(!log.proven() && log.needs_second_look(one));
     }
 }

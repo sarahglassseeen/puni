@@ -197,10 +197,19 @@ pub const HELPER: &str = "Error: not done. The user has switched to planning, so
 
 const OVER: &str = "Plan mode is over: the user allows changes again. What was refused before may be done now, and nothing the plan mode note said applies any more.";
 
-/// What the model has to know about the mode in this turn: the rules while it
-/// is on, and once that it is over. For the end of the newest user message (not
-/// the system prompt, which should stay the same for the prompt cache).
-pub fn turn_note(state: &AppState, session_key: &str, presents: bool) -> Option<&'static str> {
+/// Scheduled work in a chat whose user is planning goes on.
+const NOT_HERE: &str = "This scheduled run is not part of plan mode: do what it asks.";
+
+/// The newest note about the mode in a conversation: what the model takes to hold.
+pub fn said(wire: &[Value]) -> Option<&'static str> {
+    wire.iter().rev().filter_map(|m| m.get("content")?.as_str()?.strip_prefix("[PUNI] ")).find_map(|t| [guidance(), GUIDANCE_SHORT, OVER, NOT_HERE].into_iter().find(|n| *n == t))
+}
+
+/// What the model has to be told about the mode now, `said` being the last it
+/// was told: the rules when it is on, and that it is over. A note stands behind
+/// the message or the result it was told at (not in the system prompt, which
+/// should stay the same for the prompt cache) and stays there for later turns.
+pub fn turn_note(state: &AppState, session_key: &str, presents: bool, said: Option<&str>) -> Option<&'static str> {
     let m = read(state, session_key);
     let told = m.contains_key(TOLD);
     if modes_in(&m).planning {
@@ -209,15 +218,26 @@ pub fn turn_note(state: &AppState, session_key: &str, presents: bool) -> Option<
                 m.insert(TOLD.into(), json!(true));
             });
         }
-        return Some(if presents { guidance() } else { GUIDANCE_SHORT });
+        let rules = if presents { guidance() } else { GUIDANCE_SHORT };
+        return (said != Some(rules)).then_some(rules);
     }
     if told {
         change(state, session_key, |m| {
             m.remove(TOLD);
         });
-        return Some(OVER);
     }
-    None
+    // A chat that was cut back or copied may lack the note that ended it.
+    (said != Some(OVER) && (told || holds(said))).then_some(OVER)
+}
+
+fn holds(said: Option<&str>) -> bool {
+    said.is_some_and(|s| s == guidance() || s == GUIDANCE_SHORT)
+}
+
+/// What a scheduled run has to be told when the conversation says that the user
+/// is planning.
+pub fn scheduled_note(said: Option<&str>) -> Option<&'static str> {
+    holds(said).then_some(NOT_HERE)
 }
 
 /// An `exec_session` call that only asks how a command is getting on.
@@ -496,12 +516,9 @@ pub async fn present(state: &AppState, chat_id: &str, args: &Value, mut cancel: 
     match OPEN.wait(&p.id, chat_id, p.clone(), record(state, chat_id, shown), PATIENCE, &mut cancel).await {
         End::Answered((decision, remarks)) => {
             settle(state, chat_id, &p.id, decision, &remarks).await;
-            // The model hears about the end of plan mode right here.
-            if decision != Decision::KeepPlanning {
-                change(state, &key, |m| {
-                    m.remove(TOLD);
-                });
-            }
+            // The result says that plan mode is over. It can fall out of the
+            // conversation before the note that began it, so a note says it too
+            // (`turn_note`, asked by the turn right after this call).
             Ok(told(decision, &remarks, &p.path))
         }
         End::TimedOut => Ok("Nobody has decided within an hour; the user is probably away. The plan stays in the chat and can still be started. End your turn now with one sentence saying that it waits for them.".into()),
@@ -643,17 +660,38 @@ mod tests {
     fn the_model_hears_when_it_is_over() {
         let (state, chat, root) = state_with_chat();
         let key = local_session_key(&chat);
-        assert_eq!(turn_note(&state, &key, true), None);
+        // The conversation: what is told stays in it.
+        let mut wire = vec![json!({ "role": "user", "content": "<sent>Monday</sent>\nhi" })];
+        let mut tell = |presents: bool| {
+            let text = turn_note(&state, &key, presents, said(&wire))?;
+            wire.push(crate::prompt::note(text));
+            wire.push(json!({ "role": "assistant", "content": "ok" }));
+            Some(text)
+        };
+        assert_eq!(tell(true), None);
         // On and off again before anything was sent: nothing to say.
         set(&state, &key, true);
         set(&state, &key, false);
-        assert_eq!(turn_note(&state, &key, true), None);
+        assert_eq!(tell(true), None);
+        for _ in 0..2 {
+            set(&state, &key, true);
+            assert_eq!((tell(true), tell(true)), (Some(guidance()), None), "told once, it stands there");
+            assert_eq!((tell(false), tell(false)), (Some(GUIDANCE_SHORT), None), "this turn cannot show a plan");
+            set(&state, &key, false);
+            assert_eq!((tell(true), tell(true)), (Some(OVER), None), "once");
+        }
+        // A checkpoint took the notes away: the mode is told again, and also
+        // that it is over (the checkpoint may speak of it).
         set(&state, &key, true);
-        assert_eq!(turn_note(&state, &key, true), Some(guidance()));
-        assert_eq!(turn_note(&state, &key, true), Some(guidance()), "every turn while it is on");
+        assert_eq!(turn_note(&state, &key, true, None), Some(guidance()));
         set(&state, &key, false);
-        assert_eq!(turn_note(&state, &key, true), Some(OVER));
-        assert_eq!(turn_note(&state, &key, true), None, "once");
+        assert_eq!((turn_note(&state, &key, true, None), turn_note(&state, &key, true, None)), (Some(OVER), None));
+        // The chat was cut back to where the user was still planning.
+        assert_eq!(turn_note(&state, &key, true, Some(guidance())), Some(OVER));
+        // Scheduled work goes on, and the user plans on after it.
+        assert_eq!((scheduled_note(Some(guidance())), scheduled_note(Some(OVER)), scheduled_note(None)), (Some(NOT_HERE), None, None));
+        set(&state, &key, true);
+        assert_eq!(turn_note(&state, &key, true, Some(NOT_HERE)), Some(guidance()));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -678,13 +716,13 @@ mod tests {
         let (state, chat, root) = state_with_chat();
         let key = local_session_key(&chat);
         set(&state, &key, true);
-        turn_note(&state, &key, true);
+        turn_note(&state, &key, true, None);
         let (p, out) = decided(&state, &chat, "Thêm chế độ tối", "# Thêm chế độ tối\n\n## Mục tiêu\nNền tối.", Decision::Start, "dùng màu xám").await;
         assert!(out.contains("accepted the plan") && out.contains("todo_write") && out.contains("They added: \"dùng màu xám\"") && out.contains(&p.path), "{out}");
         assert!(!out.contains("wait for their permission"));
         assert_eq!(p.plan, "## Mục tiêu\nNền tối.", "the title is not said twice");
         assert_eq!(modes(&state, &key), Modes::default());
-        assert_eq!(turn_note(&state, &key, true), None, "the result said it already");
+        assert_eq!(turn_note(&state, &key, true, Some(guidance())), Some(OVER), "a note takes back the note about the mode: the result alone may be cut away");
         let file = std::fs::read_to_string(&p.path).unwrap();
         assert_eq!(file, "# Thêm chế độ tối\n\n## Mục tiêu\nNền tối.\n");
         assert!(p.path.ends_with("-them-che-do-toi.md") && p.path.contains("plans"), "{}", p.path);
@@ -751,7 +789,7 @@ mod tests {
         let (state, chat, root) = state_with_chat();
         let key = local_session_key(&chat);
         set(&state, &key, true);
-        turn_note(&state, &key, true);
+        turn_note(&state, &key, true, None);
         let (_tx, cancel) = never();
         let out = present(&state, &chat, &json!({ "title": "T", "plan": "x" }), cancel).await.unwrap();
         assert!(out.contains("within an hour") && out.contains("End your turn"), "{out}");
@@ -764,7 +802,7 @@ mod tests {
         let text = decide_later(&state, &chat, id, "T", Decision::StartAsking, "cẩn thận").await;
         assert!(text.contains("\"T\"") && text.ends_with("\n\ncẩn thận"), "{text}");
         assert_eq!(modes(&state, &key), Modes { planning: false, asking: true });
-        assert_eq!(turn_note(&state, &key, true), Some(OVER), "the new turn is told");
+        assert_eq!(turn_note(&state, &key, true, Some(guidance())), Some(OVER), "the new turn is told");
         assert_eq!(decide_later(&state, &chat, id, "T", Decision::KeepPlanning, "bỏ bước 1").await, "bỏ bước 1");
         assert!(is_on(&state, &key));
         let _ = std::fs::remove_dir_all(root);

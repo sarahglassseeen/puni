@@ -552,6 +552,13 @@ async fn asked_to_tell_something_it_speaks() {
             if !r.path.ends_with("/chat/completions") {
                 return (404, "text/plain", Vec::new());
             }
+            let messages = r.json()["messages"].as_array().cloned().unwrap_or_default();
+            // Asked to sing, the model reaches for a file first.
+            if messages.last().is_some_and(|m| m["role"] == "user" && m["content"].to_string().contains("Hát một câu")) {
+                let call = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "s1", "function": {"name": "text_to_speech", "arguments": "{\"text\":\"la la la\"}"}}]}}]});
+                let body = format!("data: {call}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n");
+                return (200, "text/event-stream", body.into_bytes());
+            }
             let body = "data: {\"choices\":[{\"delta\":{\"content\":\"[speak] Ngày xưa có một con cáo.\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
             (200, "text/event-stream", body.as_bytes().to_vec())
         }),
@@ -572,7 +579,7 @@ async fn asked_to_tell_something_it_speaks() {
     let state = AppState::new(cfg, DbStore::open(&root.join("sessions.sqlite3")).unwrap());
     let mut rx = state.subscribe();
     let mut seen = Vec::new();
-    for (text, voice) in [("Tôi muốn nghe truyện cười", true), ("Kể chuyện rồi lưu thành file mp3 nhé", true), ("kể chuyện cho mình nghe", false)] {
+    for (text, voice) in [("Tôi muốn nghe truyện cười", true), ("Kể chuyện rồi lưu thành file mp3 nhé", true), ("kể chuyện cho mình nghe", false), ("Hát một câu đi", true)] {
         commands::submit(&state, UserInput { chat_id: "speak-chat".into(), text: text.into(), attachments: vec![], model_preset: None, voice }).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
@@ -588,12 +595,14 @@ async fn asked_to_tell_something_it_speaks() {
     assert_eq!(seen[..2], ["speak".to_string(), "Ngày xưa có một con cáo.".to_string()]);
     let l = log.lock().unwrap();
     let calls: Vec<Value> = l.iter().filter(|r| r.path.ends_with("/chat/completions")).map(|r| r.json()).collect();
-    // Offered directly or behind tool_search (`tools::offer`), but not at all
-    // in a spoken turn that asks for no file.
-    let file_tool = |i: usize| {
-        calls[i]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "text_to_speech" || t["function"]["name"] == "tool_search" && t["function"]["description"].as_str().unwrap_or("").contains("text_to_speech:"))
-    };
-    assert_eq!([file_tool(0), file_tool(1), file_tool(2)], [false, true, true]);
+    // The list of tools is the same whether the user talks or types (the
+    // provider keeps the chat in its cache); in a spoken turn that asks for no
+    // file the tool says that the answer is the voice.
+    assert!(calls[0]["tools"].to_string().contains("text_to_speech:"), "behind tool_search");
+    // (Not the system prompt: another test turns the mascot on and off.)
+    assert!(calls.iter().all(|c| c["tools"] == calls[0]["tools"]));
+    let sung = calls.last().unwrap()["messages"].as_array().unwrap().last().unwrap().clone();
+    assert!(sung["role"] == "tool" && sung["content"].as_str().unwrap().contains("the words of your answer are the voice"), "{sung}");
     assert!(calls[2]["messages"][0]["content"].to_string().contains("# Your voice"));
     assert!(tts::wants_file("Thu âm câu này giúp mình") && !tts::wants_file("Tôi muốn nghe chị cười"));
 }

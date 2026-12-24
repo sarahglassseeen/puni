@@ -12,7 +12,7 @@
 
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use crate::coding::command_risk::{self, Dialect};
 use crate::frontmatter::{self, field, flag, list, text, Doc};
@@ -82,6 +82,8 @@ impl AgentDef {
         let harmless = match tool {
             "exec" => runs_checks(get("command").unwrap_or("")),
             // Waiting for its own command is looking; typing into one is not.
+            // Its older form can also start a command.
+            "exec_session" if get("action") == Some("start") => return self.refuses(state, "exec", &json!({ "command": get("command") })),
             "exec_session" => args.get("input").is_none_or(Value::is_null),
             _ => false,
         };
@@ -93,9 +95,15 @@ impl AgentDef {
 fn runs_checks(command: &str) -> bool {
     // `.venv\Scripts\python.exe -m pytest` is judged as `pytest`.
     let mut plain = command.to_string();
-    for part in [".venv\\Scripts\\", ".venv/Scripts/", "venv\\Scripts\\", "venv/Scripts/", ".\\", "./", "python.exe -m ", "python -m ", "py -m "] {
+    for part in [".venv\\Scripts\\", ".venv/Scripts/", "venv\\Scripts\\", "venv/Scripts/", ".\\", "./", "python.exe -m ", "python3 -m ", "python -m ", "py -m "] {
         plain = plain.replace(part, "");
     }
+    // What stands in front of a check without changing what it does, and a
+    // runner that is no command of its own.
+    static FRONT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(^|&&|;)\s*(?:(?:(?:RUST_BACKTRACE|RUST_LOG|CARGO_TERM_COLOR|CARGO_BUILD_JOBS|CI|FORCE_COLOR|NO_COLOR|PYTHONUTF8|PYTHONIOENCODING|NODE_ENV)=[\w.:-]*|timeout\s+\d+[smh]?)\s+)+").expect("regex")
+    });
+    let plain = FRONT.replace_all(&plain, "$1 ").replace("node --test", "mocha");
     let dialect = crate::tools::shell_pick::pick(&plain, None).map(|p| p.dialect()).unwrap_or(Dialect::PowerShell);
     command_risk::remember_as(&plain, dialect).is_some_and(|what| what.iter().all(|w| crate::coding::verify::is_check_command(w)))
 }
@@ -390,6 +398,7 @@ mod tests {
             let lines = d.prompt.lines().filter(|l| !l.trim().is_empty()).count();
             assert!((15..=40).contains(&lines), "{}: {lines} lines", d.name);
             assert!(d.prompt.contains("last message"), "{} must know what is seen of it", d.name);
+            assert!(d.prompt.contains("message without a tool call ends your work") && d.prompt.contains("relative to the working folder") && d.prompt.contains("Git Bash"), "{}", d.name);
             for t in ["spawn", "coding_agent", "todo_write", "ask_user", "update_goal"] {
                 assert!(!d.allows(t), "{} {t}", d.name);
             }
@@ -516,7 +525,14 @@ mod tests {
         for c in ["git status", "Get-ChildItem src", "cargo test -p a --lib", "cargo check; git diff", "npm run test", "python -m pytest tests", ".venv\\Scripts\\python.exe -m pytest -q", "npx vitest run"] {
             assert_eq!(exec(review, c), None, "{c}");
         }
-        for c in ["Remove-Item a.txt", "rm jest.config.js", "git commit -m 'cargo test'", "cargo test; Remove-Item x", "npm install", "python deploy.py", "cargo test > out.txt", ""] {
+        // As Bash writes them.
+        for c in [
+            "cd /c/proj/app && cargo test 2>&1 | tail -30", "cargo test --lib 2>&1 | tail -n 40; echo \"exit $?\"", "python3 -m pytest -q 2>&1 | tail -20", ".venv/Scripts/python.exe -m pytest -q", "npx tsc --noEmit 2>&1 | head -50",
+            "cat src/a.rs | head -40", "cargo check --all-targets 2>&1 | grep -E '^(error|warning)' | sort | uniq -c", "npm test -- --run 2>/dev/null", "RUST_BACKTRACE=1 cargo test -p a", "timeout 120 cargo test", "make test", "node --test",
+        ] {
+            assert_eq!(exec(review, c), None, "{c}");
+        }
+        for c in ["Remove-Item a.txt", "rm jest.config.js", "git commit -m 'cargo test'", "cargo test; Remove-Item x", "npm install", "python deploy.py", "cargo test > out.txt", "timeout 60 rm -rf src", "CI=1 npm install", "PATH=/tmp cargo test", ""] {
             assert!(exec(review, c).is_some_and(|e| e.contains("only looks")), "{c}");
             assert_eq!(exec(general, c), None, "{c}");
         }
@@ -524,6 +540,8 @@ mod tests {
         assert_eq!(explore.refuses(&state, "read_file", &json!({ "path": "a" })), None);
         assert_eq!(explore.refuses(&state, "exec_session", &json!({ "session_id": "x", "until_exit": true })), None);
         assert!(explore.refuses(&state, "exec_session", &json!({ "session_id": "x", "input": "y\n" })).is_some());
+        assert_eq!(review.refuses(&state, "exec_session", &json!({ "action": "start", "command": "cargo test" })), None);
+        assert!(review.refuses(&state, "exec_session", &json!({ "action": "start", "command": "rm -rf src" })).is_some());
         // An MCP tool that is not known to only read.
         assert!(explore.refuses(&state, "call_tool", &json!({ "name": "mcp_gh_close_issue" })).is_some());
         assert!(review.refuses(&state, "call_tool", &json!({ "name": "mcp_gh_get" })).unwrap().contains("may not use"));

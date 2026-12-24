@@ -713,18 +713,18 @@ pub async fn run_task(
     model: Option<&str>,
     timeout: Duration,
     mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    warden: Option<std::sync::Arc<dyn crate::proc::Warden>>,
     progress: impl Fn(&str),
 ) -> Result<RunOutcome, String> {
     let exe = executable(agent).ok_or_else(|| format!("{} is not installed. Install it ({}) or pick another agent.", agent.label, agent.npm.map(|p| format!("npm install -g {p}")).unwrap_or_else(|| agent.homepage.to_string())))?;
     if !agent.acp.is_empty() {
-        return super::acp::run(agent, &exe, cwd, task, full_access, read_only, timeout, cancel, progress).await;
+        return super::acp::run(agent, &exe, cwd, task, full_access, read_only, timeout, cancel, warden, progress).await;
     }
     let task_file = std::env::temp_dir().join(format!("punibot-task-{}.md", uuid::Uuid::new_v4().simple()));
     std::fs::write(&task_file, task).map_err(|e| e.to_string())?;
     let (args, stdin_prompt) = command_for(agent, &exe, cwd, full_access, read_only, resume, model, &task_file);
     let mut cmd = tokio::process::Command::new(&exe);
-    crate::proc::hide(&mut cmd)
-        .args(&args)
+    cmd.args(&args)
         .current_dir(cwd)
         // Node/Bun CLIs may take the folder from PWD (set by Git Bash and others).
         .env("PWD", cwd)
@@ -734,15 +734,13 @@ pub async fn run_task(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let spawned = cmd.spawn();
-    let mut child = match spawned {
-        Ok(c) => c,
+    let (mut child, job) = match crate::proc::start(&mut cmd, warden) {
+        Ok(started) => started,
         Err(e) => {
             let _ = std::fs::remove_file(&task_file);
             return Err(format!("could not start {}: {e}", agent.label));
         }
     };
-    let job = crate::proc::Job::assign(&child);
     if let Some(mut stdin) = child.stdin.take() {
         if stdin_prompt {
             let _ = stdin.write_all(task.as_bytes()).await;
@@ -825,7 +823,11 @@ pub async fn run_task(
 }
 
 /// The `coding_agent` tool.
-pub async fn tool(state: &AppState, scope: &WorkspaceScope, session_key: &str, chat_id: &str, timeout_secs: u32, args: &Value) -> Result<String, String> {
+/// `closed`: files the owner's rules keep closed; the lines about its progress
+/// show nothing of them (its report goes through the same net afterwards).
+/// `warden`: what watches the processes it starts.
+#[allow(clippy::too_many_arguments)]
+pub async fn tool(state: &AppState, scope: &WorkspaceScope, session_key: &str, chat_id: &str, timeout_secs: u32, args: &Value, closed: Option<std::sync::Arc<crate::rules::Closed>>, warden: Option<std::sync::Arc<dyn crate::proc::Warden>>) -> Result<String, String> {
     let id = args.get("agent").and_then(Value::as_str).unwrap_or("");
     let agent = find_agent(id).ok_or_else(|| format!("unknown agent '{id}'; use one of: {}", installed_fast().iter().map(|s| s.id).collect::<Vec<_>>().join(", ")))?;
     let task = args.get("task").and_then(Value::as_str).unwrap_or("").trim();
@@ -848,8 +850,10 @@ pub async fn tool(state: &AppState, scope: &WorkspaceScope, session_key: &str, c
     let bus = state.events.clone();
     let chat = chat_id.to_string();
     let label = agent.label;
+    let project = cwd.clone();
     // Progress updates the running `coding_agent` step in the GUI (not stored).
-    let outcome = run_task(agent, &cwd, task, full_access, read_only, previous.as_deref(), model, Duration::from_secs(timeout_secs.max(60) as u64), cancel, move |line| {
+    let outcome = run_task(agent, &cwd, task, full_access, read_only, previous.as_deref(), model, Duration::from_secs(timeout_secs.max(60) as u64), cancel, warden, move |line| {
+        let line = closed.as_ref().and_then(|c| c.screen(line, &[&project])).unwrap_or_else(|| line.to_string());
         let _ = bus.send(crate::events::BusEvent {
             chat_id: Some(chat.clone()),
             payload: json!({ "event": "message", "turn_phase": "activity", "kind": "tool_progress", "chat_id": chat, "text": format!("{label}: {line}"),

@@ -320,8 +320,22 @@ enum Due {
     No,
 }
 
+/// The owner's rules switch the memory off ("Không ghi nhớ gì về tôi."): then
+/// nothing here writes to it either.
+fn is_forbidden(cfg: &crate::config::Config) -> bool {
+    // ("Chỉ ghi nhớ khi tôi yêu cầu.": nobody asks him in here.)
+    use crate::rules::checks::Check;
+    let asks = |c: &Check| matches!(c, Check::Ask(c) if matches!(&**c, Check::Tool(t) if t == "memory"));
+    crate::rules::Settings::load(cfg).guard_for(true, None).is_some_and(|g| crate::rules::is_off(&g.tools_off(), "memory") || g.rules.iter().flat_map(|r| r.items()).any(|i| asks(&i.check)))
+}
+
+/// "Ghi nhớ giúp anh: …", "remember that …": the owner wants it kept.
+pub(crate) fn asks_to_remember(text: &str) -> bool {
+    signal(text) == Some(Signal::Remember)
+}
+
 fn due(state: &AppState, session_key: &str, now: i64) -> Due {
-    if !session_key.starts_with(LOCAL_SESSION_PREFIX) || !state.config.try_read().is_ok_and(|c| c.agents.defaults.memory_review) {
+    if !session_key.starts_with(LOCAL_SESSION_PREFIX) || !state.config.try_read().is_ok_and(|c| c.agents.defaults.memory_review && !is_forbidden(&c)) {
         return Due::No;
     }
     let (meta, said) = {
@@ -609,6 +623,9 @@ pub fn leaving(state: &AppState, session_key: &str) -> Option<Leaving> {
 /// Writes a record of the chat into the journal and remembers what is worth it.
 pub async fn keep(state: Arc<AppState>, chat: Leaving) {
     let cfg = state.config.read().await.clone();
+    if is_forbidden(&cfg) {
+        return;
+    }
     let store = MemoryStore::new(&cfg.agents.defaults.workspace);
     let rt = utility_runtime(&cfg, chat.preset.as_deref());
     let text = transcript(&chat.talk, 2 * REVIEW_CHARS);
@@ -739,6 +756,9 @@ pub async fn run_dream(state: &AppState) -> Value {
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
     let cfg = state.config.read().await.clone();
+    if is_forbidden(&cfg) {
+        return json!({ "had_input": false, "changed": false });
+    }
     let store = MemoryStore::new(&cfg.agents.defaults.workspace);
     let pending = store.pending_dream_entries();
     let mut marks = DreamState::load(&store);

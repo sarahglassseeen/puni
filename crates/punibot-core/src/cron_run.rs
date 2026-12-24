@@ -243,17 +243,25 @@ pub(crate) async fn run_check(state: &AppState, cfg: &Config, scope: &WorkspaceS
         Ok(p) => p,
         Err(e) => return lasting(e),
     };
+    // What it prints goes to the model: nothing of the files the rules close.
+    let project = PathBuf::from(&scope.project_path);
+    let closed = crate::rules::Closed::now(cfg, &project);
+    let mut env = shell_env::build_env(&cfg.tools.exec);
+    if let Some(c) = &closed {
+        c.git_env(&project, &mut env);
+    }
     let mgr = &state.exec_sessions;
     let spec = ExecSpec {
         command: picked.command,
         shell: picked.kind,
         cwd: PathBuf::from(crate::workspaces::clean_win_path(std::path::Path::new(&scope.project_path))),
-        env: shell_env::build_env(&cfg.tools.exec),
+        env,
         max_runtime: Some(Duration::from_secs(CHECK_SECONDS)),
         idle_timeout: 0,
         idle_terminate: false,
         keep_stdin: false,
         owner: String::new(),
+        net: crate::rules::net::for_check(cfg, std::path::Path::new(&scope.project_path), command).await,
     };
     let poll = match mgr.start(spec).await {
         Ok(id) => mgr.interact(&id, None, false, Wait::UntilExit((CHECK_SECONDS + 5) * 1000)).await,
@@ -263,7 +271,15 @@ pub(crate) async fn run_check(state: &AppState, cfg: &Config, scope: &WorkspaceS
         Ok(p) => p,
         Err(why) => return Check::Failed { why, passing: true },
     };
+    // What a rule stopped in it stops it the next time, too.
+    if let Some(v) = p.told.lines.first().filter(|_| !p.told.broke.is_empty()) {
+        return lasting(v.clone());
+    }
     let text = p.output.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+    let text = match closed {
+        Some(c) => c.screened(text, vec![project], false).await,
+        None => text,
+    };
     let text = kept(text.trim());
     match p.exit_code {
         Some(0) if text.is_empty() => Check::Nothing(text),
@@ -402,7 +418,10 @@ async fn attempt(state: &Arc<AppState>, cfg: &Config, s: &Start) -> (Outcome, Op
         shown.push_str(&say!(" ({by} late)", " (trễ {by})"));
     }
     let (ended, mut end) = mpsc::unbounded_channel();
-    let input = TurnInput { ended: Some(ended), ..TurnInput::background(InputOrigin::Cron, format!("{shown}\n\n{}", job.message), prompt) };
+    // "Trừ khi tôi yêu cầu": what he said when he had the job made counts, or
+    // it would be refused every night, when nobody can be asked.
+    let owner = crate::rules::order_of(&job.id);
+    let input = TurnInput { ended: Some(ended), owner, ..TurnInput::background(InputOrigin::Cron, format!("{shown}\n\n{}", job.message), prompt) };
     let mark = state.db.lock().unwrap().mark(&key);
     let outcome = match deliver_background(state, &key, input).await {
         // The turn that runs in the chat has it now. Only when that one comes to
@@ -515,6 +534,7 @@ async fn record(state: &Arc<AppState>, cfg: &Config, s: &Start, started: i64, (o
         // Done; unless its time is still to come, or it was given a new one meanwhile.
         let over = s.planned.is_some() || j.schedule.at_ms.is_some_and(|t| t <= now);
         if j.delete_after_run && over && j.schedule.at_ms == s.job.schedule.at_ms {
+            crate::rules::keep_order(&s.job.id, "", false);
             jobs.remove(pos);
         }
         None

@@ -18,12 +18,12 @@ Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 ## PUNI làm được gì
 
 - **Chat với nhiều nhà cung cấp model** (OpenAI, Anthropic, DeepSeek, OpenRouter, Gemini, Groq, Ollama, LM Studio, Azure, Bedrock, Copilot, Codex… hơn 30). Chọn model của từng nhà cung cấp ngay dưới khung soạn tin; mỗi model có thông số riêng (token tối đa, cửa sổ ngữ cảnh, temperature, mức suy luận, hỗ trợ ảnh) trong Cài đặt → Nhà cung cấp. Mức suy luận của từng chat chỉnh ngay cạnh tên model (nút "Suy luận" hoặc lệnh `/effort`), hiển thị đầy đủ 7 mức: `tắt`, `tối thiểu`, `thấp`, `trung bình`, `cao`, `rất cao`, `tối đa`.
-- **Agent làm việc trên máy**: đọc/sửa file, chạy lệnh (PowerShell, cmd, Git Bash), tìm web, MCP, skills, agent con (có thể chạy model khác khi người dùng yêu cầu), lập kế hoạch, mục tiêu, tác vụ theo lịch.
+- **Agent làm việc trên máy**: đọc/sửa file, chạy lệnh (Git Bash khi máy có cài, cú pháp PowerShell thì chạy PowerShell), tìm web, MCP, skills, agent con (có thể chạy model khác khi người dùng yêu cầu), lập kế hoạch, mục tiêu, tác vụ theo lịch.
 - **Trợ lý lập trình**: kiểm tra sau mỗi lần sửa, chạy test liên quan, LSP, tìm mã, điểm khôi phục (`/rewind`), và chạy Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode… khi cần.
 - **PUNI Crew (`/crew`)**: điều phối song song nhiều CLI lập trình qua tool gốc `crew` (không cần cấu hình MCP), hỗ trợ hạng nhất **Aizen** cùng 12 CLI khác với Radar CLI & cài nhanh Aizen, **Đội hình 1 chạm** (`Build + Review`, `Song song 2 Worktree`), **Hội đồng Arena** (so sánh 2–3 AI, chấm điểm & gộp bản tốt nhất), màn hình trực tiếp & mạng đa máy SSH.
 - **Nhập và đồng bộ hội thoại từ CLI khác**: Claude Code, Codex, MiniMax, Aizen, pi, Qoder, OpenCode, Kilo, Grok CLI, WorkBuddy, CodeBuddy, Qwen Code, Gemini CLI, Antigravity (Cài đặt → Lập trình hoặc `/import`). Chat đã nhập được cập nhật khi mở lại; bật "Tự đồng bộ" cho một CLI thì hội thoại mới của nó tự thành chat.
 - **Bộ nhớ dài hạn 3 tầng tối ưu token**: **Core** (`USER.md`/`MEMORY.md`) giữ ổn định từng byte cho prompt cache; **Archival Semantic Vault** (`vault.sqlite3`, SQLite FTS5/BM25) hỗ trợ tìm tiếng Việt không dấu, lưu lịch sử song thời gian (`valid_from`/`valid_until`/`superseded_by`), tự gợi nhớ ngắn gọn ngoài system prompt với `$0` chi phí embedding API; và **Episodic** tìm lại trong lịch sử hội thoại. Hỗ trợ `/memory search`, `/memory history`, `/memory stats` (và `/memory undo`).
-- **Quy tắc bắt buộc 6 lớp (`RULES.md` harness)**: quản lý trong **Cài đặt → Quy tắc** với thứ bậc ưu tiên 5 mức; hỗ trợ chỉ thị máy kiểm tra ngay dưới tiêu đề (`Áp dụng:`, `Cấm:`, `Bắt buộc:`, `Định dạng:`, `Cấm lệnh:`, `Cấm sửa:`, `Đường dẫn:`, `Ghim:`), kiểm tra đầu ra tất định không cần lượt LLM, neo lại bằng `<system-reminder>` giữa vòng công cụ & sau nén ngữ cảnh (không lưu vào lịch sử chat), 2 mẫu harness sẵn dùng (**Kỷ luật thực thi** & **Chuẩn lập trình**), cùng lệnh `/rules`, `/rules check <nội dung>` và `/rules reload`.
+- **Quy tắc bắt buộc (`RULES.md`), ép bằng mã, không tốn token kiểm tra**: viết câu bình thường ("Không bao giờ chạy git push.", "Dùng pnpm, không dùng npm.", "Giảm giá tối đa 10%.") hoặc dòng lệnh (`Cấm lệnh:`, `Chỉ chạy:`, `Cấm sửa:`, `Chỉ sửa:`, `Cấm xoá:`, `Cấm đọc:`, `Hỏi trước:`, `Trước khi xong:`, `Trước khi commit:`, `Trước khi push:`, `Cấm công cụ:`, `Cấm:`, `Bắt buộc:`, `Tối đa:`, `Định dạng:`…). Lệnh và tệp trái quy tắc bị chặn trước khi chạy; điều không đọc thấy trong câu lệnh (script tự gọi `git push`, chương trình tự ghi tệp) bị chặn lúc chạy: tiến trình trái quy tắc bị dừng ngay khi vừa sinh ra, tệp bị cấm được giữ khoá trong lúc lệnh chạy (với build, trình quản lý gói và Git thì PUNI so lại sau khi chạy rồi trả tệp về như cũ). Câu trả lời trái quy tắc được máy sửa, trả cho AI viết lại một lần, hoặc cắt bỏ trước khi hiện. **Cài đặt → Quy tắc** cho biết từng dòng PUNI tự chặn, chặn một phần hay chỉ nhắc AI, và có ô để thử một câu hay một lệnh. Giới hạn: điều chỉ có nghĩa trong lời văn (giọng điệu, ý tứ) thì chỉ nhắc AI được; chương trình chạy bằng quyền quản trị hoặc do Windows khởi động hộ (WMI, lịch tác vụ) không bị theo dõi; mỗi lần giữ khoá được tối đa 3.000 tệp; chương trình tự lên mạng hay tự xoá dữ liệu trong cơ sở dữ liệu thì PUNI chỉ nhận ra qua câu lệnh và mã của nó, nên những câu như vậy ghi là “Một phần”. Lệnh: `/rules`, `/rules kiểm tra <nội dung>`, `/rules tải lại`.
 - **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng ElevenLabs (xem [hướng dẫn lấy token bằng F12](#hướng-dẫn-bật-giọng-nói-elevenlabs-lấy-token-bằng-f12) bên dưới).
 - **Linh vật cáo** trên màn hình; cảm xúc và cử chỉ do chính model đang trả lời quyết định.
 - **Dynamic Island** phía trên màn hình (dựa trên 岛仔 / Daozai).
@@ -58,6 +58,7 @@ Thử app mà không đụng dữ liệu thật: đặt biến môi trường `P
 | `assets/` | Prompt mẫu, agent, skill có sẵn, icon, font icon, hình linh vật |
 | `scripts/elevenlabs-get-token.js` | Script lấy ElevenLabs refresh token trên Console trình duyệt (F12) |
 | `scripts/mascot/` | Script đóng gói hình linh vật |
+| `scripts/lab/` | Bộ đo agent: 15 việc thật (sửa lỗi, đổi tên, log lớn, máy chủ, quy tắc…) chạy cùng lúc rồi tự kiểm tra kết quả, đếm token và thời gian |
 | `installer/` | Bộ cài Inno Setup: `puni.iss`, tiếng Việt cho bộ cài (`Vietnamese.isl`), `build.ps1` |
 | `THIRD_PARTY_LICENSES/` | Nguyên văn giấy phép của các dự án có mã được chép hoặc chuyển thể |
 
@@ -230,7 +231,7 @@ Ngày 18/12/2026, khung chat và chuyển động được làm lại sau khi đ
 | ZCode (ghi chú thiết kế), Zed, goose | <https://github.com/zai-org> · <https://github.com/zed-industries/zed> · <https://github.com/aaif-goose/goose> | Nhóm bước kể bước đang chạy rồi tóm tắt theo loại, trạng thái nằm trên icon của bước |
 | Emil Kowalski, Rauno Freiberg, Vercel Web Interface Guidelines, Apple HIG, Material 3, Fluent | <https://emilkowal.ski> · <https://rauno.me> · <https://vercel.com/design/guidelines> | Thời lượng theo tần suất dùng, không animate khi bấm phím, góc bo đồng tâm, bóng nhiều lớp, độ tương phản |
 
-Cũng ngày 18/12/2026, trang **Quy tắc** (Cài đặt → Quy tắc, `rules.rs`) được làm theo cách các hãng và nghiên cứu dưới đây ép model theo chính sách. Chỉ lấy ý tưởng, không gọi dịch vụ nào của họ:
+Cũng ngày 18/12/2026, trang **Quy tắc** (Cài đặt → Quy tắc, `rules.rs`) được làm theo cách các hãng và nghiên cứu dưới đây ép model theo chính sách. Chỉ lấy ý tưởng, không gọi dịch vụ nào của họ. (Bảng ghi lại nguồn của bản đầu tiên: từ 22/12/2026 không còn lượt gọi model riêng nào để kiểm tra câu trả lời hay hành động, xem bảng cuối mục này.)
 
 | Nguồn | Trang web | Ý tưởng PUNI dùng |
 |---|---|---|
@@ -252,7 +253,7 @@ Ngày 20/12/2026, bộ nhớ dài hạn 3 tầng và cơ chế tối ưu token (
 | SimpleMem (MIT) | <https://github.com/aiming-lab/SimpleMem> | Nén ngữ nghĩa gọn nhẹ và truy xuất tốn ít token |
 | OpenViking (AGPL-3.0), MemPalace (MIT), SQLite FTS5/BM25 và mẫu prompt caching | <https://github.com/volcengine/OpenViking> · <https://github.com/MemPalace/mempalace> | Đánh chỉ mục cục bộ không tốn chi phí API embedding, truy xuất theo tầng và chèn gợi nhớ không phá prompt cache |
 
-Cũng ngày 20/12/2026, cơ chế áp dụng quy tắc `RULES.md` được nâng cấp lên harness 6 lớp dựa trên các mẫu thiết kế công khai dưới đây (chỉ tham khảo ý tưởng, không chép mã và không gọi dịch vụ nào của họ):
+Cũng ngày 20/12/2026, cơ chế áp dụng quy tắc `RULES.md` được nâng cấp lên harness 6 lớp dựa trên các mẫu thiết kế công khai dưới đây (chỉ tham khảo ý tưởng, không chép mã và không gọi dịch vụ nào của họ; khung `<system-reminder>` và bước kiểm tra ngữ nghĩa bằng model đã bỏ từ 22/12/2026):
 
 | Nguồn | Ý tưởng PUNI dùng |
 |---|---|
@@ -262,6 +263,16 @@ Cũng ngày 20/12/2026, cơ chế áp dụng quy tắc `RULES.md` được nâng
 | WorkBuddy / ZCode | Khung bao harness tách biệt nhắc lại quy tắc và trích dẫn quy tắc vi phạm khỏi lịch sử hội thoại |
 | Guardrails AI, NVIDIA NeMo Guardrails | Bộ kiểm tra đầu ra tất định không tốn lượt LLM (`Bắt buộc:`, `Định dạng:`) chạy trước bước kiểm tra ngữ nghĩa |
 | **PUNI Crew** (`y5ez3g/facadecode`, MIT; `talmetis-labs/aizen`, Apache-2.0) | <https://github.com/y5ez3g/facadecode> · <https://github.com/talmetis-labs/aizen> — Bộ chạy PTY (`v0.1.1`, tải riêng hoặc đặt trong `crew-runtime/`, không kèm trong repo) và tích hợp hạng nhất Aizen CLI cho **PUNI Crew** (`crew`, `/crew`, Đội hình 1 chạm, Hội đồng Arena, màn hình trực tiếp & mạng SSH) |
+
+Ngày 22/12/2026, phần gọi công cụ, chạy lệnh, vòng lặp lập trình và cách ép `RULES.md` được làm lại sau khi đọc mã nguồn hoặc tài liệu của các agent dưới đây. Chỉ lấy ý tưởng, không chép mã:
+
+| Nguồn | Trang web | Ý tưởng PUNI dùng |
+|---|---|---|
+| DeepSeek Harness (MIT), tài liệu API và thẻ model DeepSeek V4.1 | <https://github.com/deepseek-ai/deepseek-harness> · <https://api-docs.deepseek.com/guides/thinking_mode> · <https://api-docs.deepseek.com/guides/kv_cache> | Quy tắc tuyệt đối là mã chạy trước công cụ, không phải model tự chấm; ít công cụ nhưng rõ; gửi lại phần suy luận của lượt trước; giữ nguyên phần đầu yêu cầu để dùng lại bộ nhớ đệm |
+| Claude Code (tài liệu hooks, quyền, trí nhớ) | <https://code.claude.com/docs/en/hooks> · <https://code.claude.com/docs/en/memory> | Phân biệt điều được ép bằng mã và điều chỉ nhắc model |
+| OpenAI Codex, Gemini CLI, Qwen Code, Cline (Apache-2.0) | <https://github.com/openai/codex> · <https://github.com/google-gemini/gemini-cli> · <https://github.com/QwenLM/qwen-code> · <https://github.com/cline/cline> | Đọc lệnh như shell sẽ chạy, nhận tham số của CLI khác, báo phần nào của bản vá đã ghi |
+| pi, OpenCode, mini-SWE-agent (MIT), Kimi CLI (Apache-2.0) | <https://github.com/earendil-works/pi> · <https://github.com/anomalyco/opencode> · <https://github.com/SWE-agent/mini-swe-agent> · <https://github.com/MoonshotAI/kimi-cli> | Git Bash làm shell mặc định trên Windows, lệnh dài đi qua tệp, `GIT_EDITOR` khi không có người |
+| ContextCov, IFScale và các nghiên cứu về tệp quy tắc cho agent | <https://arxiv.org/html/2603.00822v2> · <https://arxiv.org/abs/2507.11538> | Đổi câu trong tệp quy tắc thành phép kiểm tra bằng mã |
 
 ### 4. Tài nguyên và công cụ
 

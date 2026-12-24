@@ -1,6 +1,6 @@
 //! File tools: read_file (text, images, PDF, Office), write_file, edit_file,
 //! list_dir, find_files and grep. Every path goes through
-//! `resolve_scoped_path`, so the workspace boundary holds.
+//! `workspaces::resolve_file`, so the workspace boundary holds.
 
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
@@ -14,43 +14,79 @@ use super::file_state::{self, Known};
 use super::ignore::Ignore;
 use super::text_file;
 use super::{err, ok, ToolExecutionResult};
+use crate::rules::closed::Closed;
 use crate::state::WorkspaceScope;
-use crate::workspaces::{clean_win_path, resolve_scoped_path};
+use crate::workspaces::{clean_win_path, composed, resolve_file};
 
 const MAX_CHARS: usize = 128_000;
 const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const DEFAULT_LIMIT: usize = 2000;
 const MAX_PDF_PAGES: usize = 20;
 const MAX_GREP_PDF_PAGES: usize = 100;
-const MAX_RESULT_CHARS: usize = 12_000;
+/// Characters of a page of search results.
+const MAX_RESULT_CHARS: usize = 20_000;
 /// Characters of one line `read_file` shows, and `grep`.
 const MAX_LINE_CHARS: usize = 2_000;
 const GREP_LINE_CHARS: usize = 400;
 
-pub const IGNORE_DIRS: &[&str] = &[
-    ".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".tox", ".mypy_cache",
-    ".pytest_cache", ".ruff_cache", ".coverage", "htmlcov", "target", ".worktrees", ".worktree", ".nanobot",
-    ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".gradle", ".vs", ".terraform",
+/// Folders of tools: nothing in them was written for the project.
+const TOOL_DIRS: &[&str] = &[
+    ".git", "node_modules", "__pycache__", ".venv", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".coverage", ".worktrees", ".worktree", ".nanobot", ".next", ".nuxt", ".svelte-kit",
+    ".turbo", ".parcel-cache", ".gradle", ".vs", ".terraform",
 ];
+/// Folders that usually hold what a build made, but may be the project's own:
+/// in a repository its `.gitignore` says which.
+const OUTPUT_DIRS: &[&str] = &["build", "dist", "target", "venv", "htmlcov"];
 
-fn ignored_dir(name: &str) -> bool {
-    IGNORE_DIRS.contains(&name) || name.starts_with(".verify-")
+fn tool_dir(name: &str) -> bool {
+    TOOL_DIRS.contains(&name) || name.starts_with(".verify-")
+}
+
+/// A folder tools or builds fill: nothing in it is the owner's work.
+pub(crate) fn made_by_tools(name: &str) -> bool {
+    tool_dir(name) || OUTPUT_DIRS.contains(&name)
+}
+
+/// The files below a folder, those aside that the project's `.gitignore` names.
+pub(crate) fn files_below(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    walk(dir, Leave::Ignored, &[]).filter(|e| !e.is_dir).map(|e| e.path)
+}
+
+/// A tool made this folder and says so: Python its environments, Cargo its `target`.
+fn marked_as_output(dir: &Path) -> bool {
+    dir.join("pyvenv.cfg").exists() || dir.join("CACHEDIR.TAG").exists()
+}
+
+/// Characters of a page `read_file` may return, for the configured size of a
+/// tool result. A file is read to be worked on: with the default size one of
+/// 700 to 1,500 lines comes in one piece. A size the user set counts as it is.
+pub fn page_chars(configured: usize) -> usize {
+    if configured == 32_000 { 50_000 } else { configured }
 }
 
 fn s<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
+// (Arguments the schema does not list any more arrive as they were written: "2", "true".)
 fn u(args: &Value, key: &str) -> Option<u64> {
-    args.get(key).and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+    args.get(key).and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)).or_else(|| v.as_str()?.trim().parse().ok()))
 }
 
 fn b(args: &Value, key: &str) -> bool {
-    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+    args.get(key).is_some_and(|v| v.as_bool() == Some(true) || v.as_str().is_some_and(|t| t.eq_ignore_ascii_case("true")))
 }
 
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+}
+
+/// A file as answers name it: seen from the working folder where it lies in
+/// there. The model writes paths the way it reads them.
+pub fn shown(scope: &WorkspaceScope, path: &Path) -> String {
+    let full = clean_win_path(path);
+    let root = clean_win_path(&fs::canonicalize(&scope.project_path).unwrap_or_else(|_| PathBuf::from(&scope.project_path)));
+    Path::new(&full).strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or(full)
 }
 
 // ------------------------------------------------------------------ read_file
@@ -136,7 +172,7 @@ pub fn not_found(raw: &str, path: &Path, scope: &WorkspaceScope) -> String {
             hints.extend(near.into_iter().take(3).map(|(_, p)| p));
         }
         if hints.is_empty() && root.parent().is_some() {
-            for e in walk(&root, true) {
+            for e in walk(&root, Leave::Ignored, &[]) {
                 if !e.is_dir && e.path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == name) {
                     hints.push(show(&e.path));
                 }
@@ -203,7 +239,7 @@ pub fn read_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     }
     let range = format!("{offset}|{limit}");
     if !b(args, "force") && file_state::already_shown(cx.reader, &path, &range, hash) {
-        return ok(format!("[File unchanged since you read these lines earlier in this conversation: {raw}. Use that text; force=true returns it again.]"));
+        return ok(format!("[File unchanged since you read these lines a few steps ago: {raw}. Use that text. If it is gone, the same call returns it again.]"));
     }
     let (text, encoding) = match text_file::decode(&bytes) {
         Ok(t) => t,
@@ -240,14 +276,17 @@ pub fn read_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     if encoding == text_file::Encoding::Bytes {
         out.push_str("\n(Not UTF-8: accented characters may look wrong here; they stay as they are when you edit other text.)");
     }
-    file_state::was_read(cx.reader, &path, &range, hash);
+    if encoding == text_file::Encoding::Broken {
+        out.push_str("\n(Some bytes of this file are no text; each is shown as \u{fffd} and stays as it is when you edit.)");
+    }
+    file_state::lines_read(cx.reader, &path, &range, hash, if offset == 1 && end == total { (1, usize::MAX) } else { (offset, end) });
     ok(out)
 }
 
 fn read_pdf(path: &Path, pages: Option<&str>, room: usize) -> ToolExecutionResult {
     let ex = match docs::pdf_pages(path, pages, MAX_PDF_PAGES, room - 400) {
         Ok(e) => e,
-        Err(e) if e.starts_with("failed") => return err(&format!("Error reading PDF: {e}")),
+        Err(e) if e.starts_with("failed") || e.starts_with("it is locked") => return err(&format!("Error reading PDF: {e}")),
         Err(e) => return err(&format!("Invalid page range '{}': {e}.", pages.unwrap_or(""))),
     };
     if ex.text.is_empty() {
@@ -287,7 +326,7 @@ fn read_office(path: &Path, offset: usize, limit: usize, room: usize) -> ToolExe
     let mut left = room - 400;
     let mut end = offset - 1;
     for (i, l) in lines.iter().enumerate().skip(offset - 1).take(limit) {
-        let rendered = format!("{}| {}\n", i + 1, clip_line(&l.text, room / 2));
+        let rendered = format!("{}| {}\n", i + 1, clip_line(&l.shown(), room / 2));
         let size = rendered.chars().count();
         if size > left && end >= offset {
             break;
@@ -368,7 +407,7 @@ pub fn unified_diff(old: &str, new: &str, context: usize, max_lines: usize) -> S
 
 pub fn file_edit(call_id: &str, tool: &str, path: &Path, old: &str, new: &str, created: bool) -> Value {
     let (added, deleted) = count_line_diff(old, new);
-    let diff = unified_diff(old, new, 3, 400);
+    let diff = text_file::readable(unified_diff(old, new, 3, 400));
     json!({
         "diff": diff,
         "call_id": call_id,
@@ -381,19 +420,60 @@ pub fn file_edit(call_id: &str, tool: &str, path: &Path, old: &str, new: &str, c
     })
 }
 
+/// Lines a whole new text may drop without a question although the
+/// conversation never saw them: the template of a generator, a short note.
+const UNSEEN_LINES: usize = 30;
+/// The same in characters, for files with few but very long lines.
+const UNSEEN_CHARS: usize = 12_000;
+
+/// Lines of `old` that are gone in `new` and not among the `seen` ones, with
+/// their numbers. A line that only stands elsewhere now is not gone.
+fn lost_unseen<'a>(old: &'a str, new: &str, seen: &[(usize, usize)]) -> Vec<(usize, &'a str)> {
+    let mut kept: HashMap<&str, usize> = HashMap::new();
+    for l in new.lines() {
+        *kept.entry(l.trim_end()).or_default() += 1;
+    }
+    let mut lost = Vec::new();
+    for (i, l) in old.lines().map(str::trim_end).enumerate() {
+        match kept.get_mut(l).filter(|n| **n > 0) {
+            Some(n) => *n -= 1,
+            None if l.is_empty() || file_state::covers(seen, i + 1) => {}
+            None => lost.push((i + 1, l)),
+        }
+    }
+    lost
+}
+
+fn lost_rows(lost: &[(usize, &str)]) -> String {
+    let mut rows: Vec<String> = lost.iter().take(UNSEEN_LINES).map(|(n, l)| format!("{n}| {}", clip_line(l, 160))).collect();
+    if lost.len() > rows.len() {
+        rows.push(format!("… and {} more", lost.len() - rows.len()));
+    }
+    rows.join("\n")
+}
+
 pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     let Some(raw) = s(args, "path").filter(|p| !p.trim().is_empty()) else {
         return err("missing 'path'");
     };
+    let path = match resolve_file(raw, cx.scope) {
+        Ok(p) => p,
+        Err((_, msg)) => return err(&msg),
+    };
+    if let Some(why) = no_text_format(raw, &path) {
+        return err(&why);
+    }
+    let confirmed = b(args, "confirm");
+    let refused = file_state::take_refused(cx.reader, &path);
     // A JSON file is sometimes sent as an object instead of its text.
     let content = match args.get("content") {
         Some(Value::String(t)) => t.clone(),
         Some(v @ (Value::Object(_) | Value::Array(_))) => format!("{}\n", serde_json::to_string_pretty(v).unwrap_or_default()),
-        _ => return err("missing 'content'"),
-    };
-    let path = match resolve_scoped_path(raw, cx.scope) {
-        Ok(p) => p,
-        Err((_, msg)) => return err(&msg),
+        _ => match &refused {
+            Some((text, _)) if confirmed => text.clone(),
+            _ if confirmed => return err(&format!("no text is kept for {raw}: send write_file with path and content")),
+            _ => return err("missing 'content'"),
+        },
     };
     if path.is_dir() {
         return err(&format!("{raw} is a folder, not a file"));
@@ -401,26 +481,49 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     let before = text_file::read(&path).ok();
     let existed = path.exists();
     let mut old_text = String::new();
+    let mut unseen = None;
     let (text, encoding) = match &before {
         Some(b) if !b.iter().all(u8::is_ascii_whitespace) => {
-            match file_state::known(cx.reader, &path, file_state::hash(b)) {
-                Known::Current => {}
-                Known::Never => {
-                    return err(&format!(
-                        "{raw} exists already ({} lines) and you have not read it in this conversation. Read it first so nothing in it gets lost, then write; for a partial change use apply_patch or edit_file.",
-                        b.iter().filter(|c| **c == b'\n').count().max(1)
-                    ))
-                }
-                Known::Stale => return err(&format!("{raw} was changed on disk after you read it (by the user, a formatter or a command). Read it again before you overwrite it.")),
-            }
+            let disk = file_state::hash(b);
+            let state = file_state::known(cx.reader, &path, disk);
+            let seen = file_state::seen_lines(cx.reader, &path, disk).unwrap_or_default();
+            // Asked once about this very file: a second try is the answer.
+            let settled = refused.as_ref().is_some_and(|(_, asked)| *asked == disk);
+            let why = match state {
+                Known::Never => "you have not read it in this conversation",
+                Known::Stale => "it was changed on disk after you read it (by the user, a formatter or a command)",
+                Known::Current => "you have read only a part of it",
+            };
             match text_file::decode(b) {
                 Ok((old, enc)) => {
+                    if let Some(line) = edit_match::omission(&content, "", &old) {
+                        return err(&super::patch::omission_error(raw, &line));
+                    }
+                    let (total, lost) = (old.lines().count(), lost_unseen(&old, &content, &seen));
+                    if !settled && (lost.len() > UNSEEN_LINES || lost.iter().map(|(_, l)| l.chars().count()).sum::<usize>() > UNSEEN_CHARS) {
+                        let rows = lost_rows(&lost);
+                        let call = json!({ "path": raw, "confirm": true });
+                        let answer = err(&format!(
+                            "{raw} exists already ({total} lines) and {why}. Nothing was written. {} lines you have not seen would be gone:\n{rows}\n\nYour text is kept. If those lines may go, call write_file with {call} and no content. To keep them, change only the part you mean with edit_file.",
+                            lost.len()
+                        ));
+                        file_state::keep_refused(cx.reader, &path, content, disk);
+                        return answer;
+                    }
+                    if state != Known::Current || !lost.is_empty() {
+                        unseen = Some(if lost.is_empty() { format!("It replaced a file of {total} lines; {why}, but all of its lines are still there.") } else { format!("It replaced a file of {total} lines; {why}. These lines are gone:\n{}", lost_rows(&lost)) });
+                    }
                     // Keep the file's own line breaks.
-                    let text = if old.contains('\n') { edit_match::with_line_breaks(&content, edit_match::line_break(&old)) } else { content.clone() };
+                    let text = if old.contains('\n') { edit_match::with_line_breaks(&content, edit_match::line_break(&old)) } else { content };
                     old_text = old;
                     (text, enc)
                 }
-                Err(_) => (content.clone(), text_file::Encoding::Utf8),
+                Err(_) if state == Known::Current || settled => (content, text_file::Encoding::Utf8),
+                Err(_) => {
+                    let answer = err(&format!("{raw} exists already and is not a text file ({} bytes). Nothing was written, your text is kept. If the file may go, call write_file with {} and no content.", b.len(), json!({ "path": raw, "confirm": true })));
+                    file_state::keep_refused(cx.reader, &path, content, disk);
+                    return answer;
+                }
             }
         }
         _ => {
@@ -437,19 +540,23 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     let hash = file_state::hash(&bytes);
     if before.as_deref() == Some(&bytes[..]) {
         file_state::was_written(cx.reader, &path, hash);
-        return ok(format!("{} already has exactly this content; nothing changed.", clean_win_path(&path)));
+        return ok(format!("{} already has exactly this content; nothing changed.", shown(cx.scope, &path)));
     }
-    if let Err(e) = text_file::write(&path, &bytes) {
+    if let Err(e) = text_file::write_whole(&path, &bytes, before.as_deref()) {
         return err(&format!("failed to write {raw}: {}", text_file::explain(&e)));
     }
     file_state::was_written(cx.reader, &path, hash);
     let ev = file_edit(cx.call_id, "write_file", &path, &old_text, &text, !existed);
     let lines = text.lines().count();
-    let mut r = ok(if existed {
-        format!("Wrote {} ({lines} lines, +{}/-{})", clean_win_path(&path), ev["added"], ev["deleted"])
+    let mut said = if existed {
+        format!("Wrote {} ({lines} lines, +{}/-{})", shown(cx.scope, &path), ev["added"], ev["deleted"])
     } else {
-        format!("Created {} ({lines} lines)", clean_win_path(&path))
-    });
+        format!("Created {} ({lines} lines)", shown(cx.scope, &path))
+    };
+    if let Some(u) = unseen {
+        said.push_str(&format!("\n{u}"));
+    }
+    let mut r = ok(said);
     r.file_edits.push(ev);
     r
 }
@@ -461,17 +568,10 @@ pub fn edit_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     let (Some(old_s), Some(new_s)) = (s(args, "old_text"), s(args, "new_text")) else {
         return err("old_text and new_text are required");
     };
-    let pick = Pick {
-        all: b(args, "replace_all"),
-        occurrence: u(args, "occurrence").map(|v| v as usize),
-        line: u(args, "line_hint").map(|v| v as usize),
-        expected: u(args, "expected_replacements").map(|v| v as usize),
-        ..Pick::default()
-    };
-    if [pick.all, pick.occurrence.is_some(), pick.line.is_some()].iter().filter(|x| **x).count() > 1 {
-        return err("occurrence, line_hint, and replace_all=true are mutually exclusive");
-    }
-    let path = match resolve_scoped_path(raw, cx.scope) {
+    // 0 is what models fill in for "none".
+    let count = |key: &str| u(args, key).filter(|v| *v > 0).map(|v| v as usize);
+    let pick = Pick { all: b(args, "replace_all"), occurrence: count("occurrence"), line: count("line_hint"), expected: count("expected_replacements"), ..Pick::default() };
+    let path = match resolve_file(raw, cx.scope) {
         Ok(p) => p,
         Err((_, msg)) => return err(&msg),
     };
@@ -497,7 +597,8 @@ pub fn edit_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     if let Some(line) = edit_match::omission(new_s, old_s, &existing) {
         return err(&super::patch::omission_error(raw, &line));
     }
-    let edited = match edit_match::edit_text(&existing, old_s, new_s, raw, &pick) {
+    let (old_s, new_s) = text_file::restored(&existing, old_s, new_s);
+    let edited = match edit_match::edit_text(&existing, &old_s, &new_s, raw, &pick) {
         Ok(e) => e,
         Err(e) => return err(&e),
     };
@@ -505,21 +606,48 @@ pub fn edit_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
         Ok(b) => b,
         Err(e) => return err(&format!("{raw}: {e}")),
     };
-    let stale = file_state::known(cx.reader, &path, file_state::hash(&bytes)) == Known::Stale;
-    if let Err(e) = text_file::write(&path, &out) {
+    let was = file_state::hash(&bytes);
+    let stale = file_state::known(cx.reader, &path, was) == Known::Stale;
+    if let Err(e) = text_file::write_whole(&path, &out, Some(&bytes)) {
         return err(&format!("failed to save {raw}: {}", text_file::explain(&e)));
     }
-    file_state::was_written(cx.reader, &path, file_state::hash(&out));
+    file_state::was_edited(cx.reader, &path, (&existing, was), (&edited.text, file_state::hash(&out)));
     let mut note = if edited.count == 1 { format!("1 replacement at line {}", edited.first_line) } else { format!("{} replacements", edited.count) };
-    if let Some(n) = edited.how.note() {
+    for n in edited.how.note().map(str::to_string).into_iter().chain(edited.note).chain(edit_match::moved(&existing, &edited.text)) {
         note.push_str(&format!("; {n}"));
     }
     if stale {
         note.push_str("; the file had changed on disk since you last read it, and those changes are kept");
     }
-    let mut r = ok(format!("Updated {} ({note})", clean_win_path(&path)));
+    let mut said = format!("Updated {} ({note})", shown(cx.scope, &path));
+    // What was written is not letter for letter what was sent, or stands among
+    // lines the model does not know.
+    if edited.how.rewrites() || stale {
+        said.push_str(&format!("\nThe file now reads:\n{}", edit_match::numbered(&edited.text, edited.first_line, edited.now_to)));
+    }
+    let mut r = ok(said);
     r.file_edits.push(file_edit(cx.call_id, "edit_file", &path, &existing, &edited.text, false));
     r
+}
+
+/// Why text written under this name would be a file nobody can open, and how
+/// such a file is made. (One that is text all the same may be changed.)
+pub(super) fn no_text_format(raw: &str, path: &Path) -> Option<String> {
+    let ext = docs::ext_of(path);
+    let how = match ext.as_str() {
+        "xlsx" | "xlsm" | "xls" | "ods" => "Write a .csv instead, or make the workbook with a program: python with openpyxl, or Excel through PowerShell.",
+        "docx" | "doc" | "odt" => "Write a .md or .html instead, or make the document with a program: python with python-docx, or Word through PowerShell.",
+        "pptx" | "ppt" | "odp" => "Write a .md or .html instead, or make the slides with a program: python with python-pptx, or PowerPoint through PowerShell.",
+        "pdf" => "Write a .html or .md first and turn it into a PDF with a program (msedge --headless --print-to-pdf=out.pdf in.html).",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" => "Write a .svg instead, or draw the picture with a program: python with Pillow.",
+        "zip" | "7z" | "rar" | "gz" | "tar" | "tgz" | "xz" => "Write the files themselves, then pack them with exec (Compress-Archive, tar).",
+        "exe" | "dll" | "msi" | "sys" | "class" | "pyc" | "jar" | "mp3" | "wav" | "ogg" | "m4a" | "flac" | "mp4" | "avi" | "mkv" | "mov" | "ttf" | "otf" | "woff" | "woff2" | "sqlite" | "sqlite3" => "Such a file is made by a program.",
+        _ => return None,
+    };
+    if text_file::read(path).is_ok_and(|b| !b.is_empty() && text_file::decode(&b).is_ok() && detect_image_mime(&b[..b.len().min(64)]).is_none()) {
+        return None;
+    }
+    Some(format!("{raw} was not written: .{ext} is no text format, and a program could not open text under that name. {how}"))
 }
 
 // ------------------------------------------------------------------- list_dir
@@ -539,9 +667,13 @@ pub fn list_dir(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
     let max = u(args, "max_entries").filter(|&m| m > 0).unwrap_or(200) as usize;
     let mut items: Vec<String> = Vec::new();
     let mut hidden: Vec<String> = Vec::new();
+    // What the project's `.gitignore` names is no build's work by that alone:
+    // the data and the logs of a project stand there, too.
+    let mut ignored: Vec<String> = Vec::new();
     let mut more = false;
     if b(args, "recursive") {
-        for e in walk(&root, true) {
+        let mut all = walk(&root, Leave::Ignored, &[]);
+        for e in all.by_ref() {
             if items.len() >= max {
                 more = true;
                 break;
@@ -549,6 +681,8 @@ pub fn list_dir(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
             let r = rel(&root, &e.path);
             items.push(if e.is_dir { format!("{r}/") } else { r });
         }
+        hidden = all.left_out.iter().map(|p| format!("{}/", rel(&root, p))).collect();
+        ignored = all.ignored.iter().map(|(e, _)| format!("{}{}", rel(&root, &e.path), if e.is_dir { "/" } else { "" })).collect();
     } else {
         let Ok(rd) = fs::read_dir(&root) else {
             return err("failed to read directory");
@@ -556,7 +690,7 @@ pub fn list_dir(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
         let mut all: Vec<(bool, String)> = Vec::new();
         for e in rd.flatten() {
             let (dir, name) = (e.file_type().map(|t| t.is_dir()).unwrap_or(false), e.file_name().to_string_lossy().to_string());
-            if dir && ignored_dir(&name) {
+            if dir && (tool_dir(&name) || OUTPUT_DIRS.contains(&name.as_str())) {
                 hidden.push(format!("{name}/"));
             } else {
                 all.push((dir, name));
@@ -572,7 +706,10 @@ pub fn list_dir(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
     }
     if !hidden.is_empty() {
         hidden.sort();
-        out.push_str(&format!("\n\n(There but not listed: {})", hidden.join(", ")));
+        out.push_str(&format!("\n\n(There but not listed: {})", some_of(&hidden)));
+    }
+    if !ignored.is_empty() {
+        out.push_str(&format!("\n\n(Not listed, because .gitignore names them: {}. list_dir of such a folder, or find_files with include_ignored=true, shows what is there.)", some_of(&ignored)));
     }
     ok(out)
 }
@@ -620,13 +757,16 @@ pub fn glob_regex(glob: &str) -> Option<Regex> {
             }
             ',' if in_brace => re.push('|'),
             '[' => {
-                // Character class: copy through to the closing bracket.
-                if let Some(end) = chars[i + 1..].iter().position(|&c| c == ']') {
+                // One of these characters, up to the closing bracket; or that
+                // very name: `app/[id]/page.tsx` is a folder of Next.js.
+                if let Some(end) = chars[i + 1..].iter().position(|&c| c == ']').filter(|e| *e > 0) {
                     let class: String = chars[i + 1..i + 1 + end].iter().collect();
-                    let class = class.replacen('!', "^", usize::from(class.starts_with('!')));
-                    re.push('[');
-                    re.push_str(&class.replace('\\', "\\\\"));
-                    re.push(']');
+                    let (not, one_of) = class.strip_prefix(['!', '^']).map_or(("", class.as_str()), |c| ("^", c));
+                    let one_of: String = one_of.chars().flat_map(|c| ['\\'].into_iter().filter(move |_| "\\[]&~^".contains(c)).chain([c])).collect();
+                    let name = regex::escape(&format!("[{class}]"));
+                    // (`[user-id]` runs backwards: that can only be the name.)
+                    let set = format!("[{not}{one_of}]");
+                    re.push_str(&if one_of.is_empty() || regex::Regex::new(&set).is_err() { name } else { format!("(?:{set}|{name})") });
                     i += end + 2;
                     continue;
                 }
@@ -679,35 +819,140 @@ fn type_exts(t: &str) -> Vec<&'static str> {
     list.to_vec()
 }
 
+/// The single patterns of a `glob` argument: `*.ts,*.tsx`, `*.ts *.tsx` and
+/// `*.ts|*.tsx` are lists, the commas of `{a,b}` are not, and neither are the
+/// blanks of a folder's name.
+fn glob_list(text: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut depth = 0;
+    for c in text.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        if depth <= 0 && matches!(c, ',' | '|' | '\n') {
+            parts.push(String::new());
+        } else if let Some(p) = parts.last_mut() {
+            p.push(c);
+        }
+    }
+    let wild = |p: &str| p.contains(['*', '?', '{']) || p.starts_with('!');
+    parts
+        .iter()
+        .flat_map(|p| {
+            let words: Vec<&str> = p.split_whitespace().collect();
+            if words.len() > 1 && words.iter().all(|w| wild(w)) { words } else { vec![p.trim()] }
+        })
+        .filter(|p| !p.is_empty())
+        .map(|p| if p.ends_with(['/', '\\']) { format!("{p}**") } else { p.to_string() })
+        .collect()
+}
+
 struct PathFilter {
-    glob: Option<Regex>,
+    include: Vec<Regex>,
+    exclude: Vec<Regex>,
     exts: Option<Vec<&'static str>>,
+    /// Folders the globs name: they are searched even if such a folder is
+    /// usually left out.
+    named: Vec<String>,
+    /// The globs seen from a folder further up (`src/*.rs` asked for in `src`):
+    /// what stands in front of the path then.
+    bases: Vec<String>,
+}
+
+/// Which way a path fits a filter.
+#[derive(Clone, Copy, PartialEq)]
+enum Fit {
+    No,
+    /// Only with the globs read from further up.
+    FromAbove,
+    Yes,
 }
 
 impl PathFilter {
-    fn from_args(args: &Value) -> Result<Self, String> {
-        let glob = match s(args, "glob").filter(|g| !g.trim().is_empty()) {
-            Some(g) => Some(glob_regex(g).ok_or_else(|| format!("invalid glob '{g}'"))?),
-            None => None,
-        };
-        let exts = s(args, "type").filter(|t| !t.trim().is_empty()).map(type_exts);
-        Ok(Self { glob, exts })
-    }
-
-    fn matches(&self, rel_path: &str, path: &Path) -> bool {
-        if let Some(g) = &self.glob {
-            if !g.is_match(rel_path) {
-                return false;
-            }
-        }
+    fn matches(&self, rel_path: &str, path: &Path) -> Fit {
+        let rel_path = &*composed(rel_path);
         if let Some(exts) = &self.exts {
             let e = docs::ext_of(path);
             if !exts.iter().any(|x| *x == e) {
-                return false;
+                return Fit::No;
             }
         }
-        true
+        if self.exclude.iter().any(|g| g.is_match(rel_path)) {
+            return Fit::No;
+        }
+        let fits = |p: &str| self.include.iter().any(|g| g.is_match(p));
+        if self.include.is_empty() || fits(rel_path) {
+            Fit::Yes
+        } else if self.bases.iter().any(|b| fits(&format!("{b}/{rel_path}"))) {
+            Fit::FromAbove
+        } else {
+            Fit::No
+        }
     }
+
+    /// What was asked for, for an answer without results.
+    fn told(args: &Value) -> String {
+        let quoted = |k: &str| s(args, k).filter(|v| !v.trim().is_empty()).map(|v| format!("{k} '{v}'"));
+        [quoted("query"), quoted("glob"), quoted("type")].into_iter().flatten().collect::<Vec<_>>().join(" and ")
+    }
+}
+
+/// Where a search runs and for which files. A glob may be written as a full
+/// path or begin with `..`: the part of it without wildcards is a folder like
+/// `path`, and only the rest is a pattern.
+fn search_place(scope: &WorkspaceScope, args: &Value) -> Result<(PathBuf, PathFilter), String> {
+    let mut raw = s(args, "path").map(str::trim).filter(|p| !p.is_empty()).unwrap_or(".");
+    let mut globs = glob_list(s(args, "glob").unwrap_or(""));
+    // A pattern where the folder belongs.
+    if raw.contains('*') && globs.is_empty() {
+        globs = glob_list(raw);
+        raw = ".";
+    }
+    let resolve = |p: &str| crate::workspaces::resolve_read_path(p, scope).map_err(|(_, msg)| msg);
+    let mut root = resolve(raw)?;
+    if !root.exists() {
+        return Err(not_found(raw, &root, scope));
+    }
+    let alone = globs.iter().filter(|g| !g.starts_with('!')).count() == 1;
+    let mut filter = PathFilter { include: Vec::new(), exclude: Vec::new(), exts: None, named: Vec::new(), bases: Vec::new() };
+    for g in &globs {
+        let (not, g) = g.strip_prefix('!').map_or((false, g.as_str()), |r| (true, r));
+        let mut pattern = composed(&crate::workspaces::native_path(g)).replace('\\', "/");
+        if Path::new(&pattern).is_absolute() || pattern.split('/').any(|p| p == "..") {
+            let parts: Vec<&str> = pattern.split('/').collect();
+            let fixed = parts.iter().position(|p| p.contains(['*', '?', '{', '['])).unwrap_or(parts.len() - 1);
+            let (folder, rest) = (format!("{}/", parts[..fixed].join("/")), parts[fixed..].join("/"));
+            let full = if Path::new(&folder).is_absolute() { folder } else { Path::new(&clean_win_path(&root)).join(folder).to_string_lossy().to_string() };
+            let folder = resolve(&full)?;
+            if crate::workspaces::path_is_within(&root, &folder) {
+                let below = rel(&root, &folder);
+                pattern = if below.is_empty() { rest } else { format!("{below}/{rest}") };
+            } else if alone && !not {
+                if !folder.is_dir() {
+                    return Err(format!("Folder not found: {full}"));
+                }
+                (root, pattern) = (folder, rest);
+            } else {
+                return Err(format!("the glob '{g}' lies outside of the folder searched ({}): give its folder in path", clean_win_path(&root)));
+            }
+        }
+        if !not {
+            filter.named.extend(pattern.split('/').filter(|p| !p.contains(['*', '?', '{', '['])).map(str::to_string));
+        }
+        let re = glob_regex(&pattern).ok_or_else(|| format!("invalid glob '{g}'"))?;
+        if not { filter.exclude.push(re) } else { filter.include.push(re) }
+    }
+    filter.exts = s(args, "type").filter(|t| !t.trim().is_empty()).map(|t| t.split([',', ' ', '|']).filter(|t| !t.is_empty()).flat_map(type_exts).collect());
+    let project = fs::canonicalize(&scope.project_path).unwrap_or_else(|_| PathBuf::from(&scope.project_path));
+    if let Some(name) = root.file_name() {
+        filter.bases.push(name.to_string_lossy().to_string());
+    }
+    if root != project && crate::workspaces::path_is_within(&project, &root) {
+        filter.bases.push(rel(&project, &root));
+    }
+    Ok((root, filter))
 }
 
 pub struct Entry {
@@ -715,34 +960,87 @@ pub struct Entry {
     pub is_dir: bool,
 }
 
-/// Everything below `root`, folders before their contents, in name order.
-/// Build and tool folders are skipped, with `gitignore` also what the project
-/// ignores. Links are not followed.
-pub struct Walk {
-    /// Entries still to give out, the next one last.
-    stack: Vec<Entry>,
-    ignore: Option<Ignore>,
+/// What a walk leaves out.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Leave {
+    /// Folders of tools and builds, and what the project's `.gitignore` names.
+    Ignored,
+    /// Only the folders of tools and builds.
+    Output,
+    /// Nothing but `.git`.
+    Nothing,
 }
 
-pub fn walk(root: &Path, gitignore: bool) -> Walk {
-    let mut w = Walk { stack: Vec::new(), ignore: gitignore.then(|| Ignore::for_walk(root)) };
-    w.open(root);
+/// Everything below `root`, folders before their contents, in name order.
+/// Links are not followed.
+pub struct Walk {
+    /// Entries still to give out, the next one last; and whether they lie in a
+    /// repository, whose `.gitignore` then speaks for folders like `build`.
+    stack: Vec<(Entry, bool)>,
+    leave: Leave,
+    ignore: Option<Ignore>,
+    named: Vec<String>,
+    /// Folders that were passed over by their name.
+    pub left_out: Vec<PathBuf>,
+    /// What `.gitignore` kept out: files, and folders without what is in them.
+    ignored: Vec<(Entry, bool)>,
+}
+
+/// `named`: folders to go into whatever their name is.
+pub fn walk(root: &Path, leave: Leave, named: &[String]) -> Walk {
+    let ignore = (leave == Leave::Ignored).then(|| Ignore::for_walk(root));
+    let mut w = Walk { stack: Vec::new(), leave, ignore, named: named.to_vec(), left_out: Vec::new(), ignored: Vec::new() };
+    w.open(root, crate::coding::project::git_root(root).is_some());
     w
 }
 
 impl Walk {
-    fn open(&mut self, dir: &Path) {
+    /// Goes on with what `.gitignore` kept out, the folders of tools and builds
+    /// aside, which are named in `left_out`.
+    fn then_ignored(self) -> Walk {
+        let mut next = Walk { stack: Vec::new(), leave: Leave::Output, ignore: None, named: self.named, left_out: self.left_out, ignored: Vec::new() };
+        for (e, in_repo) in self.ignored.into_iter().rev() {
+            let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if e.is_dir && made_by_tools(&name) && !next.named.contains(&name) {
+                next.left_out.push(e.path);
+            } else {
+                next.stack.push((e, in_repo));
+            }
+        }
+        next
+    }
+
+    fn is_over(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    fn open(&mut self, dir: &Path, in_repo: bool) {
         let Ok(rd) = fs::read_dir(dir) else { return };
-        let mut items: Vec<Entry> = rd
-            .flatten()
-            .filter_map(|e| {
-                let t = e.file_type().ok()?;
-                Some(Entry { path: e.path(), is_dir: t.is_dir() })
-            })
-            .filter(|e| !(e.is_dir && e.path.file_name().is_some_and(|n| ignored_dir(&n.to_string_lossy()))))
-            .filter(|e| !self.ignore.as_ref().is_some_and(|i| i.ignored(&e.path, e.is_dir)))
-            .collect();
-        items.sort_by(|a, b| b.path.cmp(&a.path));
+        let in_repo = in_repo || dir.join(".git").exists();
+        let mut items: Vec<(Entry, bool)> = Vec::new();
+        for e in rd.flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            let (path, is_dir) = (e.path(), t.is_dir());
+            if is_dir {
+                let name = e.file_name().to_string_lossy().to_string();
+                let output = OUTPUT_DIRS.contains(&name.as_str());
+                let left = match self.leave {
+                    Leave::Nothing => name == ".git",
+                    Leave::Ignored => tool_dir(&name) || output && (!in_repo || marked_as_output(&path)),
+                    Leave::Output => tool_dir(&name) || output,
+                };
+                if left && !self.named.contains(&name) {
+                    if name != ".git" {
+                        self.left_out.push(path);
+                    }
+                    continue;
+                }
+            }
+            let out = self.ignore.as_ref().is_some_and(|i| i.ignored(&path, is_dir));
+            let to = if out { &mut self.ignored } else { &mut items };
+            to.push((Entry { path, is_dir }, in_repo));
+        }
+        items.sort_by(|a, b| b.0.path.cmp(&a.0.path));
         self.stack.extend(items);
     }
 }
@@ -751,15 +1049,42 @@ impl Iterator for Walk {
     type Item = Entry;
 
     fn next(&mut self) -> Option<Entry> {
-        let e = self.stack.pop()?;
+        let (e, in_repo) = self.stack.pop()?;
         if e.is_dir {
             if let Some(i) = self.ignore.as_mut() {
                 i.enter(&e.path);
             }
-            self.open(&e.path);
+            self.open(&e.path, in_repo);
         }
         Some(e)
     }
+}
+
+/// "a/, b/ and 7 more".
+fn some_of(names: &[String]) -> String {
+    let shown = names[..names.len().min(6)].join(", ");
+    if names.len() > 6 { format!("{shown} and {} more", names.len() - 6) } else { shown }
+}
+
+/// What a search without results has to add: where it did not look.
+fn not_searched(left_out: &[PathBuf], base: &Path) -> String {
+    if left_out.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = left_out.iter().map(|p| format!("{}/", rel(base, p))).collect();
+    format!("\n(Not searched: {}. Name such a folder in path, or set include_ignored=true.)", some_of(&names))
+}
+
+/// What the paths in an answer are relative to: the working folder, so that
+/// they can be used as they are; for a search elsewhere the folder searched,
+/// which is said then.
+fn paths_from(scope: &WorkspaceScope, root: &Path) -> (PathBuf, Option<String>) {
+    let project = fs::canonicalize(&scope.project_path).unwrap_or_else(|_| PathBuf::from(&scope.project_path));
+    if crate::workspaces::path_is_within(&project, root) {
+        return (project, None);
+    }
+    let base = if root.is_file() { root.parent().unwrap_or(root) } else { root };
+    (base.to_path_buf(), Some(format!("(paths are relative to {})", clean_win_path(base))))
 }
 
 fn paginate_note(more: bool, limit: usize, offset: usize, returned: usize) -> Option<String> {
@@ -772,66 +1097,87 @@ fn paginate_note(more: bool, limit: usize, offset: usize, returned: usize) -> Op
     }
 }
 
-fn cap_result(mut out: String) -> String {
-    if out.len() > MAX_RESULT_CHARS {
-        let mut cut = MAX_RESULT_CHARS;
-        while !out.is_char_boundary(cut) {
-            cut -= 1;
+/// As many of these lines as fit into `room` characters, at least one.
+fn page_of(rows: impl Iterator<Item = String>, room: usize) -> Vec<String> {
+    let mut left = room;
+    let mut out = Vec::new();
+    for r in rows {
+        let size = r.chars().count() + 1;
+        if size > left && !out.is_empty() {
+            break;
         }
-        // Whole lines only.
-        cut = out[..cut].rfind('\n').filter(|n| *n > cut / 2).unwrap_or(cut);
-        out.truncate(cut);
-        out.push_str("\n(output truncated due to size; narrow path, glob, or pattern)");
+        left = left.saturating_sub(size);
+        out.push(r);
     }
     out
 }
 
 // ----------------------------------------------------------------- find_files
 
-pub fn find_files(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
-    let raw = s(args, "path").filter(|p| !p.trim().is_empty()).unwrap_or(".");
-    let root = match crate::workspaces::resolve_read_path(raw, scope) {
-        Ok(p) => p,
-        Err((_, msg)) => return err(&msg),
-    };
-    if !root.is_dir() {
-        return err(&format!("Not a directory: {raw}"));
+/// `{"query": "*.py"}`: there is a star in no name, so it is a pattern.
+fn with_stars(args: &Value) -> Value {
+    let mut out = args.clone();
+    let query = s(args, "query").unwrap_or("");
+    let (wild, words): (Vec<&str>, Vec<&str>) = query.split_whitespace().partition(|w| w.trim_end_matches('?').contains(['*', '?']));
+    if !wild.is_empty() && s(args, "glob").is_none_or(|g| g.trim().is_empty()) {
+        out["glob"] = json!(wild.join(","));
+        out["query"] = json!(words.join(" "));
     }
-    let filter = match PathFilter::from_args(args) {
-        Ok(f) => f,
+    out
+}
+
+/// `room`: characters the answer may have.
+pub fn find_files(scope: &WorkspaceScope, args: &Value, room: usize) -> ToolExecutionResult {
+    /// So much is looked at before a search says that the folder is too large.
+    const MOST: (usize, u64) = (500_000, 30);
+    let args = &with_stars(args);
+    let (root, filter) = match search_place(scope, args) {
+        Ok(p) => p,
         Err(e) => return err(&e),
     };
-    let terms: Vec<String> = s(args, "query").unwrap_or("").split_whitespace().map(|t| t.to_lowercase().replace('\\', "/")).collect();
+    if !root.is_dir() {
+        return err(&format!("Not a directory: {}", s(args, "path").unwrap_or(".")));
+    }
+    let (base, base_note) = paths_from(scope, &root);
+    let terms: Vec<String> = s(args, "query").unwrap_or("").split_whitespace().map(|t| composed(t).to_lowercase().replace('\\', "/")).collect();
     let include_dirs = b(args, "include_dirs");
-    let ignored_too = b(args, "include_ignored");
     let by_modified = s(args, "sort") == Some("modified");
     let limit = u(args, "head_limit").map(|v| v as usize).unwrap_or(200);
     let offset = u(args, "offset").unwrap_or(0) as usize;
-    let collect = |gitignore: bool| {
-        let mut found: Vec<(String, std::time::SystemTime)> = Vec::new();
-        let started = std::time::Instant::now();
-        for (n, e) in walk(&root, gitignore).enumerate() {
-            if n > 500_000 || started.elapsed().as_secs() > 30 {
+    let (mut looked, mut left_out, mut stopped) = (0usize, Vec::new(), false);
+    let started = std::time::Instant::now();
+    let mut collect = |mut all: Walk| {
+        let mut found: [Vec<(String, std::time::SystemTime)>; 2] = Default::default();
+        for e in all.by_ref() {
+            if looked >= MOST.0 || started.elapsed().as_secs() > MOST.1 {
+                stopped = true;
                 break;
             }
+            looked += 1;
             if e.is_dir && !include_dirs {
                 continue;
             }
             let r = rel(&root, &e.path);
-            let lower = r.to_lowercase();
-            if !terms.iter().all(|t| lower.contains(t.as_str())) || !filter.matches(&r, &e.path) {
+            let lower = composed(&r).to_lowercase();
+            let fit = filter.matches(&r, &e.path);
+            if fit == Fit::No || !terms.iter().all(|t| lower.contains(t.as_str())) {
                 continue;
             }
             let mt = if by_modified { fs::metadata(&e.path).ok().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH) } else { std::time::UNIX_EPOCH };
-            found.push((if e.is_dir { format!("{r}/") } else { r }, mt));
+            let r = rel(&base, &e.path);
+            found[usize::from(fit == Fit::FromAbove)].push((if e.is_dir { format!("{r}/") } else { r }, mt));
         }
-        found
+        let rest = all.then_ignored();
+        left_out.clone_from(&rest.left_out);
+        let [exact, from_above] = found;
+        (if exact.is_empty() { from_above } else { exact }, rest)
     };
-    let mut found = collect(!ignored_too);
+    let ignored_too = b(args, "include_ignored");
+    let (mut found, rest) = collect(walk(&root, if ignored_too { Leave::Nothing } else { Leave::Ignored }, &filter.named));
     let mut note = "";
-    if found.is_empty() && !ignored_too {
+    if found.is_empty() && !rest.is_over() {
         // Better an ignored file than "not there".
-        found = collect(false);
+        found = collect(rest).0;
         if !found.is_empty() {
             note = "\n\n(These are files the project's .gitignore excludes; nothing else matches.)";
         }
@@ -841,11 +1187,14 @@ pub fn find_files(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
     } else {
         found.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     }
+    let stopped = if stopped { format!("\n\n(Stopped after {looked} entries: the folder is large, and this is not all of it. Name a folder further down in path.)") } else { String::new() };
     if found.is_empty() {
-        return ok("No files found".into());
+        let asked = PathFilter::told(args);
+        let asked = if asked.is_empty() { String::new() } else { format!(" for {asked}") };
+        return ok(format!("No files found{asked} in {} ({looked} entries looked at).{}{stopped}", clean_win_path(&root), not_searched(&left_out, &base)));
     }
     let take = if limit == 0 { usize::MAX } else { limit };
-    let page: Vec<&str> = found.iter().skip(offset).take(take).map(|(p, _)| p.as_str()).collect();
+    let page = page_of(found.iter().skip(offset).take(take).map(|(p, _)| p.clone()), room.min(MAX_RESULT_CHARS));
     let more = offset + page.len() < found.len();
     let mut out = page.join("\n");
     if let Some(n) = paginate_note(more, limit, offset, page.len()) {
@@ -855,7 +1204,9 @@ pub fn find_files(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
         out.push_str(&format!(" ({} in all)", found.len()));
     }
     out.push_str(note);
-    ok(cap_result(out))
+    out.extend(base_note.map(|n| format!("\n\n{n}")));
+    out.push_str(&stopped);
+    ok(out)
 }
 
 // ----------------------------------------------------------------------- grep
@@ -882,7 +1233,7 @@ fn searchable_lines(path: &Path, pages: Option<&str>) -> Result<Option<Vec<Line>
         return Ok(Some(out));
     }
     if docs::is_office(&ext) {
-        return Ok(Some(docs::office_lines(path)?.into_iter().enumerate().map(|(i, l)| Line { no: i + 1, locator: l.locator, text: l.text }).collect()));
+        return Ok(Some(docs::office_lines(path)?.into_iter().enumerate().filter(|(_, l)| l.front.is_empty() || !l.text.is_empty()).map(|(i, l)| Line { no: i + 1, locator: l.locator, text: l.text }).collect()));
     }
     let Ok(bytes) = fs::read(path) else { return Ok(None) };
     if detect_image_mime(&bytes[..bytes.len().min(64)]).is_some() {
@@ -922,101 +1273,272 @@ fn default_context(matches: usize) -> usize {
     }
 }
 
-pub fn grep(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
-    let Some(pattern) = s(args, "pattern").filter(|p| !p.is_empty()) else {
-        return err("missing 'pattern'");
-    };
-    let raw = s(args, "path").filter(|p| !p.trim().is_empty()).unwrap_or(".");
-    let root = match crate::workspaces::resolve_read_path(raw, scope) {
-        Ok(p) => p,
-        Err((_, msg)) => return err(&msg),
-    };
-    if !root.exists() {
-        return err(&not_found(raw, &root, scope));
+/// What a line, or with `across` the whole text, has to match.
+struct Matcher {
+    re: Regex,
+    across: bool,
+}
+
+impl Matcher {
+    /// `multiline`: as `rg -U --multiline-dotall`, over the whole text.
+    fn new(pattern: &str, literal: bool, ignore_case: bool, multiline: bool) -> Result<Self, regex::Error> {
+        // Lines are looked at one by one: a pattern with a line break in it
+        // needs the text around them.
+        let across = pattern.contains('\n') || !literal && (multiline || ["\\n", "(?s", r"[\s\S]", r"[\S\s]", r"[\w\W]", r"[\d\D]"].iter().any(|m| pattern.contains(m)));
+        let text = if literal { regex::escape(pattern) } else { pattern.to_string() };
+        // (The lines are composed as well, see `Scan::lines`.)
+        let text = composed(&text);
+        let re = RegexBuilder::new(&text).case_insensitive(ignore_case).multi_line(across).dot_matches_new_line(multiline && !literal).size_limit(10 << 20).build()?;
+        Ok(Self { re, across })
     }
-    let filter = match PathFilter::from_args(args) {
-        Ok(f) => f,
-        Err(e) => return err(&e),
-    };
-    let ci = b(args, "case_insensitive");
-    let build = |p: &str| RegexBuilder::new(p).case_insensitive(ci).size_limit(10 << 20).build();
-    let mut pattern_note = None;
-    let re = match build(&if b(args, "fixed_strings") { regex::escape(pattern) } else { pattern.to_string() }) {
-        Ok(r) => r,
-        Err(e) => {
-            // "foo(" or "[x": code copied as it is.
-            let Ok(r) = build(&regex::escape(pattern)) else { return err(&format!("invalid regex: {e}")) };
-            let why = e.to_string();
-            let why = why.lines().last().unwrap_or("").trim().trim_start_matches("error: ").to_string();
-            pattern_note = Some(format!("(the pattern is not a valid regex ({why}); searched for it as plain text)"));
-            r
+
+    /// First and last line (0-based) of every match; a line counts once.
+    fn find(&self, lines: &[Line]) -> Vec<(usize, usize)> {
+        if !self.across {
+            return lines.iter().enumerate().filter(|(_, l)| self.re.is_match(&l.text)).map(|(i, _)| (i, i)).collect();
         }
+        let text = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let mut starts = vec![0];
+        starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+        let line_at = |byte: usize| starts.partition_point(|s| *s <= byte) - 1;
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for m in self.re.find_iter(&text) {
+            let from = line_at(m.start());
+            if out.last().is_none_or(|l| l.0 < from) {
+                out.push((from, line_at(m.end().saturating_sub(1).max(m.start()))));
+            }
+        }
+        out
+    }
+}
+
+/// `TODO\|FIXME`, the way `grep` without -E writes "or", as a regex; the second
+/// reading also takes `\(`, `\)`, `\+`, `\?`, `\{` and `\}` the way it does.
+fn from_basic(pattern: &str) -> [String; 2] {
+    let read = |special: &str| {
+        let mut out = String::new();
+        let mut chars = pattern.chars().peekable();
+        while let Some(c) = chars.next() {
+            match chars.peek() {
+                Some(next) if c == '\\' && special.contains(*next) => out.extend(chars.next()),
+                Some(_) if c == '\\' => {
+                    out.push(c);
+                    out.extend(chars.next());
+                }
+                _ => out.push(c),
+            }
+        }
+        out
     };
-    let mode = s(args, "output_mode").unwrap_or("content");
-    let limit = u(args, "head_limit").map(|v| v as usize).unwrap_or(250);
-    let take = if limit == 0 { usize::MAX } else { limit };
-    let offset = u(args, "offset").unwrap_or(0) as usize;
-    let pages = s(args, "pages");
+    [read("|"), read("|()+?{}")]
+}
 
-    let base = if root.is_file() { root.parent().map(Path::to_path_buf).unwrap_or_default() } else { root.clone() };
-    let (mut skipped_binary, mut skipped_large) = (0usize, 0usize);
-    let mut doc_error: Option<String> = None;
-    let timed_out = std::cell::Cell::new(false);
-    let started = std::time::Instant::now();
+/// A file with its matches.
+type Hits = Vec<(PathBuf, Vec<(usize, usize)>)>;
 
-    // First the matches of every file, then the text around those shown.
-    let mut hits: Vec<(PathBuf, Vec<usize>)> = Vec::new();
-    let mut scan = |gitignore: bool, hits: &mut Vec<(PathBuf, Vec<usize>)>| {
-        let files: Box<dyn Iterator<Item = PathBuf>> = if root.is_file() {
-            Box::new(std::iter::once(root.clone()))
-        } else {
-            Box::new(walk(&root, gitignore).filter(|e| !e.is_dir).map(|e| e.path).filter(|p| filter.matches(&rel(&root, p), p)))
-        };
-        let mut seen = 0usize;
-        for path in files {
-            if started.elapsed().as_secs() > 30 {
-                timed_out.set(true);
+/// One search through a folder or a file.
+struct Scan<'a> {
+    root: &'a Path,
+    /// What the paths in the answer start from.
+    base: PathBuf,
+    filter: &'a PathFilter,
+    pages: Option<&'a str>,
+    /// Matches (or files) that are enough.
+    enough: usize,
+    by_file: bool,
+    started: std::time::Instant,
+    timed_out: bool,
+    searched: usize,
+    binary: usize,
+    large: usize,
+    document_error: Option<String>,
+    left_out: Vec<PathBuf>,
+    /// What `.gitignore` kept out of the last run.
+    ignored: Option<Walk>,
+    /// Files the owner's rules keep closed, and how many were passed over.
+    /// They are counted whether they would match or not: anything else would
+    /// give away what is in them.
+    closed: Option<&'a Closed>,
+    held: usize,
+}
+
+impl Scan<'_> {
+    /// The matches of each way to read the pattern. A later one counts only
+    /// where those before it find nothing, but all are looked for at once: a
+    /// folder is read one time.
+    fn run(&mut self, ways: &[Matcher], leave: Leave) -> Vec<Hits> {
+        if self.root.is_file() {
+            let mut hits: Vec<Hits> = ways.iter().map(|_| Hits::new()).collect();
+            self.look(self.root, ways, &mut hits);
+            return hits;
+        }
+        self.go(walk(self.root, leave, &self.filter.named), ways)
+    }
+
+    /// ... in what `.gitignore` kept out of [`Self::run`].
+    fn run_ignored(&mut self, ways: &[Matcher]) -> Vec<Hits> {
+        self.ignored.take().map(|rest| self.go(rest, ways)).unwrap_or_default()
+    }
+
+    fn go(&mut self, mut all: Walk, ways: &[Matcher]) -> Vec<Hits> {
+        let mut hits: Vec<Hits> = ways.iter().map(|_| Hits::new()).collect();
+        let mut seen = 0;
+        // Files that fit only when the globs are read from further up.
+        let mut others: Vec<PathBuf> = Vec::new();
+        let looked = |s: &Self| s.searched + s.binary + s.large + s.held;
+        let before = looked(self);
+        for e in all.by_ref().filter(|e| !e.is_dir) {
+            match self.filter.matches(&rel(self.root, &e.path), &e.path) {
+                Fit::No => continue,
+                Fit::FromAbove => others.push(e.path),
+                Fit::Yes => seen += self.look(&e.path, ways, &mut hits),
+            }
+            if self.timed_out || seen > self.enough {
                 break;
             }
-            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let ext = docs::ext_of(&path);
-            if size > if docs::is_document(&ext) { MAX_FILE_BYTES } else { 20 * 1024 * 1024 } {
-                skipped_large += 1;
-                continue;
-            }
-            let lines = match searchable_lines(&path, if ext == "pdf" { pages } else { None }) {
-                Ok(Some(l)) => l,
-                Ok(None) => {
-                    skipped_binary += 1;
-                    continue;
-                }
-                Err(e) => {
-                    doc_error.get_or_insert_with(|| format!("{}: {e}", rel(&base, &path)));
-                    continue;
-                }
-            };
-            let found: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| re.is_match(&l.text)).map(|(i, _)| i).collect();
-            if !found.is_empty() {
-                seen += if mode == "content" { found.len() } else { 1 };
-                hits.push((path, found));
-                // Enough to fill the page and to know how many there are roughly.
-                if seen > offset.saturating_add(take).saturating_add(2_000) {
+        }
+        let rest = all.then_ignored();
+        self.left_out.clone_from(&rest.left_out);
+        self.ignored = Some(rest).filter(|r| !r.is_over());
+        if looked(self) == before {
+            for path in others {
+                seen += self.look(&path, ways, &mut hits);
+                if self.timed_out || seen > self.enough {
                     break;
                 }
             }
         }
+        hits
+    }
+
+    /// Searches one file; returns by how much `enough` came nearer.
+    fn look(&mut self, path: &Path, ways: &[Matcher], hits: &mut [Hits]) -> usize {
+        if self.started.elapsed().as_secs() > 30 {
+            self.timed_out = true;
+            return 0;
+        }
+        if self.closed.is_some_and(|c| c.holds(path)) {
+            self.held += 1;
+            return 0;
+        }
+        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        // (A file that was named is worth the time.)
+        if size > if docs::is_document(&docs::ext_of(path)) || self.root == path { MAX_FILE_BYTES } else { 20 * 1024 * 1024 } {
+            self.large += 1;
+            return 0;
+        }
+        let lines = match self.lines(path) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                self.binary += 1;
+                return 0;
+            }
+            Err(e) => {
+                let e = format!("{}: {e}", rel(&self.base, path));
+                self.document_error.get_or_insert(e);
+                return 0;
+            }
+        };
+        self.searched += 1;
+        for (i, way) in ways.iter().enumerate() {
+            if hits[..i].iter().any(|h| !h.is_empty()) {
+                break;
+            }
+            let found = way.find(&lines);
+            if !found.is_empty() {
+                let n = if self.by_file { 1 } else { found.len() };
+                hits[i].push((path.to_path_buf(), found));
+                return if i == 0 { n } else { 0 };
+            }
+        }
+        0
+    }
+
+    fn lines(&self, path: &Path) -> Result<Option<Vec<Line>>, String> {
+        let mut lines = searchable_lines(path, self.pages.filter(|_| docs::ext_of(path) == "pdf"))?;
+        for l in lines.iter_mut().flatten() {
+            if let std::borrow::Cow::Owned(text) = composed(&l.text) {
+                l.text = text;
+            }
+        }
+        Ok(lines)
+    }
+}
+
+/// `room`: characters the answer may have. `closed`: files the owner's rules
+/// keep closed, which are not looked into.
+pub fn grep(scope: &WorkspaceScope, args: &Value, room: usize, closed: Option<&Closed>) -> ToolExecutionResult {
+    let Some(pattern) = s(args, "pattern").filter(|p| !p.is_empty()) else {
+        return err("missing 'pattern'");
     };
-    let ignored_too = b(args, "include_ignored");
-    scan(!ignored_too, &mut hits);
+    let (root, filter) = match search_place(scope, args) {
+        Ok(p) => p,
+        Err(e) => return err(&e),
+    };
+    let (literal, ignore_case, multiline) = (b(args, "fixed_strings"), b(args, "case_insensitive"), b(args, "multiline"));
     let mut notes = Vec::new();
-    if hits.is_empty() && !ignored_too && !root.is_file() && !timed_out.get() {
-        scan(false, &mut hits);
-        if !hits.is_empty() {
-            notes.push("(only files the project's .gitignore excludes match)".to_string());
+    // The ways to read the pattern, each with what is said when it is the one.
+    let mut ways: Vec<(Matcher, String)> = Vec::new();
+    match Matcher::new(pattern, literal, ignore_case, multiline) {
+        Ok(m) => {
+            ways.push((m, String::new()));
+            if !literal && pattern.contains(r"\|") {
+                ways.extend(from_basic(pattern).into_iter().filter_map(|read| Some((Matcher::new(&read, false, ignore_case, multiline).ok()?, format!("(the pattern was read as {read}: in this syntax | is \"or\" and \\| a plain bar)")))));
+            }
+            // `fn total(a: u8)`, `items[0]`, `C:\temp`: code copied as it is.
+            if !literal && regex::escape(pattern) != pattern {
+                ways.extend(Matcher::new(pattern, true, ignore_case, false).ok().map(|m| (m, "(as a regex the pattern matches nothing; it was found as plain text, as with fixed_strings=true)".to_string())));
+            }
+        }
+        Err(e) => {
+            // "foo(" or "[x".
+            let Ok(m) = Matcher::new(pattern, true, ignore_case, false) else { return err(&format!("invalid regex: {e}")) };
+            let why = e.to_string();
+            let why = why.lines().last().unwrap_or("").trim().trim_start_matches("error: ").to_string();
+            notes.push(format!("(the pattern is not a valid regex ({why}); searched for it as plain text)"));
+            ways.push((m, String::new()));
         }
     }
-    notes.extend(pattern_note);
+    let (ways, said): (Vec<Matcher>, Vec<String>) = ways.into_iter().unzip();
+    let mode = s(args, "output_mode").unwrap_or("content");
+    let limit = u(args, "head_limit").map(|v| v as usize).unwrap_or(250);
+    let take = if limit == 0 { usize::MAX } else { limit };
+    let offset = u(args, "offset").unwrap_or(0) as usize;
+    let (base, base_note) = paths_from(scope, &root);
+    let mut scan = Scan {
+        root: &root,
+        base,
+        filter: &filter,
+        pages: s(args, "pages"),
+        // Enough to fill the page and to know how many there are roughly.
+        enough: offset.saturating_add(take).saturating_add(2_000),
+        by_file: mode != "content",
+        started: std::time::Instant::now(),
+        timed_out: false,
+        searched: 0,
+        binary: 0,
+        large: 0,
+        document_error: None,
+        left_out: Vec::new(),
+        ignored: None,
+        closed,
+        held: 0,
+    };
 
+    // First the matches of every file, then the text around those shown.
+    let mut all = scan.run(&ways, if b(args, "include_ignored") { Leave::Nothing } else { Leave::Ignored });
+    if all.iter().all(Vec::is_empty) && !scan.timed_out {
+        let rest = scan.run_ignored(&ways);
+        if rest.iter().any(|h| !h.is_empty()) {
+            notes.push("(only files the project's .gitignore excludes match)".to_string());
+            all = rest;
+        }
+    }
+    let way = all.iter().position(|h| !h.is_empty()).unwrap_or(0);
+    let (matcher, hits) = (&ways[way], std::mem::take(&mut all[way]));
+    notes.extend(Some(said[way].clone()).filter(|s| !s.is_empty() && !hits.is_empty()));
+
+    let room = room.min(MAX_RESULT_CHARS);
     let total: usize = hits.iter().map(|h| h.1.len()).sum();
     let mut out;
     let returned;
@@ -1028,49 +1550,52 @@ pub fn grep(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
         let mut skip = offset;
         let mut shown = 0usize;
         let mut chars = 0usize;
+        // Matches are shown in order: once one does not fit, no later one is.
+        let mut full = false;
         let mut blocks: Vec<String> = Vec::new();
         // Files with matches that did not fit any more.
         let mut rest: Vec<(String, usize)> = Vec::new();
         for (path, found) in &hits {
             let mut todo = found.iter().copied().skip(skip).peekable();
             skip = skip.saturating_sub(found.len());
-            let display = rel(&base, path);
+            let display = rel(&scan.base, path);
             if todo.peek().is_none() {
                 continue;
             }
-            if shown >= take || chars > MAX_RESULT_CHARS {
+            if full || shown >= take {
                 rest.push((display, todo.count()));
                 continue;
             }
-            let Ok(Some(lines)) = searchable_lines(path, if docs::ext_of(path) == "pdf" { pages } else { None }) else { continue };
+            let Ok(Some(lines)) = scan.lines(path) else { continue };
+            let is_hit = |i: usize| found.binary_search_by(|(from, to)| if *to < i { std::cmp::Ordering::Less } else if *from > i { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).is_ok();
             let mut block: Vec<String> = Vec::new();
             let mut last_shown: Option<usize> = None;
-            while let Some(&h) = todo.peek() {
-                if shown >= take || chars > MAX_RESULT_CHARS || h >= lines.len() {
+            while let Some(&(from, to)) = todo.peek() {
+                if shown >= take || from >= lines.len() {
                     break;
                 }
-                todo.next();
-                let hi = (h + after).min(lines.len() - 1);
-                let lo = h.saturating_sub(before);
-                let start = match last_shown {
-                    Some(ls) if lo <= ls + 1 => ls + 1,
-                    _ => {
-                        if !block.is_empty() {
-                            blocks.push(block.join("\n"));
-                            block = Vec::new();
-                        }
-                        let loc = if lines[h].locator.is_empty() { String::new() } else { format!(" [{}]", lines[h].locator) };
-                        block.push(format!("{display}:{}{loc}", lines[h].no));
-                        lo
-                    }
-                };
-                for line in lines.iter().take(hi + 1).skip(start) {
-                    let l = fmt_line(line, &re, re.is_match(&line.text));
-                    chars += l.len() + 1;
-                    block.push(l);
+                let hi = (to + after).min(lines.len() - 1);
+                let lo = from.saturating_sub(before);
+                let joined = last_shown.filter(|ls| lo <= ls + 1);
+                let mut rows: Vec<String> = Vec::new();
+                if joined.is_none() {
+                    let loc = if lines[from].locator.is_empty() { String::new() } else { format!(" [{}]", lines[from].locator) };
+                    rows.push(format!("{display}:{}{loc}", lines[from].no));
                 }
+                rows.extend((joined.map_or(lo, |ls| ls + 1)..=hi).map(|i| fmt_line(&lines[i], &matcher.re, is_hit(i))));
+                let size: usize = rows.iter().map(|r| r.chars().count() + 1).sum();
+                if chars + size > room && shown > 0 {
+                    full = true;
+                    break;
+                }
+                chars += size;
+                if joined.is_none() && !block.is_empty() {
+                    blocks.push(std::mem::take(&mut block).join("\n"));
+                }
+                block.extend(rows);
                 last_shown = Some(hi.max(last_shown.unwrap_or(0)));
                 shown += 1;
+                todo.next();
             }
             if !block.is_empty() {
                 blocks.push(block.join("\n"));
@@ -1090,33 +1615,64 @@ pub fn grep(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
             notes.push(format!("(not shown: {} more match(es) in {}{})", rest.iter().map(|r| r.1).sum::<usize>(), list.join(", "), if files > 12 { format!(" and {} more files", files - 12) } else { String::new() }));
         }
     } else {
-        let page: Vec<&(PathBuf, Vec<usize>)> = hits.iter().skip(offset).take(take).collect();
+        let row = |(p, f): &(PathBuf, Vec<(usize, usize)>)| if mode == "count" { format!("{}:{}", rel(&scan.base, p), f.len()) } else { rel(&scan.base, p) };
+        let page = page_of(hits.iter().skip(offset).take(take).map(row), room);
         returned = page.len();
         more = offset + returned < hits.len();
-        out = page.iter().map(|(p, f)| if mode == "count" { format!("{}:{}", rel(&base, p), f.len()) } else { rel(&base, p) }).collect::<Vec<_>>().join("\n");
+        out = page.join("\n");
         if mode == "count" && !page.is_empty() {
-            notes.push(format!("(total matches: {} in {} files)", page.iter().map(|c| c.1.len()).sum::<usize>(), page.len()));
+            notes.push(format!("(total matches: {} in {} files)", hits.iter().skip(offset).take(returned).map(|c| c.1.len()).sum::<usize>(), returned));
         }
     }
-    if out.is_empty() {
-        out = format!("No matches found for pattern '{pattern}' in {raw}");
+    if !out.is_empty() {
+        notes.extend(base_note);
+    } else {
+        let place = clean_win_path(&root);
+        out = if let Some(why) = Some(&scan).filter(|s| root.is_file() && s.searched == 0).and_then(|s| {
+            // The one file that was meant: "no matches" would not be true.
+            if s.large > 0 {
+                Some("it is larger than 100 MB. Search it with exec (grep -n or rg)")
+            } else if s.binary > 0 {
+                Some("it is no text file")
+            } else if s.held > 0 {
+                Some("the owner's rules keep it closed")
+            } else {
+                s.document_error.as_deref()
+            }
+        }) {
+            let out = format!("{place} was not searched: {why}.");
+            (scan.large, scan.binary, scan.held, scan.document_error) = (0, 0, 0, None);
+            out
+        } else if hits.is_empty() && scan.searched + scan.binary + scan.large + scan.held == 0 && !root.is_file() {
+            let asked = PathFilter::told(args);
+            format!("No matches found: {} in {place} (0 files searched).", if asked.is_empty() { "there is no file to search".into() } else { format!("no file fits {asked}") })
+        } else if hits.is_empty() {
+            format!("No matches found for pattern '{pattern}' in {place} ({} files searched).", scan.searched)
+        } else {
+            format!("No matches from offset {offset} on: there are {}.", if mode == "content" { total } else { hits.len() })
+        };
+        if hits.is_empty() {
+            out.push_str(&not_searched(&scan.left_out, &scan.base));
+        }
     }
     if let Some(n) = paginate_note(more, limit, offset, returned) {
         notes.push(n);
     }
-    if timed_out.get() {
+    if scan.timed_out {
         notes.push("(stopped after 30 s: the folder is large; narrow path or glob)".into());
     }
-    if skipped_binary > 0 {
-        notes.push(format!("(skipped {skipped_binary} binary/unreadable files)"));
+    if scan.binary > 0 {
+        notes.push(format!("(skipped {} binary/unreadable files)", scan.binary));
     }
-    if skipped_large > 0 {
-        notes.push(format!("(skipped {skipped_large} large files)"));
+    if scan.held > 0 {
+        notes.push(crate::rules::closed::left_out(scan.held));
     }
-    if let Some(e) = doc_error {
+    if scan.large > 0 {
+        notes.push(format!("(skipped {} large files)", scan.large));
+    }
+    if let Some(e) = &scan.document_error {
         notes.push(format!("(first document error: {e})"));
     }
-    let mut out = cap_result(out);
     if !notes.is_empty() {
         out.push_str("\n\n");
         out.push_str(&notes.join("\n"));
@@ -1179,6 +1735,14 @@ mod tests {
 
     fn cx<'a>(sc: &'a WorkspaceScope, reader: &'a str) -> FileCtx<'a> {
         FileCtx { scope: sc, reader, call_id: "c1", max_chars: 32_000 }
+    }
+
+    fn find_files(sc: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
+        super::find_files(sc, args, MAX_RESULT_CHARS)
+    }
+
+    fn grep(sc: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
+        super::grep(sc, args, MAX_RESULT_CHARS, None)
     }
 
     fn tmp() -> PathBuf {
@@ -1250,7 +1814,7 @@ mod tests {
         let r = find_files(&sc, &json!({"glob": "*.rs"}));
         assert_eq!(r.output, "src/deep/main.rs");
         let r = find_files(&sc, &json!({"query": "hello"}));
-        assert_eq!(r.output, "No files found");
+        assert!(r.output.starts_with("No files found for query 'hello' in ") && r.output.contains("Not searched: node_modules/."), "{}", r.output);
         let r = find_files(&sc, &json!({"type": "py"}));
         assert_eq!(r.output, "src/lib.py");
 
@@ -1273,20 +1837,23 @@ mod tests {
         let p = d.join("notes.md");
         fs::write(&p, "one\r\ntwo\r\n").unwrap();
         let write = |c: &FileCtx, text: &str| write_file(c, &json!({ "path": "notes.md", "content": text }));
-        let r = write(&c, "x");
-        assert!(r.is_error && r.output.contains("have not read it"), "{}", r.output);
+        // A short text (a generator's template) may go, and the answer says what it was.
+        let r = write(&cx(&sc, "reader-b"), "one\n");
+        assert!(!r.is_error && r.output.contains("replaced a file of 2 lines; you have not read it") && r.output.ends_with("These lines are gone:\n2| two"), "{}", r.output);
+        fs::write(&p, "one\r\ntwo\r\n").unwrap();
         assert!(!read_file(&c, &json!({ "path": "notes.md" })).is_error);
-        // Another reader of the same file did not see it.
-        assert!(write(&cx(&sc, "reader-b"), "x").is_error);
         let r = write(&c, "one\n2\n");
+        assert!(!r.output.contains("replaced a file"), "{}", r.output);
         assert!(!r.is_error, "{}", r.output);
         assert_eq!(fs::read_to_string(&p).unwrap(), "one\r\n2\r\n", "the file keeps its line breaks");
         assert_eq!(r.file_edits.len(), 1);
         // Its own write is known; a change from outside is not.
         assert!(!write(&c, "one\n3\n").is_error);
-        fs::write(&p, "the user's text\n").unwrap();
+        let theirs: String = (0..40).map(|i| format!("the user's text {i}\n")).collect();
+        fs::write(&p, &theirs).unwrap();
         let r = write(&c, "x");
         assert!(r.is_error && r.output.contains("changed on disk"), "{}", r.output);
+        fs::write(&p, "the user's text\n").unwrap();
         // A small edit of a file changed meanwhile keeps that change.
         let r = edit_file(&c, &json!({ "path": "notes.md", "old_text": "user's", "new_text": "reader's" }));
         assert!(!r.is_error && r.output.contains("those changes are kept"), "{}", r.output);
@@ -1297,6 +1864,298 @@ mod tests {
         assert!(r.is_error && !d.join("c.py").exists(), "{}", r.output);
         let r = write_file(&c, &json!({ "path": "s.ps1", "content": "Write-Host 'Chào'" }));
         assert!(!r.is_error && fs::read(d.join("s.ps1")).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]), "PowerShell 5.1 needs the mark");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_refused_text_is_kept_and_needs_only_a_word() {
+        let d = tmp();
+        let sc = scope(&d);
+        let p = d.join("long.txt");
+        let old: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+        let full = |r: &str, args: Value| write_file(&cx(&sc, r), &args);
+        let text = json!({ "path": "long.txt", "content": "new\n" });
+        let go = json!({ "path": "long.txt", "confirm": true });
+        fs::write(&p, &old).unwrap();
+        let r = full("k1", text.clone());
+        assert!(r.is_error && r.output.contains("(100 lines) and you have not read it") && r.output.contains("100 lines you have not seen would be gone:\n1| line 1\n"), "{}", r.output);
+        assert!(r.output.contains("30| line 30\n… and 70 more") && r.output.contains(r#"{"confirm":true,"path":"long.txt"}"#), "{}", r.output);
+        assert_eq!(fs::read_to_string(&p).unwrap(), old);
+        // Another conversation has nothing to confirm.
+        assert!(full("k2", go.clone()).output.contains("no text is kept"));
+        let r = full("k1", go.clone());
+        assert!(!r.is_error && r.file_edits.len() == 1, "{}", r.output);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "new\n");
+        assert!(full("k1", go.clone()).is_error, "it is written once");
+        // Changed since the question: asked again, about what is there now.
+        fs::write(&p, &old).unwrap();
+        assert!(full("k3", text.clone()).is_error);
+        fs::write(&p, old.replace("line", "row")).unwrap();
+        let r = full("k3", go.clone());
+        assert!(r.is_error && r.output.contains("1| row 1"), "{}", r.output);
+        assert!(!full("k3", go.clone()).is_error);
+        // Sent again as a whole: that is an answer, too.
+        fs::write(&p, &old).unwrap();
+        assert!(full("k4", text.clone()).is_error && !full("k4", text.clone()).is_error);
+        // One line can be a whole file.
+        fs::write(d.join("data.json"), "x".repeat(50_000)).unwrap();
+        assert!(full("k4", json!({ "path": "data.json", "content": "{}" })).is_error);
+        // What is no text cannot be shown.
+        fs::write(d.join("a.bin"), [0u8, 1, 2]).unwrap();
+        let r = full("k4", json!({ "path": "a.bin", "content": "x" }));
+        assert!(r.is_error && r.output.contains("not a text file"), "{}", r.output);
+        assert!(!full("k4", json!({ "path": "a.bin", "confirm": true })).is_error);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_part_that_was_read_is_not_the_whole_file() {
+        let d = tmp();
+        let sc = scope(&d);
+        let c = cx(&sc, "part");
+        let old: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+        fs::write(d.join("a.txt"), &old).unwrap();
+        read_file(&c, &json!({ "path": "a.txt", "limit": 40 }));
+        let write = |text: &str| write_file(&c, &json!({ "path": "a.txt", "content": text }));
+        let r = write("x\n");
+        assert!(r.is_error && r.output.contains("only a part of it") && r.output.contains("60 lines you have not seen") && r.output.contains("41| line 41"), "{}", r.output);
+        // Only lines it knows change: nothing to ask.
+        let r = write(&old.replace("line 7\n", "seven\n"));
+        assert!(!r.is_error && !r.output.contains("gone"), "{}", r.output);
+        fs::write(d.join("b.txt"), &old).unwrap();
+        read_file(&c, &json!({ "path": "b.txt", "offset": 1, "limit": 60 }));
+        read_file(&c, &json!({ "path": "b.txt", "offset": 61 }));
+        assert!(!write_file(&c, &json!({ "path": "b.txt", "content": "x" })).is_error, "both halves are the whole");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_edit_shows_what_it_wrote_when_that_was_not_sent() {
+        let d = tmp();
+        let sc = scope(&d);
+        let c = cx(&sc, "shows");
+        fs::write(d.join("a.py"), "class A:\n    def f(self):\n        one()\n        two()\n\nx = 1\n").unwrap();
+        let edit = |old: &str, new: &str, more: Value| {
+            let mut args = json!({ "path": "a.py", "old_text": old, "new_text": new });
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            edit_file(&c, &args)
+        };
+        let r = edit("def f(self):\n    one()\n    two()", "def f(self):\n    one()\n    1.5\n    two()", json!({}));
+        assert!(r.output.contains("different indentation") && r.output.contains("The file now reads:\n1| class A:\n2|     def f(self):\n3|         one()\n4|         1.5\n"), "{}", r.output);
+        assert!(r.output.contains("the lines from 4 on moved by +1"), "{}", r.output);
+        // To the letter: only what moved.
+        let r = edit("x = 1", "x = 2", json!({ "occurrence": 0, "line_hint": 3 }));
+        assert!(!r.is_error && r.output.ends_with("(1 replacement at line 7)"), "{}", r.output);
+        let r = edit("one()\n", "one()\n        more()\n", json!({ "occurrence": 1, "line_hint": 40, "replace_all": false }));
+        assert!(r.output.ends_with("(1 replacement at line 3; the lines from 4 on moved by +1)"), "{}", r.output);
+        // Somebody else was at it: the place as it is now.
+        fs::write(d.join("a.py"), "y = 0\nx = 2\n").unwrap();
+        let r = edit("x = 2", "x = 3", json!({}));
+        assert!(r.output.contains("those changes are kept") && r.output.ends_with("The file now reads:\n1| y = 0\n2| x = 3"), "{}", r.output);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// What a shell calls /tmp/x is the same file for the file tools.
+    #[cfg(windows)]
+    #[test]
+    fn scratch_files_lie_where_git_bash_looks() {
+        let d = tmp();
+        let sc = scope(&d);
+        let c = cx(&sc, "scratch");
+        let name = format!("punibot-scratch-{}.py", uuid::Uuid::new_v4().simple());
+        let path = format!("/tmp/{name}");
+        let r = write_file(&c, &json!({ "path": path, "content": "print(1)\n" }));
+        let there = std::env::temp_dir().join(&name);
+        assert!(!r.is_error && there.exists(), "{}", r.output);
+        assert!(!edit_file(&c, &json!({ "path": path, "old_text": "1", "new_text": "2" })).is_error);
+        assert!(read_file(&c, &json!({ "path": path })).output.starts_with("1| print(2)"));
+        let r = write_file(&c, &json!({ "path": "/c/Windows/punibot-scratch.txt", "content": "x" }));
+        assert!(r.is_error && r.output.contains("only use files below"), "{}", r.output);
+        let _ = fs::remove_file(there);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_page_is_shown_again_when_asked_twice() {
+        let d = tmp();
+        let sc = scope(&d);
+        let c = cx(&sc, "again");
+        fs::write(d.join("a.txt"), "1\n2\n").unwrap();
+        let read = || read_file(&c, &json!({ "path": "a.txt" })).output;
+        assert!(read().starts_with("1| 1"));
+        assert!(read().starts_with("[File unchanged"));
+        assert!(read().starts_with("1| 1"));
+        assert!(read_file(&c, &json!({ "path": "a.txt", "force": true })).output.starts_with("1| 1"));
+        assert_eq!((page_chars(32_000), page_chars(8_000), page_chars(64_000)), (50_000, 8_000, 64_000));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn globs_are_read_the_way_they_are_meant() {
+        assert_eq!(glob_list("*.ts, *.tsx|a.{js,jsx}"), ["*.ts", "*.tsx", "a.{js,jsx}"]);
+        assert_eq!(glob_list("*.ts !*.test.ts"), ["*.ts", "!*.test.ts"]);
+        assert_eq!(glob_list("My Docs/*.md"), ["My Docs/*.md"]);
+        let d = tmp();
+        let sc = scope(&d);
+        for f in ["src/main.rs", "src/web/app.ts", "src/web/app.test.ts", "lib/x.rs", "build/tool.js", "notes.md"] {
+            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            fs::write(d.join(f), "needle\n").unwrap();
+        }
+        let found = |args: Value| find_files(&sc, &args).output;
+        let full = d.to_string_lossy().replace('\\', "/");
+        assert_eq!(found(json!({ "glob": format!("{full}/src/**/*.rs") })), "src/main.rs");
+        assert_eq!(found(json!({ "glob": d.join("lib").join("*.rs").to_string_lossy() })), "lib/x.rs");
+        assert_eq!(found(json!({ "path": "src", "glob": "src/**/*.ts,!*.test.ts" })), "src/web/app.ts");
+        assert_eq!(found(json!({ "path": "src/web", "glob": "web/*.test.ts" })), "src/web/app.test.ts");
+        assert_eq!(found(json!({ "path": "src/web", "glob": "../../lib/*.rs" })), "lib/x.rs");
+        assert_eq!(found(json!({ "path": "src/**/*.rs" })), "src/main.rs");
+        assert_eq!(found(json!({ "glob": "*.rs *.md" })), "lib/x.rs\nnotes.md\nsrc/main.rs");
+        assert_eq!(found(json!({ "type": "rs,md" })), "lib/x.rs\nnotes.md\nsrc/main.rs");
+        // A folder left out by its name is searched when the glob names it.
+        assert_eq!(found(json!({ "glob": "build/*.js" })), "build/tool.js");
+        let none = found(json!({ "glob": "*.js" }));
+        assert!(none.starts_with("No files found for glob '*.js' in ") && none.contains("Not searched: build/.") && none.contains("include_ignored"), "{none}");
+        assert_eq!(found(json!({ "glob": "*.js", "include_ignored": true })), "build/tool.js");
+        // Paths of the project can be used as they are; those of another folder say from where they count.
+        let open = WorkspaceScope::new(&d.join("src").to_string_lossy(), false);
+        let out = grep(&open, &json!({ "pattern": "needle", "path": "../lib" })).output;
+        assert!(out.starts_with("x.rs:1\n") && out.contains("(paths are relative to ") && out.ends_with("lib)"), "{out}");
+        // Outside of what this chat may see it stays closed.
+        let r = find_files(&sc, &json!({ "glob": "../../**/*.rs" }));
+        assert!(r.is_error && r.output.contains("outside the workspace"), "{}", r.output);
+        let hits = |args: Value| grep(&sc, &args).output;
+        assert_eq!(hits(json!({ "pattern": "needle", "path": "src", "glob": "src/**/*.rs", "output_mode": "files_with_matches" })), "src/main.rs");
+        assert_eq!(hits(json!({ "pattern": "needle", "glob": "*.rs,*.md", "output_mode": "files_with_matches" })), "lib/x.rs\nnotes.md\nsrc/main.rs");
+        let none = hits(json!({ "pattern": "needle", "glob": "*.zig" }));
+        assert!(none.contains("no file fits glob '*.zig'") && none.contains("(0 files searched)"), "{none}");
+        let none = hits(json!({ "pattern": "absent" }));
+        assert!(none.starts_with("No matches found for pattern 'absent' in ") && none.contains("(5 files searched)") && none.contains("Not searched: build/"), "{none}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_repository_says_itself_what_a_build_made() {
+        let d = tmp();
+        let sc = scope(&d);
+        for f in [".git/HEAD", "build/webpack.config.js", "node_modules/x/build.js", "web/dist/out.js", "target/CACHEDIR.TAG", "target/x.d", "venv/pyvenv.cfg"] {
+            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            fs::write(d.join(f), "needle\n").unwrap();
+        }
+        let hits = |args: Value| grep(&sc, &args).output;
+        let names = json!({ "pattern": "needle", "output_mode": "files_with_matches" });
+        assert_eq!(hits(names.clone()), "build/webpack.config.js\nweb/dist/out.js");
+        assert_eq!(hits(json!({ "pattern": "needle", "output_mode": "files_with_matches", "glob": "*.js !node_modules/**" })), "build/webpack.config.js\nweb/dist/out.js");
+        fs::write(d.join(".gitignore"), "dist/\n").unwrap();
+        let none = hits(json!({ "pattern": "absent" }));
+        assert!(none.contains("web/dist/") && none.contains("node_modules/") && none.contains("target/") && none.contains("venv/"), "every folder left out is named: {none}");
+        assert_eq!(hits(names), "build/webpack.config.js");
+        assert_eq!(hits(json!({ "pattern": "needle", "output_mode": "files_with_matches", "include_ignored": true })), "build/webpack.config.js\nnode_modules/x/build.js\ntarget/CACHEDIR.TAG\ntarget/x.d\nvenv/pyvenv.cfg\nweb/dist/out.js");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn patterns_of_other_greps_and_over_several_lines() {
+        let d = tmp();
+        let sc = scope(&d);
+        fs::write(d.join("a.rs"), "// TODO x\nfn main() {\n    run();\n}\nlet bar = a|b;\n").unwrap();
+        let hits = |p: &str| grep(&sc, &json!({ "pattern": p, "context_before": 0, "context_after": 0 })).output;
+        let r = hits(r"TODO\|FIXME");
+        assert!(r.contains("> 1| // TODO x") && r.contains("was read as TODO|FIXME"), "{r}");
+        assert!(hits(r"\(TODO\|FIXME\) x").contains("> 1| // TODO x"));
+        let r = hits(r"a\|b");
+        assert!(r.contains("> 5| let bar") && !r.contains("was read as"), "a plain bar that is there: {r}");
+        let r = hits(r"main\(\) \{\n\s+run");
+        assert!(r.starts_with("a.rs:2\n> 2| fn main() {\n> 3|     run();"), "{r}");
+        assert!(hits("main() {\n    run").contains("a.rs:2"), "copied code with its line break");
+        let r = grep(&sc, &json!({ "pattern": "{\n    run", "fixed_strings": true })).output;
+        assert!(r.starts_with("a.rs:2\n"), "{r}");
+        assert!(hits(r"TODO x\n\n").starts_with("No matches found"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Following the offsets of the notes shows everything, once.
+    #[test]
+    fn pages_lose_nothing() {
+        let d = tmp();
+        let sc = scope(&d);
+        for i in 0..250 {
+            fs::write(d.join(format!("{i:03}-{}.txt", "n".repeat(110))), "").unwrap();
+        }
+        let next = |out: &str| out.split("; use offset=").nth(1).map(|t| t.split(' ').next().unwrap().parse::<usize>().unwrap());
+        let (mut seen, mut offset, mut pages) = (Vec::new(), 0, 0);
+        loop {
+            let out = super::find_files(&sc, &json!({ "offset": offset }), 9_000).output;
+            assert!(out.chars().count() < 9_200, "{}", out.len());
+            seen.extend(out.lines().filter(|l| l.ends_with(".txt")).map(|l| l[..3].parse::<usize>().unwrap()));
+            pages += 1;
+            let Some(n) = next(&out) else { break };
+            offset = n;
+        }
+        assert!(pages > 3 && seen == (0..250).collect::<Vec<_>>(), "{pages} pages, {} paths", seen.len());
+        fs::write(d.join("many.log"), (0..900).map(|i| format!("item {i} {}\n", "é".repeat(60 + i % 50))).collect::<String>()).unwrap();
+        for more in [json!({}), json!({ "context_before": 1, "context_after": 1 })] {
+            let (mut seen, mut offset) = (Vec::new(), 0);
+            loop {
+                let mut args = json!({ "pattern": "^item", "offset": offset, "head_limit": 0 });
+                args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                let out = grep(&sc, &args).output;
+                assert!(out.chars().count() < MAX_RESULT_CHARS + 500);
+                // (With context the page begins with the line before its first match, which was shown already.)
+                let last = seen.last().copied().filter(|_| more.get("context_before").is_some()).unwrap_or(0);
+                let page: Vec<usize> = out.lines().filter(|l| l.starts_with("many.log:") || l.starts_with("> ")).filter_map(|l| l.strip_prefix("> ")?.split('|').next()?.parse().ok()).filter(|l| *l > last).collect();
+                let Some(n) = next(&out) else {
+                    seen.extend(page);
+                    break;
+                };
+                seen.extend(page.into_iter().take(n - offset));
+                offset = n;
+            }
+            assert_eq!(seen, (1..=900).collect::<Vec<_>>());
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Names and text from a Mac, where an accent is a character of its own.
+    #[test]
+    fn accents_in_two_pieces_are_found_by_the_usual_ones() {
+        use unicode_normalization::UnicodeNormalization;
+        let apart = |t: &str| t.nfd().collect::<String>();
+        let d = tmp();
+        let (sc, reader) = (scope(&d), uuid::Uuid::new_v4().to_string());
+        let cx = cx(&sc, &reader);
+        fs::create_dir_all(d.join("vn")).unwrap();
+        let mac = d.join("vn").join(apart("tài liệu.txt"));
+        fs::write(&mac, apart("tiếng Việt ổn\ndòng hai\n")).unwrap();
+        fs::write(d.join("vn/khác.txt"), "tiếng Việt khác\n").unwrap();
+        let r = read_file(&cx, &json!({ "path": "vn/tài liệu.txt" }));
+        assert!(!r.is_error && composed(&r.output).contains("tiếng Việt ổn"), "{}", r.output);
+        for args in [json!({ "query": "tài liệu" }), json!({ "glob": "**/tài*.txt" }), json!({ "query": apart("TÀI") })] {
+            assert!(composed(&find_files(&sc, &args).output).contains("vn/tài liệu.txt"), "{args}");
+        }
+        for args in [json!({ "pattern": "tiếng việt", "case_insensitive": true }), json!({ "pattern": apart("tiếng Việt") }), json!({ "pattern": "Vi[ệé]t (ổn|khác)" })] {
+            let r = grep(&sc, &args);
+            assert!(composed(&r.output).contains("vn/tài liệu.txt:1") && r.output.contains("vn/khác.txt:1"), "{args}: {}", r.output);
+        }
+        let r = edit_file(&cx, &json!({ "path": "vn/tài liệu.txt", "old_text": "dòng hai", "new_text": "dòng thứ hai" }));
+        assert!(!r.is_error && r.output.contains("accents"), "{}", r.output);
+        assert_eq!(fs::read_to_string(&mac).unwrap(), apart("tiếng Việt ổn\ndòng ") + "thứ " + &apart("hai\n"), "the rest stays as it was");
+        // Written over, not beside it.
+        let r = write_file(&cx, &json!({ "path": "vn/tài liệu.txt", "content": "mới\n" }));
+        assert!(!r.is_error && fs::read_dir(d.join("vn")).unwrap().count() == 2 && fs::read_to_string(&mac).unwrap() == "mới\n", "{}", r.output);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_edit_that_deletes_lines_leaves_none_behind() {
+        let d = tmp();
+        let (sc, reader) = (scope(&d), uuid::Uuid::new_v4().to_string());
+        let cx = cx(&sc, &reader);
+        fs::write(d.join("a.md"), "| A |\r\n| B |\r\n| C |\r\n").unwrap();
+        let r = edit_file(&cx, &json!({ "path": "a.md", "old_text": "| B |", "new_text": "" }));
+        assert!(!r.is_error && fs::read_to_string(d.join("a.md")).unwrap() == "| A |\r\n| C |\r\n", "{}", r.output);
+        assert!(r.output.contains("1 replacement at line 2; the lines from 3 on moved by -1"), "{}", r.output);
+        let r = edit_file(&cx, &json!({ "path": "a.md", "old_text": " C", "new_text": "" }));
+        assert!(!r.is_error && fs::read_to_string(d.join("a.md")).unwrap() == "| A |\r\n| |\r\n", "{}", r.output);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1320,6 +2179,90 @@ mod tests {
         assert!(read_file(&c, &json!({ "path": "src/app/main_windw.rs" })).output.contains("Did you mean src/app/main_window.rs?"));
         assert!(read_file(&c, &json!({ "path": "src" })).output.contains("is a folder"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Code that is searched for as it stands, folders that are called like a
+    /// pattern, and patterns where a name belongs.
+    #[test]
+    fn what_was_meant_is_found() {
+        let dir = tmp();
+        let sc = scope(&dir);
+        for (f, t) in [
+            ("src/a.rs", "fn total(a: u8) -> u8 {\n    a\n}\nstruct Foo {\n    // two\n    field: u8,\n}\n"),
+            ("src/b.js", "const x = items[0];\nconst p = `$price`;\n// C:\\temp\\new\n"),
+            ("app/[id]/page.tsx", "export default 1\n"),
+            ("app/[...slug]/page.tsx", "export default 2\n"),
+            ("app/[[...all]]/page.tsx", "export default 3\n"),
+            ("app/i/page.tsx", "export default 4\n"),
+        ] {
+            let p = dir.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, t).unwrap();
+        }
+        let text = |args: Value| grep(&sc, &args).output;
+        for (p, line) in [("fn total(a: u8)", "> 1| fn total"), ("items[0]", "> 1| const x"), ("$price", "> 2| const p"), (r"C:\temp\new", "> 3| // C:")] {
+            let out = text(json!({ "pattern": p }));
+            assert!(out.contains(line) && out.contains("it was found as plain text"), "{p}: {out}");
+        }
+        // A regex that finds something is one.
+        let out = text(json!({ "pattern": r"total\(a: \w+\)" }));
+        assert!(out.contains("> 1| fn total") && !out.contains("plain text"), "{out}");
+        assert!(text(json!({ "pattern": "nothing(at all)" })).starts_with("No matches found for pattern"));
+        // Over several lines.
+        for args in [json!({ "pattern": r"struct Foo \{[\s\S]*?field" }), json!({ "pattern": "struct Foo .*?field", "multiline": true })] {
+            let out = text(args.clone());
+            assert!(out.contains("> 4| struct Foo {") && out.contains("> 6|     field: u8"), "{args}: {out}");
+        }
+        assert!(text(json!({ "pattern": "struct Foo .*?field" })).starts_with("No matches"));
+        // Names with brackets.
+        let names = |args: Value| find_files(&sc, &args).output;
+        assert_eq!(names(json!({ "glob": "app/[id]/page.tsx" })), "app/[id]/page.tsx\napp/i/page.tsx");
+        assert_eq!(names(json!({ "glob": "**/[...slug]/page.tsx" })), "app/[...slug]/page.tsx");
+        assert_eq!(names(json!({ "glob": "app/[[...all]]/*" })), "app/[[...all]]/page.tsx");
+        assert!(text(json!({ "pattern": "export default", "glob": "app/[id]/*.tsx" })).contains("app/[id]/page.tsx:1"));
+        assert!(glob_regex("a[!b]c").unwrap().is_match("axc") && !glob_regex("a[!b]c").unwrap().is_match("abc") && glob_regex("a[b-d]c").unwrap().is_match("acc") && glob_regex("[]").is_some());
+        // A pattern where a name belongs.
+        assert_eq!(names(json!({ "query": "*.rs" })), "src/a.rs");
+        assert_eq!(names(json!({ "query": "page.* slug" })), "app/[...slug]/page.tsx");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The one file somebody asks about: "no matches" has to be true.
+    #[test]
+    fn a_file_that_was_not_searched_is_said_to_be() {
+        let dir = tmp();
+        let sc = scope(&dir);
+        fs::write(dir.join("a.bin"), b"\0\x01\x02needle\0").unwrap();
+        let big = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n".repeat(340_000) + "the needle\n";
+        fs::write(dir.join("big.log"), big).unwrap();
+        let ask = |path: &str| grep(&sc, &json!({ "pattern": "needle", "path": path })).output;
+        assert!(ask("a.bin").contains("a.bin was not searched: it is no text file"), "{}", ask("a.bin"));
+        assert!(ask("big.log").contains("> 340001| the needle"), "{}", ask("big.log"));
+        // In a folder it is passed over, and that is said.
+        let all = ask(".");
+        assert!(all.contains("No matches found") && all.contains("(skipped 1 large files)"), "{all}");
+        let closed = Closed::of(&crate::rules::parse("## A\nCấm đọc: big.log", "RULES.md")).unwrap();
+        let out = super::grep(&sc, &json!({ "pattern": "needle", "path": "big.log" }), 9_000, Some(&closed)).output;
+        assert!(out.contains("was not searched: the owner's rules keep it closed"), "{out}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Text under the name of a workbook is one nobody can open.
+    #[test]
+    fn text_is_no_workbook() {
+        let dir = tmp();
+        let sc = scope(&dir);
+        let c = cx(&sc, "books");
+        for (f, how) in [("báo cáo.xlsx", ".csv"), ("thư.docx", ".html"), ("a.pdf", "PDF"), ("a.png", ".svg"), ("a.zip", "Compress-Archive")] {
+            let r = write_file(&c, &json!({ "path": f, "content": "Tháng,Doanh thu\n11,100\n" }));
+            assert!(r.is_error && r.output.contains("was not written") && r.output.contains(how) && !dir.join(f).exists(), "{f}: {}", r.output);
+        }
+        assert!(!write_file(&c, &json!({ "path": "a.svg", "content": "<svg/>" })).is_error);
+        // One that is text all the same.
+        fs::write(dir.join("old.xls"), "<table></table>\n").unwrap();
+        read_file(&c, &json!({ "path": "old.xls" }));
+        assert!(no_text_format("old.xls", &dir.join("old.xls")).is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

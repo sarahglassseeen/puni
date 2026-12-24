@@ -22,6 +22,18 @@ const SOURCE_EXTS: &[&str] = &[
     "ex", "exs", "erl", "hs", "ml", "clj", "zig", "nim", "sh", "ps1", "psm1", "sql", "vue", "svelte", "html", "css", "scss", "toml", "yaml", "yml", "json", "md", "proto", "graphql",
 ];
 const SKIP_DIRS: &[&str] = &["target", "node_modules", ".git", "dist", "build", "out", ".next", ".venv", "venv", "__pycache__", "vendor", ".idea", ".vscode", "bin", "obj", "coverage"];
+/// Folders without code of the project (or with a name that hides them).
+pub(super) fn skipped(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| SKIP_DIRS.contains(&n.to_string_lossy().as_ref()) || n.to_string_lossy().starts_with('.'))
+}
+
+/// A file somebody programs in; settings, data, notes and saved web pages are none.
+pub(super) fn is_program(path: &Path) -> bool {
+    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+    let other = matches!(ext.as_str(), "md" | "json" | "yaml" | "yml" | "toml" | "html" | "css" | "scss");
+    SOURCE_EXTS.contains(&ext.as_str()) && !other || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("index.html"))
+}
+
 const STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "into", "are", "was", "where", "what", "how", "when", "which", "who", "does", "not", "its", "has", "have", "use", "used", "can",
     "all", "any", "get", "set", "new", "let", "var", "const", "pub", "fn", "def", "self", "return", "true", "false", "none", "null", "mut", "impl",
@@ -236,8 +248,18 @@ pub struct Hit {
 
 /// Searches the code under `root` (or `sub` inside it).
 pub fn search(root: &Path, sub: Option<&Path>, query: &str, limit: usize) -> Vec<Hit> {
+    search_open(root, sub, query, limit, None).0
+}
+
+/// [`search`] without the files the owner's rules keep closed, and how many
+/// those are.
+fn search_open(root: &Path, sub: Option<&Path>, query: &str, limit: usize, closed: Option<&crate::rules::Closed>) -> (Vec<Hit>, usize) {
     let base = sub.unwrap_or(root);
-    let files = source_files(base);
+    let mut files = source_files(base);
+    let all = files.len();
+    // Before anything is counted: how rare a word is tells of them, too.
+    files.retain(|(p, _)| !closed.is_some_and(|c| c.holds(p)));
+    let held = all - files.len();
     let mut guard = INDEXES.lock().unwrap();
     let all = guard.get_or_insert_with(HashMap::new);
     let index = all.entry(root.to_path_buf()).or_default();
@@ -261,7 +283,7 @@ pub fn search(root: &Path, sub: Option<&Path>, query: &str, limit: usize) -> Vec
         t
     };
     if q_tokens.is_empty() || chunks.is_empty() {
-        return Vec::new();
+        return (Vec::new(), held);
     }
     let n = chunks.len() as f64;
     let avg = chunks.iter().map(|c| c.len as f64).sum::<f64>() / n;
@@ -296,26 +318,26 @@ pub fn search(root: &Path, sub: Option<&Path>, query: &str, limit: usize) -> Vec
         .collect();
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     hits.truncate(limit.max(1));
-    hits
+    (hits, held)
 }
 
 pub fn tool_definition() -> Value {
     json!({ "type": "function", "function": {
         "name": "code_search",
-        "description": "Ranked search over the project's source code by meaning-bearing words (identifiers are split: 'user id lookup' finds getUserById). Use it to find where something is implemented when you do not know the exact name; use grep for exact text. Returns file:line ranges of the best matching functions/classes/sections.",
+        "description": "Find where something is done in the project's code when you know no word that stands there ('user id lookup' finds getUserById); for exact text use grep. Returns the best functions, classes and sections as file:line ranges.",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": { "type": "string", "minLength": 1, "description": "What to look for, in words or partial identifiers." },
-                "path": { "type": "string", "description": "Folder inside the project to limit the search to." },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Results (default 12)." }
+                "query": { "type": "string", "minLength": 1, "description": "Words, or parts of names" },
+                "path": { "type": "string", "description": "Only below this folder, relative to the working folder, or absolute" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Results (default 12)" }
             },
             "required": ["query"]
         }
     }})
 }
 
-pub fn tool(scope: &crate::state::WorkspaceScope, args: &Value) -> Result<String, String> {
+pub fn tool(scope: &crate::state::WorkspaceScope, args: &Value, closed: Option<&crate::rules::Closed>) -> Result<String, String> {
     let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
     if query.is_empty() {
         return Err("missing 'query'".into());
@@ -323,13 +345,14 @@ pub fn tool(scope: &crate::state::WorkspaceScope, args: &Value) -> Result<String
     let project = PathBuf::from(&scope.project_path);
     let root = super::project::git_root(&project).filter(|r| project.starts_with(r)).unwrap_or(project);
     let sub = match args.get("path").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) {
-        Some(p) => Some(crate::workspaces::resolve_scoped_path(p, scope).map_err(|(_, m)| m)?),
+        Some(p) => Some(PathBuf::from(crate::workspaces::clean_win_path(&crate::workspaces::resolve_scoped_path(p, scope).map_err(|(_, m)| m)?))),
         None => None,
     };
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(12).clamp(1, 50) as usize;
-    let hits = search(&root, sub.as_deref(), query, limit);
+    let (hits, held) = search_open(&root, sub.as_deref(), query, limit, closed);
+    let held = if held > 0 { format!("\n\n{}", crate::rules::closed::left_out(held)) } else { String::new() };
     if hits.is_empty() {
-        return Ok(format!("No code matches '{query}'. Try other words, or grep for exact text."));
+        return Ok(format!("No code matches '{query}'. Try other words, or grep for exact text.{held}"));
     }
     let mut lines = vec![format!("{} chunk(s) match '{query}' (best first):", hits.len())];
     for h in hits {
@@ -339,7 +362,7 @@ pub fn tool(scope: &crate::state::WorkspaceScope, args: &Value) -> Result<String
             lines.push(format!("    {}", h.preview));
         }
     }
-    Ok(lines.join("\n"))
+    Ok(format!("{}{held}", lines.join("\n")))
 }
 
 #[cfg(test)]

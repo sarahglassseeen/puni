@@ -129,6 +129,7 @@ pub async fn search_sessions(state: &Arc<AppState>, current: &str, args: &Value)
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 10) as usize;
     let only = state.db.lock().unwrap().group_chats(current);
     let in_group = only.is_some();
+    let words_given = role.is_empty() && text.chars().any(char::is_alphanumeric);
     let q = session_search::Query { text: text.clone(), after, before, role, skip: current.to_string(), only, limit };
     let st = state.clone();
     let Ok(found) = tokio::task::spawn_blocking(move || session_search::find(&st.db, &q)).await else { return err("the search failed") };
@@ -152,6 +153,12 @@ pub async fn search_sessions(state: &Arc<AppState>, current: &str, args: &Value)
         results.push(r);
     }
     let mut out = json!({ "notice": UNTRUSTED_NOTICE, "query": text, "results": results });
+    // The journal holds what was kept of chats that are gone. (It is the
+    // owner's: nothing of it goes into a group.)
+    let journal = if in_group || !words_given { Vec::new() } else { journal_lines(state, &text, after, before).await };
+    if !journal.is_empty() {
+        out["journal"] = json!(journal);
+    }
     let mut notes: Vec<String> = Vec::new();
     if in_group {
         notes.push(IN_A_GROUP.into());
@@ -160,7 +167,8 @@ pub async fn search_sessions(state: &Arc<AppState>, current: &str, args: &Value)
         notes.push("No message has all of these words; these have some of them.".into());
     }
     if results.is_empty() {
-        notes.push("Nothing found. Try fewer or other words (the user may have written in another language), or leave the query out to see the latest chats.".into());
+        let where_else = if journal.is_empty() { "Nothing found." } else { "No chat matches, only the journal." };
+        notes.push(format!("{where_else} Try fewer or other words (the user may have written in another language), or leave the query out to see the latest chats."));
     } else if results.iter().any(|r| r.get("passages").is_some()) {
         notes.push("read_session with session_key and around = message_index shows what was said around a passage.".into());
     }
@@ -171,6 +179,23 @@ pub async fn search_sessions(state: &Arc<AppState>, current: &str, args: &Value)
         out["note"] = json!(notes.join(" "));
     }
     ok(out.to_string())
+}
+
+/// The best lines of the journal (`memory/history.jsonl`) for some words.
+async fn journal_lines(state: &AppState, query: &str, after: Option<i64>, before: Option<i64>) -> Vec<Value> {
+    let workspace = state.config.read().await.agents.defaults.workspace.clone();
+    let query = query.to_string();
+    tokio::task::spawn_blocking(move || {
+        // The best ones, in the order they were written; with dates to keep to, more to choose from.
+        let found = crate::memory::MemoryStore::new(&workspace).search_history(&query, if after.is_none() && before.is_none() { 3 } else { 30 });
+        let in_time = |stamp: &str| {
+            let at = chrono::DateTime::parse_from_rfc3339(stamp).map(|d| d.timestamp_millis()).ok().or_else(|| crate::cron_jobs::parse_local_datetime(&stamp.replace(' ', "T")).ok());
+            at.map_or(after.is_none() && before.is_none(), |at| after.is_none_or(|a| at >= a) && before.is_none_or(|b| at < b))
+        };
+        found.iter().rev().filter(|e| in_time(&e.timestamp)).take(3).map(|e| json!({ "date": e.timestamp, "text": excerpt(&e.summary, &query, 300) })).collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub async fn read_session(state: &AppState, current: &str, args: &Value) -> ToolExecutionResult {
@@ -598,11 +623,22 @@ fn schema_text(v: &Value, out: &mut String) {
     }
 }
 
-/// BM25 rank of MCP tool definitions for a query. Returns definition indexes.
-pub fn rank_tools(defs: &[Value], query: &str) -> Vec<usize> {
+/// How many of the ranked ones are likely meant: those that come near the
+/// best, three at most. Their whole definitions stay in the conversation.
+fn meant(ranked: &[(f64, usize)]) -> usize {
+    ranked.iter().take(3).filter(|(s, _)| *s * 2.0 >= ranked[0].0).count()
+}
+
+/// BM25 rank of tool definitions for a query, by their indexes.
+fn scored(defs: &[Value], query: &str) -> Vec<(f64, usize)> {
+    /// Words that stand in every description and tell nothing.
+    const SMALL: &[&str] = &[
+        "a", "an", "the", "to", "me", "my", "in", "on", "at", "of", "for", "and", "or", "is", "it", "its", "with", "by", "from", "i", "you", "your", "do", "can", "how", "what", "this", "that", "be", "as", "if", "tool", "tools", "use", "using", "want", "need", "please", "some", "all", "la", "và", "va", "cho", "của",
+        "cua", "tôi", "toi", "mình", "minh", "một", "mot", "các", "cac", "để", "de", "với", "voi", "có", "co", "là", "cái", "cai",
+    ];
     let q = query.trim();
     if let Some(i) = defs.iter().position(|d| d.pointer("/function/name").and_then(Value::as_str) == Some(q)) {
-        return vec![i];
+        return vec![(1.0, i)];
     }
     let docs: Vec<Vec<String>> = defs
         .iter()
@@ -619,7 +655,9 @@ pub fn rank_tools(defs: &[Value], query: &str) -> Vec<usize> {
         .collect();
     let n = docs.len() as f64;
     let avg = docs.iter().map(Vec::len).sum::<usize>() as f64 / n.max(1.0);
-    let qt = tokens(q);
+    let all = tokens(q);
+    let telling: Vec<String> = all.iter().filter(|t| !SMALL.contains(&t.as_str())).cloned().collect();
+    let qt = if telling.is_empty() { all } else { telling };
     let mut scores: Vec<(f64, usize)> = Vec::new();
     for (i, doc) in docs.iter().enumerate() {
         let mut score = 0.0;
@@ -640,7 +678,8 @@ pub fn rank_tools(defs: &[Value], query: &str) -> Vec<usize> {
         }
     }
     scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scores.into_iter().take(10).map(|(_, i)| i).collect()
+    scores.truncate(10);
+    scores
 }
 
 pub async fn tool_search(state: &AppState, args: &Value) -> ToolExecutionResult {
@@ -649,12 +688,12 @@ pub async fn tool_search(state: &AppState, args: &Value) -> ToolExecutionResult 
         return err("query must not be empty");
     }
     let defs = state.mcp.openai_tool_definitions().await;
-    let ranked = rank_tools(&defs, &q);
-    let tools: Vec<Value> = ranked.iter().take(5).map(|&i| {
+    let ranked = scored(&defs, &q);
+    let tools: Vec<Value> = ranked.iter().take(meant(&ranked)).map(|&(_, i)| {
         let f = &defs[i]["function"];
         json!({"name": f["name"], "description": f["description"], "parameters": f["parameters"]})
     }).collect();
-    let others: Vec<Value> = ranked.iter().skip(5).map(|&i| defs[i]["function"]["name"].clone()).collect();
+    let others: Vec<Value> = ranked.iter().skip(meant(&ranked)).map(|&(_, i)| defs[i]["function"]["name"].clone()).collect();
     let mut out = json!({"tools": tools, "other_matches": others});
     if ranked.is_empty() {
         out["hint"] = json!("Try the MCP server name, an operation, or a parameter name.");
@@ -682,19 +721,36 @@ pub async fn tool_search_in(state: &AppState, deferred: &[Value], args: &Value) 
         json!({"name": f["name"], "description": f["description"], "parameters": f["parameters"]})
     };
     if let Some(list) = q.strip_prefix("select:") {
-        let wanted: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
-        let found: Vec<Value> = defs.iter().filter(|d| wanted.contains(&name_of(d).as_str())).map(schema).collect();
-        let missing: Vec<&str> = wanted.iter().copied().filter(|w| !defs.iter().any(|d| name_of(d) == *w)).collect();
+        // Tools the request lists already may be asked for as well.
+        let cfg = state.config.read().await.clone();
+        let mut listed = super::tool_definitions_for_scope(state, &cfg, Some(&crate::state::WorkspaceScope::from_default(&cfg))).await;
+        listed.extend([crate::ask_user::tool_definition()]);
+        let mut found: Vec<Value> = Vec::new();
+        let mut missing: Vec<&str> = Vec::new();
+        for w in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            let get = |defs: &[Value]| super::repair::resolve_name(defs, w).and_then(|n| defs.iter().find(|d| name_of(d) == n)).map(schema);
+            if let Some(t) = get(&defs) {
+                found.push(t);
+            } else if let Some(mut t) = get(&listed) {
+                t["note"] = json!("listed directly: call it by its name");
+                found.push(t);
+            } else {
+                missing.push(w);
+            }
+        }
         let mut out = json!({ "tools": found, "how": "Run one with call_tool: {\"name\": its name, \"arguments\": {…its parameters}}." });
         if !missing.is_empty() {
             out["not_found"] = json!(missing);
         }
         return ok(out.to_string());
     }
-    let ranked = rank_tools(&defs, &q);
-    let tools: Vec<Value> = ranked.iter().take(5).map(|&i| schema(&defs[i])).collect();
-    let others: Vec<Value> = ranked.iter().skip(5).map(|&i| defs[i]["function"]["name"].clone()).collect();
+    let ranked = scored(&defs, &q);
+    let tools: Vec<Value> = ranked.iter().take(meant(&ranked)).map(|&(_, i)| schema(&defs[i])).collect();
+    let others: Vec<Value> = ranked.iter().skip(meant(&ranked)).map(|&(_, i)| defs[i]["function"]["name"].clone()).collect();
     let mut out = json!({"tools": tools, "other_matches": others, "how": "Run one with call_tool: {\"name\": its name, \"arguments\": {…its parameters}}."});
+    if !out["other_matches"].as_array().is_none_or(Vec::is_empty) {
+        out["how"] = json!(format!("{} The parameters of another match: tool_search with \"select:its name\".", out["how"].as_str().unwrap_or("")));
+    }
     if ranked.is_empty() {
         let all: Vec<String> = defs.iter().map(name_of).collect();
         out["hint"] = json!(format!("Nothing matched. Tools there are: {}.", all.join(", ")));
@@ -713,7 +769,7 @@ pub async fn call_tool(state: &AppState, args: &Value) -> ToolExecutionResult {
     match state.mcp.call_prefixed_tool(name, arguments).await {
         Some(Ok(out)) => super::mcp_result(out),
         Some(Err(e)) => ToolExecutionResult::error(e),
-        None => err("Tool not available through call_tool. Search for it with tool_search in this run."),
+        None => err(&format!("there is no tool '{name}'. Tools you see in your list are called by their name, others are found with tool_search.")),
     }
 }
 
@@ -745,7 +801,7 @@ mod tests {
                 for i in 0..n {
                     let content = if i == 12 || n == 1 { "Đặt khách sạn ở Đà Lạt, hai đêm".to_string() } else { format!("tin {i}") };
                     let role = if i % 3 == 2 { "tool" } else if i % 3 == 1 { "assistant" } else { "user" };
-                    db.append_message(key, &crate::db::StoredMessage { role: role.into(), content, tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: now - 1000 + i }).unwrap();
+                    db.append_message(key, &crate::db::StoredMessage { role: role.into(), content, tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: now - 1000 + i, unseen: None }).unwrap();
                 }
             }
         }
@@ -789,7 +845,7 @@ mod tests {
             db.ensure_session(key, None, None).unwrap();
             db.update_metadata(key, |m| m.extend(meta.as_object().unwrap().clone())).unwrap();
             db.rename_session(key, &format!("lương {key}")).unwrap();
-            db.append_message(key, &crate::db::StoredMessage { role: "user".into(), content: text.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: 1_000 }).unwrap();
+            db.append_message(key, &crate::db::StoredMessage { role: "user".into(), content: text.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: 1_000, unseen: None }).unwrap();
         }
         let find = async |current: &str, query: &str| {
             let v: Value = serde_json::from_str(&search_sessions(&state, current, &json!({ "query": query })).await.output).unwrap();
@@ -815,6 +871,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_journal_is_searched_along_with_the_chats() {
+        let root = std::env::temp_dir().join(format!("pb-journal-{}", uuid::Uuid::new_v4().simple()));
+        let mut cfg = Config::default();
+        cfg.agents.defaults.workspace = root.join("ws").to_string_lossy().to_string();
+        std::fs::create_dir_all(root.join("ws/memory")).unwrap();
+        std::fs::write(root.join("ws/memory/history.jsonl"), "{\"cursor\":\"1\",\"timestamp\":\"2026-11-02 09:00\",\"session_key\":\"\",\"summary\":\"Chốt giá thuê văn phòng 12 triệu\"}\n{\"cursor\":\"2\",\"timestamp\":\"2026-11-03 09:00\",\"session_key\":\"\",\"summary\":\"Mua máy in\"}\n").unwrap();
+        let state = AppState::new(cfg, crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        state.db.lock().unwrap().ensure_session("telegram:-100", None, None).unwrap();
+        state.db.lock().unwrap().update_metadata("telegram:-100", |m| m.extend(json!({ "channel": "telegram", "channel_target": { "chat_id": "-100" }, "channel_group": true }).as_object().unwrap().clone())).unwrap();
+        let find = async |current: &str, args: Value| serde_json::from_str::<Value>(&search_sessions(&state, current, &args).await.output).unwrap();
+        let v = find("websocket:me", json!({ "query": "gia thue van phong" })).await;
+        assert!(v["journal"][0]["text"].as_str().unwrap().contains("12 triệu") && v["journal"].as_array().unwrap().len() == 1, "{v}");
+        assert!(v["note"].as_str().unwrap().contains("only the journal"), "{v}");
+        assert!(find("websocket:me", json!({ "query": "van phong", "after": "2026-11-03" })).await.get("journal").is_none());
+        assert!(find("websocket:me", json!({})).await.get("journal").is_none());
+        assert!(find("telegram:-100", json!({ "query": "van phong" })).await.get("journal").is_none(), "it is the owner's");
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn select_also_gives_tools_that_are_listed() {
+        let root = std::env::temp_dir().join(format!("pb-select-{}", uuid::Uuid::new_v4().simple()));
+        let cfg = Config::default();
+        let state = AppState::new(cfg.clone(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let held = super::super::offer(super::super::tool_definitions_for_scope(&state, &cfg, Some(&crate::state::WorkspaceScope::from_default(&cfg))).await, false, &[], false).deferred;
+        let v: Value = serde_json::from_str(&tool_search_in(&state, &held, &json!({ "query": "select:cron, TodoWrite,apply_patch,nothing_like_it" })).await.output).unwrap();
+        let names: Vec<&str> = v["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!((names, &v["not_found"]), (vec!["cron", "todo_write", "apply_patch"], &json!(["nothing_like_it"])));
+        assert!(v["tools"][0].get("note").is_none() && v["tools"][1]["note"].as_str().unwrap().contains("call it by its name"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn my_knows_the_version() {
         let root = std::env::temp_dir().join(format!("pb-my-{}", uuid::Uuid::new_v4().simple()));
         let state = AppState::new(Config::default(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
@@ -831,6 +922,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn rank_tools(defs: &[Value], query: &str) -> Vec<usize> {
+        scored(defs, query).into_iter().map(|(_, i)| i).collect()
+    }
+
     #[test]
     fn bm25_ranks_matching_tool_first() {
         let defs = vec![
@@ -840,5 +935,27 @@ mod tests {
         assert_eq!(rank_tools(&defs, "read file"), vec![1]);
         assert_eq!(rank_tools(&defs, "issue")[0], 0);
         assert_eq!(rank_tools(&defs, "mcp_fs_readFile"), vec![1]);
+    }
+
+    /// Small words find nothing, and only what comes near the best is given
+    /// with all its parameters.
+    #[test]
+    fn a_search_for_tools_brings_the_one_that_is_meant() {
+        let tool = |name: &str, what: &str| json!({"function": {"name": name, "description": what, "parameters": {"properties": {}}}});
+        let defs = vec![
+            tool("cron", "Reminders and scheduled jobs: remind the user at a time, run a task every day"),
+            tool("create_goal", "Set a goal for me to reach at the end of the work, if the user asks for it"),
+            tool("present_plan", "Show the plan to the user and wait at it"),
+            tool("ui_theme", "Change the colours and the theme of the app"),
+        ];
+        let best = |q: &str| {
+            let r = scored(&defs, q);
+            r.iter().take(meant(&r)).map(|(_, i)| defs[*i]["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(best("remind me at 8"), ["cron"]);
+        assert_eq!(best("change theme"), ["ui_theme"]);
+        assert_eq!(best("cron"), ["cron"]);
+        assert!(!best("at a").is_empty(), "nothing else to go by");
+        assert!(best("weather").is_empty());
     }
 }

@@ -1119,7 +1119,7 @@ async fn run_runtime(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let output = tokio::time::timeout(timeout, cmd.output())
+    let output = tokio::time::timeout(timeout, crate::proc::output(&mut cmd, None))
         .await
         .map_err(|_| {
             format!(

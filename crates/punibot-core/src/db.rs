@@ -19,6 +19,35 @@ pub struct StoredMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<String>>,
     pub created_at_ms: i64,
+    /// What only the model gets of it.
+    #[serde(skip)]
+    pub unseen: Option<Unseen>,
+}
+
+/// What went to the model with a message and is not part of the chat: a later
+/// turn sends it again, so that it begins as this one did and the provider
+/// finds all of it in its cache.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Unseen {
+    /// What the app put behind the user's words, in the same message.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub added: String,
+    /// Notes of the app that followed the message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Pictures attached to it, each with a mark of what it showed: the file may
+    /// be another one later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<(String, String)>,
+    /// The model that wrote the message, and its thoughts before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thoughts: Option<(String, String)>,
+}
+
+impl Unseen {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +158,8 @@ impl DbStore {
                  duration_ms INTEGER NOT NULL
              );",
         )?;
+        // Added in December 2026; there already in a newer database.
+        let _ = conn.execute("ALTER TABLE rs_messages ADD COLUMN unseen TEXT", []);
         // Columns added later (cache writes, failed requests).
         for col in ["cache_write_tokens", "failed"] {
             let _ = conn.execute(&format!("ALTER TABLE rs_usage ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"), []);
@@ -304,24 +335,46 @@ impl DbStore {
     pub fn append_message(&self, key: &str, msg: &StoredMessage) -> rusqlite::Result<()> {
         let tc = msg.tool_calls.as_ref().map(|v| v.to_string());
         let media = msg.media.as_ref().and_then(|v| serde_json::to_string(v).ok());
+        let unseen = msg.unseen.as_ref().filter(|u| !u.is_empty()).and_then(|u| serde_json::to_string(u).ok());
         self.change(|c| {
             c.execute(
-                "INSERT INTO rs_messages (session_key, role, content, tool_calls, tool_call_id, name, media, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![key, msg.role, msg.content, tc, msg.tool_call_id, msg.name, media, msg.created_at_ms],
+                "INSERT INTO rs_messages (session_key, role, content, tool_calls, tool_call_id, name, media, created_at_ms, unseen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![key, msg.role, msg.content, tc, msg.tool_call_id, msg.name, media, msg.created_at_ms, unseen],
             )
         })?;
         Ok(())
     }
 
+    /// The oldest `upto` messages of a chat are never sent as they are again
+    /// (a checkpoint stands for them): what only the model got of them goes.
+    pub fn forget_unseen(&self, key: &str, upto: usize) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE rs_messages SET unseen = NULL WHERE unseen IS NOT NULL AND id IN (SELECT id FROM rs_messages WHERE session_key = ?1 ORDER BY id LIMIT ?2)",
+            params![key, upto as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps a note of the app for the model behind the newest message.
+    pub fn note_behind(&self, key: &str, text: &str) -> rusqlite::Result<()> {
+        let row = self.conn.query_row("SELECT id, unseen FROM rs_messages WHERE session_key = ?1 ORDER BY id DESC LIMIT 1", params![key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)));
+        let Ok((id, old)) = row else { return Ok(()) };
+        let mut u: Unseen = old.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        u.notes.push(text.to_string());
+        self.conn.execute("UPDATE rs_messages SET unseen = ?2 WHERE id = ?1", params![id, serde_json::to_string(&u).unwrap_or_default()])?;
+        Ok(())
+    }
+
     pub fn get_messages(&self, key: &str) -> rusqlite::Result<Vec<StoredMessage>> {
         let mut stmt = self.conn.prepare(
-            "SELECT role, content, tool_calls, tool_call_id, name, media, created_at_ms
+            "SELECT role, content, tool_calls, tool_call_id, name, media, created_at_ms, unseen
              FROM rs_messages WHERE session_key = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![key], |r| {
             let tc: Option<String> = r.get(2)?;
             let media_s: Option<String> = r.get(5)?;
+            let unseen: Option<String> = r.get(7)?;
             Ok(StoredMessage {
                 role: r.get(0)?,
                 content: r.get(1)?,
@@ -330,6 +383,7 @@ impl DbStore {
                 name: r.get(4)?,
                 media: media_s.and_then(|s| serde_json::from_str(&s).ok()),
                 created_at_ms: r.get(6)?,
+                unseen: unseen.and_then(|s| serde_json::from_str(&s).ok()),
             })
         })?;
         rows.collect()
@@ -777,7 +831,7 @@ mod tests {
         let db = DbStore::open(&path).unwrap();
         let key = "websocket:a";
         db.ensure_session(key, None, None).unwrap();
-        let say = |role: &str, text: &str| db.append_message(key, &StoredMessage { role: role.into(), content: text.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: 5 }).unwrap();
+        let say = |role: &str, text: &str| db.append_message(key, &StoredMessage { role: role.into(), content: text.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: 5, unseen: None }).unwrap();
         let event = |turn: Option<&str>, kind: &str, text: &str| db.append_thread_event(key, turn, 1, &json!({ "event": kind, "text": text }), 5).unwrap();
         let texts = || db.get_messages(key).unwrap().into_iter().map(|m| m.content).collect::<Vec<_>>();
         let silent = |t: &str| t == "NO_REPLY";

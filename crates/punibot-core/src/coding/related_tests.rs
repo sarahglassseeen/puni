@@ -34,7 +34,7 @@ pub fn commands(kind: &ProjectKind, files: &[PathBuf]) -> Vec<String> {
 }
 
 /// `file` below `root`, with forward slashes.
-fn relative(root: &Path, file: &Path) -> Option<String> {
+pub(super) fn relative(root: &Path, file: &Path) -> Option<String> {
     let clean = |p: &Path| PathBuf::from(crate::workspaces::clean_win_path(p));
     let (root, file) = (clean(root), clean(file));
     if !crate::workspaces::path_is_within(&root, &file) {
@@ -135,8 +135,10 @@ fn rust(root: &Path, files: &[(&PathBuf, String)]) -> Vec<String> {
 // ------------------------------------------------------------------ Python
 
 /// The project's own Python when it has an environment, else the one on PATH.
+/// With forward slashes: Git Bash takes a backslash for an escape and would
+/// not find it, PowerShell reads both.
 fn python_program(root: &Path) -> &'static str {
-    [r".venv\Scripts\python.exe", r"venv\Scripts\python.exe", ".venv/bin/python", "venv/bin/python"].into_iter().find(|p| root.join(p).is_file()).unwrap_or("python")
+    [".venv/Scripts/python.exe", "venv/Scripts/python.exe", ".venv/bin/python", "venv/bin/python"].into_iter().find(|p| root.join(p).is_file()).unwrap_or("python")
 }
 
 fn is_python_test(stem: &str) -> bool {
@@ -183,6 +185,39 @@ fn python(root: &Path, files: &[(&PathBuf, String)]) -> Vec<String> {
         return Vec::new();
     }
     vec![format!("{} -m pytest -q --tb=short -p no:cacheprovider {}", python_program(root), tests.join(" "))]
+}
+
+/// Tests of Python files that belong to no project PUNI knows (nothing but
+/// `calc.py` and `test_calc.py` in a folder): where, and the command. A test
+/// file that uses only `unittest` runs with that, which comes with Python.
+pub fn loose(files: &[PathBuf], project: &Path) -> Vec<(PathBuf, String)> {
+    let mut out: Vec<(PathBuf, Vec<String>, bool)> = Vec::new();
+    for file in files.iter().filter(|f| f.is_file() && f.extension().is_some_and(|e| e.eq_ignore_ascii_case("py"))) {
+        if super::project::kind_for_file(file).is_some() {
+            continue;
+        }
+        let Some(parent) = file.parent() else { continue };
+        let root = git_root(parent).unwrap_or_else(|| if crate::workspaces::path_is_within(project, file) { project.to_path_buf() } else { parent.to_path_buf() });
+        let name = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let test = if is_python_test(name) { Some(file.clone()) } else { python_test_for(&root, file, name) };
+        let Some((test, rel)) = test.and_then(|t| relative(&root, &t).map(|r| (t, r))) else { continue };
+        let text = read(&test);
+        let plain = text.contains("unittest") && !text.contains("pytest");
+        match out.iter_mut().find(|(r, ..)| *r == root) {
+            Some((_, tests, all_plain)) => {
+                add(tests, quoted(&rel));
+                *all_plain &= plain;
+            }
+            None => out.push((root, vec![quoted(&rel)], plain)),
+        }
+    }
+    out.into_iter()
+        .map(|(root, tests, plain)| {
+            let (python, tests) = (python_program(&root), tests.join(" "));
+            let command = if plain { format!("{python} -m unittest -q {tests}") } else { format!("{python} -m pytest -q --tb=short -p no:cacheprovider {tests}") };
+            (root, command)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------- Go
@@ -335,7 +370,7 @@ mod tests {
         assert_eq!(p.run(&["shop/price.py", "shop/__init__.py", "tests/test_shop.py"]), run("'shop/price_test.py' 'tests/test_shop.py'"));
         assert_eq!(p.run(&["shop/tax.py", "tests/conftest.py"]), Vec::<String>::new());
         p.put(".venv/Scripts/python.exe", "");
-        assert!(p.run(&["shop/price.py"])[0].starts_with(r".venv\Scripts\python.exe -m pytest"));
+        assert!(p.run(&["shop/price.py"])[0].starts_with(".venv/Scripts/python.exe -m pytest"));
         p.put("manage.py", "");
         assert_eq!(p.run(&["shop/price.py"]), Vec::<String>::new(), "Django's tests need its runner");
         p.put("pytest.ini", "[pytest]\nDJANGO_SETTINGS_MODULE = shop.settings\n");
@@ -343,6 +378,18 @@ mod tests {
         // A package the PC does not have is no fault of the code; a module of the project is.
         assert_eq!(missing_package(&p.0, "E   ModuleNotFoundError: No module named 'numpy.linalg'").as_deref(), Some("numpy"));
         assert_eq!(missing_package(&p.0, "E   ModuleNotFoundError: No module named 'shop.basket'"), None);
+    }
+
+    #[test]
+    fn python_without_a_project() {
+        let p = Project::new(&[("calc.py", ""), ("test_calc.py", "import calc\ndef test_a(): pass\n"), ("tools/money.py", ""), ("tests/test_money.py", "import unittest\n"), ("bare.py", "")]);
+        let at = |f: &[&str]| loose(&f.iter().map(|f| p.0.join(f)).collect::<Vec<_>>(), &p.0);
+        assert_eq!(at(&["calc.py", "test_calc.py"]), [(p.0.clone(), "python -m pytest -q --tb=short -p no:cacheprovider 'test_calc.py'".to_string())]);
+        assert_eq!(at(&["tools/money.py"]), [(p.0.clone(), "python -m unittest -q 'tests/test_money.py'".to_string())]);
+        assert!(at(&["bare.py"]).is_empty());
+        // With a manifest it is an ordinary project.
+        p.put("pyproject.toml", "");
+        assert!(at(&["calc.py"]).is_empty());
     }
 
     #[test]

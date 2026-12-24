@@ -152,7 +152,7 @@ pub async fn run_hook(hook: &Hook, event: &str, tool: &str, cwd: &str, input: &V
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = match cmd.spawn() {
+    let mut child = match crate::proc::spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => return HookOutcome { decision: Decision::None, context: String::new(), error: Some(format!("could not start: {e}")) },
     };

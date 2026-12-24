@@ -14,6 +14,7 @@ use super::{err, file_state, ok, shell_pick, ToolCtx, ToolExecutionResult};
 use crate::coding::command_risk::{self, Dialect, Place, Reader, Risk};
 use crate::config::{Config, ExecToolConfig};
 use crate::exec_sessions::{self, end_of, format_poll, ExecSessionManager, ExecSpec, Poll, Report, Wait};
+use crate::rules::Closed;
 use crate::state::{AppState, WorkspaceScope};
 use crate::workspaces::{path_is_within, resolve_scoped_path};
 
@@ -218,43 +219,40 @@ fn b(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// The tool's description: which shells there are, and their traps.
+/// The tool's description: which shell runs what, and how long a call takes.
 pub fn exec_description() -> String {
-    let have = super::shell_env::shells();
-    let mut t = String::from("Run a command on the user's Windows PC. ");
-    match (&have.bash, &have.pwsh) {
-        (Some(_), p) => {
-            t.push_str("The shell follows from the syntax: POSIX commands (&&, heredocs, | tail, rm -rf …) run in Git Bash, PowerShell syntax in ");
-            t.push_str(if p.is_some() { "PowerShell 7. " } else { "Windows PowerShell 5.1. " });
-            t.push_str("Do not mix the two in one command. In Git Bash write paths with forward slashes (C:/x or /c/x). ");
-        }
-        (None, Some(_)) => t.push_str("Commands run in PowerShell 7 (no Bash: no heredocs, head, grep, export). "),
-        (None, None) => t.push_str("Commands run in Windows PowerShell 5.1 (no Bash: no heredocs, head, grep, export). "),
+    describe(&super::shell_env::shells())
+}
+
+fn describe(have: &super::shell_env::Shells) -> String {
+    let mut t = String::from("Run a command on the user's Windows PC. It starts in the project's folder: no cd needed, relative paths work. ");
+    let power = if have.pwsh.is_some() { "PowerShell 7" } else { "Windows PowerShell 5.1" };
+    if have.bash.is_some() {
+        t.push_str(&format!(
+            "Commands run in Git Bash: write normal Bash (&&, pipes, heredocs, curl, python -c '…') with forward slashes in paths (C:/x). A command in PowerShell syntax (cmdlets, $env:X) runs directly in {power}: do not wrap it in powershell -Command, and do not mix the two. "
+        ));
+    } else {
+        t.push_str(&format!("Commands run in {power} (no Bash: no heredocs, head, grep, export). Put paths in single quotes, escape with a backtick (not a backslash), and write text with quotes to a file instead of passing it to a program. "));
     }
-    t.push_str(
-        "In PowerShell put paths in single quotes, escape with a backtick (not a backslash), and write text with quotes to a file instead of passing it to a program. \
-         The call waits until the command ends, up to yield_time_ms (default 120 s). What takes longer goes on in the background and you get a message with the result when it ends: never poll, sleep or start it again. \
-         Servers return once they are up. Use the file tools, not the shell, to read, search and edit files.",
-    );
+    t.push_str("What takes longer than yield_time_ms goes on in the background and you get a message when it ends: never poll, sleep or repeat it. Start a server in a call of its own, without & or nohup: it returns once it is up. Read, search and edit files with the file tools.");
     t
 }
 
 pub fn exec_parameters(ex: &ExecToolConfig) -> Value {
-    let default = if ex.max_runtime == 0 { "unlimited".to_string() } else { format!("{}s", ex.max_runtime) };
     json!({
         "type": "object",
         "properties": {
             "command": { "type": "string", "description": "The command. One call per independent command; chain steps that depend on each other." },
-            "working_dir": { "type": "string", "description": "Folder to run in (default: the working directory). Use this instead of cd." },
+            "working_dir": { "type": "string", "description": "Another folder to run in (default: the project's folder)" },
             "background": { "type": "boolean", "description": "Do not wait: return after a moment and report when it ends" },
             "yield_time_ms": { "type": ["integer", "null"], "minimum": 0, "maximum": exec_sessions::MAX_YIELD_MS,
-                "description": "How long to wait before the command goes on in the background (default 120000)" },
+                "description": format!("How long to wait, in milliseconds (default {}). After that it goes on in the background; it is not killed", exec_sessions::DEFAULT_YIELD_MS) },
             "max_runtime": { "type": "integer", "minimum": 1, "maximum": ex.max_runtime_limit,
-                "description": format!("Seconds after which the command is killed (default {default}, at most {}s)", ex.max_runtime_limit) },
+                "description": "Kill the command after this many seconds: only for one that may hang" },
             "shell": { "type": ["string", "null"], "description": "Only to force a shell: 'powershell', 'bash' or 'cmd'" },
             "stdin": { "type": "boolean", "description": "Keep stdin open, to type into the program with exec_session" },
             "max_output_chars": { "type": ["integer", "null"], "minimum": 1000, "maximum": exec_sessions::MAX_OUTPUT_CHARS,
-                "description": "Characters of output to return (default 16000); the rest is saved to a file" }
+                "description": "Output to return (default 16000); the rest is kept in a file" }
         },
         "required": ["command"]
     })
@@ -266,6 +264,9 @@ enum Woke {
     Time,
     /// A server printed that it is up.
     Ready,
+    /// Nobody knew it for a server, but it printed that it listens and has
+    /// been quiet since.
+    LooksUp,
     /// The user wrote meanwhile.
     Message,
     /// The user pressed Stop.
@@ -276,8 +277,22 @@ fn user_waits(state: &AppState, chat_id: &str) -> bool {
     state.pending.lock().unwrap().get(chat_id).is_some_and(|v| v.iter().any(|i| i.origin == crate::agent::InputOrigin::User))
 }
 
+/// How long a command that said it is ready must be quiet to count as a server.
+const QUIET: Duration = Duration::from_secs(5);
+
+/// What a wait may end with, besides the end of the command.
+#[derive(Clone, Copy, PartialEq)]
+enum Expect<'a> {
+    Nothing,
+    Text(&'a str),
+    /// A server: it is waited for until it is up.
+    Server,
+    /// Something nobody here knows; it may turn out to be a server.
+    Anything,
+}
+
 /// Waits for a session; a message from the user or Stop ends the wait early.
-async fn wait_for(cx: &ToolCtx<'_>, id: &str, ms: u64, needle: Option<&str>, server: bool) -> Woke {
+async fn wait_for(cx: &ToolCtx<'_>, id: &str, ms: u64, expect: Expect<'_>) -> Woke {
     let Some(watch) = cx.state.exec_sessions.watch(id).await else { return Woke::Done };
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let stopped = || cx.cancel.is_some_and(|c| *c.borrow());
@@ -291,10 +306,13 @@ async fn wait_for(cx: &ToolCtx<'_>, id: &str, ms: u64, needle: Option<&str>, ser
         if cx.wakes && user_waits(cx.state, cx.chat_id) {
             return Woke::Message;
         }
-        if needle.is_some_and(|n| watch.output_has(|o| o.contains(n))) {
+        if matches!(expect, Expect::Text(n) if watch.output_has(|o| o.contains(n))) {
             return Woke::Ready;
         }
-        if server && watch.output_has(shell_pick::says_ready) {
+        if expect == Expect::Anything && watch.quiet_since_ready().is_some_and(|q| q >= QUIET) {
+            return Woke::LooksUp;
+        }
+        if expect == Expect::Server && watch.output_has(shell_pick::says_ready) {
             // A moment more for the lines that follow (and for an early crash).
             tokio::time::sleep(Duration::from_millis(700)).await;
             return if watch.is_done() { Woke::Done } else { Woke::Ready };
@@ -312,6 +330,9 @@ async fn wait_for(cx: &ToolCtx<'_>, id: &str, ms: u64, needle: Option<&str>, ser
 
 /// What the model should know about a command that goes on.
 fn goes_on(woke: &Woke, cx: &ToolCtx<'_>, id: &str, server: bool, waited: f64) -> String {
+    if matches!(woke, Woke::LooksUp) {
+        return format!("It printed that it is listening and has been quiet since, so it looks like a server that is up; it keeps running. End it with exec_session: session_id {id}, terminate=true. If it is not a server, wait for it with until_exit=true.");
+    }
     let mut t = match woke {
         Woke::Message => "The user sent a message, so the wait ended early; the command goes on in the background.".to_string(),
         Woke::Ready if server => "The server is up and keeps running in the background.".to_string(),
@@ -328,23 +349,77 @@ fn goes_on(woke: &Woke, cx: &ToolCtx<'_>, id: &str, server: bool, waited: f64) -
     t
 }
 
+/// Where a command may have found closed files: the project, the folder it
+/// began in and those its line goes to.
+fn places(cx: &ToolCtx<'_>, command: &str, dialect: Dialect, began: &Path) -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from(&cx.scope.project_path), began.to_path_buf()];
+    if cx.closed.is_some() {
+        out.extend(command_risk::runs(command, dialect, Some(began)).into_iter().filter_map(|r| r.cwd));
+        out.dedup();
+    }
+    out
+}
+
+/// [`places`] for a command that runs already. To be asked before its result is
+/// taken: an ended one is forgotten then.
+async fn places_of(cx: &ToolCtx<'_>, id: &str) -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from(&cx.scope.project_path)];
+    if cx.closed.is_none() {
+        return out;
+    }
+    if let Some((command, began)) = cx.state.exec_sessions.begun(id).await {
+        let dialect = shell_pick::pick(&command, None).map_or(Dialect::PowerShell, |p| p.dialect());
+        out = places(cx, &command, dialect, &began);
+    }
+    // A shell that is typed into may have gone on.
+    out.extend(exec_sessions::typing(id).and_then(|t| t.cwd));
+    out
+}
+
+/// What a command printed, without what the owner's rules keep closed. While it
+/// runs, a line that may be the beginning of such a text waits for its end.
+async fn covered(mgr: &ExecSessionManager, closed: Option<&Arc<Closed>>, folders: Vec<PathBuf>, id: &str, mut p: Poll) -> Poll {
+    let Some(c) = closed.filter(|_| !p.output.is_empty()).cloned() else { return p };
+    if p.done {
+        p.output = c.screened(std::mem::take(&mut p.output), folders, false).await;
+        return p;
+    }
+    let text = std::mem::take(&mut p.output);
+    let done = tokio::task::spawn_blocking(move || {
+        let list: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
+        c.screen_running(&text, &list)
+    });
+    if let Ok((shown, held)) = done.await {
+        p.output = shown;
+        if !held.is_empty() {
+            mgr.put_back(id, &held).await;
+        }
+    }
+    p
+}
+
 /// Gives the model the result of a command that ended in the background.
-fn report_when_done(state: Arc<AppState>, id: String) {
+fn report_when_done(state: Arc<AppState>, id: String, closed: Option<Arc<Closed>>, folders: Vec<PathBuf>) {
     tokio::spawn(async move {
         let Some(watch) = state.exec_sessions.watch(&id).await else { return };
         state.exec_sessions.will_report(&id).await;
         watch.done().await;
         // Whoever is waiting for it right now gets it first.
         tokio::time::sleep(Duration::from_millis(1_500)).await;
-        let Some(f) = state.exec_sessions.take_finished(&id).await else { return };
+        let Some(mut f) = state.exec_sessions.take_finished(&id).await else { return };
+        f.poll = covered(&state.exec_sessions, closed.as_ref(), folders, &id, f.poll).await;
         let command: String = f.command.chars().take(400).collect();
         let how = end_of(&f.poll);
         let text = format!(
             "[Background command finished. This is an automatic message, not the user.]\nCommand: {command}\nsession_id: {id}\n{}",
-            format_poll(&id, &f.poll, 6_000)
+            [format_poll(&id, &f.poll, 6_000)].into_iter().chain(f.poll.told.lines.iter().cloned()).collect::<Vec<_>>().join("\n\n")
         );
         let first: String = command.lines().next().unwrap_or("").chars().take(80).collect();
-        let shown = if crate::island::ui_vi() { format!("Lệnh chạy nền đã xong: {first} ({how})") } else { format!("Background command finished: {first} ({how})") };
+        let mut shown = if crate::island::ui_vi() { format!("Lệnh chạy nền đã xong: {first} ({how})") } else { format!("Background command finished: {first} ({how})") };
+        // What was stopped or undone is for the owner, too.
+        for n in &f.poll.told.notices {
+            shown.push_str(&format!("\n{n}"));
+        }
         match f.report {
             Report::Drop => {}
             Report::Hold => state.add_note(&f.owner, text),
@@ -362,10 +437,12 @@ fn result(id: &str, p: &Poll, command: &str, dialect: Dialect, max_chars: usize,
     let mut out = format_poll(id, p, max_chars);
     let mut failed = p.done && p.exit_code != Some(0);
     if let (true, Some(code)) = (p.done, p.exit_code.filter(|c| *c != 0 || command.to_lowercase().contains("robocopy"))) {
-        if code == 141 && dialect == Dialect::Posix {
+        // (Python says 120 for it.)
+        if (code == 141 || code == 120 && command.contains('|')) && dialect == Dialect::Posix {
             failed = false;
-            out.push_str("\n(141: the program was cut off by the next one in the pipe, as with | head; not a failure)");
-        } else if let Some(m) = shell_pick::exit_meaning(command, code, dialect) {
+            let skipped = if command.split_once('|').is_some_and(|(_, rest)| rest.contains("&&")) { ", and what stands behind && did not run" } else { "" };
+            out.push_str(&format!("\n({code}: the next program in the pipe, as with | head, had read enough and cut this one off: not a failure, but it has not finished{skipped})"));
+        } else if let Some(m) = shell_pick::exit_meaning(command, code, dialect, &p.output) {
             failed = false;
             if code != 0 {
                 out.push_str(&format!("\n({m})"));
@@ -375,7 +452,7 @@ fn result(id: &str, p: &Poll, command: &str, dialect: Dialect, max_chars: usize,
     for n in notes {
         out.push_str(&format!("\n({n})"));
     }
-    ToolExecutionResult { is_error: failed, ..ok(out) }
+    ToolExecutionResult { is_error: failed, told: p.told.clone(), ..ok(out) }
 }
 
 pub async fn exec(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult {
@@ -393,7 +470,7 @@ pub async fn exec(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult {
         return ToolExecutionResult::error(blocked);
     }
     let cwd: PathBuf = match working_dir {
-        Some(wd) => match resolve_scoped_path(wd, cx.scope) {
+        Some(wd) => match crate::workspaces::resolve_file(wd, cx.scope) {
             Ok(p) if p.is_dir() => p,
             Ok(_) => return err(&format!("working_dir is not a directory: {wd}")),
             Err((_, m)) => return err(&format!("{m}{WORKSPACE_NOTE}")),
@@ -403,27 +480,46 @@ pub async fn exec(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult {
     if !cwd.is_dir() {
         return err(&format!("the working directory {} does not exist", cwd.display()));
     }
-    let runtime = n(args, "max_runtime").or_else(|| n(args, "timeout")).map(|r| r.min(ex.max_runtime_limit as u64)).unwrap_or(ex.max_runtime as u64);
-    let picked = match shell_pick::pick(command, shell) {
+    let mut picked = match shell_pick::pick(command, shell) {
         Ok(p) => p,
         Err(e) => return err(&e),
     };
     let dialect = picked.dialect();
     let server = shell_pick::is_server(command);
-    let background = b(args, "background");
+    if let Some(net) = cx.net.filter(|_| server) {
+        net.serves();
+    }
+    // `server &`: in a session of its own it can be watched and stopped.
+    let sent_away = if dialect == Dialect::Posix { shell_pick::detached(&picked.command) } else { None };
+    // Where its output goes to a file, nobody sees that it is up.
+    let unseen = sent_away.is_some() && command.contains('>');
+    let background = b(args, "background") || sent_away.is_some();
+    // A server, or what was sent to the background, runs until it is ended:
+    // the general limit is for commands somebody waits for.
+    let runtime = match n(args, "max_runtime") {
+        Some(r) => r.min(ex.max_runtime_limit as u64),
+        None if server || background => 0,
+        None => ex.max_runtime as u64,
+    };
+    picked.command = sent_away.unwrap_or(picked.command);
     let max_chars = n(args, "max_output_chars").map(|v| v as usize).unwrap_or(exec_sessions::DEFAULT_MAX_OUTPUT_CHARS);
     let before = file_state::before_command(cx.reader);
+    let mut env = build_env(ex);
+    if let Some(c) = cx.closed {
+        c.git_env(&cwd, &mut env);
+    }
     let spec = ExecSpec {
         command: picked.command,
         shell: picked.kind,
         cwd: PathBuf::from(crate::workspaces::clean_win_path(&cwd)),
-        env: build_env(ex),
+        env,
         max_runtime: if runtime == 0 { None } else { Some(Duration::from_secs(runtime)) },
         idle_timeout: ex.idle_timeout as u64,
         idle_terminate: ex.idle_action == "terminate",
         // Without it a program that asks something would wait for ever.
         keep_stdin: b(args, "stdin"),
         owner: cx.session_key.to_string(),
+        net: cx.net.cloned(),
     };
     let (keeps_stdin, stands) = (spec.keep_stdin, spec.cwd.clone());
     let id = match mgr.start(spec).await {
@@ -436,33 +532,63 @@ pub async fn exec(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult {
         let cwd = command_risk::placed(command, dialect, Some(&stands)).1.filter(|_| !low.contains("/k") && !low.contains("-noexit"));
         exec_sessions::set_typing(&id, exec_sessions::Typing { command: command.to_string(), dialect, cwd, begun: String::new() });
     }
-    let wait = n(args, "yield_time_ms").unwrap_or(match (background, server) {
+    let given = n(args, "yield_time_ms");
+    let wait = given.unwrap_or(match (background, server) {
+        _ if unseen => 3_000,
         (true, false) => 1_500,
         (_, true) => 20_000,
         _ => exec_sessions::DEFAULT_YIELD_MS,
     });
-    let woke = wait_for(cx, &id, wait.min(exec_sessions::MAX_YIELD_MS), None, server).await;
+    let expect = match (server, given) {
+        (true, _) => Expect::Server,
+        (_, None) => Expect::Anything,
+        _ => Expect::Nothing,
+    };
+    let woke = wait_for(cx, &id, wait.min(exec_sessions::MAX_YIELD_MS), expect).await;
     if matches!(woke, Woke::Stopped) {
-        let _ = mgr.terminate(&id).await;
-        return err("the user stopped this command; it may have done part of its work");
+        let told = mgr.terminate(&id).await.map(|p| p.told).unwrap_or_default();
+        return ToolExecutionResult { told, ..err("the user stopped this command; it may have done part of its work") };
     }
     let p = match mgr.collect(&id).await {
         Ok(p) => p,
         Err(e) => return err(&e),
     };
-    let (changed, mut notes) = after_command(cx, &before);
-    if let Some(n) = picked.note {
-        notes.insert(0, n.to_string());
-    }
+    let folders = places(cx, command, dialect, &stands);
+    let p = covered(mgr, cx.closed, folders.clone(), &id, p).await;
+    let (changed, notes) = after_command(cx, &before);
     let mut r = result(&id, &p, command, dialect, max_chars, notes);
     r.touched = changed;
+    if r.is_error {
+        for hint in hints(&p.output, picked.note, &stands, ex) {
+            r.output.push_str(&format!("\n({hint})"));
+        }
+    }
     if !p.done {
+        if let Some(net) = cx.net.filter(|_| matches!(woke, Woke::LooksUp)) {
+            net.serves();
+        }
         r.output.push_str(&format!("\n{}", goes_on(&woke, cx, &id, server, p.elapsed_s)));
         if cx.wakes {
-            report_when_done(cx.state.clone(), id);
+            report_when_done(cx.state.clone(), id, cx.closed.cloned(), folders);
         }
     }
     r
+}
+
+/// What may explain why a command failed: the shell PUNI chose and where it
+/// ran, a variable that was kept from it, a Python that is not there.
+fn hints(output: &str, shell: Option<&str>, folder: &Path, ex: &ExecToolConfig) -> Vec<String> {
+    let mut out: Vec<String> = shell.map(|s| format!("ran in {s}, in {}", folder.to_string_lossy().replace('\\', "/"))).into_iter().collect();
+    if let Some(name) = super::shell_env::withheld(ex).into_iter().find(|n| n.len() > 5 && output.contains(n.as_str())) {
+        out.push(format!("{name} is set on this PC, but kept from commands; the user can allow it in tools.exec.allowedEnvKeys"));
+    }
+    if output.contains("Python was not found; run without arguments") {
+        out.push(match super::shell_env::python3() {
+            super::shell_env::Python3::Is(name) => format!("Python is installed; here it is called {name}, not python3"),
+            _ => "Python is not installed on this PC".into(),
+        });
+    }
+    out
 }
 
 /// Files the conversation knows that the command changed (a formatter, a
@@ -479,8 +605,9 @@ fn after_command(cx: &ToolCtx<'_>, before: &file_state::Snapshot) -> (Vec<PathBu
     (changed, notes)
 }
 
-/// Run a trusted command (the user's own `!cmd`, a check) to completion.
-pub async fn run_to_completion(mgr: &ExecSessionManager, cfg: &Config, cwd: &str, command: &str, timeout_secs: u64) -> (bool, String) {
+/// Run a trusted command (the user's own `!cmd`) to completion; `net`: one that
+/// is not the user's own, kept to the rules.
+pub async fn run_to_completion(mgr: &ExecSessionManager, cfg: &Config, cwd: &str, command: &str, timeout_secs: u64, net: Option<Arc<crate::rules::net::Net>>) -> (bool, String) {
     let picked = match shell_pick::pick(command, None) {
         Ok(p) => p,
         Err(e) => return (false, e),
@@ -495,13 +622,17 @@ pub async fn run_to_completion(mgr: &ExecSessionManager, cfg: &Config, cwd: &str
         idle_terminate: false,
         keep_stdin: false,
         owner: String::new(),
+        net,
     };
     let id = match mgr.start(spec).await {
         Ok(id) => id,
         Err(e) => return (false, e),
     };
     match mgr.interact(&id, None, false, Wait::UntilExit((timeout_secs.max(5) + 5) * 1000)).await {
-        Ok(p) => (p.done && p.exit_code == Some(0), format_poll(&id, &p, exec_sessions::MAX_OUTPUT_CHARS)),
+        Ok(p) => (
+            p.done && p.exit_code == Some(0) && p.told.broke.is_empty(),
+            [format_poll(&id, &p, exec_sessions::MAX_OUTPUT_CHARS)].into_iter().chain(p.told.lines).collect::<Vec<_>>().join("\n\n"),
+        ),
         Err(e) => (false, e),
     }
 }
@@ -510,16 +641,16 @@ pub fn exec_session_parameters() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "session_id": { "type": "string", "description": "Session ID returned by exec." },
-            "input": { "type": ["string", "null"], "description": "Text to send to stdin (end it with \\n)." },
-            "close_stdin": { "type": "boolean", "description": "Close stdin after sending input." },
-            "terminate": { "type": "boolean", "description": "End the command." },
-            "wait_for": { "type": ["string", "null"], "description": "Return when this text appears in the output." },
-            "until_exit": { "type": "boolean", "description": "Wait until the command ends (at most timeout_ms)." },
-            "timeout_ms": { "type": ["integer", "null"], "description": "Longest wait: 5 s for a look at the output, 30 s for wait_for, 10 min for until_exit." },
-            "max_output_chars": { "type": ["integer", "null"], "minimum": 1000, "maximum": exec_sessions::MAX_OUTPUT_CHARS, "description": "Characters of output to return (default 16000)." }
+            "session_id": { "type": "string", "description": "From exec" },
+            "input": { "type": ["string", "null"], "description": "Text for its stdin (end it with \\n)" },
+            "close_stdin": { "type": "boolean" },
+            "terminate": { "type": "boolean" },
+            "wait_for": { "type": ["string", "null"], "description": "Return when the output holds this text" },
+            "until_exit": { "type": "boolean", "description": "Wait until it ends" },
+            "timeout_ms": { "type": ["integer", "null"], "description": "Longest wait (default 5 s; 30 s with wait_for, 10 min with until_exit)" },
+            "max_output_chars": { "type": ["integer", "null"], "minimum": 1000, "maximum": exec_sessions::MAX_OUTPUT_CHARS }
         },
-        "required": ["session_id"]
+        "required": []
     })
 }
 
@@ -530,8 +661,9 @@ pub async fn exec_session(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult
     };
     let max_chars = n(args, "max_output_chars").map(|v| v as usize).unwrap_or(exec_sessions::DEFAULT_MAX_OUTPUT_CHARS);
     if b(args, "terminate") {
+        let folders = places_of(cx, id).await;
         return match mgr.terminate(id).await {
-            Ok(p) => ok(format_poll(id, &p, max_chars)),
+            Ok(p) => ToolExecutionResult { told: p.told.clone(), ..ok(format_poll(id, &covered(mgr, cx.closed, folders, id, p).await, max_chars)) },
             Err(e) => err(&e),
         };
     }
@@ -549,10 +681,12 @@ pub async fn exec_session(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult
             return ToolExecutionResult::error(why);
         }
     }
+    let mut unread = None;
     if input.is_some() || close {
         // Send it; the wait below is the interruptible one.
-        if let Err(e) = mgr.send(id, input, close).await {
-            return err(&e);
+        match mgr.send(id, input, close).await {
+            Ok(said) => unread = said,
+            Err(e) => return err(&e),
         }
         if let Some(t) = typed {
             t.sent(id);
@@ -567,12 +701,17 @@ pub async fn exec_session(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult
     } else {
         timeout.unwrap_or(if input.is_some() { 1_500 } else { exec_sessions::DEFAULT_POLL_MS }).min(exec_sessions::MAX_YIELD_MS)
     };
-    let woke = wait_for(cx, id, ms, needle, false).await;
+    let woke = wait_for(cx, id, ms, needle.map_or(Expect::Nothing, Expect::Text)).await;
+    let folders = places_of(cx, id).await;
     match mgr.collect(id).await {
         Ok(p) => {
+            let p = covered(mgr, cx.closed, folders, id, p).await;
             let (changed, notes) = after_command(cx, &before);
             let mut r = result(id, &p, "", Dialect::PowerShell, max_chars, notes);
             r.touched = changed;
+            if let Some(said) = unread {
+                r.output.push_str(&format!("\n({said})"));
+            }
             if !p.done {
                 match woke {
                     Woke::Message => r.output.push_str("\nThe user sent a message, so the wait ended early; the command goes on."),
@@ -650,6 +789,164 @@ mod tests {
         assert!(typed("exec-none", "x", &scope).is_none());
     }
 
+    /// A chat in a folder of its own, to run commands in.
+    struct Chat {
+        root: PathBuf,
+        cfg: Config,
+        state: Arc<AppState>,
+        scope: WorkspaceScope,
+    }
+
+    impl Chat {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("puni-exec-test-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut cfg = Config::default();
+            cfg.agents.defaults.workspace = root.to_string_lossy().into_owned();
+            let state = AppState::new(cfg.clone(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+            Self { scope: WorkspaceScope::new(&root.to_string_lossy(), true), root, cfg, state }
+        }
+
+        async fn run(&self, args: Value) -> ToolExecutionResult {
+            let cx = ToolCtx { state: &self.state, cfg: &self.cfg, scope: &self.scope, session_key: "websocket:t", chat_id: "t", reader: "t", cancel: None, wakes: false, approved: true, closed: None, net: None };
+            if args.get("session_id").is_some() { exec_session(&cx, &args).await } else { exec(&cx, &args).await }
+        }
+    }
+
+    impl Drop for Chat {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn session(output: &str) -> String {
+        output.split("session_id: ").nth(1).unwrap_or_else(|| panic!("{output}")).split_whitespace().next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn closed_files_of_the_folder_a_command_stands_in_are_known_later_too() {
+        let c = Chat::new();
+        let (own, other) = (c.root.join("own"), c.root.join("other"));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(".env"), "API_KEY=made-up-value-123\n").unwrap();
+        let closed = Closed::of(&crate::rules::parse("## A\nCấm đọc: .env", "RULES.md")).unwrap();
+        let scope = WorkspaceScope::new(&own.to_string_lossy(), false);
+        let cx = ToolCtx { state: &c.state, cfg: &c.cfg, scope: &scope, session_key: "websocket:t", chat_id: "t", reader: "t", cancel: None, wakes: false, approved: true, closed: Some(&closed), net: None };
+        // (Whether it may run at all is judged elsewhere.)
+        for (then, dir) in [("Set-Location ..\\other; Get-Content .env", &own), ("Get-Content .env", &other)] {
+            let begun = exec(&cx, &json!({ "command": format!("Start-Sleep -Milliseconds 900; {then}"), "working_dir": dir.to_string_lossy(), "yield_time_ms": 250 })).await.output;
+            let out = exec_session(&cx, &json!({ "session_id": session(&begun), "until_exit": true })).await.output;
+            assert!(out.contains("API_KEY=(left out: .env)"), "{then}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_description_says_which_shell_runs_what() {
+        let bash = super::super::shell_env::Shells { pwsh: None, bash: Some("bash.exe".into()) };
+        let t = describe(&bash);
+        assert!(t.contains("run in Git Bash") && t.contains("Windows PowerShell 5.1") && t.contains("no cd needed") && t.split_whitespace().count() <= 125, "{} {t}", t.split_whitespace().count());
+        assert!(!describe(&Default::default()).contains("Git Bash"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_jobs_of_the_lab_run() {
+        if super::super::shell_env::shells().bash.is_none() {
+            return;
+        }
+        let c = Chat::new();
+        std::fs::write(c.root.join("mayin.ini"), "a=1\r\n").unwrap();
+        std::fs::write(c.root.join("check.mjs"), "").unwrap();
+        let here = c.root.to_string_lossy().replace('\\', "/");
+        let slash = format!("/{}{}", here[..1].to_lowercase(), &here[2..]);
+        let (a, b, d, e, f, g) = tokio::join!(
+            c.run(json!({ "command": format!("cd \"{here}\" && python -c \"print(\\\"hi\\\")\" && cat -A mayin.ini") })),
+            c.run(json!({ "command": format!("cd \"{slash}\" && powershell -NoProfile -Command \"Compress-Archive -Path 'mayin*.ini' -DestinationPath 'a.zip' -Force; (Get-Item a.zip) | % {{ $_.Name }}\"") })),
+            c.run(json!({ "command": "powershell -NoProfile -Command \"Add-Type -AssemblyName System.IO.Compression.FileSystem; \\$z='x'; 'entries: ' + \\$z.Length\"" })),
+            c.run(json!({ "command": "node -e '\nconst q = \"?a=1\";\nconsole.log(\"http://localhost:3499/api/items\" + q)'" })),
+            c.run(json!({ "command": "cat nothing.txt" })),
+            c.run(json!({ "command": "Get-Item nothing.txt", "shell": "powershell" })),
+        );
+        assert!(!a.is_error && a.output.starts_with("hi\na=1^M$\n"), "{}", a.output);
+        assert!(!b.is_error && b.output.starts_with("a.zip\n"), "{}", b.output);
+        assert!(!d.is_error && d.output.starts_with("entries: 1\n"), "{}", d.output);
+        assert!(!e.is_error && e.output.starts_with("http://localhost:3499/api/items?a=1\n"), "{}", e.output);
+        assert!(f.is_error && f.output.contains(&format!("(ran in Git Bash, in {here})")), "{}", f.output);
+        assert!(g.is_error && !g.output.contains("(ran in"), "the model chose it: {}", g.output);
+        let r = c.run(json!({ "command": "rm check.mjs; ls" })).await;
+        assert!(!r.is_error && !c.root.join("check.mjs").exists() && !r.output.contains("ran in"), "{}", r.output);
+        // Switches of Windows programs, and a search without a match.
+        let (a, b, d) = tokio::join!(c.run(json!({ "command": "echo a && findstr /n a mayin.ini" })), c.run(json!({ "command": "cmd /c \"echo hi\" | head -1" })), c.run(json!({ "command": "grep -rn nothere mayin.ini | head -5" })));
+        let r = c.run(json!({ "command": "node -e 'console.log(process.argv[1])' /api/items && tree /A | tail -1 && cmd /c 'echo %OS%' | head -1" })).await;
+        assert!(!r.is_error && r.output.starts_with("/api/items\n") && r.output.contains("\nWindows_NT\n"), "{}", r.output);
+        assert!(a.output.starts_with("a\n1:a=1\n") && b.output.starts_with("hi\n") && !d.is_error && d.output.contains("(no output)") && d.output.contains("Exit code: 0"), "{} {} {}", a.output, b.output, d.output);
+        // What stands behind `| head` runs as Bash has it, and a failure in
+        // front of it still counts.
+        let long = "seq 1 200000 > big.txt; ";
+        let (a, b, d) = tokio::join!(
+            c.run(json!({ "command": format!("{long}grep 1 big.txt | head -1 && echo NEXT; if grep 1 big.txt | head -1; then echo found; else echo no; fi") })),
+            c.run(json!({ "command": "node -e 'console.log(1); process.exit(3)' | tail -1 && echo no" })),
+            c.run(json!({ "command": "node -e 'console.log(\"1 failed\"); process.exit(1)' | grep failed" })),
+        );
+        assert!(!a.is_error && a.output.starts_with("1\nNEXT\n1\nfound\n"), "{}", a.output);
+        assert!(b.is_error && b.output.starts_with("1\n") && b.output.contains("Exit code: 3"), "{}", b.output);
+        assert!(d.is_error && !d.output.contains("nothing matched"), "{}", d.output);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_ends_without_ending_the_command() {
+        if super::super::shell_env::shells().bash.is_none() {
+            return;
+        }
+        let c = Chat::new();
+        let slow = async {
+            let r = c.run(json!({ "command": "sleep 3; echo done", "yield_time_ms": 500 })).await;
+            assert!(r.output.contains("Process running"), "{}", r.output);
+            let r = c.run(json!({ "session_id": session(&r.output), "until_exit": true })).await;
+            assert!(r.output.contains("done") && r.output.contains("Exit code: 0"), "{}", r.output);
+        };
+        // A server sent to the background stays in a session.
+        let away = async {
+            let r = c.run(json!({ "command": "nohup ping -n 60 127.0.0.1 &" })).await;
+            let id = session(&r.output);
+            assert!(c.state.exec_sessions.list(None).await.to_string().contains(&id));
+            assert!(c.run(json!({ "session_id": id, "terminate": true })).await.output.contains("terminated"));
+        };
+        // One nobody knew for a server, and one that only talks like it.
+        let up = async {
+            let r = c.run(json!({ "command": "echo 'listening on http://localhost:1'; sleep 60" })).await;
+            assert!(r.output.contains("looks like a server"), "{}", r.output);
+            let _ = c.state.exec_sessions.terminate(&session(&r.output)).await;
+        };
+        let talks = async {
+            let r = c.run(json!({ "command": "for i in 1 2 3 4 5 6 7; do echo \"localhost:$i\"; sleep 1; done; exit 3" })).await;
+            assert!(r.output.contains("Exit code: 3"), "{}", r.output);
+        };
+        tokio::join!(slow, away, up, talks);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn git_does_not_wait_for_an_editor() {
+        let c = Chat::new();
+        let git = "git init -q . && git config core.editor 'sleep 60' && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m one && git -c user.name=a -c user.email=a@b commit -q --amend --allow-empty";
+        let r = c.run(json!({ "command": git, "yield_time_ms": 40_000 })).await;
+        assert!(r.output.contains("Exit code: 0"), "{}", r.output);
+    }
+
+    #[test]
+    fn a_failure_is_explained() {
+        std::env::set_var("PUNI_TEST_SHOP_API_KEY", "x");
+        let ex = ExecToolConfig::default();
+        let h = hints("KeyError: 'PUNI_TEST_SHOP_API_KEY'", Some("Git Bash"), Path::new(r"C:\a b"), &ex);
+        assert_eq!(h[0], "ran in Git Bash, in C:/a b");
+        assert!(h[1].contains("PUNI_TEST_SHOP_API_KEY is set on this PC") && h[1].contains("allowedEnvKeys"), "{h:?}");
+        assert!(hints("boom", None, Path::new("C:/"), &ex).is_empty());
+        assert!(hints("Python was not found; run without arguments to install", None, Path::new("C:/"), &ex)[0].starts_with("Python is "));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn typing_is_no_way_around_the_guard() {
         let root = std::env::temp_dir().join(format!("puni-typing-{}", uuid::Uuid::new_v4().simple()));
@@ -658,7 +955,24 @@ mod tests {
         cfg.agents.defaults.workspace = root.to_string_lossy().into_owned();
         let state = AppState::new(cfg.clone(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
         let scope = WorkspaceScope::new(&root.to_string_lossy(), true);
-        let cx = |approved: bool| ToolCtx { state: &state, cfg: &cfg, scope: &scope, session_key: "websocket:t", chat_id: "t", reader: "t", cancel: None, wakes: false, approved };
+        let cx = |approved: bool| ToolCtx { state: &state, cfg: &cfg, scope: &scope, session_key: "websocket:t", chat_id: "t", reader: "t", cancel: None, wakes: false, approved, closed: None, net: None };
+        // A program that reads nothing keeps a long text waiting, and nobody else.
+        let deaf = exec(&cx(true), &json!({ "command": "ping -n 30 127.0.0.1", "stdin": true, "yield_time_ms": 300 })).await.output;
+        let id = deaf.split("session_id: ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or_else(|| panic!("{deaf}")).to_string();
+        let text = "x".repeat(200_000);
+        let long = json!({ "session_id": id, "input": text, "timeout_ms": 200 });
+        let (context, other) = (cx(true), cx(true));
+        let began = std::time::Instant::now();
+        let (typed, beside) = tokio::join!(exec_session(&context, &long), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let r = exec(&other, &json!({ "command": "echo beside" })).await.output;
+            (r, began.elapsed())
+        });
+        assert!(typed.output.contains("has not read all of that text"), "{}", typed.output);
+        assert!(beside.0.contains("beside") && beside.1.as_secs() < 5, "{beside:?}");
+        let ended = exec_session(&cx(true), &json!({ "session_id": id, "terminate": true })).await.output;
+        assert!(began.elapsed().as_secs() < 20, "{ended}");
+
         let started = exec(&cx(true), &json!({ "command": "cmd", "stdin": true, "yield_time_ms": 300 })).await.output;
         let id = started.split("session_id: ").nth(1).unwrap_or_else(|| panic!("{started}")).split_whitespace().next().unwrap().to_string();
         let say = |approved: bool, text: &str| {

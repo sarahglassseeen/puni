@@ -181,9 +181,10 @@ async fn find(state: &AppState, session_key: &str, said: &[String], answer: &str
         return None;
     }
     let title = clean(&a.text)?;
-    // A name never carries a phrase the owner's rules forbid.
-    let rules = crate::rules::Settings::load(&cfg).guard_for(crate::rules::in_app(session_key), None).map(|g| g.rules).unwrap_or_default();
-    crate::rules::forbidden_in(&title, &rules).is_empty().then_some(title)
+    // A name never carries what the owner's rules forbid.
+    let rules = crate::rules::of_chat(state, &cfg, session_key).await;
+    let title = crate::rules::mend(&title, &rules, "", crate::rules::Spot::Aside);
+    (!title.trim().is_empty() && crate::rules::forbidden_in(&title, &rules).is_empty()).then_some(title)
 }
 
 /// Sets the name, unless somebody gave the chat another one in the meantime.

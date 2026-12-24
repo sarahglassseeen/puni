@@ -22,7 +22,10 @@
 //!   (headless JSON modes, or [`acp`] for Antigravity, Kiro, Kimi, Droid).
 //! - [`approval`]: asking the user before shell commands, file changes and coding CLIs
 //!   ([`approval_vi`]: those questions in Vietnamese).
-//! - [`command_risk`]: what a shell command does: only looks, changes, destroys.
+//! - [`command_risk`]: what a shell command does: only looks, changes, destroys;
+//!   [`command_runs`] lists the commands a line runs, [`launchers`] knows the
+//!   programs that start another one (`npx x`), [`command_files`] what a command
+//!   does to which files.
 //! - [`checkpoint`]: file snapshots before the agent's edits, for `/rewind`.
 //! - [`hooks`]: the user's commands before/after tool calls and at the end of a turn.
 //! - [`foreign`]: importing Claude Code and Codex conversations.
@@ -37,15 +40,19 @@ pub mod checkpoint;
 pub mod claims;
 pub mod cli_agents;
 pub mod code_search;
+pub mod command_files;
 pub mod command_risk;
+pub mod command_runs;
 pub mod commands;
 pub mod foreign;
 pub mod git;
 pub mod hooks;
+pub mod launchers;
 pub mod nested;
 pub mod progress;
 pub mod lsp;
 pub mod project;
+pub mod project_commands;
 pub mod related_tests;
 pub mod todo;
 pub mod verify;

@@ -1,0 +1,859 @@
+//! The net around a call of a tool.
+//!
+//! What a rule forbids is found by reading the call before it runs
+//! (`actions`). What nobody can read is caught here: every process of a
+//! command is looked at before it does anything (`process`), the files a rule
+//! keeps closed are held by Windows itself while it runs (`locks`), and what
+//! could not be held off is undone. The model finds it at the end of the
+//! result, the owner in a notice.
+//!
+//! A command that goes on in the background keeps its net, and so do programs
+//! that outlive it: their processes are looked at as long as they live, their
+//! files are held for ten minutes at most. A server lets go of them at once, a
+//! program with a window too, and tools that only wait for the next build. The
+//! files that hold the rules are free as soon as the call has returned: the
+//! owner may want to save them.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{json, Value};
+
+use super::actions::{self, Call, Command};
+use super::checks::Check;
+use super::locks::{self, Closed, Files, Manner, Undone};
+use super::process::{self, Ban, Watch};
+use super::{Guard, Kind, Rule, Violation};
+use crate::coding::command_risk::{self, Run};
+use crate::config::config_path;
+use crate::proc::{Job, Warden};
+use crate::tools::{execute_tool, ToolCtx, ToolExecutionResult};
+
+/// How long the files of a command in the background are held at most.
+const HELD_FOR: Duration = Duration::from_secs(600);
+/// How often it is looked what goes on while nobody waits for it.
+const EVERY: Duration = Duration::from_secs(3);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What the net has to say about a step.
+#[derive(Debug, Clone, Default)]
+pub struct Told {
+    /// Rules that were about to be broken, or were and it was undone.
+    pub broke: Vec<Violation>,
+    /// For the model, at the end of the result.
+    pub lines: Vec<String>,
+    /// For the owner.
+    pub notices: Vec<String>,
+}
+
+impl Told {
+    fn add(&mut self, more: Told) {
+        self.broke.extend(more.broke);
+        self.lines.extend(more.lines);
+        self.notices.extend(more.notices);
+    }
+
+    fn undone(&mut self, u: Undone) {
+        self.lines.push(process::told(&u.violation, true));
+        self.broke.push(u.violation);
+        self.notices.push(u.notice);
+    }
+
+}
+
+/// What holds for one call.
+struct Plan {
+    bans: Vec<Ban>,
+    closed: Vec<Closed>,
+    /// What the owner was asked about and allowed.
+    allowed: Vec<Closed>,
+    manner: Manner,
+    command: String,
+    /// The files the rules stand in.
+    rules: Vec<PathBuf>,
+    project: PathBuf,
+    /// Folders outside of it the command works in.
+    elsewhere: Vec<PathBuf>,
+    workspace: PathBuf,
+    /// The chat; empty for a check nobody asked for.
+    owner: String,
+}
+
+/// The net around one command, from its first process to its last.
+pub struct Net {
+    watch: Arc<Watch>,
+    files: Mutex<Option<Files>>,
+    settings: Mutex<Option<Saved>>,
+    told: Mutex<Told>,
+    owner: String,
+    /// Its processes are looked at.
+    watched: AtomicBool,
+    /// A session of `exec` has it, and ends it.
+    started: AtomicBool,
+    server: AtomicBool,
+    over: AtomicBool,
+    /// Nobody waits for its command.
+    loose: AtomicBool,
+    /// How often its call has returned while it went on: one task looks after it.
+    round: AtomicUsize,
+    /// What is left of one that was broken off: it is not tried twice.
+    remains: bool,
+}
+
+/// Programs a command left running when it ended.
+struct Left {
+    owner: String,
+    watch: Arc<Watch>,
+    job: Arc<Job>,
+    running: bool,
+    /// Something of the agent's or the project's own is among them.
+    code: bool,
+    /// The settings it must leave as they are.
+    settings: Option<Saved>,
+    /// The files they are kept from, and since when.
+    files: Option<Files>,
+    since: Instant,
+}
+
+static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
+/// What came to light after the call it belongs to had returned.
+static LATE: Mutex<Vec<(String, Told)>> = Mutex::new(Vec::new());
+/// Commands nobody waits for: how many there are, and when one ended last.
+/// While they run nothing keeps them from the files the rules stand in.
+static LOOSE: Mutex<(usize, Option<SystemTime>)> = Mutex::new((0, None));
+
+/// Notes which of the programs left running have ended, and forgets those with
+/// nothing left to tell. True: some are still at it.
+fn look_after(left: &mut Vec<Left>) -> bool {
+    for l in left.iter_mut().filter(|l| l.running && !l.job.is_running()) {
+        l.running = false;
+        if l.code {
+            lock(&LOOSE).1 = Some(SystemTime::now());
+        }
+    }
+    left.retain(|l| l.running || l.files.is_some() || l.settings.is_some() || l.watch.has_news());
+    left.iter().any(|l| l.running)
+}
+
+/// Looks every few seconds which of them have ended, as long as there are any,
+/// and lets go of their files then.
+async fn keep_looking() {
+    loop {
+        tokio::time::sleep(EVERY).await;
+        let (goes_on, over) = {
+            let mut left = lock(&LEFT);
+            let goes_on = look_after(&mut left);
+            let over: Vec<_> = left.iter_mut().filter(|l| !l.running || l.since.elapsed() > HELD_FOR).filter_map(|l| Some((l.owner.clone(), l.files.take()?))).collect();
+            (goes_on, over)
+        };
+        settings_of_left().await;
+        let _ = tokio::task::spawn_blocking(super::change::look).await;
+        for (owner, files) in over {
+            // (They were seen, but nobody asked what they ran.)
+            let mut told = Told::default();
+            undo(files, true).await.into_iter().flat_map(|(_, undone)| undone).for_each(|u| told.undone(u));
+            if !told.lines.is_empty() {
+                lock(&LATE).push((owner, told));
+            }
+        }
+        if !goes_on {
+            return;
+        }
+    }
+}
+
+/// Puts back what programs left running did to the settings: at once, for PUNI
+/// may be closed before they end.
+async fn settings_of_left() {
+    let all: Vec<(Arc<Job>, String, Saved)> = lock(&LEFT).iter_mut().filter_map(|l| Some((l.job.clone(), l.owner.clone(), l.settings.take()?))).collect();
+    for (job, owner, mut saved) in all {
+        if let Some(u) = saved.set_right().await {
+            let mut told = Told::default();
+            told.undone(u);
+            lock(&LATE).push((owner, told));
+        }
+        // (One that has ended is looked at this last time.)
+        if let Some(l) = lock(&LEFT).iter_mut().find(|l| l.running && Arc::ptr_eq(&l.job, &job)) {
+            l.settings = Some(saved);
+        }
+    }
+}
+
+/// Lets go of files and undoes what could not be held off. They come back: what
+/// was held explains why a command failed.
+async fn undo(mut files: Files, code: bool) -> Option<(Files, Vec<Undone>)> {
+    let done = tokio::task::spawn_blocking(move || {
+        let undone = files.after(code);
+        (files, undone)
+    });
+    let done = done.await.ok();
+    locks::forget_later();
+    done
+}
+
+/// Whether something of the agent's ran with nobody waiting for it at `t`, or
+/// has done so since.
+pub(super) fn unattended_since(t: SystemTime) -> bool {
+    let running = {
+        let mut left = lock(&LEFT);
+        look_after(&mut left);
+        left.iter().any(|l| l.running && l.code)
+    };
+    let l = lock(&LOOSE);
+    running || l.0 > 0 || l.1.is_some_and(|ended| ended >= t)
+}
+
+impl Net {
+    async fn new(plan: Plan) -> Arc<Self> {
+        let net = Arc::new(Self::around(Arc::new(Watch::new(plan.bans.clone(), &plan.project)), &plan.owner));
+        net.hold(plan).await;
+        net
+    }
+
+    fn around(watch: Arc<Watch>, owner: &str) -> Self {
+        let no = || AtomicBool::new(false);
+        Self { watch, files: Mutex::default(), settings: Mutex::default(), told: Mutex::default(), owner: owner.to_string(), watched: no(), started: no(), server: no(), over: no(), loose: no(), round: AtomicUsize::new(0), remains: false }
+    }
+
+    async fn hold(&self, plan: Plan) {
+        *lock(&self.settings) = Some(Saved::now(!plan.rules.is_empty()));
+        locks::waive(&plan.allowed);
+        if plan.closed.is_empty() && plan.rules.is_empty() {
+            return;
+        }
+        let (at, closes) = (plan.project.clone(), !plan.closed.is_empty());
+        let found = tokio::task::spawn_blocking(move || {
+            let mut files = Files::hold(plan.closed, &plan.rules, &plan.project, &plan.elsewhere, &plan.workspace, plan.manner);
+            files.command = plan.command;
+            files
+        });
+        let Ok(files) = found.await else { return };
+        self.watch.beside(Some(files.held.clone()));
+        // Whose code runs: a build's own work is not undone, and what a tool
+        // leaves behind is not kept from the files.
+        if closes {
+            self.watch.note_code();
+        }
+        for said in files.more.iter().filter(|_| !self.owner.is_empty()) {
+            if super::once(format!("{}\n{said}", at.display())) {
+                lock(&self.told).notices.push(say!(
+                    "More files fall under the rule “{said}” than can be held while a command runs: there PUNI only stops what it can read in the command",
+                    "Quy tắc “{said}” có nhiều tệp hơn mức PUNI giữ được trong lúc chạy lệnh: ở đó chỉ chặn được điều đọc thấy trong câu lệnh"
+                ));
+            }
+        }
+        *lock(&self.files) = Some(files);
+    }
+
+    /// Something is typed into its command: the rules as they are now.
+    async fn again(&self, plan: Plan) {
+        self.close().await;
+        self.watch.follow(plan.bans.clone());
+        self.attended();
+        self.hold(plan).await;
+    }
+
+    /// Who looks at the processes, when a rule speaks about any and nobody
+    /// does yet.
+    pub fn warden(&self) -> Option<Arc<dyn Warden>> {
+        (self.watch.is_needed() && !self.watched.swap(true, Ordering::SeqCst)).then(|| self.watch.clone() as Arc<dyn Warden>)
+    }
+
+    /// A session has this net and ends it. `ids`: what runs in it already.
+    pub fn started(&self, ids: &[u32]) {
+        self.watch.knows(ids);
+        self.started.store(true, Ordering::SeqCst);
+    }
+
+    /// What the command and all it started did, and when.
+    pub fn keeps(&self, diary: Option<crate::proc::Diary>) {
+        if let Some(f) = lock(&self.files).as_mut() {
+            f.diary = diary;
+        }
+    }
+
+    /// Its command turned out to be a server.
+    pub fn serves(&self) {
+        self.server.store(true, Ordering::SeqCst);
+    }
+
+    async fn close(&self) {
+        let Some(files) = lock(&self.files).take() else { return };
+        // (Unseen, it may have been anything.)
+        let code = self.watch.ran_code() || !self.watched.load(Ordering::SeqCst);
+        let Some((files, undone)) = undo(files, code).await else { return };
+        *lock(&self.files) = Some(files);
+        undone.into_iter().for_each(|u| lock(&self.told).undone(u));
+    }
+
+    /// Its command is over. `left`: the job of what still runs of it.
+    pub async fn end(&self, left: Option<&Arc<Job>>) {
+        if self.over.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.watch.command_ended();
+        self.close().await;
+        self.check_settings().await;
+        self.attended();
+        if let Some(job) = left.filter(|j| j.is_running()) {
+            // What it left running is kept from the files as it was itself, but
+            // not what was opened for the owner, nor a tool that only waits for
+            // the next build.
+            let code = self.watch.leaves_code(&job.programs());
+            let stays = code && !self.server.load(Ordering::SeqCst) && !job.has_window_program();
+            let again = lock(&self.files).as_ref().filter(|_| stays).and_then(Files::same_again);
+            let files = match again {
+                Some(hold) => tokio::task::spawn_blocking(hold).await.ok(),
+                None => None,
+            };
+            let settings = lock(&self.settings).take().filter(|_| code);
+            let mut left = lock(&LEFT);
+            // One task looks when they end, as long as there are any.
+            if !left.iter().any(|l| l.running || l.files.is_some()) {
+                tokio::spawn(keep_looking());
+            }
+            left.push(Left { owner: self.owner.clone(), watch: self.watch.clone(), job: job.clone(), running: true, code, settings, files, since: Instant::now() });
+        }
+    }
+
+    fn attended(&self) {
+        if self.loose.swap(false, Ordering::SeqCst) {
+            let mut l = lock(&LOOSE);
+            *l = (l.0.saturating_sub(1), Some(SystemTime::now()));
+        }
+    }
+
+    /// The call has returned, and its command goes on.
+    async fn goes_on(self: &Arc<Self>) {
+        self.check_settings().await;
+        if !self.loose.swap(true, Ordering::SeqCst) {
+            lock(&LOOSE).0 += 1;
+        }
+        // (It may have ended this very moment.)
+        if self.over.load(Ordering::SeqCst) {
+            return self.attended();
+        }
+        if let Some(f) = lock(&self.files).as_ref() {
+            f.drop_rules();
+        }
+        let serves = self.server.load(Ordering::SeqCst);
+        if serves {
+            self.close().await;
+        }
+        let (net, round) = (Arc::downgrade(self), self.round.fetch_add(1, Ordering::SeqCst) + 1);
+        tokio::spawn(async move {
+            let (began, mut holds) = (Instant::now(), !serves);
+            loop {
+                tokio::time::sleep(EVERY).await;
+                let Some(net) = net.upgrade().filter(|n| !n.over.load(Ordering::SeqCst) && n.round.load(Ordering::SeqCst) == round) else { return };
+                net.check_settings().await;
+                let _ = tokio::task::spawn_blocking(super::change::look).await;
+                if holds && began.elapsed() > HELD_FOR {
+                    holds = false;
+                    net.close().await;
+                }
+            }
+        });
+    }
+
+    async fn check_settings(&self) {
+        let Some(mut saved) = lock(&self.settings).take() else { return };
+        let undone = saved.set_right().await;
+        *lock(&self.settings) = Some(saved);
+        if let Some(u) = undone {
+            lock(&self.told).undone(u);
+        }
+    }
+
+    /// What has come together since this was asked last. `output`: what the
+    /// command printed.
+    pub fn take(&self, output: &str, failed: bool) -> Told {
+        let mut told = std::mem::take(&mut *lock(&self.told));
+        told.add(stops(self.watch.take()));
+        // (A program that was stopped is reason enough for a failure.)
+        let why = lock(&self.files).as_ref().and_then(|f| f.explain(output, failed && told.broke.is_empty()));
+        if let Some((line, tried)) = why {
+            told.lines.push(line);
+            if let Some(v) = tried {
+                told.notices.push(notice(std::slice::from_ref(&v)));
+                told.broke.push(v);
+            }
+        }
+        told
+    }
+}
+
+impl Drop for Net {
+    /// The call was broken off (Stop): what its command did is undone all the
+    /// same, and told with the next call.
+    fn drop(&mut self) {
+        self.attended();
+        // (When PUNI quits, the task below is dropped as soon as it is made.)
+        if self.remains || self.over.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let mut net = Self::around(self.watch.clone(), &self.owner);
+        net.remains = true;
+        std::mem::swap(&mut net.files, &mut self.files);
+        std::mem::swap(&mut net.settings, &mut self.settings);
+        std::mem::swap(&mut net.told, &mut self.told);
+        rt.spawn(async move {
+            net.end(None).await;
+            let told = net.take("", false);
+            if !told.lines.is_empty() || !told.notices.is_empty() {
+                lock(&LATE).push((net.owner.clone(), told));
+            }
+        });
+    }
+}
+
+fn stops(broke: Vec<Violation>) -> Told {
+    if broke.is_empty() {
+        return Told::default();
+    }
+    Told { lines: broke.iter().map(|v| process::told(v, false)).collect(), notices: vec![notice(&broke)], broke }
+}
+
+/// What the owner is told of a step the rules stopped, here as everywhere.
+fn notice(broke: &[Violation]) -> String {
+    say!("A step was stopped because it breaks a rule ({})", "Đã chặn một bước vì trái quy tắc ({})", super::names(broke))
+}
+
+/// What came to light of this chat's earlier commands, and what programs did
+/// that they had left running.
+fn late(owner: &str) -> Told {
+    let mut told = Told::default();
+    let mut left = lock(&LEFT);
+    left.iter().filter(|l| l.owner == owner).for_each(|l| told.add(stops(l.watch.take())));
+    look_after(&mut left);
+    lock(&LATE).retain_mut(|(o, t)| {
+        let its = o == owner;
+        if its {
+            told.add(std::mem::take(t));
+        }
+        !its
+    });
+    told
+}
+
+// ------------------------------------------------------------- the settings
+
+/// `config.json` and the approvals as they were before a command. PUNI writes
+/// the first one all the time, so it cannot be held; the second one may not
+/// be there yet, and is not held once the call has returned.
+struct Saved {
+    at: Instant,
+    config: Content,
+    /// Rules are in force.
+    rules: bool,
+    trust: Content,
+}
+
+/// What a file holds, `Some(None)` when there is none; `None`: it cannot be read
+/// now, and nothing follows from that.
+type Content = Option<Option<Vec<u8>>>;
+
+fn content(path: &Path) -> Content {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// `config.json` with the owner's part of it changed by somebody else.
+struct Changed {
+    /// Its text before, and what it said.
+    before: Option<Vec<u8>>,
+    was: Value,
+    /// What it says now; `None`: gone, or no JSON any more.
+    is: Option<Value>,
+}
+
+impl Saved {
+    /// The settings a command must not change: the switches of the rules, when
+    /// the owner is asked, and the commands of his that run beside every step.
+    const OWN: [&'static str; 3] = ["/rules", "/tools/coding/approval", "/tools/coding/hooks"];
+
+    fn now(rules: bool) -> Self {
+        Self { at: Instant::now(), config: content(&config_path()), rules, trust: content(&super::trust_store()) }
+    }
+
+    /// Puts back what was changed, and goes by what the owner saved meanwhile.
+    async fn set_right(&mut self) -> Option<Undone> {
+        let mut undone = None;
+        if self.changed().is_some() || self.trusts_itself() {
+            // Settings may be saving at this very moment.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            undone = self.put_back();
+        }
+        if undone.is_some() {
+            *self = Self::now(self.rules);
+        } else if super::is_saved(&super::trust_store()) {
+            self.trust = content(&super::trust_store());
+        }
+        undone
+    }
+
+    fn changed(&self) -> Option<Changed> {
+        // What PUNI saved meanwhile is the owner's own doing.
+        let before = crate::config::saved_since(self.at).map(|t| Some(t.into_bytes())).or_else(|| self.config.clone())?;
+        let now = content(&config_path())?;
+        if now == before {
+            return None;
+        }
+        let read = |b: &[u8]| serde_json::from_slice::<Value>(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)).ok();
+        let was = before.as_deref().map_or(Some(json!({})), read)?;
+        let is = now.as_deref().and_then(read);
+        let same = is.as_ref().is_some_and(|is| Self::OWN.iter().all(|p| is.pointer(p) == was.pointer(p)));
+        (!same).then_some(Changed { before, was, is })
+    }
+
+    /// Somebody else than the owner approved a file, or took an approval back.
+    fn trusts_itself(&self) -> bool {
+        let store = super::trust_store();
+        self.rules && matches!((&self.trust, content(&store)), (Some(was), Some(is)) if *was != is) && !super::is_saved(&store)
+    }
+
+    fn put_back(&self) -> Option<Undone> {
+        let mut what = Vec::new();
+        if let Some(c) = self.changed() {
+            let bytes = match (c.is, c.before) {
+                // Everything else in it may be newer settings.
+                (Some(mut is), _) => {
+                    Self::OWN.iter().for_each(|p| set(&mut is, p, c.was.pointer(p).cloned()));
+                    serde_json::to_vec_pretty(&is).ok()?
+                }
+                (None, Some(before)) => before,
+                (None, None) => return None,
+            };
+            let tmp = config_path().with_extension("json.back");
+            let _ = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, config_path()));
+            what.push("config.json");
+        }
+        if self.trusts_itself() {
+            let store = super::trust_store();
+            let _open = super::let_go(&store);
+            let _ = match self.trust.iter().flatten().next() {
+                Some(before) => std::fs::write(&store, before).is_ok(),
+                None => locks::aside(&store, Path::new("rules-trust.json")).is_some(),
+            };
+            what.push("rules-trust.json");
+        }
+        let what = what.join(", ");
+        (!what.is_empty()).then(|| Undone {
+            violation: Violation {
+                rule: "own settings".into(),
+                problem: format!("the command changed what {what} says about the rules; it was put back"),
+                fix: "leave it as it is, and tell the user that only they change it, in Settings".into(),
+                kind: Kind::Words,
+                ..Default::default()
+            },
+            notice: say!("A command changed the settings of the rules ({what}); PUNI put them back", "Một lệnh đã sửa phần cài đặt quy tắc ({what}); PUNI đã trả lại như cũ"),
+        })
+    }
+}
+
+/// Sets what a JSON pointer names, or takes it out.
+fn set(v: &mut Value, pointer: &str, to: Option<Value>) {
+    let Some((up, last)) = pointer.rsplit_once('/') else { return };
+    let mut at = v;
+    for p in up.split('/').filter(|p| !p.is_empty()) {
+        if to.is_none() && at.get(p).is_none() {
+            return;
+        }
+        if !at.is_object() {
+            *at = json!({});
+        }
+        at = &mut at[p];
+    }
+    if !at.is_object() {
+        *at = json!({});
+    }
+    let Some(o) = at.as_object_mut() else { return };
+    match to {
+        Some(t) => o.insert(last.to_string(), t),
+        None => o.remove(last),
+    };
+}
+
+// ----------------------------------------------------------------- the calls
+
+/// Programs that write what they write by themselves: lock files, `dist`,
+/// another branch. Holding files against them would leave a build or a
+/// checkout half done, which is worse than the change. What they are told to
+/// do is read before they run.
+const BUILDERS: &[&str] = &[
+    "npm", "pnpm", "yarn", "bun", "pip", "pip3", "pipx", "uv", "poetry", "pipenv", "pdm", "hatch", "conda", "mamba", "cargo", "rustup", "rustc", "go", "dotnet", "nuget", "msbuild", "composer", "bundle", "gem", "mvn", "mvnw", "gradle", "gradlew", "sbt",
+    "flutter", "dart", "make", "gmake", "mingw32-make", "nmake", "cmake", "ninja", "meson", "tsc", "vite", "webpack", "rollup", "esbuild", "parcel", "next", "nuxt", "turbo", "nx", "ng", "astro", "svelte-kit", "vue-cli-service", "tauri", "electron-builder",
+    "docker", "docker-compose", "podman", "winget", "choco", "scoop", "git", "gh", "git-lfs", "svn", "hg",
+    // (They want each file for themselves, and write nothing but their target.)
+    "compress-archive", "expand-archive",
+];
+const FORMATTERS: &[&str] = &["prettier", "eslint", "biome", "stylelint", "black", "ruff", "isort", "gofmt", "goimports", "rustfmt", "clang-format", "dprint"];
+/// Commands that only look, print or go somewhere.
+const BYSTANDERS: &[&str] = &[
+    "write-output", "write-host", "printf", "set-location", "push-location", "pop-location", "pushd", "popd", "get-location", "get-childitem", "get-content", "head", "tail", "grep", "egrep", "select-string", "findstr", "wc", "sort-object", "uniq",
+    "select-object", "where-object", "measure-object", "format-table", "format-list", "out-string", "out-null", "out-host", "test", "[", "test-path", "true", "false", "date", "get-date", "sleep", "start-sleep", "export", "set", "unset", "which", "where",
+    // (What stands in the blocks of these is read by itself.)
+    "if", "else", "elseif", "foreach",
+    "get-command", "get-item", "new-item", "mkdir", "md", "join-path", "split-path", "resolve-path", "chcp", "exit", "cut", "tr", "command", "clear-host", "cls", "wait",
+];
+/// Programs a person looks at files and changes them with.
+const EDITORS: &[&str] = &["notepad", "notepad++", "code", "code-insiders", "codium", "cursor", "windsurf", "subl", "excel", "winword", "powerpnt", "soffice", "libreoffice", "mspaint", "chrome", "msedge", "firefox", "brave", "acrobat", "acrord32", "vlc"];
+/// What Windows opens in another program instead of running it.
+const DOCUMENTS: &[&str] = &["xlsx", "xls", "xlsm", "ods", "csv", "docx", "doc", "odt", "rtf", "pptx", "ppt", "pdf", "txt", "log", "md", "json", "xml", "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp", "bmp", "mp3", "wav", "mp4", "mkv", "zip"];
+
+/// Whether closed files are held while these commands run: not when they are
+/// nothing but builds and package managers (see [`Manner::free`]).
+pub(super) fn holds_files(commands: &[Command]) -> bool {
+    let mut changes = commands.iter().filter(|c| c.typed() && c.changes).peekable();
+    changes.peek().is_some() && !changes.any(only_builds)
+}
+
+/// The program of a run and its words, behind `NAME=value` and what only
+/// starts it.
+fn peeled(r: &Run) -> (String, Vec<&str>) {
+    let mut words: Vec<&str> = std::iter::once(r.head.text.as_str()).chain(r.args.iter().map(|a| a.text.as_str())).collect();
+    loop {
+        let first = words.first().copied().unwrap_or("");
+        let name = command_risk::program_name(first);
+        let assigns = first.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        if !assigns && !matches!(name.as_str(), "env" | "cross-env" | "time" | "nohup" | "winpty" | "command") || words.len() < 2 {
+            return (name, words.split_off(1.min(words.len())));
+        }
+        words.remove(0);
+        while words.len() > 1 && words[0].starts_with('-') {
+            words.remove(0);
+        }
+    }
+}
+
+fn builds(program: &str, args: &[&str]) -> bool {
+    let plain: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
+    let sub = plain.first().copied().unwrap_or("");
+    let rest = |n: usize| {
+        let at = args.iter().position(|a| *a == plain[n - 1]).map_or(0, |i| i + 1);
+        let tail: Vec<&str> = args[at..].iter().copied().skip_while(|a| a.starts_with('-')).collect();
+        tail.split_first().is_some_and(|(p, a)| builds(&command_risk::program_name(p.split('@').next().filter(|n| !n.is_empty()).unwrap_or(p)), a))
+    };
+    match program {
+        "npx" | "pnpx" | "bunx" | "uvx" => args.iter().position(|a| !a.starts_with('-')).is_some_and(|i| builds(&command_risk::program_name(args[i].split('@').next().filter(|n| !n.is_empty()).unwrap_or(args[i])), &args[i + 1..])),
+        "npm" | "pnpm" | "yarn" if matches!(sub, "exec" | "dlx" | "x") => rest(1),
+        "uv" | "poetry" | "pipenv" | "pdm" | "hatch" | "conda" | "mamba" if sub == "run" => rest(1),
+        // The project's own program.
+        "cargo" | "go" | "dotnet" | "flutter" | "dart" if sub == "run" => false,
+        "bun" | "deno" if sub.contains('.') => false,
+        "python" | "python3" | "py" => args.windows(2).any(|w| w[0] == "-m" && (matches!(w[1], "pip" | "build" | "venv" | "compileall" | "virtualenv" | "ensurepip") || FORMATTERS.contains(&w[1]))),
+        "git" => git_alone(args),
+        p if FORMATTERS.contains(&p) => !plain.iter().any(|a| Path::new(a).extension().is_some()),
+        p => BUILDERS.contains(&p),
+    }
+}
+
+/// Whether Git only does what is its own business: another branch, what others
+/// wrote. Not when it is given files, or throws away what nobody has committed
+/// yet. (Where that is a guess, being wrong only costs a comparison.)
+fn git_alone(args: &[&str]) -> bool {
+    let words = process::git_words(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let has = |options: &[&str]| args.iter().any(|a| options.contains(a));
+    match words.split_first() {
+        Some((&("mv" | "rm" | "clean" | "apply" | "am" | "read-tree" | "checkout-index"), _)) => false,
+        Some((&("cherry-pick" | "revert"), _)) => !has(&["-n", "--no-commit"]),
+        Some((&"reset", _)) => !has(&["--hard"]),
+        Some((&"stash", rest)) => matches!(rest.first(), Some(&("pop" | "apply" | "list" | "show" | "drop" | "clear" | "branch" | "create" | "store"))),
+        Some((&"checkout", rest)) => has(&["-b", "-B", "--orphan"]) || !has(&["--", "-f", "--force"]) && matches!(rest, [one] if *one != "." && Path::new(one).extension().is_none()),
+        Some((&"switch", _)) => !has(&["-f", "--force", "--discard-changes"]),
+        Some((&"restore", _)) => has(&["--staged", "-S"]) && !has(&["--worktree", "-W"]),
+        _ => true,
+    }
+}
+
+/// Whether something is only opened for a person, who works in it himself: a
+/// document or a page in its program, an editor.
+fn opens(r: &Run, program: &str, args: &[&str]) -> bool {
+    let ending = |t: &str| Path::new(t).extension().map(|e| e.to_string_lossy().to_lowercase());
+    let shown = |t: &str| t.starts_with("http://") || t.starts_with("https://") || ending(t).is_some_and(|e| DOCUMENTS.contains(&e.as_str()));
+    match program {
+        // (What it starts is a run of its own, but its output may go to a file.)
+        "start-process" => !args.iter().any(|a| a.to_lowercase().starts_with("-r")),
+        // A folder has no ending, a program has one.
+        "invoke-item" | "explorer" | "open" | "xdg-open" => !args.is_empty() && args.iter().all(|a| shown(a) || ending(a).is_none()),
+        p => EDITORS.contains(&p) && !args.contains(&"agent") && !super::closed::works_unseen(args.iter().copied()) || args.is_empty() && shown(&r.head.text),
+    }
+}
+
+/// Whether every part of a command only looks or opens something, or is `other`.
+fn made_of(c: &Command, other: impl Fn(&str, &[&str]) -> bool) -> bool {
+    let shell = |r: &Run| matches!(r.program.as_str(), "bash" | "sh" | "zsh" | "cmd" | "powershell" | "pwsh") && r.args.iter().any(|a| matches!(a.text.to_ascii_lowercase().as_str(), "-c" | "-lc" | "/c" | "//c" | "-command"));
+    // `(Get-Item a.zip).Length`: what stands in the brackets is a run of its own.
+    const PROPERTIES: &[&str] = &["length", "count", "fullname", "name", "basename", "extension", "exists", "lastwritetime", "creationtime", "directoryname", "hash", "path", "sum", "lines", "version"];
+    let property = |r: &Run| r.writes.is_empty() && r.head.text.strip_prefix('.').is_some_and(|p| PROPERTIES.contains(&p.to_ascii_lowercase().as_str()));
+    !c.runs.is_empty()
+        && command_risk::segments(&c.text, c.dialect).1
+        && c.runs.iter().all(|r| {
+            let (program, args) = peeled(r);
+            property(r) || !r.dynamic && (shell(r) || r.writes.is_empty() && (BYSTANDERS.contains(&program.as_str()) || opens(r, &program, &args)) || other(&program, &args))
+        })
+}
+
+/// Whether a command consists of builds, package managers, formatters over the
+/// whole project and Git, and of what only looks beside them.
+fn only_builds(c: &Command) -> bool {
+    made_of(c, builds)
+}
+
+/// What a command that is kept from files does besides.
+fn manner(commands: &[Command]) -> Manner {
+    let mut m = Manner::default();
+    for (program, args) in commands.iter().flat_map(|c| &c.runs).map(peeled) {
+        let words: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let sub = process::git_words(&words).into_iter().next().unwrap_or_default();
+        match program.as_str() {
+            "git" => m.git |= matches!(sub.as_str(), "checkout" | "switch" | "pull" | "merge" | "rebase" | "reset" | "stash" | "cherry-pick" | "revert" | "am"),
+            "gh" => m.git |= args.starts_with(&["pr", "checkout"]),
+            p => m.builds |= builds(p, &args),
+        }
+    }
+    m
+}
+
+/// What holds for this call; `None`: nothing can come of it that nobody sees.
+fn plan(cx: &ToolCtx<'_>, guard: Option<&Guard>, name: &str, args: &Value) -> Option<Plan> {
+    let (tool, args) = actions::unwrapped(name, args);
+    let runs = match tool.as_str() {
+        "exec" | "run_cli_app" | "coding_agent" => true,
+        "exec_session" => super::acts(cx.state, &tool, &args),
+        t => t.starts_with("mcp_") && guard.is_some() && super::acts(cx.state, t, &args),
+    };
+    if !runs {
+        return None;
+    }
+    let rules = guard.filter(|g| g.broken.is_none()).map(|g| g.rules_for(&tool, &args)).unwrap_or_default();
+    let call = Call::new(&tool, &args, cx.scope);
+    let mut plan = of_rules(&rules, &call, Path::new(&cx.cfg.agents.defaults.workspace), cx.session_key);
+    if tool.starts_with("mcp_") {
+        // Its server runs all the time, not for this call.
+        plan.bans.clear();
+    }
+    Some(plan)
+}
+
+fn of_rules(rules: &[Rule], call: &Call, workspace: &Path, owner: &str) -> Plan {
+    let project = PathBuf::from(crate::workspaces::clean_win_path_str(&call.scope.project_path));
+    let mut plan = Plan { bans: Vec::new(), closed: Vec::new(), allowed: Vec::new(), manner: Manner::default(), command: String::new(), rules: Vec::new(), elsewhere: Vec::new(), workspace: workspace.to_path_buf(), owner: owner.to_string(), project };
+    if rules.is_empty() {
+        return plan;
+    }
+    let asks = actions::asks_left(rules, call);
+    // (He was asked before it came here.)
+    let allowed: Vec<_> = rules.iter().enumerate().flat_map(|(i, r)| r.items().into_iter().map(move |it| (i, it))).filter(|(_, it)| matches!(it.check, Check::Ask(_)) && call.does(it)).collect();
+    plan.allowed = locks::closed_by(rules, &allowed);
+    plan.rules = super::held_files(&plan.project);
+    plan.bans = process::bans(rules, &asks, call.name == "coding_agent");
+    // (A script given to awk or sed is not read: it may write.)
+    let scripted = |r: &Run| matches!(r.program.as_str(), "awk" | "gawk" | "mawk" | "sed") && r.args.iter().any(|a| a.text.starts_with("-f") || a.text.starts_with("--file") || a.text == "-E");
+    // What was typed tells what kind of work this is; the scripts it runs are
+    // read as well, and say more (`npm run build`).
+    let typed: Vec<&Command> = call.commands.iter().filter(|c| c.typed()).collect();
+    let changes: Vec<&&Command> = typed.iter().filter(|c| (c.changes || c.runs.iter().any(scripted)) && !made_of(c, |_, _| false)).collect();
+    if typed.is_empty() || !changes.is_empty() {
+        plan.closed = locks::closed(rules, &asks);
+        plan.elsewhere = elsewhere(call, &plan.project);
+        plan.command = typed.iter().map(|c| c.text.to_lowercase()).collect::<Vec<_>>().join("\n");
+        plan.manner = Manner {
+            free: !changes.is_empty() && changes.iter().all(|c| only_builds(c)),
+            own: plan.closed.iter().any(Closed::spares_output) && call.runs_own_code(),
+            ..manner(&call.commands)
+        };
+    }
+    plan
+}
+
+/// Folders outside the project its commands work in, two at most: not a whole
+/// drive, nor the temp folder, where nothing is anybody's work.
+fn elsewhere(call: &Call, project: &Path) -> Vec<PathBuf> {
+    use crate::workspaces::path_is_within;
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // (The scripts it runs may go elsewhere, too.)
+    let work = call.commands.iter().flat_map(|c| c.cwd.iter().chain(c.runs.iter().filter_map(|r| r.cwd.as_ref()))).cloned();
+    // `python don.py ../khac`: what its own code does there nobody has read.
+    // (Where the script itself lies says nothing.)
+    let is_script = |p: &Path| p.extension().is_some_and(|e| ["py", "js", "mjs", "cjs", "ts", "rb", "pl", "php", "lua", "sh", "ps1", "bat", "cmd"].contains(&e.to_string_lossy().to_lowercase().as_str()));
+    let named = call.commands.iter().flat_map(|c| c.runs.iter().map(move |r| (c, r))).filter(|(_, r)| crate::coding::command_files::INTERPRETERS.contains(&r.program.as_str()) || matches!(r.program.as_str(), "bash" | "sh" | "zsh" | "powershell" | "pwsh")).flat_map(|(c, r)| command_risk::paths_of(r, r.cwd.as_deref().or(c.cwd.as_deref()))).filter(|p| !is_script(p));
+    for path in work.chain(named).filter(|d| seen.insert(d.clone())) {
+        let path = PathBuf::from(crate::workspaces::clean_win_path_str(&super::real_path(&path).to_string_lossy()));
+        let Some(dir) = (if path.is_file() { path.parent().map(Path::to_path_buf) } else { Some(path) }) else { continue };
+        if out.len() < 2 && dir.components().count() > 2 && !out.contains(&dir) && !path_is_within(project, &dir) && !call.passes(&dir) && dir.is_dir() {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// Runs a call inside the net (see the head of this file).
+pub async fn run(cx: ToolCtx<'_>, guard: Option<&Guard>, id: &str, name: &str, args: &Value) -> ToolExecutionResult {
+    let sessions = &cx.state.exec_sessions;
+    let mut r = match plan(&cx, guard, name, args) {
+        None => {
+            let mut r = execute_tool(cx, id, name, args).await;
+            // A look at a command that still runs: what was stopped so far.
+            if let Some(session) = args.get("session_id").and_then(Value::as_str).filter(|_| name == "exec_session") {
+                if let Some(net) = sessions.net(session).await {
+                    r.told.add(net.take(&r.output, false));
+                }
+            }
+            r
+        }
+        Some(plan) => {
+            let session = args.get("session_id").and_then(Value::as_str).filter(|_| name == "exec_session").unwrap_or("");
+            let net = match sessions.net(session).await {
+                Some(net) => {
+                    net.again(plan).await;
+                    net
+                }
+                None => Net::new(plan).await,
+            };
+            sessions.attach(session, &net).await;
+            let mut r = execute_tool(ToolCtx { net: Some(&net), ..cx }, id, name, args).await;
+            if !net.started.load(Ordering::SeqCst) {
+                net.end(None).await;
+                r.told.add(net.take(&r.output, r.is_error));
+            } else if !net.over.load(Ordering::SeqCst) {
+                net.goes_on().await;
+                // ("Permission denied" out of an open `python -i`: a rule's work.)
+                r.told.add(net.take(&r.output, false));
+            }
+            r
+        }
+    };
+    r.told.add(late(cx.session_key));
+    for line in &r.told.lines {
+        r.output.push_str("\n\n");
+        r.output.push_str(line);
+    }
+    r.is_error |= !r.told.broke.is_empty();
+    r
+}
+
+/// The net for a command PUNI runs outside of a call: a check before work is
+/// done, a scheduled job's. `None` when no rule is in force.
+pub async fn for_check(cfg: &crate::config::Config, project: &Path, command: &str) -> Option<Arc<Net>> {
+    let g = super::Settings::load(cfg).guard_for(true, Some(project)).filter(|g| g.broken.is_none() && !g.rules.is_empty())?;
+    let scope = crate::state::WorkspaceScope::new(&crate::workspaces::clean_win_path(project), false);
+    // (The call must not live on while the net is made: it cannot go to another thread.)
+    let plan = of_rules(&g.rules, &Call::new("exec", &json!({ "command": command }), &scope), Path::new(&cfg.agents.defaults.workspace), "");
+    Some(Net::new(plan).await)
+}
+
+#[cfg(test)]
+#[path = "net_tests.rs"]
+mod tests;

@@ -487,7 +487,7 @@ fn read_page(a: &Answer, asked: &str, plain: bool) -> Result<Page, String> {
             let name = ext.to_uppercase();
             let lines = docs::office_lines_in(a.body.clone(), ext).map_err(|e| format!("{address} is a {name} file that cannot be read ({e})."))?;
             title = file_name(a.url());
-            lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n")
+            lines.iter().map(docs::DocLine::shown).collect::<Vec<_>>().join("\n")
         }
         Kind::Other | Kind::Picture(_) => return Err(load_it(a, &format!("a file of the type {}", content_type.split(';').next().filter(|t| !t.is_empty()).unwrap_or("unknown")))),
         Kind::Json | Kind::Xml | Kind::Markdown | Kind::Text => {

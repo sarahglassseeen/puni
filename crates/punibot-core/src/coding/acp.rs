@@ -133,12 +133,12 @@ pub async fn run(
     read_only: bool,
     timeout: Duration,
     mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    warden: Option<std::sync::Arc<dyn crate::proc::Warden>>,
     progress: impl Fn(&str),
 ) -> Result<RunOutcome, String> {
     let scope = WorkspaceScope::new(&cwd.to_string_lossy(), !full_access);
     let mut cmd = tokio::process::Command::new(exe);
-    crate::proc::hide(&mut cmd)
-        .args(agent.acp)
+    cmd.args(agent.acp)
         .current_dir(cwd)
         .env("PWD", cwd)
         .env("NO_COLOR", "1")
@@ -146,8 +146,7 @@ pub async fn run(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| format!("could not start {}: {e}", agent.label))?;
-    let job = crate::proc::Job::assign(&child);
+    let (mut child, job) = crate::proc::start(&mut cmd, warden).map_err(|e| format!("could not start {}: {e}", agent.label))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
     let stderr = child.stderr.take();

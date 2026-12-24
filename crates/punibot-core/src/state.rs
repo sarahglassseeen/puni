@@ -92,6 +92,8 @@ pub struct AppState {
     pub pending_notify: tokio::sync::Notify,
     /// Things the model should hear with the next message of a session (by session key).
     pub notes: Mutex<HashMap<String, Vec<String>>>,
+    /// What each chat was shown of the memory (by session key).
+    pub memory_known: crate::memory::known::Chats,
     /// When the user last wrote something, in any chat (0: not since the start).
     pub last_user_ms: std::sync::atomic::AtomicI64,
     pub model_health: crate::runner::ModelHealth,
@@ -120,6 +122,7 @@ impl AppState {
             pending: Mutex::new(HashMap::new()),
             pending_notify: tokio::sync::Notify::new(),
             notes: Mutex::new(HashMap::new()),
+            memory_known: Default::default(),
             last_user_ms: Default::default(),
             model_health: crate::runner::ModelHealth::default(),
             exec_sessions: Arc::new(ExecSessionManager::new()),

@@ -22,19 +22,19 @@ pub struct TodoItem {
 pub fn tool_definition() -> Value {
     json!({ "type": "function", "function": {
         "name": "todo_write",
-        "description": "Create and update the task list for the current work; the user sees it live. Use it for work with 3 or more steps or when the user gives several tasks: write the plan first, mark exactly one item in_progress before starting it, and mark each item completed as soon as it is done (not in batches). Each call replaces the whole list. Skip it for single, trivial requests.",
+        "description": "The task list of the current work, seen live by the user. For work of three steps or more, or several tasks: write it first, keep exactly one item in_progress, and mark each one completed as soon as it is done. Every call sends the whole list.",
         "parameters": {
             "type": "object",
             "properties": {
                 "todos": {
                     "type": "array",
-                    "description": "The full, updated task list.",
+                    "description": "All items",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "content": { "type": "string", "minLength": 1, "description": "Imperative description, e.g. 'Run the tests'." },
+                            "content": { "type": "string", "minLength": 1, "description": "What to do: 'Run the tests'" },
                             "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
-                            "activeForm": { "type": "string", "description": "Present continuous form shown while it runs, e.g. 'Running the tests'." }
+                            "activeForm": { "type": "string", "description": "Shown while it runs: 'Running the tests'" }
                         },
                         "required": ["content", "status"]
                     }

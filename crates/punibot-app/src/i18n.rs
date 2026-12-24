@@ -265,6 +265,7 @@ tr_table! {
         max_tokens: "Token tối đa mỗi câu trả lời", "Max tokens per reply";
         context_window: "Cửa sổ ngữ cảnh (token)", "Context window (tokens)";
         temperature: "Temperature", "Temperature";
+        temperature_own: "Khi suy luận luôn là 1.0, theo khuyến nghị của DeepSeek; số trên dùng khi tắt suy luận.", "Always 1.0 while it thinks, as DeepSeek recommends; the figure above counts with thinking off.";
         reasoning_effort: "Mức suy luận", "Reasoning effort";
         presets: "Preset model", "Model presets";
         preset_name: "Tên preset", "Preset name";
@@ -453,6 +454,8 @@ tr_table! {
         open_file: "Mở", "Open";
         activity_steps: "Đã chạy {n} bước", "Ran {n} steps";
         activity_failed: "{n} lỗi", "{n} failed";
+        activity_stopped: "quy tắc chặn {n}", "rules stopped {n}";
+        activity_all_stopped: "Quy tắc đã chặn {n} bước", "Your rules stopped {n} steps";
         prev_prompt: "Prompt trước", "Previous prompt";
         next_prompt: "Prompt sau", "Next prompt";
         prompts: "Các prompt", "Prompts";

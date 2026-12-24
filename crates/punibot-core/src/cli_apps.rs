@@ -451,6 +451,7 @@ pub async fn run_installed_cli_app(
     json_flag: bool,
     working_dir: Option<&str>,
     timeout_secs: u64,
+    warden: Option<std::sync::Arc<dyn crate::proc::Warden>>,
 ) -> Result<String, String> {
     let clean_name = name.trim().to_lowercase();
     let installed = read_installed_map();
@@ -493,7 +494,7 @@ pub async fn run_installed_cli_app(
 
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs.clamp(1, 600)),
-        cmd.output(),
+        crate::proc::output(&mut cmd, warden),
     )
     .await
     .map_err(|_| format!("CLI app '{name}' timed out"))?

@@ -8,6 +8,8 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::coding::command_risk::Dialect;
+
 /// A call ready to run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prepared {
@@ -310,7 +312,7 @@ const TOOL_ALIASES: &[(&str, &[&str])] = &[
     ("exec", &["bash", "shell", "shell_command", "run_shell_command", "run_command", "run_terminal_cmd", "run_in_terminal", "execute_command", "execute_bash", "exec_command", "execute", "terminal", "powershell", "pwsh", "cmd", "local_shell", "container.exec", "command", "run", "sh"]),
     ("exec_session", &["bashoutput", "bash_output", "taskoutput", "task_output", "write_stdin", "killshell", "killbash", "kill_shell", "job_output", "job_kill", "process"]),
     ("find_files", &["glob", "globtool", "file_search", "find", "search_files", "find_file", "glob_file_search"]),
-    ("grep", &["grep_search", "search_file_content", "ripgrep", "greptool", "search_text", "search_code", "search_in_files", "search"]),
+    ("grep", &["grep_search", "search_file_content", "ripgrep", "rg", "greptool", "search_text", "search_code", "search_in_files", "search"]),
     ("list_dir", &["ls", "list_directory", "list_files", "listdir", "dir", "list", "list_folder", "read_folder"]),
     ("web_fetch", &["webfetch", "fetch", "fetch_url", "read_url", "open_url", "http_get", "browse", "web_extract", "url_context"]),
     ("web_search", &["websearch", "google_web_search", "search_web", "google_search", "internet_search", "brave_search"]),
@@ -321,7 +323,10 @@ const TOOL_ALIASES: &[(&str, &[&str])] = &[
     ("memory", &["save_memory", "remember", "memory_write", "memory_read", "add_memory", "update_memory"]),
     ("code_search", &["codebase_search", "semantic_search", "codesearch"]),
     ("tool_search", &["toolsearch", "search_tools"]),
-    ("git", &["git_status", "git_diff", "git_log"]),
+    ("git", &["git_status", "git_diff", "git_log", "git_show", "git_blame"]),
+    // PUNI's own former tools.
+    ("exec_session", &["list_exec_sessions"]),
+    ("search_sessions", &["history_search"]),
 ];
 
 fn tool_names(defs: &[Value]) -> Vec<&str> {
@@ -384,8 +389,8 @@ fn unknown_tool(defs: &[Value], name: &str) -> String {
     let mut near: Vec<(f32, &str)> = names.iter().map(|n| (likeness(&plain(n), &p), *n)).filter(|(s, _)| *s >= 0.45).collect();
     near.sort_by(|a, b| b.0.total_cmp(&a.0));
     let hint = if near.is_empty() { String::new() } else { format!(" Did you mean {}?", near.iter().take(3).map(|(_, n)| format!("'{n}'")).collect::<Vec<_>>().join(" or ")) };
-    let mcp = if names.contains(&"tool_search") { " Tools of MCP servers are found with tool_search and run with call_tool." } else { "" };
-    format!("Error: there is no tool '{name}'.{hint} Available: {}.{mcp}", names.join(", "))
+    let more = if names.contains(&"tool_search") { " More tools are found with tool_search and run with call_tool." } else { "" };
+    format!("Error: there is no tool '{name}'.{hint} Available: {}.{more}", names.join(", "))
 }
 
 // --------------------------------------------------------------- arguments
@@ -404,9 +409,11 @@ const ARG_ALIASES: &[(&str, &str, &[&str])] = &[
     ("edit_file", "old_text", &["old_string", "old_str", "search", "old", "oldtext", "oldstring", "find", "search_string"]),
     ("edit_file", "new_text", &["new_string", "new_str", "replace", "replacement", "new", "newtext", "newstring", "replace_string", "content"]),
     ("edit_file", "replace_all", &["replaceall", "allow_multiple", "all"]),
+    ("edit_file", "line_hint", &["line", "line_number", "start_line"]),
+    ("apply_patch", "edits", &["changes"]),
+    ("apply_patch", "patch", &["input", "diff", "patch_text"]),
     ("exec", "command", &["cmd", "script", "code", "commands", "bash", "input", "shell_command", "commandline"]),
-    ("exec", "working_dir", &["workdir", "cwd", "directory", "dir", "working_directory", "workingdir", "path"]),
-    ("exec", "max_runtime", &["timeout_seconds", "timeout_s", "timeout_sec"]),
+    ("exec", "working_dir", &["workdir", "cwd", "directory", "dir", "dir_path", "working_directory", "workingdir", "path"]),
     ("exec_session", "session_id", &["id", "task_id", "shell_id", "bash_id", "job_id", "process_id", "sessionid"]),
     ("exec_session", "input", &["chars", "text", "stdin", "data"]),
     ("grep", "pattern", &["query", "regex", "search", "text", "search_term", "search_pattern", "q"]),
@@ -433,6 +440,8 @@ const ARG_ALIASES: &[(&str, &str, &[&str])] = &[
     ("code_search", "query", &["q", "search", "pattern", "text"]),
     ("code_search", "path", DIRS),
     ("memory", "content", &["text", "fact", "memory", "note", "value"]),
+    ("message", "content", &["text", "message", "body", "msg", "caption"]),
+    ("message", "media", &["files", "attachments", "file", "attachment", "media_paths", "file_paths", "file_path", "paths", "path", "images", "image"]),
     ("git", "action", &["command", "subcommand", "op"]),
     ("git", "path", PATHS),
     ("message", "content", &["text", "message", "body"]),
@@ -521,6 +530,61 @@ fn definition<'a>(defs: &'a [Value], name: &str) -> Option<&'a Value> {
     defs.iter().find(|d| d.pointer("/function/name").and_then(Value::as_str) == Some(name)).and_then(|d| d.pointer("/function/parameters"))
 }
 
+/// A command given as a list of words: as text, each word one word of it, and
+/// the shell that has to read it. `bash`: this PC has Git Bash.
+fn as_command(words: &[String], bash: bool) -> (String, Option<&'static str>) {
+    fn joined(words: &[String], quoted: impl Fn(&str) -> String) -> String {
+        // What stands alone like this is meant for the shell.
+        let operator = |w: &str| matches!(w, "&&" | "||" | "|" | ";" | ">" | ">>" | "<" | "2>&1" | "2>/dev/null");
+        words.iter().map(|w| if operator(w) { w.clone() } else { quoted(w) }).collect::<Vec<_>>().join(" ")
+    }
+    let harmless = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || "_-+=:,./@%".contains(c));
+    let for_bash = |w: &str| if harmless(w) { w.to_string() } else { format!("'{}'", w.replace('\'', r"'\''")) };
+    let for_power = |w: &str| if harmless(w) && !w.contains(',') && !w.starts_with('@') { w.to_string() } else { format!("'{}'", w.replace('\'', "''")) };
+    let for_cmd = |w: &str| if w.is_empty() || w.contains(|c: char| c.is_whitespace() || "&|<>()^\"".contains(c)) { format!("\"{}\"", w.replace('"', "\\\"")) } else { w.to_string() };
+    let power = |words: &[String]| (format!("{}{}", if harmless(&words[0]) { "" } else { "& " }, joined(words, for_power)), Some("powershell"));
+    let first = words[0].as_str();
+    let name = first.rsplit(['/', '\\']).next().unwrap_or(first).to_lowercase();
+    let name = name.trim_end_matches(".exe");
+    // The words behind an option of a shell.
+    let behind = |is: &dyn Fn(&str) -> bool| words.iter().skip(1).position(|w| is(&w.to_lowercase())).map(|i| &words[i + 2..]).filter(|w| !w.is_empty());
+    match name {
+        _ if plain(first) == "applypatch" => (words.join(" "), None),
+        "bash" | "sh" | "zsh" => match behind(&|w| w.starts_with('-') && !w.starts_with("--") && w.ends_with('c')) {
+            Some([script]) => (script.clone(), Some("bash")),
+            _ => (joined(words, for_bash), Some("bash")),
+        },
+        "cmd" => match behind(&|w| matches!(w, "/c" | "/k")) {
+            Some([script]) => (script.clone(), Some("cmd")),
+            Some(rest) => (joined(rest, for_cmd), Some("cmd")),
+            None => (joined(words, for_cmd), Some("cmd")),
+        },
+        "powershell" | "pwsh" => {
+            let valued = |w: &str| ["-executionpolicy", "-ep", "-ex", "-inputformat", "-outputformat", "-windowstyle", "-version"].contains(&w);
+            // `powershell Get-Date`: without an option it is a command, too.
+            let bare = (1..words.len()).find(|i| !words[*i].starts_with('-') && !valued(&words[*i - 1].to_lowercase()));
+            let bare = bare.filter(|i| name == "powershell" && words[1..*i].iter().all(|w| !w.to_lowercase().starts_with("-f") && !w.to_lowercase().starts_with("-e") || valued(&w.to_lowercase())));
+            match behind(&|w| w.len() > 1 && "-command".starts_with(w)).or_else(|| bare.map(|i| &words[i..])) {
+                Some(script) => (script.join(" "), Some("powershell")),
+                None if bash => (joined(words, for_bash), Some("bash")),
+                None => power(words),
+            }
+        }
+        // Not words, but commands one after the other.
+        _ if first.contains(char::is_whitespace) && !first.contains(['/', '\\']) => (words.join("\n"), None),
+        _ => {
+            // `Get-ChildItem`, `dir /b`: written for another shell than Bash.
+            let kind = super::shell_pick::pick(&joined(words, for_bash), None).map(|p| p.dialect());
+            match kind {
+                Ok(Dialect::Cmd) => (joined(words, for_cmd), Some("cmd")),
+                Ok(Dialect::PowerShell) => power(words),
+                _ if bash => (joined(words, for_bash), None),
+                _ => power(words),
+            }
+        }
+    }
+}
+
 /// Other CLIs' conventions that are more than a name.
 fn special_cases(name: &str, args: &mut Map<String, Value>) {
     let num = |v: Option<&Value>| v.and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
@@ -536,6 +600,16 @@ fn special_cases(name: &str, args: &mut Map<String, Value>) {
             // An offset of 0 means the beginning.
             if num(args.get("offset")) == Some(0.0) {
                 args.remove("offset");
+            }
+            // `src/a.rs:10-20`, as code_search names a place; `a.rs#L10-L20`.
+            if let Some((path, from, to)) = args.get("path").and_then(Value::as_str).and_then(place_in_file) {
+                args.insert("path".into(), json!(path));
+                if !args.contains_key("offset") {
+                    args.insert("offset".into(), json!(from));
+                    if let Some(to) = to.filter(|_| !args.contains_key("limit")) {
+                        args.insert("limit".into(), json!(to - from + 1));
+                    }
+                }
             }
             // A list of files: the first one (the model sees that and asks for the rest).
             if let Some(first) = args.get("path").and_then(Value::as_array).and_then(|a| a.first()).cloned() {
@@ -557,36 +631,48 @@ fn special_cases(name: &str, args: &mut Map<String, Value>) {
                     }
                 }
             }
-            // ["bash", "-lc", "ls"] or ["ls", "-la"]
-            if let Some(a) = args.get("command").and_then(Value::as_array).cloned() {
-                let words: Vec<String> = a.iter().filter_map(Value::as_str).map(str::to_string).collect();
-                let shell = words.first().is_some_and(|w| matches!(w.to_lowercase().trim_end_matches(".exe"), "bash" | "sh" | "powershell" | "pwsh" | "cmd" | "zsh"));
-                let text = if shell && words.len() >= 2 { words.last().cloned().unwrap_or_default() } else { words.join(" ") };
+            // ["bash", "-lc", "ls"] or ["ls", "-la"], also written as text
+            let words: Vec<String> = match args.get("command") {
+                Some(Value::Array(a)) => a.iter().filter_map(|w| w.as_str().map(str::to_string).or_else(|| (w.is_number() || w.is_boolean()).then(|| w.to_string()))).collect(),
+                Some(Value::String(s)) if s.trim_start().starts_with("[\"") => serde_json::from_str(s.trim()).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if !words.is_empty() {
+                let (text, shell) = as_command(&words, super::shell_env::shells().bash.is_some());
                 args.insert("command".into(), json!(text));
-                if shell && !args.contains_key("shell") {
-                    if let Some(w) = words.first().filter(|w| matches!(w.as_str(), "bash" | "sh" | "cmd" | "cmd.exe")) {
-                        args.insert("shell".into(), json!(w.trim_end_matches(".exe")));
-                    }
+                if let Some(shell) = shell.filter(|_| args.get("shell").is_none_or(Value::is_null)) {
+                    args.insert("shell".into(), json!(shell));
                 }
             }
-            // Milliseconds where seconds are meant (Claude Code's Bash, Codex).
-            for k in ["timeout", "max_runtime"] {
-                if let Some(t) = num(args.get(k)).filter(|t| *t >= 10_000.0) {
-                    args.insert(k.into(), json!((t / 1000.0).ceil() as u64));
-                }
-            }
-            if let Some(t) = num(args.get("timeout_ms")).filter(|_| !args.contains_key("timeout") && !args.contains_key("max_runtime")) {
-                args.insert("max_runtime".into(), json!((t / 1000.0).ceil().max(1.0) as u64));
-            }
-            if args.contains_key("timeout") && args.contains_key("max_runtime") {
-                args.remove("timeout");
+            if let Some(t) = num(args.get("max_runtime")).filter(|t| *t >= 100_000.0) {
+                args.insert("max_runtime".into(), json!((t / 1000.0).ceil() as u64));
             }
             let background = ["run_in_background", "background", "is_background", "detach"].iter().any(|k| args.get(*k).is_some_and(|v| v == &json!(true) || v == &json!("true")));
-            if background && !args.contains_key("yield_time_ms") {
-                args.insert("yield_time_ms".into(), json!(1500));
+            if background {
+                args.insert("background".into(), json!(true));
+            }
+            if args.get("yield_time_ms").is_some_and(Value::is_null) {
+                args.remove("yield_time_ms");
+            }
+            // How long other CLIs wait for a command, in milliseconds or seconds.
+            // Here it goes on after that: a build is not killed for it.
+            for (k, unit) in [("timeout", 0.0), ("timeout_ms", 1.0), ("timeoutMs", 1.0), ("timeout_seconds", 1000.0), ("timeout_sec", 1000.0), ("timeout_s", 1000.0)] {
+                let Some(t) = args.remove(k).and_then(|v| num(Some(&v))).filter(|t| *t > 0.0 && !background) else { continue };
+                let unit = if unit > 0.0 { unit } else if t < 1_000.0 { 1000.0 } else { 1.0 };
+                args.entry("yield_time_ms").or_insert(json!((t * unit).min(crate::exec_sessions::MAX_YIELD_MS as f64) as u64));
+            }
+        }
+        "write_file" => {
+            // The answer to a question of the tool; the schema does not list it.
+            if args.get("confirm").and_then(Value::as_str).is_some_and(|c| c.eq_ignore_ascii_case("true")) {
+                args.insert("confirm".into(), json!(true));
             }
         }
         "grep" => {
+            // Not in the schema, but models know it from ripgrep.
+            if ["-U", "dotall", "multi_line"].iter().any(|k| args.get(*k).is_some_and(|v| v == &json!(true) || v == &json!("true"))) {
+                args.insert("multiline".into(), json!(true));
+            }
             if let Some(c) = num(args.get("context").or_else(|| args.get("-C")).or_else(|| args.get("context_lines"))) {
                 for k in ["context_before", "context_after"] {
                     args.entry(k).or_insert(json!(c.max(0.0) as u64));
@@ -617,6 +703,68 @@ fn special_cases(name: &str, args: &mut Map<String, Value>) {
             }
         }
         _ => {}
+    }
+}
+
+/// "src/a.rs:10-20" → the file, 10 and 20.
+fn place_in_file(path: &str) -> Option<(String, u64, Option<u64>)> {
+    static PLACE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(.*?[^:/\\\s])(?::(\d+)(?:-(\d+)|:\d+)?|#L(\d+)(?:-L?(\d+))?)$").expect("regex"));
+    let c = PLACE.captures(path.trim())?;
+    let n = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<u64>().ok());
+    let from = n(2).or_else(|| n(4)).filter(|n| *n > 0)?;
+    Some((c[1].to_string(), from, n(3).or_else(|| n(5)).filter(|to| *to >= from)))
+}
+
+/// The edits of a patch, each with its own path, action and the names the
+/// schema has: what looks at a call (questions, rules, summaries) reads those.
+fn mend_edits(args: &mut Map<String, Value>) {
+    fn rename(from: &mut Map<String, Value>) {
+        for (tool, real, others) in ARG_ALIASES {
+            if *tool != "edit_file" || from.contains_key(*real) {
+                continue;
+            }
+            let hit = others.iter().find_map(|o| from.keys().find(|k| k.eq_ignore_ascii_case(o)).cloned());
+            if let Some(v) = hit.and_then(|k| from.remove(&k)) {
+                from.insert((*real).to_string(), v);
+            }
+        }
+    }
+    if let Some(dry) = args.get("dry_run").and_then(|v| coerce(v, &json!({ "type": "boolean" }))) {
+        args.insert("dry_run".into(), dry);
+    }
+    if args.contains_key("patch") && !args.contains_key("edits") {
+        return;
+    }
+    if !args.contains_key("edits") {
+        // One edit without the list around it.
+        rename(args);
+        if !args.contains_key("path") {
+            return;
+        }
+        let of_the_call: Vec<(String, Value)> = ["working_dir", "dry_run"].iter().filter_map(|k| args.remove_entry(*k)).collect();
+        let one = Value::Object(std::mem::take(args));
+        args.insert("edits".into(), json!([one]));
+        args.extend(of_the_call);
+    }
+    let outer = ["path", "file_path"].iter().find_map(|k| args.get(*k)).cloned();
+    for e in args.get_mut("edits").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        rename(e);
+        if let Some(p) = outer.as_ref().filter(|_| !e.contains_key("path")) {
+            e.insert("path".into(), p.clone());
+        }
+        for k in ["path", "new_path"] {
+            if let Some(fixed) = e.get(k).and_then(Value::as_str).and_then(mend_path) {
+                e.insert(k.into(), json!(fixed));
+            }
+        }
+        if let Some(all) = e.get("replace_all").and_then(|v| coerce(v, &json!({ "type": "boolean" }))) {
+            e.insert("replace_all".into(), all);
+        }
+        let filled = |k: &str| e.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty());
+        if !filled("action") && !e.contains_key("edits") {
+            let action = if filled("new_path") { "move" } else if e.get("old_text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()) { "replace" } else { "create" };
+            e.insert("action".into(), json!(action));
+        }
     }
 }
 
@@ -655,6 +803,9 @@ pub fn mend_args(defs: &[Value], name: &str, args: &mut Value) {
             }
         }
     }
+    if name == "apply_patch" {
+        mend_edits(map);
+    }
     for k in PATH_ARGS {
         if let Some(fixed) = map.get(*k).and_then(Value::as_str).and_then(mend_path) {
             map.insert((*k).to_string(), json!(fixed));
@@ -670,6 +821,8 @@ fn missing(defs: &[Value], name: &str, args: &Value) -> Option<String> {
         .iter()
         .filter_map(Value::as_str)
         .filter(|k| args.get(*k).is_none_or(Value::is_null))
+        // To go ahead with a text that is kept, only its file is named.
+        .filter(|k| !(name == "write_file" && *k == "content" && args.get("confirm") == Some(&json!(true))))
         .map(|k| {
             let p = schema.pointer(&format!("/properties/{k}"));
             let d = p.and_then(|p| p.get("description")).and_then(Value::as_str).unwrap_or("");
@@ -696,7 +849,7 @@ fn from_shell(defs: &[Value], p: super::patch::InCommand, args: Value) -> Prepar
         let mut call = json!({ "patch": p.patch });
         let dir = args.get("working_dir").and_then(Value::as_str).filter(|d| !d.trim().is_empty());
         if let Some(d) = match (dir, p.dir) {
-            (Some(a), Some(b)) => Some(std::path::Path::new(a).join(b).to_string_lossy().into_owned()),
+            (Some(a), Some(b)) => Some(std::path::Path::new(a).join(crate::workspaces::native_path(&b)).to_string_lossy().into_owned()),
             (a, b) => b.or(a.map(str::to_string)),
         } {
             call["working_dir"] = json!(d);
@@ -706,8 +859,120 @@ fn from_shell(defs: &[Value], p: super::patch::InCommand, args: Value) -> Prepar
     Prepared { name: "exec".into(), args, error: Some(error.into()) }
 }
 
+/// `str_replace_editor` and its relatives: one tool whose `command` says which
+/// of ours is meant.
+fn from_editor(name: &str, raw_args: &str) -> Option<(&'static str, Value)> {
+    if !matches!(plain(name).as_str(), "strreplaceeditor" | "strreplacebasededittool") {
+        return None;
+    }
+    let (Parsed::Good(Value::Object(mut args)) | Parsed::Mended(Value::Object(mut args))) = parse_args(raw_args) else { return None };
+    let command = args.remove("command")?;
+    let tool = match command.as_str()? {
+        "view" => {
+            let range: Vec<i64> = args.remove("view_range").and_then(|r| r.as_array().map(|r| r.iter().filter_map(Value::as_i64).collect())).unwrap_or_default();
+            if let [from, to, ..] = range[..] {
+                args.insert("offset".into(), json!(from.max(1)));
+                // -1: to the end.
+                if to >= from {
+                    args.insert("limit".into(), json!(to - from + 1));
+                }
+            }
+            "read_file"
+        }
+        "create" => "write_file",
+        "str_replace" => {
+            // Left out, it means that old_str goes.
+            if !["new_str", "new_string", "new_text"].iter().any(|k| args.contains_key(*k)) {
+                args.insert("new_text".into(), json!(""));
+            }
+            "edit_file"
+        }
+        "insert" => {
+            let path = args.get("path").and_then(Value::as_str)?;
+            let line = args.get("insert_line").and_then(Value::as_u64)?;
+            let text = ["new_str", "insert_text", "text"].iter().find_map(|k| args.get(*k)).and_then(Value::as_str)?;
+            let added: String = text.lines().map(|l| format!("+{l}\n")).collect();
+            return Some(("apply_patch", json!({ "patch": format!("*** Begin Patch\n*** Update File: {path}\n@@ -{line},0 +{line},1 @@\n{added}*** End Patch") })));
+        }
+        _ => return None,
+    };
+    Some((tool, Value::Object(args)))
+}
+
+/// ripgrep's own arguments as a call of `grep` or `find_files`; `None` when
+/// they ask for something those do not do.
+fn from_rg(words: &[String]) -> Option<(&'static str, Value)> {
+    let mut args = Map::new();
+    let (mut globs, mut types, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut names_only, mut flags_end) = (false, false);
+    let mut it = words.iter();
+    while let Some(w) = it.next() {
+        if flags_end || !w.starts_with('-') || w == "-" {
+            plain.push(w.clone());
+            continue;
+        }
+        if w == "--" {
+            flags_end = true;
+            continue;
+        }
+        let (flag, mut value) = match w.split_once('=') {
+            Some((f, v)) if w.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            // "-C3", "-g*.rs"
+            _ if !w.starts_with("--") && w.len() > 2 && matches!(w.as_bytes()[1], b'A' | b'B' | b'C' | b'g' | b't' | b'e') => (w.get(..2)?.to_string(), Some(w.get(2..)?.to_string())),
+            _ => (w.clone(), None),
+        };
+        // "-ni"
+        let short: Vec<String> = if flag.starts_with("--") || flag.len() == 2 { vec![flag] } else { flag[1..].chars().map(|c| format!("-{c}")).collect() };
+        for f in &short {
+            let mut next = || value.take().or_else(|| it.next().cloned());
+            match f.as_str() {
+                "-n" | "--line-number" | "-H" | "--with-filename" | "--no-heading" | "--heading" | "--hidden" | "-." | "-s" | "--no-messages" => {}
+                "--color" | "--colour" | "--sort" => drop(next()?),
+                "-i" | "--ignore-case" => drop(args.insert("case_insensitive".into(), json!(true))),
+                "-F" | "--fixed-strings" => drop(args.insert("fixed_strings".into(), json!(true))),
+                "-l" | "--files-with-matches" => drop(args.insert("output_mode".into(), json!("files_with_matches"))),
+                "-c" | "--count" => drop(args.insert("output_mode".into(), json!("count"))),
+                "-U" | "--multiline" | "--multiline-dotall" => drop(args.insert("multiline".into(), json!(true))),
+                "-u" | "--no-ignore" => drop(args.insert("include_ignored".into(), json!(true))),
+                "-g" | "--glob" | "--iglob" => globs.push(next()?),
+                "-t" | "--type" => types.push(next()?),
+                "-e" | "--regexp" => drop(args.insert("pattern".into(), json!(next()?))),
+                "-A" | "--after-context" => drop(args.insert("context_after".into(), json!(next()?.parse::<u64>().ok()?))),
+                "-B" | "--before-context" => drop(args.insert("context_before".into(), json!(next()?.parse::<u64>().ok()?))),
+                "-C" | "--context" => {
+                    let n = next()?.parse::<u64>().ok()?;
+                    args.insert("context_before".into(), json!(n));
+                    args.insert("context_after".into(), json!(n));
+                }
+                "--files" => names_only = true,
+                _ => return None,
+            }
+        }
+    }
+    let mut plain = plain.into_iter();
+    if !names_only && !args.contains_key("pattern") {
+        args.insert("pattern".into(), json!(plain.next()?));
+    }
+    if let Some(p) = plain.next() {
+        args.insert("path".into(), json!(p));
+    }
+    // Several folders are one search each.
+    if plain.next().is_some() {
+        return None;
+    }
+    for (k, list) in [("glob", globs), ("type", types)] {
+        if !list.is_empty() {
+            args.insert(k.into(), json!(list.join(",")));
+        }
+    }
+    Some((if names_only { "find_files" } else { "grep" }, Value::Object(args)))
+}
+
 /// Makes a call ready to run. `cut_by_limit`: the reply ended at the output limit.
 pub fn prepare(defs: &[Value], name: &str, raw_args: &str, cut_by_limit: bool) -> Prepared {
+    if let Some((tool, args)) = from_editor(name, raw_args) {
+        return prepare(defs, tool, &args.to_string(), cut_by_limit);
+    }
     let real = resolve_name(defs, name).map(str::to_string);
     let shown = real.clone().unwrap_or_else(|| name.to_string());
     let parsed = parse_args(raw_args);
@@ -728,26 +993,61 @@ pub fn prepare(defs: &[Value], name: &str, raw_args: &str, cut_by_limit: bool) -
         Parsed::CutOff => {
             let why = if cut_by_limit { "because the reply reached the output limit" } else { "(incomplete JSON)" };
             let how = match shown.as_str() {
-                "write_file" | "apply_patch" | "edit_file" => " Write long content in parts: first a file with the beginning, then apply_patch with action \"add\" to append each further part; keep every call under about 150 lines.",
+                "write_file" | "apply_patch" | "edit_file" if definition(defs, "apply_patch").is_some() => " Write long content in parts: first a file with the beginning, then apply_patch with action \"append\" for each further part; keep every call under about 150 lines.",
                 _ => " Send it again, shorter.",
             };
             (json!({}), Some(format!("Error: the call to {shown} was cut off {why}, so nothing was run.{how}")))
         }
         Parsed::Broken(e) => (json!({}), Some(format!("Error: the arguments of {shown} are not valid JSON ({e}). Nothing was run. Send the call again with one JSON object; escape quotes, backslashes and line breaks inside strings."))),
     };
-    let Some(real) = real else {
+    let Some(mut real) = real else {
         return Prepared { name: name.to_string(), args, error: Some(unknown_tool(defs, name)) };
     };
     if error.is_some() {
         return Prepared { name: real, args, error };
     }
+    if plain(name) == "rg" && args.get("args").is_some() {
+        let words: Vec<String> = match coerce(&args["args"], &json!({ "type": "array", "items": { "type": "string" } })).as_ref().unwrap_or(&args["args"]) {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        return match from_rg(&words).filter(|(tool, _)| definition(defs, tool).is_some()) {
+            Some((tool, args)) => prepare(defs, tool, &args.to_string(), cut_by_limit),
+            None => Prepared { name: "rg".into(), args: json!({ "args": words }), error: None },
+        };
+    }
+    // Cline's search_files looks for a text, that of others for names.
+    if real == "find_files" && args.get("regex").and_then(Value::as_str).is_some_and(|r| !r.trim().is_empty()) && definition(defs, "grep").is_some() {
+        real = "grep".into();
+    }
     mend_args(defs, &real, &mut args);
+    // Several edits of one file (MultiEdit, pi's edit).
+    if real == "edit_file" && args.get("old_text").is_none() && args.get("edits").is_some_and(|e| !e.is_null()) {
+        if definition(defs, "apply_patch").is_none() {
+            return Prepared { name: real, args, error: Some("Error: nothing was changed: edit_file takes one change per call (path, old_text, new_text). Send one call for each.".into()) };
+        }
+        real = "apply_patch".into();
+        mend_args(defs, &real, &mut args);
+    }
     if let Some(patch) = args.get("command").and_then(Value::as_str).filter(|_| real == "exec").and_then(super::patch::in_command) {
         return from_shell(defs, patch, args);
     }
     // KillShell and friends end a session.
     if real == "exec_session" && plain(name).contains("kill") {
         args["terminate"] = json!(true);
+    }
+    if real == "exec_session" && plain(name).contains("list") {
+        return Prepared { name: real, args: json!({ "action": "list" }), error: None };
+    }
+    // Ctrl+C typed into a program: it reads from a pipe, where that is a letter.
+    if real == "exec_session" && args.get("input").and_then(Value::as_str).is_some_and(|t| matches!(t.trim_matches(['\n', '\r', ' ']).to_ascii_lowercase().as_str(), "\u{3}" | "^c" | "<ctrl-c>" | "<c-c>" | "ctrl+c" | "ctrl-c")) {
+        args = json!({ "session_id": args.get("session_id"), "terminate": true });
+    }
+    // git_diff says itself what it is to do.
+    if real == "git" && args.get("action").and_then(Value::as_str).is_none_or(|a| a.trim().is_empty()) {
+        if let Some(action) = plain(name).strip_prefix("git").filter(|a| !a.is_empty()) {
+            args["action"] = json!(action);
+        }
     }
     let error = missing(defs, &real, &args);
     Prepared { name: real, args, error }
@@ -763,10 +1063,11 @@ mod tests {
             d("read_file", json!({ "path": { "type": "string", "description": "The file path to read" }, "offset": { "type": "integer" }, "limit": { "type": "integer" }, "force": { "type": "boolean" } }), json!(["path"])),
             d("write_file", json!({ "path": { "type": "string" }, "content": { "type": "string", "description": "The content" } }), json!(["path", "content"])),
             d("edit_file", json!({ "path": { "type": "string" }, "old_text": { "type": "string" }, "new_text": { "type": "string" }, "replace_all": { "type": "boolean" } }), json!(["path", "old_text", "new_text"])),
-            d("exec", json!({ "command": { "type": "string" }, "cmd": { "type": "string" }, "working_dir": { "type": "string" }, "timeout": { "type": "integer" }, "max_runtime": { "type": "integer" }, "shell": { "type": ["string", "null"] }, "yield_time_ms": { "type": ["integer", "null"] } }), json!([])),
+            d("exec", json!({ "command": { "type": "string" }, "cmd": { "type": "string" }, "working_dir": { "type": "string" }, "max_runtime": { "type": "integer" }, "shell": { "type": ["string", "null"] }, "yield_time_ms": { "type": ["integer", "null"] } }), json!([])),
             d("todo_write", json!({ "todos": { "type": "array", "items": { "type": "object" } } }), json!(["todos"])),
             d("grep", json!({ "pattern": { "type": "string" }, "path": { "type": "string" }, "glob": { "type": "string" }, "case_insensitive": { "type": "boolean" }, "context_before": { "type": "integer" }, "context_after": { "type": "integer" } }), json!(["pattern"])),
-            d("rg", json!({ "args": { "type": "array", "items": { "type": "string" } } }), json!(["args"])),
+            d("find_files", json!({ "path": { "type": "string" }, "glob": { "type": "string" } }), json!([])),
+            d("search_sessions", json!({ "query": { "type": "string" }, "limit": { "type": "integer" } }), json!([])),
             d("exec_session", json!({ "session_id": { "type": "string" }, "terminate": { "type": "boolean" } }), json!(["session_id"])),
             d("apply_patch", json!({ "edits": { "type": "array" }, "patch": { "type": "string" } }), json!([])),
         ]
@@ -779,11 +1080,48 @@ mod tests {
     }
 
     #[test]
+    fn places_and_keys_are_understood() {
+        for (path, want) in [
+            ("src/words.rs:10-20", json!({ "path": "src/words.rs", "offset": 10, "limit": 11 })),
+            ("src/words.rs:10", json!({ "path": "src/words.rs", "offset": 10 })),
+            ("words.rs:10:5", json!({ "path": "words.rs", "offset": 10 })),
+            ("a.md#L3-L9", json!({ "path": "a.md", "offset": 3, "limit": 7 })),
+            ("C:/x/a.rs:7", json!({ "path": "C:/x/a.rs", "offset": 7 })),
+            ("C:/x/a.rs", json!({ "path": "C:/x/a.rs" })),
+            ("a.rs:20-10", json!({ "path": "a.rs", "offset": 20 })),
+            ("a#L", json!({ "path": "a#L" })),
+        ] {
+            assert_eq!(ready("read_file", &json!({ "path": path }).to_string()).args, want, "{path}");
+        }
+        // What was given counts.
+        assert_eq!(ready("read_file", r#"{"path":"a.rs:10-20","offset":1,"limit":5}"#).args, json!({ "path": "a.rs", "offset": 1, "limit": 5 }));
+        for key in ["\u{3}", "\u{3}\n", "^C", "Ctrl+C"] {
+            assert_eq!(ready("exec_session", &json!({ "session_id": "e", "input": key }).to_string()).args, json!({ "session_id": "e", "terminate": true }), "{key:?}");
+        }
+        assert_eq!(ready("exec_session", r#"{"session_id":"e","input":"c\n"}"#).args["input"], "c\n");
+        let git = [json!({ "type": "function", "function": { "name": "git", "parameters": { "type": "object", "properties": { "action": { "type": "string" }, "path": { "type": "string" } }, "required": ["action"] } } })];
+        for (name, action) in [("git_status", "status"), ("git_diff", "diff"), ("GitLog", "log"), ("git_show", "show")] {
+            let p = prepare(&git, name, r#"{"path":"src"}"#, false);
+            assert_eq!((p.name.as_str(), p.error, p.args), ("git", None, json!({ "action": action, "path": "src" })), "{name}");
+        }
+        assert_eq!(prepare(&git, "git_diff", r#"{"action":"log"}"#, false).args["action"], "log");
+        assert!(prepare(&git, "git", "{}", false).error.is_some());
+        assert_eq!(ready("Grep", r#"{"pattern":"a.*b","-U":true}"#).args["multiline"], json!(true));
+    }
+
+    #[test]
     fn other_clis_calls_are_understood() {
         let p = ready("Read", r#"{"file_path":"a.rs","offset":"10","limit":"5"}"#);
         assert_eq!((p.name.as_str(), &p.args), ("read_file", &json!({ "path": "a.rs", "offset": 10, "limit": 5 })));
         let p = ready("Bash", r#"{"command":"ls","timeout":120000,"run_in_background":true,"description":"x"}"#);
-        assert_eq!((p.name.as_str(), &p.args["timeout"], &p.args["yield_time_ms"]), ("exec", &json!(120), &json!(1500)));
+        assert_eq!((p.name.as_str(), p.args.get("timeout").or(p.args.get("yield_time_ms")), &p.args["background"]), ("exec", None, &json!(true)));
+        // Another CLI's time limit is how long to wait, not when to kill.
+        for (args, wait) in [(json!({ "timeout": 300_000 }), 300_000), (json!({ "timeoutMs": 5000 }), 5_000), (json!({ "timeout_ms": "30000" }), 30_000), (json!({ "timeout": 60 }), 60_000), (json!({ "timeout": 5000 }), 5_000), (json!({ "timeout": 900 }), 600_000), (json!({ "timeout_seconds": 90 }), 90_000), (json!({ "timeout": 3_600_000 }), 600_000), (json!({ "timeout": 5, "yield_time_ms": 7 }), 7)] {
+            let mut args = args;
+            args["command"] = json!("npm run build");
+            assert_eq!(ready("Bash", &args.to_string()).args, json!({ "command": "npm run build", "yield_time_ms": wait }));
+        }
+        assert_eq!(ready("exec", r#"{"command":"x","max_runtime":7200}"#).args["max_runtime"], json!(7200));
         let p = ready("functions.exec", r#"{"cmd":["bash","-lc","ls -la"]}"#);
         assert_eq!((&p.args["command"], &p.args["shell"]), (&json!("ls -la"), &json!("bash")));
         let p = ready("str_replace", r#"{"path":"a","old_str":"x","new_str":"y","replaceAll":"true"}"#);
@@ -793,11 +1131,113 @@ mod tests {
         let p = ready("Grep", r#"{"pattern":"x","-i":true,"-C":2,"include":"*.rs"}"#);
         assert_eq!(p.args["case_insensitive"], true);
         assert_eq!((&p.args["context_before"], &p.args["glob"]), (&json!(2), &json!("*.rs")));
-        assert_eq!(ready("rg", r#"{"args":"[\"-n\",\"TODO\"]"}"#).args["args"], json!(["-n", "TODO"]));
-        assert_eq!(ready("rg", r#"{"args":"TODO"}"#).args["args"], json!(["TODO"]));
         assert_eq!(ready("KillShell", r#"{"shell_id":"exec-1"}"#).args, json!({ "session_id": "exec-1", "terminate": true }));
         let p = ready("read_file", r#"{"path":"a","start_line":5,"end_line":9}"#);
         assert_eq!((&p.args["offset"], &p.args["limit"]), (&json!(5), &json!(5)));
+    }
+
+    #[test]
+    fn a_command_given_as_words_keeps_them() {
+        let run = |words: Value| {
+            let p = ready("shell", &json!({ "command": words }).to_string());
+            (p.args["command"].as_str().unwrap_or_default().to_string(), p.args.get("shell").and_then(Value::as_str).unwrap_or("").to_string())
+        };
+        let to = |command: &str, shell: &str| (command.to_string(), shell.to_string());
+        for (words, want) in [
+            (json!(["bash", "-lc", "ls -la && echo \"a b\""]), to("ls -la && echo \"a b\"", "bash")),
+            (json!(["bash", "run.sh", "A", "b c"]), to("bash run.sh A 'b c'", "bash")),
+            (json!(["bash", "-c", "echo $0 $1", "x", "y"]), to("bash -c 'echo $0 $1' x y", "bash")),
+            (json!(["cmd", "/c", "dir", "/b"]), to("dir /b", "cmd")),
+            (json!(["cmd.exe", "/d", "/c", "type", "a b.txt"]), to("type \"a b.txt\"", "cmd")),
+            (json!(["powershell", "-NoProfile", "-Command", "Get-Date", "-Format o"]), to("Get-Date -Format o", "powershell")),
+            (json!(["powershell.exe", "-ExecutionPolicy", "Bypass", "Get-ChildItem | select -First 3"]), to("Get-ChildItem | select -First 3", "powershell")),
+        ] {
+            assert_eq!(run(words.clone()), want, "{words}");
+            // Some write the list as text.
+            assert_eq!(run(json!(words.to_string())), want, "{words}");
+        }
+        if super::super::shell_env::shells().bash.is_some() {
+            for (words, want) in [
+                (json!(["rm", "-rf", "my dir"]), to("rm -rf 'my dir'", "")),
+                (json!(["git", "commit", "-m", "it's done; \"$HOME\""]), to(r#"git commit -m 'it'\''s done; "$HOME"'"#, "")),
+                (json!(["echo", "note; touch made-by-data.txt"]), to("echo 'note; touch made-by-data.txt'", "")),
+                (json!(["ls", "&&", "wc", "-l", 3]), to("ls && wc -l 3", "")),
+                (json!(["Get-ChildItem", "-Path", "a b"]), to("Get-ChildItem -Path 'a b'", "powershell")),
+                (json!(["powershell", "-File", "x.ps1", "-Name", "a b"]), to("powershell -File x.ps1 -Name 'a b'", "bash")),
+                (json!(["cd web", "npm test"]), to("cd web\nnpm test", "")),
+            ] {
+                assert_eq!(run(words.clone()), want, "{words}");
+            }
+        }
+        // A command that is text stays as it is.
+        for c in ["[ -f a ] && ls", "[[ a == b ]]", "[\"a\" = b ]"] {
+            assert_eq!(run(json!(c)), to(c, ""));
+        }
+        let p = ready("run_shell_command", r#"{"command":"pwd","dir_path":"web"}"#);
+        assert_eq!(p.args, json!({ "command": "pwd", "working_dir": "web" }));
+    }
+
+    #[test]
+    fn a_search_with_a_regex_is_grep() {
+        let p = ready("search_files", r#"{"path":".","regex":"not_in_any_file","file_pattern":"*.sh"}"#);
+        assert_eq!((p.name.as_str(), &p.args), ("grep", &json!({ "path": ".", "pattern": "not_in_any_file", "glob": "*.sh" })));
+        assert_eq!(ready("search_files", r#"{"path":"src","pattern":"*.rs"}"#).name, "find_files");
+    }
+
+    #[test]
+    fn former_tools_go_on_as_others() {
+        assert_eq!(ready("list_exec_sessions", "{}"), Prepared { name: "exec_session".into(), args: json!({ "action": "list" }), error: None });
+        assert_eq!(ready("history_search", r#"{"query":"x","limit":3}"#).name, "search_sessions");
+        let rg = |args: Value| {
+            let p = ready("rg", &json!({ "args": args }).to_string());
+            (p.name, p.args)
+        };
+        let to = |name: &str, args: Value| (name.to_string(), args);
+        assert_eq!(rg(json!(["-n", "TODO", "src"])), to("grep", json!({ "pattern": "TODO", "path": "src" })));
+        assert_eq!(rg(json!(["-ni", "-C2", "-g", "*.rs", "--glob=!x.rs", "-t", "py", "-e", "-x"])), to("grep", json!({ "pattern": "-x", "case_insensitive": true, "context_before": 2, "context_after": 2, "glob": "*.rs,!x.rs", "type": "py" })));
+        assert_eq!(rg(json!("TODO x")), to("grep", json!({ "pattern": "TODO x" })));
+        assert_eq!(rg(json!("[\"-l\",\"--\",\"-v\"]")), to("grep", json!({ "pattern": "-v", "output_mode": "files_with_matches" })));
+        assert_eq!(rg(json!(["--files", "-g", "*.md", "docs"])), to("find_files", json!({ "glob": "*.md", "path": "docs" })));
+        // More than grep can do: it runs as it is.
+        for more in [json!(["-o", "x"]), json!(["x", "a", "b"]), json!(["--replace", "y", "x"])] {
+            assert_eq!(rg(more.clone()), to("rg", json!({ "args": more })));
+        }
+        assert_eq!(ready("rg", r#"{"pattern":"x"}"#).name, "grep");
+        assert!(prepare(&[], "rg", r#"{"args":["x"]}"#, false).error.is_some(), "not where searching is not allowed");
+    }
+
+    #[test]
+    fn several_edits_in_one_call_are_a_patch() {
+        let p = ready("MultiEdit", r#"{"file_path":"a.rs","edits":[{"old_string":"x","new_string":"y"},{"oldText":"b","newText":"","replace_all":"true"}]}"#);
+        assert_eq!(p.name, "apply_patch");
+        assert_eq!(p.args["edits"], json!([{ "path": "a.rs", "action": "replace", "old_text": "x", "new_text": "y" }, { "path": "a.rs", "action": "replace", "old_text": "b", "new_text": "", "replace_all": true }]));
+        let p = ready("apply_patch", r#"{"changes":[{"path":"C:\temp\new.rs","new_text":"x"},{"path":"b","new_path":"c"}]}"#);
+        assert_eq!(p.args["edits"], json!([{ "path": "C:\\temp\\new.rs", "action": "create", "new_text": "x" }, { "path": "b", "action": "move", "new_path": "c" }]));
+        let p = ready("apply_patch", r#"{"path":"a","old_text":"x","new_text":"y"}"#);
+        assert_eq!(p.args, json!({ "edits": [{ "path": "a", "action": "replace", "old_text": "x", "new_text": "y" }] }));
+        let p = ready("apply_patch", r#"{"path":"a","action":"delete","dry_run":"true"}"#);
+        assert_eq!(p.args, json!({ "edits": [{ "path": "a", "action": "delete" }], "dry_run": true }));
+        let few: Vec<Value> = defs().into_iter().filter(|d| d["function"]["name"] != "apply_patch").collect();
+        assert!(prepare(&few, "edit_file", r#"{"path":"a","edits":[{"old_text":"x","new_text":"y"}]}"#, false).error.unwrap().contains("one change per call"));
+        assert!(!prepare(&few, "write_file", "{\"path\": \"a", true).error.unwrap().contains("apply_patch"));
+    }
+
+    #[test]
+    fn the_editor_with_commands_is_four_tools() {
+        let p = ready("str_replace_editor", r#"{"command":"view","path":"a","view_range":[5,9]}"#);
+        assert_eq!((p.name.as_str(), &p.args), ("read_file", &json!({ "path": "a", "offset": 5, "limit": 5 })));
+        assert_eq!(ready("str_replace_editor", r#"{"command":"view","path":"a","view_range":[5,-1]}"#).args, json!({ "path": "a", "offset": 5 }));
+        assert_eq!(ready("str_replace_based_edit_tool", r#"{"command":"create","path":"a","file_text":"x"}"#).args, json!({ "path": "a", "content": "x" }));
+        assert_eq!(ready("str_replace_editor", r#"{"command":"str_replace","path":"a","old_str":"x"}"#).args, json!({ "path": "a", "old_text": "x", "new_text": "" }));
+        let p = ready("str_replace_editor", r#"{"command":"insert","path":"a","insert_line":2,"new_str":"x\ny"}"#);
+        assert!(p.name == "apply_patch" && p.args["patch"].as_str().unwrap().contains("@@ -2,0 +2,1 @@\n+x\n+y\n"), "{p:?}");
+        assert!(prepare(&defs(), "str_replace_editor", r#"{"command":"undo_edit","path":"a"}"#, false).error.is_some());
+    }
+
+    #[test]
+    fn a_kept_text_is_confirmed_without_sending_it_again() {
+        assert_eq!(ready("write_file", r#"{"path":"a","confirm":"true"}"#).args["confirm"], true);
+        assert!(prepare(&defs(), "write_file", r#"{"path":"a","confirm":false}"#, false).error.unwrap().contains("'content'"));
     }
 
     #[test]

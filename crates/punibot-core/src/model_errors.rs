@@ -13,6 +13,8 @@ use serde_json::Value;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use crate::providers::LlmUsage;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     Cancelled,
@@ -63,15 +65,26 @@ pub struct ProviderError {
     pub body: String,
     /// Which model of a fallback chain it was.
     pub at: usize,
+    /// The model's tool calls arrived as markup nobody can read, again and again.
+    pub lost_calls: bool,
+    /// Used up by replies of this model that were given up before the error.
+    pub spent: LlmUsage,
+    /// The same for models before it in the chain, by their place in it.
+    pub others: Vec<(usize, LlmUsage)>,
 }
 
 impl ProviderError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, status: None, retry_after: None, limit: None, message: message.into(), body: String::new(), at: 0 }
+        Self { kind, status: None, retry_after: None, limit: None, message: message.into(), body: String::new(), at: 0, lost_calls: false, spent: LlmUsage::default(), others: Vec::new() }
     }
 
     pub fn cancelled() -> Self {
         Self::new(ErrorKind::Cancelled, "Cancelled")
+    }
+
+    /// `n` tool calls in a row could not be read (`runner` gave up).
+    pub fn lost_calls(n: u32) -> Self {
+        Self { lost_calls: true, ..Self::new(ErrorKind::Other, say!("{n} tool calls in a row could not be read.", "{n} lệnh gọi công cụ liên tiếp không đọc được.")) }
     }
 
     /// An HTTP error answer.
@@ -91,7 +104,7 @@ impl ProviderError {
         let lower = body.to_lowercase();
         let wait = wait_in_text(&lower);
         let (kind, limit) = classify(status, &lower, wait);
-        Self { kind, status, retry_after: wait, limit, message: readable(body), body: body.chars().take(4_000).collect(), at: 0 }
+        Self { status, retry_after: wait, limit, body: body.chars().take(4_000).collect(), ..Self::new(kind, readable(body)) }
     }
 
     /// Worth asking the same model again after a short wait.
@@ -107,6 +120,63 @@ impl ProviderError {
     /// The request field the provider refuses, if that is what is wrong.
     pub fn refused_field(&self) -> Option<&'static str> {
         refused_field(if self.body.is_empty() { &self.message } else { &self.body })
+    }
+
+    /// The provider wants the reasoning of earlier replies back and misses it
+    /// in one of them (DeepSeek: "The `reasoning_content` in the thinking mode
+    /// must be passed back to the API.").
+    pub fn wants_reasoning(&self) -> bool {
+        static MISSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"pass(?:ed)? (?:it )?back|(?:is|are) (?:missing|required)|must be (?:provided|included|sent)|missing.{0,40}reasoning_content").expect("regex"));
+        let t = self.body.to_lowercase();
+        t.contains("reasoning_content") && MISSED.is_match(&t)
+    }
+
+    /// The thinking level `sent` is what the provider does not take: the levels
+    /// it names instead, if it does. `None`: something else is wrong, or it does
+    /// not know the field at all.
+    pub fn refused_level(&self, sent: &str) -> Option<Vec<&'static str>> {
+        static UNKNOWN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:unknown|unrecogni[sz]ed|unexpected|unsupported|no such|invalid) (?:request )?(?:keyword )?(?:parameter|field|argument|name|key|property)\b|extra_forbidden|extra (?:fields|inputs)|additional propert").expect("regex")
+        });
+        static LISTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"expected|support|must be|should be|one of|allowed|valid|accept").expect("regex"));
+        let t = if self.body.is_empty() { &self.message } else { &self.body }.to_lowercase();
+        let words: Vec<&str> = t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).collect();
+        let sent = sent.to_lowercase();
+        let said = words.contains(&sent.as_str());
+        // "none" is also how some write "nothing".
+        let named: Vec<&'static str> = crate::effort::LEVELS.iter().copied().filter(|l| *l != "none" && *l != sent && words.contains(l)).collect();
+        // A relay may leave out which field it is about; the levels say it.
+        if !t.contains("effort") && !t.contains("reasoning") && !(said && named.len() >= 2) {
+            return None;
+        }
+        let lists = !named.is_empty() && (said || LISTS.is_match(&t));
+        (lists || (said && !UNKNOWN.is_match(&t))).then_some(named)
+    }
+
+    /// A refusal that only says "no": relays often pass on nothing more of what
+    /// their server said ("bad response status code 400").
+    pub fn gives_no_reason(&self) -> bool {
+        static REASON: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"messages?\b|\brole\b|content|\btools?\b|tool_|function|image|picture|video|audio|\bfile|temperature|top_[pk]|penalty|schema|reasoning|thinking|format|\bjson\b|utf|empty|duplicate|system prompt|\bmodel\b|\bstream|signature|消息|内容|工具|图片|模型").expect("regex")
+        });
+        // The field may be named beside the text only.
+        let named = serde_json::from_str::<Value>(&self.body).ok().and_then(|v| v.pointer("/error/param").and_then(Value::as_str).map(|p| p.chars().any(char::is_alphabetic)));
+        matches!(self.status, Some(400 | 422)) && named != Some(true) && self.refused_field().is_none() && !REASON.is_match(&self.message.to_lowercase())
+    }
+
+    /// The relay takes the price of all the output that is asked for from the
+    /// balance before it begins (new-api, one-api): with less the balance may do.
+    pub fn charges_ahead(&self) -> bool {
+        static AHEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"预扣费|预扣额度|pre-?(?:consum|deduct|charg)").expect("regex"));
+        AHEAD.is_match(&self.body.to_lowercase())
+    }
+
+    /// The context window an error about too much output names on the way.
+    pub fn named_window(&self) -> Option<u64> {
+        static WINDOW: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:maximum context length (?:is|of)\s*|context limit:\s*[\d,]+\s*\+\s*[\d,]+\s*>\s*|inputs`? tokens \+ `?max_new_tokens`? must be <=\s*)([\d,]{4,})").expect("regex")
+        });
+        num(&WINDOW.captures(&self.body.to_lowercase())?[1])
     }
 
     /// Reasoning sent back from earlier calls is what the provider rejects.
@@ -125,6 +195,8 @@ impl ProviderError {
         let when = self.retry_after.filter(|d| d.as_secs() >= 5).map(|d| say_wait(d, vi)).unwrap_or_default();
         let text = match (self.kind, vi) {
             (ErrorKind::Cancelled | ErrorKind::NoApiKey, _) => return self.message.clone(),
+            (_, true) if self.lost_calls => format!("Lệnh gọi công cụ của {model} đến đây ở dạng chữ hỏng, đã hỏi lại mà vẫn vậy, nên chưa có gì được chạy. Nhiều khả năng bộ đọc lệnh gọi công cụ (tool parser) của {provider} không hợp với model này. Chọn model hoặc nhà cung cấp khác, hoặc báo cho bên vận hành {provider}."),
+            (_, false) if self.lost_calls => format!("The tool calls of {model} arrive here as broken text, also after asking again, so nothing was run. The likely cause is the tool parser of {provider}, which does not fit this model. Choose another model or provider, or tell whoever runs {provider}."),
             (ErrorKind::Auth, true) => format!("{provider} không chấp nhận khóa API hoặc lần đăng nhập này. Kiểm tra lại trong Cài đặt → Nhà cung cấp."),
             (ErrorKind::Auth, false) => format!("{provider} did not accept the API key or the sign-in. Check it in Settings → Providers."),
             (ErrorKind::Quota, true) => format!("Đã hết hạn mức hoặc số dư ở {provider}{when}. Nạp thêm, chờ kỳ mới, hoặc chọn model khác."),
@@ -135,12 +207,12 @@ impl ProviderError {
             (ErrorKind::Overflow, false) => format!("This conversation is longer than {model} can read, and shortening it was not enough. Start a new chat or choose a model with a larger context."),
             (ErrorKind::TooLarge, true) => format!("Yêu cầu quá nặng với {provider}, thường là do ảnh. Gửi ít ảnh hơn hoặc ảnh nhỏ hơn."),
             (ErrorKind::TooLarge, false) => format!("The request is too heavy for {provider}, usually because of pictures. Send fewer or smaller ones."),
-            (ErrorKind::OutputCap, true) => format!("{provider} không cho {model} viết dài đến mức đã đặt. Giảm độ dài trả lời trong Cài đặt → Model."),
-            (ErrorKind::OutputCap, false) => format!("{provider} does not let {model} write as much as is set. Lower the output length in Settings → Model."),
+            (ErrorKind::OutputCap, true) => format!("{provider} không cho {model} viết dài đến mức đã đặt. Giảm độ dài trả lời của model này trong Cài đặt → Nhà cung cấp."),
+            (ErrorKind::OutputCap, false) => format!("{provider} does not let {model} write as much as is set. Lower the output length of this model in Settings → Providers."),
             (ErrorKind::Refused, true) => format!("Bộ lọc an toàn của {provider} từ chối yêu cầu này. Diễn đạt lại, hoặc chọn model khác."),
             (ErrorKind::Refused, false) => format!("The safety filter of {provider} declined this request. Put it differently or choose another model."),
-            (ErrorKind::NoModel, true) => format!("{provider} không có model {model}, hoặc khóa này không được dùng nó. Chọn model khác trong Cài đặt → Model."),
-            (ErrorKind::NoModel, false) => format!("{provider} has no model {model}, or this key may not use it. Choose another one in Settings → Model."),
+            (ErrorKind::NoModel, true) => format!("{provider} không có model {model}, hoặc khóa này không được dùng nó. Chọn model khác ngay dưới ô nhập, hoặc trong Cài đặt → Nhà cung cấp."),
+            (ErrorKind::NoModel, false) => format!("{provider} has no model {model}, or this key may not use it. Choose another one below the message field, or in Settings → Providers."),
             (ErrorKind::Network, true) => format!("Không kết nối được tới {provider}. Kiểm tra mạng, proxy hoặc phần mềm chặn kết nối."),
             (ErrorKind::Network, false) => format!("{provider} cannot be reached. Check the network, the proxy, or software that blocks connections."),
             (ErrorKind::Timeout, true) => format!("{provider} không trả lời kịp. Gửi lại, hoặc chọn model nhanh hơn."),
@@ -387,7 +459,8 @@ fn classify(status: Option<u16>, t: &str, wait: Option<Duration>) -> (ErrorKind,
         Some(408) => (Timeout, None),
         Some(409 | 425) => (RateLimited, None),
         Some(413) => never_fits().or_else(overflow).unwrap_or((TooLarge, None)),
-        Some(500..=599) => overflow().unwrap_or((if spent() { Quota } else { Server }, None)),
+        // Some relays answer with 500 whatever their server said.
+        Some(500..=599) => cap().filter(|c| c.1.is_some()).or_else(overflow).unwrap_or((if spent() { Quota } else { Server }, None)),
         _ => {
             if TOO_LARGE.is_match(t) {
                 return (TooLarge, None);
@@ -448,12 +521,46 @@ fn window_in(t: &str) -> Option<u64> {
     RES.iter().find_map(|r| r.captures(t).and_then(|c| num(&c[1])).filter(|n| (1_024..=10_000_000).contains(n)))
 }
 
+/// The most output a text allows that names the field for it: a number behind
+/// "at most", "<=", "maximum allowed", a range, `>`.
+fn most_allowed(t: &str) -> Option<u64> {
+    const N: &str = r#"[`'"(\[]*\s*(\d[\d,]*)"#;
+    /// The number is the first one that is too much.
+    static BELOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?:less|lower|smaller|fewer) than\s*{N}|([\d,]+)\s*\(exclusive\)")).expect("regex"));
+    static MOST: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        [
+            r"\[\s*\d+\s*[,，;~-]\s*([\d,]+)\s*[\])）]",
+            r"between\s+\d+\s+and\s+([\d,]+)",
+            r"\d\s*(?:\(inclusive\)\s*)?(?:to|-|~|–|到|至)\s*([\d,]{3,})",
+            r"(?:<=|=<|≤|(?:less|lower|smaller|fewer)(?: than)? or equal to|(?:at most|up to|no (?:more|greater|larger|higher) than|not (?:be )?(?:more|greater|larger|higher) than|not (?:to )?exceed|cannot exceed))\s*N",
+            r"\bmax(?:imum)?\b(?: \w+){0,4}?\s*(?:is|of|:|=)?\s*N",
+            r"\blimit(?:ed)?\b(?: (?:is|of|to|for this model is))?\s*[:=]?\s*N",
+            r"[\d)]\s*>\s*N",
+            r"(?:不能(?:大于|超过|高于)|不得(?:大于|超过)|不(?:大于|超过)|小于(?:等于|或等于)|最大(?:值|限制|长度)?(?:为|是)?|上限(?:为|是)?|最多|至多|tối đa(?: là)?|không (?:được )?(?:vượt quá|lớn hơn)|giới hạn(?: là)?)\s*[:：]?\s*N",
+        ]
+        .iter()
+        .map(|p| Regex::new(&p.replace('N', N)).expect("regex"))
+        .collect()
+    });
+    let real = |n: &u64| (256..=10_000_000).contains(n);
+    let below = || BELOW.captures(t).and_then(|c| num(c.iter().skip(1).flatten().next()?.as_str())).map(|n| n.saturating_sub(1));
+    MOST[3..].iter().find_map(|r| r.captures(t).and_then(|c| num(&c[1])).filter(real)).or_else(|| below().filter(real)).or_else(|| MOST[..3].iter().find_map(|r| r.captures(t).and_then(|c| num(&c[1])).filter(real)))
+}
+
+/// The text up to where it quotes the request (`"input": {…}`): what stands in
+/// there is not what is wrong.
+fn before_echo(t: &str) -> &str {
+    static ECHO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["'](?:input|request|request_body)["']\s*:\s*\{"#).expect("regex"));
+    ECHO.find(t).map_or(t, |m| &t[..m.start()])
+}
+
 /// `Some(limit)` when the error is about too much output being asked for.
 #[allow(clippy::option_option)]
 fn output_cap(t: &str) -> Option<Option<Limit>> {
     static ABOUT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"max_?(?:output_?|completion_?|new_?)?tokens|maxoutputtokens|(?:completion|output) tokens|(?:in|for) the (?:completion|output)|output limit").expect("regex")
+        Regex::new(r"max_?(?:output_?|completion_?|new_?)?tokens|maxoutputtokens|(?:completion|output) tokens?|(?:in|for) the (?:completion|output)|output limit|maximum tokens you requested|max tokens").expect("regex")
     });
+    let t = before_echo(t);
     if !ABOUT.is_match(t) {
         return None;
     }
@@ -465,8 +572,7 @@ fn output_cap(t: &str) -> Option<Option<Limit>> {
             r"range of max_(?:completion_)?tokens (?:is|should be)\s*\[\s*\d+\s*,\s*([\d,]+)\s*\]",
             r"output limit (?:of|is)\s*([\d,]+)",
             r"supports at most\s+([\d,]+)\s*(?:completion |output )?tokens",
-            r"max_?(?:completion_?|output_?)?tokens`?\s*(?:is limited to|must be less than or equal to|should be less than or equal to|cannot (?:exceed|be greater than)|must be (?:at most|<=)|must not exceed|<=)\s*`?([\d,]+)",
-            r"maxoutputtokens.{0,80}?(?:exclusive|inclusive|up to|to)\s*([\d,]{4,})",
+            r"max[_ ]?(?:completion_?|output_?)?tokens`?\s*(?:is limited to|must be less than or equal to|should be less than or equal to|cannot (?:exceed|be greater than)|must be (?:at most|<=)|must not exceed|<=)\s*`?([\d,]+)",
             r"maximum (?:value|number) (?:for|of) `?(?:max_?tokens|completion tokens|output tokens)`?\s*(?:is|:)\s*`?([\d,]+)",
         ]
         .iter()
@@ -477,6 +583,12 @@ fn output_cap(t: &str) -> Option<Option<Limit>> {
         return Some(Some(Limit::Output(n)));
     }
     // What is left next to this request. Too little room means the input is the problem.
+    let room = |window: u64, input: u64| window.checked_sub(input).filter(|r| *r >= 1_024).map(|r| Some(Limit::Room(r)));
+    // TGI: "`inputs` tokens + `max_new_tokens` must be <= 131072. Given: 5200 `inputs` tokens and …".
+    static TOGETHER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"inputs`? tokens \+ `?max_new_tokens`? must be <=\s*([\d,]+)(?:.{0,20}?given:\s*([\d,]+))?").expect("regex"));
+    if let Some(c) = TOGETHER.captures(t) {
+        return room(num(&c[1])?, num(c.get(2)?.as_str())?);
+    }
     static WINDOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"maximum context length (?:is|of)\s*([\d,]+)").expect("regex"));
     static INPUTS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         [
@@ -492,27 +604,36 @@ fn output_cap(t: &str) -> Option<Option<Limit>> {
     });
     if let Some(window) = WINDOW.captures(t).and_then(|c| num(&c[1])) {
         let input = INPUTS.iter().find_map(|r| r.captures(t)).map(|c| c.iter().skip(1).flatten().filter_map(|m| num(m.as_str())).sum::<u64>());
-        return match input {
-            Some(i) if window.saturating_sub(i) >= 1_024 => Some(Some(Limit::Room(window - i))),
-            // The text names no share for the output, or leaves it none: too much input.
-            _ => None,
-        };
+        // The text names no share for the output, or leaves it none: too much input.
+        return room(window, input?);
     }
     // Anthropic: "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000".
     static SUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"context limit:\s*([\d,]+)\s*\+\s*[\d,]+\s*>\s*([\d,]+)").expect("regex"));
     if let Some(c) = SUM.captures(t) {
-        let room = num(&c[2])?.saturating_sub(num(&c[1])?);
-        return (room >= 1_024).then_some(Some(Limit::Room(room)));
+        return room(num(&c[2])?, num(&c[1])?);
     }
     static AVAILABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"available[_ ]tokens[:\s]+([\d,]+)").expect("regex"));
     if let Some(n) = AVAILABLE.captures(t).and_then(|c| num(&c[1])).filter(|n| *n >= 1_024) {
         return Some(Some(Limit::Room(n)));
     }
-    // It is about the output, but no number: the caller asks for less.
-    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"max_?(?:completion_?|output_?)?tokens`?'?\s*(?:is too (?:large|high)|must be|should be|value|exceeds)|invalid (?:value for )?`?max_?tokens|maximum allowed number of output tokens").expect("regex")
+    // It names the field, whatever its words are. Without a number the caller
+    // asks for less.
+    const NAME: &str = r"max[_ ]?(?:output[_ ]?|completion[_ ]?|new[_ ]?)?tokens";
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("{NAME}|maximum tokens you requested")).expect("regex"));
+    // "max_tokens (256000) exceeds the limit of 65536" is not about the input.
+    static WRONG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"{NAME}[`'"]?(?: (?:value|parameter))?\s*[:=(]*\s*[\d,]*\s*\)?\s*(?:is |was )?(?:too (?:large|high|big|long)|exceed|greater|larger|above|over\b|out of range|>|超过|超出|过大|太大|vượt|quá lớn)"#)).expect("regex")
     });
-    (WORDS.is_match(t) && refused_field(t).is_none()).then_some(None)
+    // Less would only make it worse.
+    static TOO_LITTLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:must|should|has to|needs to) be (?:greater|larger|higher|bigger|more|at least)|too (?:small|low)\b|below the minimum").expect("regex"));
+    let most = most_allowed(t);
+    // "Unsupported value: 'max_tokens' … up to 65536" is about the value.
+    let field = refused_field(t).is_some_and(|f| most.is_none() || !f.starts_with("max_"));
+    let input = OVERFLOW.is_match(t) && !NOT_OVERFLOW.is_match(t) && !WRONG.is_match(t);
+    if field || input || (most.is_none() && (!NAMED.is_match(t) || TOO_LITTLE.is_match(t))) {
+        return None;
+    }
+    Some(most.map(Limit::Output))
 }
 
 // ---------------------------------------------------------------- refused fields
@@ -548,7 +669,7 @@ const FIELDS: &[&str] = &[
 /// "use_max_completion_tokens".
 pub fn refused_field(body: &str) -> Option<&'static str> {
     static REJECT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"unsupported|not supported|unknown|unrecogni[sz]ed|not permitted|extra_forbidden|extra (?:fields|inputs)|unexpected|does ?n[o']t support|not allowed|is deprecated|no longer supported|not compatible|cannot be (?:used|set|specified)|only the default|requires --enable-auto-tool-choice|no endpoints found that support").expect("regex")
+        Regex::new(r"unsupported|not supported|unknown|unrecogni[sz]ed|not permitted|extra_forbidden|extra (?:fields|inputs)|unexpected|does ?n[o']t support|not allowed|is deprecated|no longer supported|not compatible|cannot be (?:used|set|specified)|only the default|requires --enable-auto-tool-choice|no endpoints found that support|supported values are|literal_error|input should be '|(?:must be|expected|is not) one of").expect("regex")
     });
     static WORDS: LazyLock<Vec<(&'static str, Regex)>> =
         LazyLock::new(|| FIELDS.iter().map(|f| (*f, Regex::new(&format!(r"(?:^|[^a-z0-9_]){f}(?:[^a-z0-9_]|$)")).expect("regex"))).collect());
@@ -765,6 +886,109 @@ mod tests {
         assert_eq!(of(400, r#"{"error":{"message":"input length and `max_tokens` exceed context limit: 199900 + 8192 > 200000, decrease input length"}}"#), (Overflow, Some(Limit::Window(200_000))));
         assert_eq!(of(402, r#"{"error":{"message":"This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 5333."}}"#), (OutputCap, Some(Limit::Room(5_067))));
         assert_eq!(of(402, r#"{"error":{"message":"Insufficient Balance"}}"#).0, Quota);
+        // The window such a text names on the way.
+        let window = |body: &str| ProviderError::from_status(400, None, body).named_window();
+        assert_eq!(window("This model's maximum context length is 262144 tokens. However, you requested 266000 tokens (10000 in the messages, 256000 in the completion)."), Some(262_144));
+        assert_eq!(window("input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, decrease input length"), Some(200_000));
+        assert_eq!(window("max_tokens is too large: 100000. This model supports at most 16384 completion tokens"), None);
+    }
+
+    #[test]
+    fn however_a_server_says_how_much_output_it_allows() {
+        for (body, most) in [
+            (r#"{"error":{"message":"Invalid 'max_tokens': integer above maximum value. Expected a value <= 65536, but got 256000 instead.","type":"invalid_request_error","param":"max_tokens","code":"integer_above_max_value"}}"#, 65_536),
+            (r#"{"error":{"message":"Invalid 'max_tokens': integer above maximum value. Expected a value <= 65536, but got 256000 instead. (request id: 20261222)","type":"upstream_error","param":"400","code":"integer_above_max_value"}}"#, 65_536),
+            (r#"{"error":{"code":"InvalidParameter","message":"The parameter `max_tokens` specified in the request is not valid: integer above maximum value, expected a value <= 65536, but got 256000 instead. Request id: 0217","param":"max_tokens","type":"BadRequest"}}"#, 65_536),
+            (r#"{"detail":[{"type":"less_than_equal","loc":["body","max_tokens"],"msg":"Input should be less than or equal to 65536","input":256000,"ctx":{"le":65536}}]}"#, 65_536),
+            (r#"{"error":{"code":"1210","message":"max_tokens 参数非法。取值范围[1,98304]"}}"#, 98_304),
+            (r#"{"error":{"message":"max_tokens (256000) is greater than the maximum allowed 65536"}}"#, 65_536),
+            (r#"{"code":20015,"message":"max_tokens (256000) must be less than or equal to 65536","data":null}"#, 65_536),
+            (r#"{"error":{"message":"max_tokens must be at most 65536"}}"#, 65_536),
+            (r#"{"error":{"message":"max_tokens must be less than 65537"}}"#, 65_536),
+            (r#"{"error":{"message":"max_tokens (256000) exceeds the limit of 65536"}}"#, 65_536),
+            (r#"{"error":{"message":"max_tokens exceeds the maximum limit: 65536"}}"#, 65_536),
+            (r#"{"error":{"message":"max_tokens too large: 256000 > 65536"}}"#, 65_536),
+            (r#"{"error":{"message":"The max_tokens value 256000 exceeds the model's maximum output tokens 65536"}}"#, 65_536),
+            (r#"{"error":{"message":"Requested max_tokens 256000 is greater than the model's max output tokens (65536)"}}"#, 65_536),
+            (r#"{"error":{"message":"invalid value for max_tokens: 256000 (max 65536)"}}"#, 65_536),
+            (r#"{"error":{"message":"invalid max_tokens: must be between 1 and 65536"}}"#, 65_536),
+            (r#"{"error":{"message":"Parameter 'max_tokens' must be an integer in range [1, 65536]"}}"#, 65_536),
+            (r#"{"error":{"message":"max_completion_tokens is limited to 65,536 for this model"}}"#, 65_536),
+            (r#"{"error":"Input validation error: `max_new_tokens` must be <= 65536. Given: 256000","error_type":"validation"}"#, 65_536),
+            (r#"{"error":{"message":"参数 max_tokens 的取值范围为 1~65536"}}"#, 65_536),
+            (r#"{"error":{"message":"max_tokens不能超过65536"}}"#, 65_536),
+            (r#"{"error":{"message":"max_tokens 超过最大限制 65536"}}"#, 65_536),
+            (r#"{"error":{"message":"max_tokens vượt quá giới hạn 65536"}}"#, 65_536),
+            (r#"{"error":{"code":400,"message":"Unable to submit request because it has a maxOutputTokens value of 256000 but the supported range is from 1 (inclusive) to 65537 (exclusive). Update the value and try again.","status":"INVALID_ARGUMENT"}}"#, 65_536),
+            (r#"{"message":"The maximum tokens you requested exceeds the model limit of 65536. Try again with a maximum tokens value that is lower than 65536."}"#, 65_536),
+            (r#"{"error":{"message":"The output token limit for this model is 65536 (requested 256000)"}}"#, 65_536),
+            (r#"{"error":{"message":"Unsupported value: 'max_tokens' does not support 256000 with this model. Only values up to 65536 are supported.","param":"max_tokens","code":"unsupported_value"}}"#, 65_536),
+        ] {
+            assert_eq!(of(400, body), (OutputCap, Some(Limit::Output(most))), "{body}");
+            assert_eq!(of(422, body).0, OutputCap, "{body}");
+            // Relays that answer 500 whatever their server said.
+            assert_eq!(of(500, body), (OutputCap, Some(Limit::Output(most))), "{body}");
+        }
+        // No number, or none that is the most: less is tried.
+        for body in [
+            r#"{"code":20015,"message":"The parameter is invalid. Please check again. max_tokens is too large","data":null}"#,
+            r#"{"error":{"message":"上游错误: max_tokens 参数非法"}}"#,
+            r#"{"error":{"message":"max_tokens=256000 cannot be greater than max_model_len=max_total_tokens=131072. Please request fewer output tokens."}}"#,
+            r#"{"error":{"message":"Field required: max_tokens"}}"#,
+        ] {
+            assert_eq!(of(400, body), (OutputCap, None), "{body}");
+        }
+        // TGI: what the input leaves.
+        let tgi = |max: u64, input: u64| of(422, &format!(r#"{{"error":"Input validation error: `inputs` tokens + `max_new_tokens` must be <= {max}. Given: {input} `inputs` tokens and 256000 `max_new_tokens`","error_type":"validation"}}"#));
+        assert_eq!(tgi(131_072, 5_200), (OutputCap, Some(Limit::Room(125_872))));
+        assert_eq!(tgi(131_072, 130_900).0, Overflow, "too little is left");
+        // About something else.
+        for (body, kind) in [
+            (r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","param":"max_tokens","code":"unsupported_parameter"}}"#, BadRequest),
+            (r#"{"error":{"message":"`max_tokens` must be greater than `thinking.budget_tokens`."}}"#, BadRequest),
+            (r#"{"error":{"message":"max_tokens must be at least 1"}}"#, BadRequest),
+            (r#"{"error":{"message":"messages: at least one message is required"}}"#, BadRequest),
+            (r#"{"error":{"message":"Your input exceeds the context window of this model. Reduce the length of the messages or max_tokens."}}"#, Overflow),
+            (r#"{"detail":[{"type":"missing","loc":["body","messages",2,"content"],"msg":"Field required","input":{"max_tokens":256000,"model":"m"}}]}"#, BadRequest),
+        ] {
+            assert_eq!(of(400, body).0, kind, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_refused_thinking_level_is_told_from_an_unknown_field() {
+        let of = |body: &str, sent: &str| ProviderError::from_status(400, None, body).refused_level(sent);
+        for (body, named) in [
+            (r#"{"error":{"message":"Failed to deserialize the JSON body into the target type: reasoning_effort: unknown variant `xhigh`, expected one of `low`, `medium`, `high`, `max` at line 1 column 20"}}"#, vec!["low", "medium", "high", "max"]),
+            (r#"{"error":{"message":"Unsupported value: 'xhigh' is not supported with the 'deepseek-v4-1-flash' model. Supported values are: 'low', 'medium', and 'high'.","param":"reasoning_effort","code":"unsupported_value"}}"#, vec!["low", "medium", "high"]),
+            (r#"{"object":"error","message":"1 validation error:\n  {'type': 'literal_error', 'loc': ('body', 'reasoning_effort'), 'msg': \"Input should be 'low', 'medium' or 'high'\", 'input': 'xhigh'}","code":400}"#, vec!["low", "medium", "high"]),
+            // The relay dropped what it is about.
+            (r#"{"error":{"message":"Unsupported value: 'xhigh'. Supported values are: 'low', 'medium', and 'high'."}}"#, vec!["low", "medium", "high"]),
+            (r#"{"error":{"message":"reasoning_effort xhigh is not available on this server"}}"#, vec![]),
+        ] {
+            assert_eq!(of(body, "xhigh"), Some(named), "{body}");
+        }
+        for body in [
+            r#"{"error":{"message":"Unknown parameter: 'reasoning_effort'.","param":"reasoning_effort","code":"unknown_parameter"}}"#,
+            r#"{"detail":[{"type":"extra_forbidden","loc":["body","reasoning_effort"],"msg":"Extra inputs are not permitted","input":"xhigh"}]}"#,
+            r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#,
+            r#"{"error":{"message":"max_tokens is too high"}}"#,
+        ] {
+            assert_eq!(of(body, "xhigh"), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_without_a_reason_is_seen() {
+        let none = |status: u16, body: &str| ProviderError::from_status(status, None, body).gives_no_reason();
+        for body in ["", "Bad Request", r#"{"error":{"message":"bad response status code 400 (request id: 2026)","type":"upstream_error","code":"bad_response_status_code"}}"#, r#"{"error":{"message":"openai_error","type":"bad_response_status_code"}}"#, r#"{"error":{"message":"Param Incorrect"}}"#] {
+            assert!(none(400, body), "{body}");
+        }
+        for body in [r#"{"error":{"message":"Invalid value: 'xhigh'.","param":"reasoning_effort"}}"#, r#"{"error":{"message":"messages: at least one message is required"}}"#, r#"{"error":{"message":"Invalid schema for function 'x'"}}"#, r#"{"error":{"message":"The model does not take pictures"}}"#] {
+            assert!(!none(400, body), "{body}");
+        }
+        assert!(!none(500, "") && !none(401, ""));
+        assert!(ProviderError::from_status(403, None, "预扣费额度失败, 用户剩余额度: ＄0.5, 需要预扣费额度: ＄2.0").charges_ahead());
     }
 
     #[test]
@@ -815,6 +1039,8 @@ mod tests {
             (r#"{"object":"error","message":"\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set"}"#, Some("tools")),
             (r#"{"error":{"message":"No endpoints found that support image input"}}"#, Some("images")),
             (r#"{"error":{"message":"Unknown parameter: 'prompt_cache_key'.","param":"prompt_cache_key"}}"#, Some("prompt_cache_key")),
+            (r#"{"error":{"message":"Failed to deserialize the JSON body into the target type: reasoning_effort: unknown variant `none`, expected one of `low`, `high`, `max`"}}"#, Some("reasoning_effort")),
+            (r#"{"object":"error","message":"1 validation error:\n  {'type': 'literal_error', 'loc': ('body', 'reasoning_effort'), 'msg': \"Input should be 'low', 'medium' or 'high'\", 'input': 'none'}","code":400}"#, Some("reasoning_effort")),
             (r#"{"error":{"message":"max_tokens: 200000 > 128000, which is the maximum allowed number of output tokens"}}"#, None),
             (r#"{"error":{"message":"messages: at least one message is required"}}"#, None),
         ] {
@@ -825,6 +1051,9 @@ mod tests {
         }
         let e = ProviderError::from_status(400, None, r#"{"error":{"message":"messages.5.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#);
         assert!(e.replay_rejected() && e.kind == BadRequest);
+        let e = ProviderError::from_status(400, None, r#"{"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#);
+        assert!(e.wants_reasoning() && e.refused_field().is_none() && !e.replay_rejected());
+        assert!(!ProviderError::from_status(400, None, r#"{"error":{"message":"property 'reasoning_content' is unsupported"}}"#).wants_reasoning());
     }
 
     #[test]
@@ -863,6 +1092,8 @@ mod tests {
         assert_eq!(readable("<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head></html>"), "502 Bad Gateway");
         assert_eq!(readable(r#"{"error":"boom"}"#), "boom");
         assert_eq!(readable(r#"{"error":{"message":"No.","type":"invalid_request_error"}}"#), "No. (invalid_request_error)");
+        let e = ProviderError::lost_calls(3).for_user("Relay", "deepseek-v4-1-flash");
+        assert!(e.contains("tool parser") && e.contains("Relay") && e.contains("deepseek-v4-1-flash"), "{e}");
         // Cut on a character, never inside one.
         assert!(readable(&"ế".repeat(2_000)).ends_with('…'));
         let e = ProviderError::from_status(402, None, r#"{"error":{"message":"Insufficient Balance"}}"#).for_user("DeepSeek", "deepseek-chat");

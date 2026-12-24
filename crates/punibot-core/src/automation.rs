@@ -156,6 +156,7 @@ pub async fn post_assistant_message(state: &Arc<AppState>, session_key: &str, te
             name: None,
             media: None,
             created_at_ms: now,
+            unseen: None,
         },
     );
     if session_key.starts_with(LOCAL_SESSION_PREFIX) {
@@ -245,30 +246,34 @@ pub async fn heartbeat_tick(state: &Arc<AppState>) -> String {
         return nothing();
     }
     // A report written in PUNI's own session follows the app's rules; into a
-    // chat channel it goes only as the channels' rules allow, else into a
-    // chat of the app.
-    let target = if crate::rules::in_app(&target) || fits_channel_rules(state, &cfg, &ws, text).await { target } else { latest_local_chat(state).unwrap_or_default() };
+    // chat channel it goes as the channels' rules want it, or into a chat of
+    // the app when they do not let it pass.
+    let (target, text) = match crate::rules::in_app(&target) {
+        true => (target, text.to_string()),
+        false => match for_channel(&cfg, &ws, text) {
+            Some(t) => (target, t),
+            None => (latest_local_chat(state).unwrap_or_default(), text.to_string()),
+        },
+    };
     if target.is_empty() {
         return nothing();
     }
     let _chat = crate::cron_run::alone_in(&target).await;
-    post_assistant_message(state, &target, text, "heartbeat").await;
+    post_assistant_message(state, &target, &text, "heartbeat").await;
     say!("reported", "đã báo vào chat")
 }
 
-/// Whether `text` may go into a chat channel under the owner's rules there:
-/// no forbidden phrase, and the check finds nothing (no verdict: it may not).
-async fn fits_channel_rules(state: &AppState, cfg: &Config, workspace: &std::path::Path, text: &str) -> bool {
-    let Some(g) = crate::rules::Settings::load(cfg).guard_for(false, Some(workspace)) else { return true };
-    if g.broken.is_some() || !crate::rules::forbidden_in(text, &g.rules).is_empty() {
-        return false;
+/// `text` as it may go into a chat channel under the owner's rules there: put
+/// right by code; `None` when something in it still breaks one, or when the
+/// rules cannot be read.
+fn for_channel(cfg: &Config, workspace: &std::path::Path, text: &str) -> Option<String> {
+    use crate::rules::{broken, mend, Spot};
+    let Some(g) = crate::rules::Settings::load(cfg).guard_for(false, Some(workspace)) else { return Some(text.to_string()) };
+    if g.broken.is_some() {
+        return None;
     }
-    if !g.check || g.rules.is_empty() {
-        return true;
-    }
-    let chain = g.checker(cfg, &crate::runner::model_chain(cfg, None));
-    let (_stop, cancel) = tokio::sync::watch::channel(false);
-    crate::rules::check(state, &chain, &g.rules, &[], text, cancel).await == crate::rules::Outcome::Follows
+    let mended = mend(text, &g.rules, "", Spot::Answer);
+    broken(&mended, &g.rules, "", Spot::Answer).is_empty().then_some(mended)
 }
 
 /// The most recently active chat of the app.

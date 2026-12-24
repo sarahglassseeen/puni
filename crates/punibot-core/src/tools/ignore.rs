@@ -132,6 +132,22 @@ impl Ignore {
     }
 }
 
+/// Whether the project's ignore files name this file, or a folder it lies in.
+pub fn is_ignored(file: &Path) -> bool {
+    let Some(repo) = crate::coding::project::git_root(file) else { return false };
+    let mut me = Ignore::default();
+    me.add(&repo.join(".git").join("info"), &repo, "exclude");
+    let mut dirs: Vec<&Path> = file.ancestors().skip(1).take_while(|d| d.starts_with(&repo)).collect();
+    dirs.reverse();
+    for d in dirs {
+        if d != repo && me.ignored(d, true) {
+            return true;
+        }
+        me.enter(d);
+    }
+    me.ignored(file, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

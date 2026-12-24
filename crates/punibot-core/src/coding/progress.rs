@@ -48,7 +48,7 @@ const STRETCH: u32 = 5;
 
 /// Tools that only look: an answer already seen from them is no news, even when
 /// the question was another one ("No matches found").
-const LOOKING: &[&str] = &["read_file", "grep", "find_files", "list_dir", "code_search", "lsp", "git", "web_search", "web_fetch", "tool_search", "history_search", "search_sessions", "read_session"];
+const LOOKING: &[&str] = &["read_file", "grep", "rg", "find_files", "list_dir", "code_search", "lsp", "git", "web_search", "web_fetch", "tool_search", "history_search", "search_sessions", "read_session"];
 
 struct Call {
     result: u64,
@@ -70,6 +70,10 @@ pub struct Ledger {
     edits: u32,
     calls: HashMap<u64, Call>,
     results: HashSet<u64>,
+    /// Every result since the user's message, also those that were cut away.
+    ever: HashSet<u64>,
+    /// Something really new came since the conversation was last shortened.
+    fresh: bool,
     errors: HashMap<u64, u32>,
     warned_of_end: bool,
 }
@@ -114,16 +118,25 @@ fn masked(text: &str) -> String {
     VOLATILE.replace_all(&text[..end], "#").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The line of a failed call that says why. A tool says it first; of a command
+/// it is the last one (`Traceback …` or `Compiling …` stands before every error).
+fn telling(text: &str) -> &str {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let end = lines.iter().rposition(|l| l.starts_with("Exit code: "));
+    let own = end.and_then(|e| lines[..e].last()).filter(|l| **l != "(no output)");
+    own.or(lines.first()).copied().unwrap_or("nothing")
+}
+
 /// An error without what was asked for: quoted parts, paths and numbers.
 fn error_shape(text: &str) -> String {
     use std::sync::LazyLock;
     static GIVEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""[^"\n]*"|'[^'\n]*'|`[^`\n]*`|(?:[A-Za-z]:)?[^\s"'`]*[\\/][^\s"'`]*|\d+"#).unwrap());
-    let first: String = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(300).collect();
-    GIVEN.replace_all(&first, "#").to_string()
+    let line: String = telling(text).chars().take(300).collect();
+    GIVEN.replace_all(&line, "#").to_string()
 }
 
 fn excerpt(text: &str) -> String {
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("nothing");
+    let line = telling(text);
     let mut out: String = line.chars().take(160).collect();
     if out.len() < line.len() {
         out.push('…');
@@ -162,6 +175,8 @@ impl Ledger {
             edits: 0,
             calls: HashMap::new(),
             results: HashSet::new(),
+            ever: HashSet::new(),
+            fresh: false,
             errors: HashMap::new(),
             warned_of_end: false,
         }
@@ -171,6 +186,20 @@ impl Ledger {
     pub fn new_input(&mut self) {
         let edits = self.edits;
         *self = Ledger { most: self.most, edits, ..Ledger::new(self.base, true) };
+    }
+
+    /// The older part of the conversation was shortened: what was read there is
+    /// gone, so reading it again is work and no circle. But only when something
+    /// new came since the last time: else a model that goes in circles in a
+    /// small window fills it with the same files again and again, and every cut
+    /// would let it begin anew. Failures and the rounds used up still count.
+    pub fn forgot(&mut self) {
+        if !std::mem::take(&mut self.fresh) {
+            return;
+        }
+        self.results.clear();
+        self.calls.clear();
+        self.flat = 0;
     }
 
     /// Rounds made since the last input.
@@ -210,6 +239,7 @@ impl Ledger {
             keeping_books &= c.name == "todo_write";
             let result = hash(&[c.name, &masked(c.output)]);
             let new_result = self.results.insert(result);
+            self.fresh |= self.ever.insert(result) || c.changed_files;
             let new_call = !self.calls.contains_key(&key);
             if c.changed_files {
                 self.edits += 1;
@@ -249,7 +279,8 @@ impl Ledger {
             }
 
             // The same error, whatever is tried.
-            if c.is_error {
+            // A patch of which a part did not fit has written the rest.
+            if c.is_error && !c.changed_files {
                 let n = self.errors.entry(hash(&[c.name, &error_shape(c.output)])).or_insert(0);
                 *n += 1;
                 let n = *n;
@@ -448,8 +479,8 @@ mod tests {
     fn looking_in_vain_is_flat() {
         let mut l = Ledger::new(40, false);
         let mut said = Vec::new();
-        for i in 1..=13 {
-            match one(&mut l, "grep", json!({"pattern": format!("p{i}")}), "No matches found") {
+        for i in 1..=14 {
+            match one(&mut l, if i % 2 == 0 { "rg" } else { "grep" }, json!({"pattern": format!("p{i}")}), "No matches found") {
                 Verdict::Nudge(_) => said.push(i),
                 Verdict::Stop(_) => {
                     said.push(100 + i);
@@ -458,8 +489,8 @@ mod tests {
                 Verdict::Ok => {}
             }
         }
-        // The first one was news.
-        assert_eq!(said, [6, 9, 113]);
+        // The first one of each was news.
+        assert_eq!(said, [7, 10, 114]);
         // Commands that print nothing still do something.
         let mut l = Ledger::new(40, false);
         for i in 0..30 {
@@ -477,5 +508,79 @@ mod tests {
         assert_eq!(l.rounds_left(), 3);
         l.new_input();
         assert_eq!(l.rounds_left(), 6);
+    }
+
+    #[test]
+    fn reading_again_what_was_cut_away_is_work() {
+        let read = |l: &mut Ledger, i: usize| one(l, "read_file", json!({"path": format!("src/f{i}.rs")}), &format!("text of {i}"));
+        let mut l = Ledger::new(40, false);
+        for i in 0..12 {
+            assert_eq!(read(&mut l, i), Verdict::Ok);
+        }
+        let left = l.rounds_left();
+        l.forgot();
+        for i in 0..12 {
+            assert_eq!(read(&mut l, i), Verdict::Ok, "{i}");
+        }
+        assert_eq!((l.rounds_left(), l.used()), (left, 24));
+        // Without the cut it is a circle, and after it a third time as well.
+        let said: Vec<bool> = (0..12).map(|i| read(&mut l, i) != Verdict::Ok).collect();
+        assert!(said[4] && said[11], "{said:?}");
+        // What keeps failing keeps counting.
+        let mut l = Ledger::new(40, false);
+        let fails = |l: &mut Ledger, i: usize| one(l, "read_file", json!({"path": format!("x{i}")}), &format!("Error: \"x{i}\" does not exist"));
+        (0..3).for_each(|i| drop(fails(&mut l, i)));
+        l.forgot();
+        assert!(matches!(fails(&mut l, 3), Verdict::Nudge(t) if t.contains("failed 4 times")));
+    }
+
+    /// Six files that never change, in a window that holds fewer: the cuts come
+    /// every few rounds.
+    #[test]
+    fn a_circle_is_a_circle_although_the_window_is_small() {
+        let read = |l: &mut Ledger, i: usize| one(l, "read_file", json!({"path": format!("f{i}")}), &format!("text of {i}"));
+        for every in [1_000, 2, 4, 7] {
+            let mut l = Ledger::new(100, false);
+            let end = (0..200).find(|i| {
+                if i % every == every - 1 {
+                    l.forgot();
+                }
+                matches!(read(&mut l, i % 6), Verdict::Stop(_))
+            });
+            assert!(end.is_some_and(|i| i < 60), "a cut every {every} rounds: {end:?}");
+        }
+        // Long work is cut many times, too: each time something new was done.
+        let mut l = Ledger::new(40, false);
+        for i in 0..45 {
+            for f in 0..3 {
+                assert_eq!(read(&mut l, f), Verdict::Ok, "{i}");
+            }
+            if i % 2 == 0 {
+                edit(&mut l, i);
+            } else {
+                one(&mut l, "exec", json!({"command": "cargo test"}), &format!("{i} of 45 pass"));
+            }
+            l.forgot();
+        }
+        assert_eq!((l.used(), l.rounds_left()), (180, 20));
+    }
+
+    #[test]
+    fn different_errors_of_a_script_are_not_the_same_failure() {
+        let run = |l: &mut Ledger, i: usize, error: &str| {
+            let args = json!({"command": format!("python try{i}.py")});
+            let out = format!("Traceback (most recent call last):\n  File \"try{i}.py\", line {i}, in <module>\n{error}\n\nExit code: 1\nElapsed: 0.{i}s");
+            l.round(&[CallOutcome { is_error: true, ..call("exec", &args, &out) }])
+        };
+        let mut l = Ledger::new(40, false);
+        for (i, e) in ["NameError: name 'x' is not defined", "TypeError: unsupported operand", "KeyError: 'a'", "ValueError: bad literal", "ImportError: cannot import", "IndexError: out of range", "ZeroDivisionError: division by zero", "AssertionError", "OSError: gone", "RuntimeError: loop", "SyntaxError: invalid syntax", "UnicodeDecodeError: charmap"].iter().enumerate() {
+            assert_eq!(run(&mut l, i, e), Verdict::Ok, "{e}");
+        }
+        // The same one is, and it is named.
+        let mut l = Ledger::new(40, false);
+        let said: Vec<Verdict> = (0..4).map(|i| run(&mut l, i, &format!("ModuleNotFoundError: No module named 'pandas{i}'"))).collect();
+        assert!(matches!(&said[3], Verdict::Nudge(t) if t.contains("ModuleNotFoundError")), "{said:?}");
+        assert_eq!(telling("(no output)\nExit code: 1"), "(no output)");
+        assert_eq!(telling("Error: no such file\nmore"), "Error: no such file");
     }
 }

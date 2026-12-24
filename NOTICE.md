@@ -114,6 +114,8 @@ ideas and numbers were taken; the code is PUNI's own, drawn with egui.
 The owner's rules (Settings → Rules, `punibot-core/src/rules.rs`) follow how
 these vendors and papers make models keep to a policy. Only ideas were taken;
 the code and the wording are PUNI's own, and none of their services is called.
+The table tells where the first version came from: since December 22, 2026 (see
+below) no separate call to a model checks answers or actions any more.
 
 | Source | What PUNI took up |
 |---|---|
@@ -144,8 +146,9 @@ no code was copied, and none of their services is called.
 ## Harness rule enforcement studied on December 20, 2026
 
 PUNI's upgraded 6-layer `RULES.md` harness (`punibot-core/src/rules.rs`,
-`agent.rs`, `context_condense.rs`, `assets/templates/agent/rules_check.md`,
-`punibot-app/src/rules_page.rs`) draws on these public design patterns. Only
+`agent.rs`, `context_condense.rs`, `punibot-app/src/rules_page.rs`; reworked on
+December 22, 2026, see below: the `<system-reminder>` envelopes and the semantic
+check by a model are gone) draws on these public design patterns. Only
 ideas were taken; the code and wording are PUNI's own, no code was copied, and
 none of their services is called.
 
@@ -156,6 +159,26 @@ none of their services is called.
 | Cursor | `.mdc`-style glob-scoped rules (`Paths:` / `Đường dẫn:`) activated when matching files are touched |
 | WorkBuddy / ZCode | structured harness envelopes separating active policy reminders and violation re-quotes from conversation history |
 | Guardrails AI, NVIDIA NeMo Guardrails | deterministic, zero-LLM output validators (`Required:` / `Bắt buộc:`, `Format:` / `Định dạng:`) run before semantic checks |
+
+## Tool calls, shell, loop and rules reworked on December 22, 2026
+
+The tools, the choice of the shell, the turn loop, the reading of tool calls
+from DeepSeek models and the enforcement of `RULES.md` were reworked after
+reading the sources or the public documentation of the projects below. Only
+ideas were taken; the code and the wording are PUNI's own, no code was copied,
+and none of their services is called.
+
+| Source | Licence | What PUNI took up |
+|---|---|---|
+| deepseek-ai/deepseek-harness, DeepSeek API documentation, the DeepSeek-V4.1-Flash model cards | MIT | what is absolute is code in front of a tool, not a model that judges; few plain tools; thoughts of earlier turns sent back; nothing changed that was sent once (context cache); the spelling of tool calls in the model's own markup |
+| Claude Code (documentation of hooks, permissions and memory) | documentation only | the line between what is enforced and what is only told; a call refused with the way that is open |
+| openai/codex | Apache-2.0 | a command judged as the shell will run it; partial results of a patch |
+| google-gemini/gemini-cli, QwenLM/qwen-code, cline/cline | Apache-2.0 | arguments in the shape of other CLIs, edits that say what was found instead |
+| earendil-works/pi | MIT | long scripts for Git Bash go through a file |
+| anomalyco/opencode | MIT | `GIT_EDITOR` for commands nobody sits in front of |
+| MoonshotAI/kimi-cli | Apache-2.0 | Git Bash as the default shell on Windows |
+| SWE-agent/mini-swe-agent | MIT | how much a strong shell alone brings |
+| ContextCov (arXiv:2603.00822), arXiv:2609.19969, arXiv:2612.05657, IFScale (arXiv:2507.11538) | papers | sentences of instruction files turned into checks in code, reminders that are only added at the end |
 
 ## PUNI Crew (December 21, 2026)
 

@@ -33,7 +33,7 @@ Find the cause first, then change one thing. A repair for a cause you only suspe
 
 ## Traps on Windows
 - The program that runs is not the one you built: `Get-Command name -All`, look at the file's time, end the old process.
-- PowerShell 5.1 reads a script without a byte order mark as ANSI, so accents break. For Python set `$env:PYTHONUTF8 = 1`.
+- `exec` runs in Git Bash when it is installed, PowerShell syntax in PowerShell. PowerShell 5.1 reads a script without a byte order mark as ANSI, so accents break. For Python set `PYTHONUTF8=1`.
 - "Being used by another process", "access denied": the program itself, an editor, OneDrive or the virus scanner holds the file.
 - Paths with spaces and accents need quotes; over 260 characters many programs fail; a Linux server minds capitals, Windows does not.
 - A port in use: `Get-NetTCPConnection -LocalPort 3000 -State Listen` shows the process.

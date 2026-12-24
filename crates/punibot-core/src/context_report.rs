@@ -133,7 +133,7 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
     let scope = state.resolve_session_scope(session_key, &chat_id).await;
 
     let temp = temporary.then_some(chat_id.as_str());
-    let (history, archive) = context::load(state, session_key, temp).await;
+    let (mut history, archive) = context::load(state, session_key, temp).await;
     let (meta, last_event) = if temporary {
         let chats = state.temporary_chats.read().await;
         let last = chats.get(&chat_id).and_then(|t| {
@@ -155,7 +155,7 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
     let goal = if temporary { None } else { crate::goals::read_goal(state, session_key) };
     let local = session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
     let face = crate::mood::active() && local;
-    let asks = crate::ask_user::offered(session_key, true, false);
+    let asks = crate::ask_user::offered(session_key);
     let mut tools = tool_definitions_for_scope(state, &cfg, Some(&scope)).await;
     if !temporary {
         tools.extend(crate::goals::tool_definitions());
@@ -163,8 +163,10 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
     if asks {
         tools.extend([crate::ask_user::tool_definition(), crate::plan_mode::tool_definition()]);
     }
+    let guard = crate::rules::Settings::load(&cfg).guard_for(crate::rules::in_app(session_key), Some(std::path::Path::new(&scope.project_path)));
     let opts = crate::prompt::Options {
         include_memory: !temporary,
+        memory: None,
         goal_guidance: crate::goals::runtime_guidance(goal.as_ref(), false),
         face,
         voice: crate::tts::can_speak(&cfg.tts) && local,
@@ -173,14 +175,15 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
         model: crate::prompt::model_name(&primary),
         lean: None,
         must: Vec::new(),
-        rules: crate::rules::Settings::load(&cfg).guard_for(crate::rules::in_app(session_key), Some(std::path::Path::new(&scope.project_path))).map(|g| g.prompt()),
+        rules: guard.as_ref().map(|g| g.prompt()),
+        closed: guard.as_ref().and_then(|g| g.closed.clone()),
     };
     let budget = context::input_budget(&primary);
     // The same split as a turn makes (`agent::begin`): what waits behind
     // tool_search is not sent.
     let mut must: Vec<&str> = Vec::new();
     if local && crate::plan_mode::is_on(state, session_key) {
-        must.extend(["present_plan", "ask_user"]);
+        must.push("present_plan");
     }
     if goal.as_ref().is_some_and(crate::goals::Goal::is_active) {
         must.extend(["create_goal", "update_goal"]);
@@ -217,7 +220,9 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
     tool_sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     // History after the archived part, repaired like the turn does.
-    let mut wire = wire_from(&history, &archive, face);
+    crate::rules::notes::leave_out_old(&mut history, guard.as_ref());
+    let archive = archive.sent_to(&primary);
+    let mut wire = wire_from(&history, &archive, face, context::thinks_as(&primary).as_deref());
     let archive_tokens = if archive.summary.trim().is_empty() || wire.is_empty() { 0 } else { message_tokens(&wire.remove(0)) };
     let mut history_roles: Vec<HistoryRole> = Vec::new();
     for m in &wire {
@@ -280,6 +285,7 @@ mod tests {
             name: None,
             media: None,
             created_at_ms: 1,
+            unseen: None,
         }
     }
 

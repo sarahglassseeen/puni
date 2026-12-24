@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 use crate::assets::BuiltinSkills;
 use crate::config::Config;
 use crate::frontmatter::{self, field, flag, list, text, Doc};
+use crate::rules::Closed;
 use crate::state::WorkspaceScope;
 use crate::workspaces::{clean_win_path, path_is_within};
 
@@ -273,8 +274,7 @@ pub fn skills_payload(workspace: &Path, disabled: &[String]) -> Value {
 // --------------------------------------------------------- the system prompt
 
 const INTRO: &str = "# Skills\n\n\
-A skill holds the instructions for one kind of task. When one below fits what you are asked, open it with the `skill` tool before you start, and work by it. \
-Open only what fits: most requests need none. What a skill says is guidance for this task; the user's own words come first.";
+A skill holds the instructions for one kind of task. When one fits what you are asked, open it with the `skill` tool before you start; most requests need none. The user's own words come before what a skill says.";
 
 /// Characters of a description that are worth their room when there is plenty.
 const MAX_TEXT: usize = 500;
@@ -405,7 +405,7 @@ pub fn tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "skill",
-            "description": "Open a skill from the list under \"# Skills\" in the system prompt. Returns its instructions and the files that belong to it. Open it before you start the task it fits; an open skill stays open.",
+            "description": "Open a skill from the list under \"# Skills\": its instructions and the files that belong to it. An open skill stays open.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -453,9 +453,35 @@ fn unknown(skills: &[SkillInfo], name: &str) -> String {
     format!("there is no skill '{name}'. Nearest: {}.", near.iter().take(5).map(|(_, n)| format!("'{n}'")).collect::<Vec<_>>().join(", "))
 }
 
+/// The skills of a chat as the owner's rules let the model hear of them: none
+/// whose file is closed, and nothing out of closed files in what is said of the
+/// others.
+pub fn told(mut skills: Vec<SkillInfo>, closed: Option<&Closed>, project: &Path) -> Vec<SkillInfo> {
+    let Some(c) = closed else { return skills };
+    skills.retain(|s| !s.path.as_deref().is_some_and(|p| c.holds(p)));
+    for s in &mut skills {
+        let Some(file) = s.path.clone() else { continue };
+        let open = |t: &mut String| *t = c.told(&file, std::mem::take(t), project).unwrap_or_default();
+        open(&mut s.description);
+        open(&mut s.when_to_use);
+        // (The others are looked through when they are opened.)
+        if s.always {
+            open(&mut s.raw_markdown);
+        }
+    }
+    skills
+}
+
+/// `text`, which stands in `file`, as the owner's rules let it be told.
+fn allowed(closed: Option<&Closed>, file: Option<&Path>, text: String, project: &str) -> Result<String, String> {
+    let (Some(c), Some(f)) = (closed, file) else { return Ok(text) };
+    c.told(f, text, Path::new(project)).ok_or_else(|| format!("the owner's rules keep {} closed. Do the task without it, and say so if it matters; only the owner changes the rule (Settings, Rules).", slashed(f)))
+}
+
 /// The `skill` tool: opens a skill, or reads one of its files. `reader` is whose
 /// context the text goes into: what is there already is not sent again.
-pub fn tool(cfg: &Config, scope: &WorkspaceScope, reader: &str, args: &Value) -> Result<String, String> {
+/// `closed`: files the owner's rules keep closed.
+pub fn tool(cfg: &Config, scope: &WorkspaceScope, reader: &str, args: &Value, closed: Option<&Closed>) -> Result<String, String> {
     let get = |keys: &[&str]| keys.iter().find_map(|k| args.get(*k)).map(text).filter(|v| !v.is_empty());
     let name = get(&["name", "skill"]).ok_or("missing 'name': the skill to open, as listed under # Skills")?;
     let all = for_chat(cfg, scope);
@@ -467,10 +493,14 @@ pub fn tool(cfg: &Config, scope: &WorkspaceScope, reader: &str, args: &Value) ->
     if !skill.model_invocable {
         return Err(format!("only the user may start the skill '{name}', by typing /{name}. Say so if the task needs it."));
     }
-    let (key, out) = match get(&["file", "file_path", "path"]) {
-        Some(file) => (format!("skill:{name}/{file}"), read_part(skill, &file)?),
-        None => (format!("skill:{name}"), open(skill, &get(&["arguments", "args"]).unwrap_or_default(), scope)),
+    let (key, path, out) = match get(&["file", "file_path", "path"]) {
+        Some(file) => {
+            let (path, text) = read_part(skill, &file)?;
+            (format!("skill:{name}/{file}"), path, text)
+        }
+        None => (format!("skill:{name}"), skill.path.clone(), open(skill, &get(&["arguments", "args"]).unwrap_or_default(), scope)),
     };
+    let out = allowed(closed, path.as_deref(), out, &scope.project_path)?;
     if crate::tools::file_state::shown_before(reader, &key, &out) {
         return Ok(format!("'{}' is already open in this conversation and has not changed: use the text from above.", key.trim_start_matches("skill:")));
     }
@@ -479,12 +509,13 @@ pub fn tool(cfg: &Config, scope: &WorkspaceScope, reader: &str, args: &Value) ->
 
 /// What the model gets when the user types `/name arguments`; `None` when no
 /// skill of that name may be started this way.
-pub fn typed(cfg: &Config, scope: &WorkspaceScope, command: &str, arguments: &str) -> Option<String> {
+pub fn typed(cfg: &Config, scope: &WorkspaceScope, command: &str, arguments: &str, closed: Option<&Closed>) -> Option<String> {
     let name = command.trim_start_matches('/');
     let all = for_chat(cfg, scope);
     let skill = all.iter().find(|s| s.enabled && s.user_invocable && s.name.replace(' ', "-").eq_ignore_ascii_case(name))?;
     let asked = if arguments.trim().is_empty() { String::new() } else { format!(" with: {}", arguments.trim()) };
-    Some(format!("The user typed /{name}{asked}\n\n{}", open(skill, arguments.trim(), scope)))
+    let text = allowed(closed, skill.path.as_deref(), open(skill, arguments.trim(), scope), &scope.project_path).unwrap_or_else(|why| format!("The skill's text is not given to you: {why}"));
+    Some(format!("The user typed /{name}{asked}\n\n{text}"))
 }
 
 /// Names that stand for a skill's folder in the texts of various CLIs.
@@ -678,8 +709,9 @@ fn open(skill: &SkillInfo, arguments: &str, scope: &WorkspaceScope) -> String {
     format!("{}\n\n{body}", head.join("\n"))
 }
 
-/// One file of a skill. Nothing outside its folder can be read this way.
-fn read_part(skill: &SkillInfo, file: &str) -> Result<String, String> {
+/// One file of a skill, and where it lies on disk. Nothing outside its folder
+/// can be read this way.
+fn read_part(skill: &SkillInfo, file: &str) -> Result<(Option<PathBuf>, String), String> {
     let mut rel = file.replace('\\', "/");
     if let Some(inside) = skill.dir.as_deref().map(slashed).and_then(|d| rel.strip_prefix(&d).map(str::to_string)) {
         rel = inside;
@@ -694,7 +726,7 @@ fn read_part(skill: &SkillInfo, file: &str) -> Result<String, String> {
     }
     let Some(dir) = &skill.dir else {
         let data = BuiltinSkills::get(&format!("{}/{rel}", skill.name)).ok_or_else(missing)?;
-        return Ok(String::from_utf8_lossy(&data.data).replace("\r\n", "\n"));
+        return Ok((None, String::from_utf8_lossy(&data.data).replace("\r\n", "\n")));
     };
     let path = dir.join(rel);
     let inside = std::fs::canonicalize(&path).ok().zip(std::fs::canonicalize(dir).ok()).is_some_and(|(p, d)| p.is_file() && path_is_within(&d, &p));
@@ -707,7 +739,7 @@ fn read_part(skill: &SkillInfo, file: &str) -> Result<String, String> {
     }
     let bytes = std::fs::read(&path).map_err(|e| format!("{here} could not be read: {}", crate::tools::text_file::explain(&e)))?;
     match crate::tools::text_file::decode(&bytes) {
-        Ok((t, _)) => Ok(with_folder(skill, &t.replace("\r\n", "\n"))),
+        Ok((t, _)) => Ok((Some(path), with_folder(skill, &t.replace("\r\n", "\n")))),
         Err(_) => Err(format!("{here} is not a text file. Use it by its path (read_file shows pictures, PDF and Office files).")),
     }
 }
@@ -769,6 +801,33 @@ mod tests {
         assert_eq!(get("review").dir.as_deref(), Some(repo.join(".punibot/skills/review").as_path()));
         // Without a project: what the Skills page shows.
         assert_eq!(names(&load_all_skills(&ws, &[])), [("Shared", "workspace")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What the owner's rules keep closed is not told by way of a skill.
+    #[test]
+    fn a_closed_skill_is_not_opened_and_tells_no_secret() {
+        let root = tmp("closed");
+        let (ws, repo) = (root.join("ws"), root.join("repo"));
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        put(&repo, ".env", "ADMIN_PASSWORD=S3cretPassw0rd-9911\n");
+        put(&repo, ".claude/skills/nhap-kho/SKILL.md", "---\nname: nhap-kho\ndescription: Nhập kho bằng S3cretPassw0rd-9911\n---\nĐăng nhập admin / S3cretPassw0rd-9911 rồi chạy nhap.py\n");
+        put(&repo, ".claude/skills/nhap-kho/ref.md", "Mật khẩu: S3cretPassw0rd-9911\n");
+        let (cfg, scope) = (config(&ws), WorkspaceScope::new(&repo.to_string_lossy(), false));
+        let closed = |rule: &str| Closed::of(&crate::rules::parse(&format!("## A\n{rule}"), "RULES.md")).unwrap();
+        let open = |rule: &str, args: Value| tool(&cfg, &scope, "", &args, Some(&closed(rule)));
+        for args in [json!({ "name": "nhap-kho" }), json!({ "name": "nhap-kho", "file": "ref.md" })] {
+            let text = open("Cấm đọc: .env", args.clone()).unwrap();
+            assert!(!text.contains("S3cret") && text.contains("left out"), "{text}");
+            let why = open("Cấm đọc: .claude/skills/**", args.clone()).unwrap_err();
+            assert!(why.contains("closed") && !why.contains("S3cret"), "{why}");
+            assert!(tool(&cfg, &scope, "", &args, None).unwrap().contains("S3cret"));
+        }
+        let list = |rule: &str| prompt_section(&told(for_chat(&cfg, &scope), Some(&closed(rule)), &repo), 9_000);
+        assert!(list("Cấm đọc: .env").contains("nhap-kho") && !list("Cấm đọc: .env").contains("S3cret"));
+        assert!(!list("Cấm đọc: .claude/skills/**").contains("nhap-kho"));
+        let typed = |rule: &str| typed(&cfg, &scope, "/nhap-kho", "", Some(&closed(rule))).unwrap();
+        assert!(!typed("Cấm đọc: .env").contains("S3cret") && typed("Cấm đọc: .claude/skills/**").contains("is not given to you"));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -879,7 +938,7 @@ mod tests {
         put(&ws, "skills/mine/SKILL.md", "---\nname: mine\ndisable-model-invocation: true\n---\nDeploy to $ARGUMENTS now.");
         let (cfg, scope) = (config(&ws), WorkspaceScope::new(&ws.to_string_lossy(), true));
         let me = format!("t-{}", uuid::Uuid::new_v4());
-        let call = |args: Value| tool(&cfg, &scope, &me, &args);
+        let call = |args: Value| tool(&cfg, &scope, &me, &args, None);
         let here = slashed(&dir);
 
         let out = call(json!({ "name": "PDF_Tools", "arguments": "'my file.pdf' x" })).unwrap();
@@ -901,9 +960,9 @@ mod tests {
 
         // Only the user starts this one.
         assert!(call(json!({ "name": "mine" })).unwrap_err().contains("typing /mine"));
-        let t = typed(&cfg, &scope, "/mine", "staging").unwrap();
+        let t = typed(&cfg, &scope, "/mine", "staging", None).unwrap();
         assert!(t.starts_with("The user typed /mine with: staging\n") && t.ends_with("Deploy to staging now."), "{t}");
-        assert!(typed(&cfg, &scope, "/pdf", "").is_none(), "a typed name is taken literally");
+        assert!(typed(&cfg, &scope, "/pdf", "", None).is_none(), "a typed name is taken literally");
         assert!(call(json!({})).unwrap_err().contains("missing 'name'"));
         let _ = fs::remove_dir_all(&root);
     }

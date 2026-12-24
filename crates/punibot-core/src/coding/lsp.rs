@@ -436,7 +436,7 @@ async fn start(lang: &'static str, exe: &Path, args: &[&str], root: PathBuf) -> 
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("could not start {name}: {e}"))?;
+    let mut child = crate::proc::aside(|| cmd.spawn()).map_err(|e| format!("could not start {name}: {e}"))?;
     let job = crate::proc::Job::assign_std(&child);
     let stdin: Stdin = Arc::new(StdMutex::new(child.stdin.take().ok_or("no stdin")?));
     let stdout = child.stdout.take().ok_or("no stdout")?;
@@ -524,7 +524,7 @@ pub fn tool_definition() -> Value {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbols", "diagnostics"] },
-                "path": { "type": "string", "description": "File (needed except for workspace_symbols with a known language via path)." },
+                "path": { "type": "string", "description": "The file, relative to the working folder, or absolute" },
                 "line": { "type": "integer", "minimum": 1, "description": "1-based line of the symbol." },
                 "column": { "type": "integer", "minimum": 1, "description": "1-based column of the symbol (default: first non-space character of the line)." },
                 "symbol": { "type": "string", "description": "Symbol name, instead of line/column (definition, references, hover) or the query for workspace_symbols." }

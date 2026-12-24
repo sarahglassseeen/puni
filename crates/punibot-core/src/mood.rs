@@ -174,6 +174,13 @@ impl Filter {
     }
 }
 
+/// Whether a reply is more than a face: it has words, or a sign that stands for
+/// them (`[wait]`, `[bye]`).
+pub fn says_something(text: &str) -> bool {
+    let (words, cues) = strip(text);
+    !words.trim().is_empty() || cues.iter().any(|c| matches!(c, Cue::Wait | Cue::Bye))
+}
+
 /// A whole text without its tags, and the tags.
 pub fn strip(text: &str) -> (String, Vec<Cue>) {
     let mut f = Filter::default();

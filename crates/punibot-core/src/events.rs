@@ -53,6 +53,10 @@ pub struct ToolEventInfo {
     /// in events of earlier versions; then not written).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub started_ms: i64,
+    /// With the status "error": nothing went wrong, a rule of the owner
+    /// stopped it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_rule: bool,
 }
 
 fn is_zero(n: &i64) -> bool {

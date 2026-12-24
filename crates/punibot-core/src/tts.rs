@@ -982,8 +982,8 @@ pub fn voice_note(cfg: &TtsConfig) -> String {
          is read aloud; details, code and lists follow on screen.",
     );
     note.push_str(
-        " The user is waiting in silence: answer at once from what you know. The current date and time are in the \
-         system prompt; use a tool only when the answer is impossible without it.",
+        " The user is waiting in silence: answer at once from what you know. The date and time stand in <sent> in \
+         front of the message; use a tool only when the answer is impossible without it.",
     );
     note.push_str(
         " If the message was plainly cut off in the middle (an unfinished sentence, or only a filler such \
@@ -1335,6 +1335,12 @@ impl Splitter {
     /// Whether a code block or table ended what is said.
     pub fn was_cut(&self) -> bool {
         self.cut
+    }
+
+    /// Nothing more will come: a block was reached, or the answer is as long as
+    /// it may be.
+    pub fn is_full(&self) -> bool {
+        self.done
     }
 
     /// The end of the answer: returns what is left.

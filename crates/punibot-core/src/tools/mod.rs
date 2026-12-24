@@ -5,7 +5,7 @@ pub mod docs;
 mod edit_match;
 pub mod file_state;
 mod files;
-mod ignore;
+pub(crate) mod ignore;
 pub mod output;
 pub mod patch;
 pub mod redact;
@@ -13,6 +13,7 @@ pub mod repair;
 pub mod shell;
 pub mod shell_env;
 pub mod shell_pick;
+pub(crate) mod shell_pipes;
 pub(crate) mod text_file;
 pub mod untrusted;
 pub mod web;
@@ -31,6 +32,10 @@ use crate::workspaces::{clean_win_path, resolve_scoped_path};
 pub use agent_tools::{session_handle, tool_search_in};
 pub(crate) use agent_tools::resolve_handle;
 pub use files::{count_line_diff, glob_regex, unified_diff};
+pub(crate) use files::{files_below, made_by_tools};
+#[cfg(test)]
+pub(crate) use files::grep;
+pub(crate) use ignore::is_ignored;
 
 pub struct ToolExecutionResult {
     pub output: String,
@@ -41,17 +46,19 @@ pub struct ToolExecutionResult {
     pub images: Vec<String>,
     /// Files a shell command changed that the conversation had read.
     pub touched: Vec<std::path::PathBuf>,
+    /// What the net below the owner's rules stopped or undid (`rules::net`).
+    pub told: crate::rules::net::Told,
 }
 
 impl ToolExecutionResult {
     /// An error whose text is used as is.
     pub fn error(output: String) -> Self {
-        Self { output, is_error: true, file_edits: Vec::new(), images: Vec::new(), touched: Vec::new() }
+        Self { is_error: true, ..ok(output) }
     }
 }
 
 pub(crate) fn ok(s: String) -> ToolExecutionResult {
-    ToolExecutionResult { output: s, is_error: false, file_edits: Vec::new(), images: Vec::new(), touched: Vec::new() }
+    ToolExecutionResult { output: text_file::readable(s), is_error: false, file_edits: Vec::new(), images: Vec::new(), touched: Vec::new(), told: Default::default() }
 }
 
 /// An MCP result: its text, plus any images for the model to see.
@@ -83,103 +90,103 @@ fn rg_path() -> Option<&'static str> {
     .as_deref()
 }
 
+/// The order of `required` is the order in which models write the arguments
+/// (measured with DeepSeek): the place first, then what is there, then what
+/// comes instead.
 fn file_tool_definitions() -> Vec<Value> {
     vec![
-        def("read_file", "Read text, images, PDFs, and Office documents by path. Text is line-numbered; use offset/limit or pages for targeted ranges.", json!({
+        def("read_file", "Read a file: text with line numbers, pictures, PDF, Word, Excel, PowerPoint. Of a long file ask for the lines you need.", json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "The file path to read" },
-                "offset": { "type": "integer", "minimum": 1, "description": "1-based text or extracted-document line (default 1)" },
-                "limit": { "type": "integer", "minimum": 1, "description": "Maximum lines to return (default 2000)" },
-                "pages": { "type": "string", "description": "PDF page number or range, e.g. '7' or '1-5' (max 20 pages)" },
-                "force": { "type": "boolean", "description": "Return a range again that was read before and has not changed" }
+                "path": { "type": "string", "description": "The file, relative to the working folder, or absolute" },
+                "offset": { "type": "integer", "minimum": 1, "description": "First line (default 1)" },
+                "limit": { "type": "integer", "minimum": 1, "description": "Most lines (default 2000)" },
+                "pages": { "type": "string", "description": "PDF pages, e.g. '7' or '1-5' (at most 20)" }
             },
             "required": ["path"]
         })),
-        def("write_file", "Create a file, or replace a whole file you have read in this conversation. Creates parent directories. For partial changes use apply_patch or edit_file.", json!({
+        def("write_file", "Create a file, or replace a whole file. To change a part of a file use edit_file.", json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "The file path to write to" },
-                "content": { "type": "string", "description": "The content to write" }
+                "path": { "type": "string", "description": "The file, relative to the working folder, or absolute" },
+                "content": { "type": "string", "description": "The whole text" }
             },
             "required": ["path", "content"]
         })),
-        def("edit_file", "Replace one piece of text in one file. For several places or files use apply_patch. occurrence, line_hint, and replace_all=true are mutually exclusive.", json!({
+        def("edit_file", "Change one place in a file: old_text becomes new_text. The normal tool for a change.", json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "The file path to edit" },
-                "old_text": { "type": "string", "description": "The text to find and replace; copy it from read_file." },
-                "new_text": { "type": "string", "description": "The replacement text; must differ from old_text for an existing file." },
-                "replace_all": { "type": "boolean", "description": "Replace all occurrences (default false)" },
-                "occurrence": { "type": ["integer", "null"], "minimum": 1, "description": "Optional 1-based occurrence to replace when old_text appears multiple times." },
-                "line_hint": { "type": ["integer", "null"], "minimum": 1, "description": "Optional exact 1-based target line copied from read_file. The selected old_text match must cover this line." },
-                "expected_replacements": { "type": ["integer", "null"], "minimum": 1, "description": "Optional guard for the number of replacements that must be made." }
+                "path": { "type": "string", "description": "The file, relative to the working folder, or absolute" },
+                "old_text": { "type": "string", "description": "Copied exactly from the file, without line numbers, with enough lines to occur only once" },
+                "new_text": { "type": "string", "description": "What stands there afterwards" },
+                "replace_all": { "type": "boolean", "description": "Change every occurrence" },
+                "line_hint": { "type": "integer", "minimum": 1, "description": "A line in or near the place, when old_text occurs more than once" }
             },
             "required": ["path", "old_text", "new_text"]
         })),
-        def("list_dir", "List directory contents, skipping common noise directories (.git, node_modules, __pycache__, etc.).", json!({
-            "type": "object",
-            "properties": {
-                "path": { "type": "string", "description": "The directory path to list" },
-                "recursive": { "type": "boolean", "description": "Recursively list all files (default false)" },
-                "max_entries": { "type": "integer", "minimum": 1, "description": "Maximum entries to return (default 200)" }
-            },
-            "required": ["path"]
-        })),
-        def("find_files", "Find workspace paths by name, glob, or file type. Returns relative paths; skips dependencies, builds, worktrees and tool artifacts.", json!({
-            "type": "object",
-            "properties": {
-                "path": { "type": "string", "description": "Search root (default '.'); set path explicitly to search skipped worktrees, builds or tool artifacts" },
-                "query": { "type": "string", "description": "Case-insensitive path terms; all must match" },
-                "glob": { "type": "string", "description": "Root-relative path glob, e.g. 'src/**/*.{ts,tsx}'; bare '*.py' matches any depth" },
-                "type": { "type": "string", "description": "File type, e.g. 'py', 'ts', 'md', or 'json'" },
-                "include_dirs": { "type": "boolean", "description": "Include directories (default false)" },
-                "sort": { "type": "string", "enum": ["path", "modified"], "description": "Sort order (default path)" },
-                "head_limit": { "type": "integer", "minimum": 0, "description": "Maximum paths (default 200; 0 for all)" },
-                "offset": { "type": "integer", "minimum": 0, "description": "Paths to skip before head_limit" },
-                "include_ignored": { "type": "boolean", "description": "Also files the project's .gitignore excludes" }
-            }
-        })),
-        def("grep", "Search text, PDF, DOCX, XLSX, and PPTX content. Returns matching lines with line numbers; files the project's .gitignore excludes are left out.", json!({
-            "type": "object",
-            "properties": {
-                "pattern": { "type": "string", "description": "Regex, or literal text when fixed_strings=true" },
-                "path": { "type": "string", "description": "Search root (default '.'); set path explicitly to search skipped worktrees, builds or tool artifacts" },
-                "glob": { "type": "string", "description": "Root-relative path glob, e.g. 'src/**/*.{ts,tsx}'; bare '*.py' matches any depth" },
-                "type": { "type": "string", "description": "File type, e.g. 'py', 'ts', 'md', or 'json'" },
-                "pages": { "type": "string", "description": "PDF page number or range, e.g. '7' or '101-200' (max 100 pages)" },
-                "case_insensitive": { "type": "boolean", "description": "Ignore case (default false)" },
-                "fixed_strings": { "type": "boolean", "description": "Treat pattern literally (default false)" },
-                "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "content: matches with context (default); files_with_matches: paths; count: matches per file" },
-                "context_before": { "type": "integer", "minimum": 0, "description": "Context lines before a match (default: 5 for a few matches, 0 for many)" },
-                "context_after": { "type": "integer", "minimum": 0, "description": "Context lines after a match (default: like context_before)" },
-                "head_limit": { "type": "integer", "minimum": 0, "description": "Maximum matches or file entries (default 250; 0 for all)" },
-                "offset": { "type": "integer", "minimum": 0, "description": "Matches or file entries to skip before head_limit" },
-                "include_ignored": { "type": "boolean", "description": "Also search files the project's .gitignore excludes" }
-            },
-            "required": ["pattern"]
-        })),
-        def("apply_patch", "Default tool for changing files: one or more edits, also across files, applied all together or not at all. replace changes a text that occurs once (copy old_text from read_file, with enough lines around it to be unique); add creates a file or appends to one; delete and move do what they say. A '*** Begin Patch' envelope or a unified diff can be given in patch instead of edits.", json!({
+        def("apply_patch", "Several changes in one call, in one or more files; for a single place use edit_file. Edits that do not fit are reported, the others are written.", json!({
             "type": "object",
             "properties": {
                 "edits": {
                     "type": "array",
-                    "description": "File edits, applied in order.",
+                    "description": "The changes, in order",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string" },
-                            "action": { "type": "string", "enum": ["replace", "add", "delete", "move"] },
-                            "old_text": { "type": "string", "description": "For replace: the text to find" },
-                            "new_text": { "type": "string", "description": "For replace and add" },
-                            "new_path": { "type": "string", "description": "For move: where the file goes" }
+                            "path": { "type": "string", "description": "The file, relative to the working folder, or absolute" },
+                            "old_text": { "type": "string", "description": "As in edit_file; empty for every other action than replace" },
+                            "new_text": { "type": "string", "description": "What stands there afterwards, or the text to create or append" },
+                            "action": { "type": "string", "enum": ["replace", "create", "append", "delete", "move"], "description": "Default replace. create makes a new file, append adds at the end of one" },
+                            "new_path": { "type": "string", "description": "move: where the file goes" },
+                            "replace_all": { "type": "boolean", "description": "Change every occurrence" }
                         },
-                        "required": ["path", "action"]
+                        "required": ["path", "old_text", "new_text"]
                     }
                 },
-                "patch": { "type": "string", "description": "Patch text, instead of edits" },
-                "dry_run": { "type": "boolean", "description": "Check whether the edits fit without writing anything" }
+                "patch": { "type": "string", "description": "Instead of edits: a '*** Begin Patch' text or a unified diff" }
             }
+        })),
+        def("list_dir", "List a folder. Folders of tools and builds (node_modules, target …) are only named.", json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "The folder, relative to the working folder, or absolute" },
+                "recursive": { "type": "boolean", "description": "Everything below it" },
+                "max_entries": { "type": "integer", "minimum": 1, "description": "Most entries (default 200)" }
+            },
+            "required": ["path"]
+        })),
+        def("find_files", "Find files by name, glob or type. Leaves out what the project's .gitignore names and folders of tools and builds.", json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Folder to search, relative to the working folder (the default), or absolute" },
+                "query": { "type": "string", "description": "Words the path contains, all of them" },
+                "glob": { "type": "string", "description": "Relative to path: 'src/**/*.{ts,tsx}'; '*.py' fits at any depth" },
+                "type": { "type": "string", "description": "File type: 'py', 'ts', 'md' …" },
+                "include_dirs": { "type": "boolean", "description": "Folders as well" },
+                "sort": { "type": "string", "enum": ["path", "modified"] },
+                "head_limit": { "type": "integer", "minimum": 0, "description": "Most paths (default 200; 0: all)" },
+                "offset": { "type": "integer", "minimum": 0, "description": "Paths to skip" },
+                "include_ignored": { "type": "boolean", "description": "Leave nothing out" }
+            }
+        })),
+        def("grep", "Search the text of files for a regex, also in PDF, Word, Excel and PowerPoint. Leaves out what the project's .gitignore names and folders of tools and builds.", json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "Regex (Rust syntax: a|b, \\( for a bracket)" },
+                "path": { "type": "string", "description": "File or folder, relative to the working folder (the default), or absolute" },
+                "glob": { "type": "string", "description": "Relative to path: 'src/**/*.{ts,tsx}'; '*.py' fits at any depth" },
+                "type": { "type": "string", "description": "File type: 'py', 'ts', 'md' …" },
+                "pages": { "type": "string", "description": "PDF pages: '101-200'" },
+                "case_insensitive": { "type": "boolean" },
+                "fixed_strings": { "type": "boolean", "description": "Take the pattern as plain text" },
+                "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "content (default): the lines; files_with_matches: paths; count: matches per file" },
+                "context_before": { "type": "integer", "minimum": 0, "description": "Lines before a match (default 5 for few matches, 0 for many)" },
+                "context_after": { "type": "integer", "minimum": 0 },
+                "head_limit": { "type": "integer", "minimum": 0, "description": "Most matches or files (default 250; 0: all)" },
+                "offset": { "type": "integer", "minimum": 0, "description": "Matches or files to skip" },
+                "include_ignored": { "type": "boolean", "description": "Leave nothing out" }
+            },
+            "required": ["pattern"]
         })),
     ]
 }
@@ -191,23 +198,17 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
     let mut defs = Vec::new();
     if cfg.tools.file.enable {
         defs.extend(file_tool_definitions());
-        if rg_path().is_some() {
-            defs.push(def("rg", "Search file contents and discover files with ripgrep. Accepts native rg arguments as an array of strings; runs in the workspace.", json!({
-                "type": "object",
-                "properties": { "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for rg, e.g. [\"-n\", \"TODO\", \"src\"]" } },
-                "required": ["args"]
-            })));
-        }
     }
     if cfg.tools.exec.enable {
         defs.push(def("exec", &shell::exec_description(), shell::exec_parameters(&cfg.tools.exec)));
-        defs.push(def("exec_session", "Look at, wait for, type into or end a command that exec left running.", shell::exec_session_parameters()));
-        defs.push(def("list_exec_sessions", "List the commands still running for this chat.", json!({ "type": "object", "properties": {} })));
+        let mut session = shell::exec_session_parameters();
+        session["required"] = json!([]);
+        defs.push(def("exec_session", "Look at, wait for, type into or end a command that exec left running. Without session_id: lists the commands of this chat.", session));
     }
     if cfg.tools.web.enable {
         let mut search = json!({
-            "query": { "type": "string", "description": "Search query" },
-            "count": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum results; uses the configured default if omitted." },
+            "query": { "type": "string" },
+            "count": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Most results" },
             "recency": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Only pages from this last stretch of time" },
             "domains": { "type": "array", "items": { "type": "string" }, "description": "Only these sites, e.g. [\"docs.python.org\"]" },
             "exclude_domains": { "type": "array", "items": { "type": "string" }, "description": "Not these sites" }
@@ -219,15 +220,15 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
             search["queryRewrite"] = json!({ "type": "boolean", "description": "Let the provider reword a vague query" });
         }
         defs.push(def("web_search", "Search the web for titles, URLs, and snippets. Use web_fetch to read a specific page.", json!({ "type": "object", "properties": search, "required": ["query"] })));
-        defs.push(def("web_fetch", "Fetch a URL as readable markdown/text. Of a long page ask for what you need with find, or read on with offset. May fail on login-walled or JavaScript-heavy pages.", json!({
+        defs.push(def("web_fetch", "Fetch a URL as readable markdown/text. Of a long page ask for what you need with find, or read on with offset.", json!({
             "type": "object",
             "properties": {
-                "url": { "type": "string", "description": "URL to fetch" },
+                "url": { "type": "string" },
                 "find": { "type": "string", "description": "Words: returns only the passages about them" },
                 "offset": { "type": "integer", "minimum": 1, "description": "Line to start at" },
                 "limit": { "type": "integer", "minimum": 1, "description": "Maximum lines" },
                 "extractMode": { "type": "string", "enum": ["markdown", "text"], "default": "markdown" },
-                "maxChars": { "type": "integer", "minimum": 100, "description": "Maximum characters, when less is enough than fits into one result" }
+                "maxChars": { "type": "integer", "minimum": 100, "description": "When less is enough" }
             },
             "required": ["url"]
         })));
@@ -295,11 +296,11 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
     defs.push(def("message", "Send a message of its own: with files attached (media, e.g. generated images), or to another chat or channel. Normal replies, reminders and reports need no tool: the answer reaches the current chat by itself.", json!({
         "type": "object",
         "properties": {
-            "content": { "type": "string", "description": "Message content." },
-            "channel": { "type": "string", "description": "Target channel; defaults to the current channel." },
-            "chat_id": { "type": "string", "description": "Target chat/user ID; defaults to the current chat. On local chats omit chat_id to reply in the current conversation." },
-            "media": { "type": "array", "items": { "type": "string" }, "description": "Optional list of existing file paths to attach. Use artifact paths returned by generate_image." },
-            "buttons": { "type": "array", "items": { "type": "array", "items": { "type": "string", "description": "Button label" } }, "description": "Optional: inline keyboard buttons as list of rows, each row is list of button labels." }
+            "content": { "type": "string" },
+            "channel": { "type": "string", "description": "Default: this chat's" },
+            "chat_id": { "type": "string", "description": "Chat or user there; leave it out for this chat" },
+            "media": { "type": "array", "items": { "type": "string" }, "description": "Files to attach" },
+            "buttons": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "Rows of button labels" }
         },
         "required": ["content"]
     })));
@@ -309,10 +310,6 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
         defs.push(crate::theme::tool_definition());
         defs.push(crate::crew::tool_definition());
     }
-    defs.push(def("history_search", "Search past session summaries stored in memory/history.jsonl.", json!({
-        "type": "object",
-        "properties": { "query": { "type": "string" }, "limit": { "type": "integer", "default": 10 } }
-    })));
     defs.push(def("search_sessions", "Find past chats by what was said in them. Use it when the user refers to something from before that this chat does not hold (\"we talked about …\", \"last time\", \"as before\", \"hôm trước\", \"lần trước\", \"như cũ\"), and look here before you ask them to repeat themself. Not for guessing what a short or vague message means. Accents and word order do not matter. Give the two or three words that matter, in the language the user writes in. Without a query it lists the latest chats with their first question. It also gives the @handle for send_session_message. It finds only what was said in chats: look at files, web pages and other sources directly.", json!({
         "type": "object",
         "properties": {
@@ -384,11 +381,14 @@ pub async fn tool_definitions_for_scope(state: &AppState, cfg: &Config, main: Op
 /// Tools offered on every request. The others wait behind `tool_search`: their
 /// schemas were more than half of every request (December 2026, 7.9k of 14k
 /// tokens for "hey"), and a long list of tempting tools makes a model use them
-/// where none is needed. In a code project the coding tools are offered too.
+/// where none is needed. What other texts speak of (`exec_session` of a command
+/// that goes on) and what a folder that holds nothing yet needs for its first
+/// program is always there; the tools that need a project come with one.
 pub fn is_core(name: &str, coding: bool) -> bool {
     match name {
-        "read_file" | "write_file" | "edit_file" | "list_dir" | "find_files" | "grep" | "exec" | "web_search" | "web_fetch" | "skill" | "message" | "memory" | "ask_user" | "tool_search" | "call_tool" => true,
-        "apply_patch" | "todo_write" | "git" | "code_search" | "lsp" | "exec_session" => coding,
+        "read_file" | "write_file" | "edit_file" | "apply_patch" | "list_dir" | "find_files" | "grep" | "exec" | "exec_session" | "todo_write" | "web_search" | "web_fetch" | "skill" | "message" | "memory" | "ask_user"
+        | "tool_search" | "call_tool" => true,
+        "git" | "code_search" | "lsp" => coding,
         // MCP tools that are offered at all are few (`mcp_tools_listed`).
         n => n.starts_with("mcp_"),
     }
@@ -410,17 +410,11 @@ fn gist(name: &str, description: &str) -> String {
         "search_sessions" => "find what was said in earlier chats",
         "read_session" => "read an earlier chat",
         "send_session_message" => "send a message to another chat",
-        "history_search" => "search the journal of past chats",
         "my" => "look at or change PUNI's own settings",
         "coding_agent" => "let a coding CLI (Claude Code, Codex …) do a coding job",
-        "exec_session" => "wait for, read, type into or stop a command left running",
-        "list_exec_sessions" => "list commands still running",
-        "rg" => "ripgrep with its own arguments",
         "create_goal" => "start a long-running goal",
         "update_goal" => "report on or finish a goal",
         "present_plan" => "show a plan and wait for the user's decision",
-        "apply_patch" => "change several files or places at once",
-        "todo_write" => "keep a task list for long work",
         "git" => "read the git history, diffs and status",
         "code_search" => "search source code by meaning",
         "lsp" => "definitions, references and errors from a language server",
@@ -428,8 +422,8 @@ fn gist(name: &str, description: &str) -> String {
         "generate_image" => "make or edit a picture",
         "run_cli_app" => "run a CLI app installed in Settings",
         "island" => "notices, focus and to-dos on the Dynamic Island",
-        "ui_theme" => "switch, design, inspect or reset the app's UI theme",
-        "crew" => "coordinate coding CLI agents (Aizen, Claude, Codex…) with blueprints, Arena mode and remote nodes",
+        "ui_theme" => "change the look of this app",
+        "crew" => "lead a team of coding CLIs side by side",
         _ => "",
     };
     if !known.is_empty() {
@@ -493,7 +487,7 @@ pub async fn mcp_deferred(state: &AppState) -> bool {
 
 /// Whether `project` is a code project: the coding tools are offered there.
 pub fn is_code_project(project: &str) -> bool {
-    crate::coding::project::project_note(std::path::Path::new(project)).is_some()
+    crate::coding::project::looks_like_code(std::path::Path::new(project))
 }
 
 /// Few and small enough to be offered directly.
@@ -521,13 +515,18 @@ pub struct ToolCtx<'a> {
     pub wakes: bool,
     /// The approval mode has settled what cannot be undone.
     pub approved: bool,
+    /// Files the owner's rules keep closed: searches leave them out, and
+    /// nothing that prints shows them.
+    pub closed: Option<&'a std::sync::Arc<crate::rules::Closed>>,
+    /// The net the call runs in (`rules::net::run`).
+    pub net: Option<&'a std::sync::Arc<crate::rules::net::Net>>,
 }
 
 /// Tools that only look: calls to them may run at the same time.
 pub fn reads_only(state: &AppState, name: &str, args: &Value) -> bool {
     match name {
-        "read_file" | "list_dir" | "find_files" | "grep" | "rg" | "code_search" | "lsp" | "git" | "web_search" | "web_fetch" | "history_search" | "search_sessions" | "read_session" | "skill"
-        | "tool_search" | "list_exec_sessions" => true,
+        "read_file" | "list_dir" | "find_files" | "grep" | "rg" | "code_search" | "lsp" | "git" | "web_search" | "web_fetch" | "search_sessions" | "read_session" | "skill" | "tool_search" => true,
+        "exec_session" => lists_commands(args),
         "exec" => {
             let text = |k: &str| args.get(k).and_then(Value::as_str);
             crate::coding::approval::is_read_only_command(text("command").or_else(|| text("cmd")).unwrap_or(""), text("shell"))
@@ -535,6 +534,25 @@ pub fn reads_only(state: &AppState, name: &str, args: &Value) -> bool {
         "crew" => crate::crew::is_read_only_tool_call(args),
         "call_tool" => args.get("name").and_then(Value::as_str).is_some_and(|n| state.mcp.is_read_only(n)),
         n => n.starts_with("mcp_") && state.mcp.is_read_only(n),
+    }
+}
+
+/// An `exec_session` call that names no command: it asks which ones there are.
+fn lists_commands(args: &Value) -> bool {
+    let given = |k: &str| args.get(k).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty());
+    match args.get("action").and_then(Value::as_str) {
+        Some(action) => action == "list",
+        None => !given("session_id") && !given("input") && args.get("terminate").and_then(Value::as_bool) != Some(true),
+    }
+}
+
+/// What a `read_file` call returned did not reach the conversation: the round
+/// had more results than fit, or the work was stopped meanwhile. Without this,
+/// the next read would only say that the text is there already.
+pub fn read_not_delivered(scope: &WorkspaceScope, reader: &str, args: &Value) {
+    let path = args.get("path").and_then(Value::as_str).and_then(|p| crate::workspaces::resolve_read_path(p, scope).ok());
+    if let Some(p) = path {
+        file_state::not_shown(reader, &p);
     }
 }
 
@@ -553,19 +571,25 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
         let max_chars = cfg.agents.defaults.max_tool_result_chars.max(2_000) as usize;
         let mgr = &state.exec_sessions;
         crate::workspaces::set_agent_workspace(&cfg.agents.defaults.workspace);
+        file_state::call_made(reader);
+        let max_chars = if name == "read_file" { files::page_chars(max_chars) } else { max_chars };
         let file_tool = |f: fn(&files::FileCtx, &Value) -> ToolExecutionResult| {
             let (scope, reader, call_id, args) = (scope.clone(), reader.to_string(), call_id.to_string(), args.clone());
             off_thread(move || f(&files::FileCtx { scope: &scope, reader: &reader, call_id: &call_id, max_chars }, &args))
         };
         // The files as they were, to tell afterwards what this call broke.
-        let before = if cfg.tools.coding.check_edits { crate::coding::after_edit::before(crate::coding::checkpoint::paths_for(name, args, scope)).await } else { Vec::new() };
+        let changes = crate::coding::checkpoint::paths_for(name, args, scope);
+        let before = if cfg.tools.coding.check_edits { crate::coding::after_edit::before(changes.clone()).await } else { Vec::new() };
+        let edits = matches!(name, "write_file" | "edit_file" | "apply_patch");
+        let quotable = cx.closed.filter(|_| edits).and_then(|c| c.quotable(&changes));
         let mut res = match name {
             "read_file" => file_tool(files::read_file).await,
             "write_file" => file_tool(files::write_file).await,
             "edit_file" => file_tool(files::edit_file).await,
             "apply_patch" => file_tool(patch::apply_patch).await,
             "list_dir" => file_tool(|c, a| files::list_dir(c.scope, a)).await,
-            "find_files" => file_tool(|c, a| files::find_files(c.scope, a)).await,
+            // (Some room for the notes behind the page.)
+            "find_files" => file_tool(|c, a| files::find_files(c.scope, a, c.max_chars.saturating_sub(1_000))).await,
             "grep" | "search_content" => {
                 // search_content is the pre-GD3 name: {query, path}.
                 let mut a = args.clone();
@@ -575,28 +599,27 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
                         a["fixed_strings"] = json!(true);
                     }
                 }
-                let scope = scope.clone();
-                off_thread(move || files::grep(&scope, &a)).await
+                let (scope, closed) = (scope.clone(), cx.closed.cloned());
+                off_thread(move || files::grep(&scope, &a, max_chars.saturating_sub(1_500), closed.as_deref())).await
             }
-            "rg" => run_rg(scope, args).await,
+            "rg" => run_rg(scope, args, cx.closed.map(|c| c.as_ref())).await,
             "exec" => {
                 shell::exec(&cx, args).await
             }
             "exec_session" => {
                 // The pre-GD3 action form still works.
                 match args.get("action").and_then(Value::as_str) {
+                    _ if lists_commands(args) => ok(mgr.list(Some(session_key)).await.to_string()),
                     Some("start") => shell::exec(&cx, &json!({"command": args.get("command"), "working_dir": args.get("working_dir"), "yield_time_ms": 1000})).await,
-                    Some("list") => ok(mgr.list(Some(session_key)).await.to_string()),
                     Some("kill") => shell::exec_session(&cx, &json!({"session_id": args.get("session_id"), "terminate": true})).await,
                     Some("write") => shell::exec_session(&cx, &json!({"session_id": args.get("session_id"), "input": args.get("input")})).await,
                     Some("poll") => shell::exec_session(&cx, &json!({"session_id": args.get("session_id"), "timeout_ms": args.get("wait_ms")})).await,
                     _ => shell::exec_session(&cx, args).await,
                 }
             }
-            "list_exec_sessions" => ok(serde_json::to_string_pretty(&mgr.list(Some(session_key)).await).unwrap_or_default()),
             "code_search" => {
-                let (scope, args) = (scope.clone(), args.clone());
-                match tokio::task::spawn_blocking(move || crate::coding::code_search::tool(&scope, &args)).await {
+                let (scope, args, closed) = (scope.clone(), args.clone(), cx.closed.cloned());
+                match tokio::task::spawn_blocking(move || crate::coding::code_search::tool(&scope, &args, closed.as_deref())).await {
                     Ok(Ok(out)) => ok(out),
                     Ok(Err(e)) => err(&e),
                     Err(e) => err(&e.to_string()),
@@ -607,10 +630,10 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
                 Err(e) => err(&e),
             },
             "skill" => {
-                let (cfg, scope, reader, args) = (cfg.clone(), scope.clone(), reader.to_string(), args.clone());
-                off_thread(move || crate::skills::tool(&cfg, &scope, &reader, &args).map_or_else(|e| err(&e), ok)).await
+                let (cfg, scope, reader, args, closed) = (cfg.clone(), scope.clone(), reader.to_string(), args.clone(), cx.closed.cloned());
+                off_thread(move || crate::skills::tool(&cfg, &scope, &reader, &args, closed.as_deref()).map_or_else(|e| err(&e), ok)).await
             }
-            "git" => match crate::coding::git::run(scope, args).await {
+            "git" => match crate::coding::git::run(scope, args, cx.closed.map(|c| c.as_ref())).await {
                 Ok(out) => ok(out),
                 Err(e) => err(&e),
             },
@@ -625,7 +648,7 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
             },
             "coding_agent" => {
                 let timeout = cfg.tools.coding.cli_agent_timeout;
-                match crate::coding::cli_agents::tool(state, scope, session_key, chat_id, timeout, args).await {
+                match crate::coding::cli_agents::tool(state, scope, session_key, chat_id, timeout, args, cx.closed.cloned(), cx.net.and_then(|n| n.warden())).await {
                     Ok(out) => ok(out),
                     Err(e) => ToolExecutionResult::error(e),
                 }
@@ -656,7 +679,7 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
                 let json_flag = args.get("json").and_then(|v| v.as_bool()).unwrap_or(false);
                 let wd = args.get("working_dir").and_then(|v| v.as_str());
                 let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(cfg.tools.cli_apps.run_timeout as u64);
-                match crate::cli_apps::run_installed_cli_app(scope, app_name, &cli_args, json_flag, wd, timeout).await {
+                match crate::cli_apps::run_installed_cli_app(scope, app_name, &cli_args, json_flag, wd, timeout, cx.net.and_then(|n| n.warden())).await {
                     Ok(out) => ok(out),
                     Err(e) => err(&e),
                 }
@@ -683,12 +706,6 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
                 }
             }
             "memory" => memory_tool(&cx, args).await,
-            "history_search" => {
-                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-                let store = crate::memory::MemoryStore::new(&cfg.agents.defaults.workspace);
-                ok(serde_json::to_string_pretty(&store.search_history(q, limit)).unwrap_or_else(|_| "[]".to_string()))
-            }
             "search_sessions" => agent_tools::search_sessions(state, session_key, args).await,
             "read_session" => agent_tools::read_session(state, session_key, args).await,
             "send_session_message" => agent_tools::send_session_message(state, cfg, session_key, args).await,
@@ -705,14 +722,33 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
             },
             other => err(&format!("unknown tool '{other}'")),
         };
+        // (A patch may have written some of its edits and still report an error.)
+        let mut broken = String::new();
+        if cfg.tools.coding.check_edits && !res.file_edits.is_empty() {
+            let changed: Vec<std::path::PathBuf> = res.file_edits.iter().filter_map(|e| e["path"].as_str()).map(Into::into).collect();
+            broken = crate::coding::after_edit::look(scope, &changed, &before).await.unwrap_or_default();
+        }
+        // Before anything is cut or kept in a file (`exec` did it on its way).
+        if let Some((c, files)) = cx.closed.zip(crate::rules::closed::prints(name)) {
+            let at = vec![std::path::PathBuf::from(&scope.project_path)];
+            res.output = c.screened(std::mem::take(&mut res.output), at.clone(), files).await;
+            broken = c.screened(broken, at, files).await;
+        }
         if res.output.len() > max_chars {
             res.output = output::fit(&res.output, max_chars, if res.is_error { 0.3 } else { 0.6 });
         }
-        if cfg.tools.coding.check_edits && !res.is_error && matches!(name, "write_file" | "edit_file" | "apply_patch") {
-            let changed: Vec<std::path::PathBuf> = res.file_edits.iter().filter_map(|e| e["path"].as_str()).map(Into::into).collect();
-            if let Some(broken) = crate::coding::after_edit::look(scope, &changed, &before).await {
-                res.output.push_str(&format!("\n\n{broken}"));
-            }
+        if !broken.is_empty() {
+            res.output.push_str(&format!("\n\n{broken}"));
+        }
+        if let Some((c, mut lines)) = cx.closed.zip(quotable) {
+            // As they stand now, too: an error behind an edit quotes the new line.
+            lines.extend(c.quotable(&changes).unwrap_or_default());
+            lines.sort_by_key(|l| std::cmp::Reverse(l.len()));
+            lines.dedup();
+            res.output = crate::rules::closed::unquoted(&res.output, &lines);
+        }
+        if edits && res.is_error && cx.closed.is_some() && args.to_string().contains("(left out: ") {
+            res.output.push_str("\n\"(left out: …)\" stands for text the owner's rules keep closed, it is not in the file: leave that line out of what you look for and change the lines around it.");
         }
         res
     })
@@ -760,7 +796,10 @@ async fn message_tool(state: &std::sync::Arc<AppState>, cfg: &Config, scope: &Wo
             continue;
         }
         match resolve_scoped_path(m, scope) {
-            Ok(p) => media.push(clean_win_path(&p)),
+            Ok(p) if p.is_file() => media.push(clean_win_path(&p)),
+            Ok(p) if p.is_dir() => return err(&format!("Nothing was sent: {m} is a folder. Attach its files, or pack it into a .zip first.")),
+            // (An attachment that is not there would be promised to the user.)
+            Ok(p) => return err(&format!("Nothing was sent. {}", files::not_found(m, &p, scope))),
             Err((_, e)) => return err(&format!("media path is not allowed: {e}")),
         }
     }
@@ -800,9 +839,11 @@ async fn message_tool(state: &std::sync::Arc<AppState>, cfg: &Config, scope: &Wo
     }
 }
 
-async fn run_rg(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
+/// ripgrep with its own arguments: not offered, but models know it and call it
+/// (what `grep` can do is turned into a call of that, see `repair`).
+async fn run_rg(scope: &WorkspaceScope, args: &Value, closed: Option<&crate::rules::Closed>) -> ToolExecutionResult {
     let Some(rg) = rg_path() else {
-        return err("ripgrep (rg) is not installed");
+        return err("ripgrep (rg) is not installed; use grep, or find_files for names");
     };
     let argv: Vec<String> = args.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
     if argv.is_empty() {
@@ -813,10 +854,21 @@ async fn run_rg(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
         if l.starts_with("--pre") || l == "--search-zip" || l == "-z" {
             return err(&format!("rg argument '{a}' is not allowed"));
         }
-        if scope.restrict_to_workspace && !a.starts_with('-') && (a.contains("..") || std::path::Path::new(a).is_absolute()) && resolve_scoped_path(a, scope).is_err() {
-            return err(&format!("Path is outside the workspace boundary: {a}"));
+        if scope.restrict_to_workspace && !a.starts_with('-') && (a.contains("..") || std::path::Path::new(a).is_absolute()) {
+            if let Err((_, why)) = resolve_scoped_path(a, scope) {
+                return err(&why);
+            }
         }
     }
+    // Files the owner's rules keep closed are left out: the last glob counts.
+    let project = std::path::Path::new(&scope.project_path);
+    let mut argv = argv;
+    if let Some(c) = closed {
+        let at = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+        let globs: Vec<String> = c.rg_globs(project).into_iter().flat_map(|g| ["--iglob".to_string(), g]).collect();
+        argv.splice(at..at, globs);
+    }
+    let held = closed.map_or(0, |c| c.files(project).len());
     let mut cmd = tokio::process::Command::new(rg);
     cmd.args(&argv).current_dir(&scope.project_path).stdin(std::process::Stdio::null()).kill_on_drop(true);
     crate::proc::hide(&mut cmd);
@@ -835,6 +887,9 @@ async fn run_rg(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
                 text.truncate(cut);
                 text.push_str("\n(output truncated; narrow the search)");
             }
+            if held > 0 {
+                text = format!("{}\n\n{}", if text.trim().is_empty() { "No matches found" } else { text.trim_end() }, crate::rules::closed::left_out(held));
+            }
             match out.status.code() {
                 Some(0) => ok(text),
                 Some(1) => ok(if text.trim().is_empty() { "No matches found".into() } else { text }),
@@ -848,7 +903,7 @@ async fn run_rg(scope: &WorkspaceScope, args: &Value) -> ToolExecutionResult {
 
 /// Run the user's own `!command` to completion.
 pub async fn run_shell_command(state: &AppState, cfg: &Config, workspace: &str, command: &str, timeout_secs: u64) -> (bool, String) {
-    shell::run_to_completion(&state.exec_sessions, cfg, workspace, command, timeout_secs).await
+    shell::run_to_completion(&state.exec_sessions, cfg, workspace, command, timeout_secs, None).await
 }
 
 pub fn format_tool_hint(name: &str, raw_args: &str, max_len: usize) -> String {
@@ -892,6 +947,97 @@ mod tests {
         // What models send in another form still fits these types.
         let p = repair::prepare(&defs, "WebSearch", r#"{"query":"x","domains":"docs.rs","recency":"week"}"#, false);
         assert_eq!((p.args, p.error), (json!({ "query": "x", "domains": ["docs.rs"], "recency": "week" }), None));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A folder and its state for a test of the tools as a whole.
+    fn world(what: &str) -> (std::sync::Arc<AppState>, Config, WorkspaceScope, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("puni-{what}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.defaults.workspace = root.join("ws").to_string_lossy().to_string();
+        let state = AppState::new(cfg.clone(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let scope = WorkspaceScope::new(&cfg.agents.defaults.workspace, true);
+        (state, cfg, scope, root)
+    }
+
+    fn name_of(d: &Value) -> String {
+        d["function"]["name"].as_str().unwrap().to_string()
+    }
+
+    /// What goes with every request: no text in it speaks of a tool that is
+    /// not there, and it does not grow unnoticed.
+    #[tokio::test]
+    async fn every_request_carries_tools_that_fit_together() {
+        let (state, mut cfg, scope, root) = world("offer");
+        cfg.tools.image_generation.enabled = true;
+        let mut all = tool_definitions_for_scope(&state, &cfg, Some(&scope)).await;
+        all.push(crate::ask_user::tool_definition());
+        all.push(crate::plan_mode::tool_definition());
+        all.extend(crate::goals::tool_definitions());
+        let names: Vec<String> = all.iter().map(name_of).collect();
+        for gone in ["rg", "history_search", "list_exec_sessions"] {
+            assert!(!names.contains(&gone.to_string()), "{gone}");
+        }
+        for coding in [false, true] {
+            let offer = offer(all.clone(), coding, &[], false);
+            let core: Vec<String> = offer.core.iter().map(name_of).collect();
+            for always in ["edit_file", "apply_patch", "exec_session", "todo_write", "tool_search", "call_tool"] {
+                assert!(core.contains(&always.to_string()), "{always}");
+            }
+            assert_eq!(core.contains(&"git".to_string()), coding);
+            for d in offer.core.iter().filter(|d| name_of(d) != "tool_search") {
+                let text = d.to_string();
+                for other in names.iter().filter(|n| n.contains('_') && !core.contains(n)) {
+                    assert!(!text.contains(other.as_str()), "{} speaks of {other}", name_of(d));
+                }
+            }
+            let size: usize = offer.core.iter().map(|d| crate::context::estimate_tokens(&d.to_string())).sum();
+            if !coding {
+                assert!(size < 5_400, "{size} tokens for the tools of every request");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_place_comes_before_the_text() {
+        let defs = file_tool_definitions();
+        let required = |tool: &str, at: &str| -> Vec<String> { serde_json::from_value(defs.iter().find(|d| name_of(d) == tool).unwrap().pointer(at).unwrap().clone()).unwrap() };
+        assert_eq!(required("edit_file", "/function/parameters/required"), ["path", "old_text", "new_text"]);
+        assert_eq!(required("write_file", "/function/parameters/required"), ["path", "content"]);
+        assert_eq!(required("apply_patch", "/function/parameters/properties/edits/items/required"), ["path", "old_text", "new_text"]);
+        // Every path says from where it is seen.
+        for d in &defs {
+            if let Some(p) = d.pointer("/function/parameters/properties/path/description") {
+                assert!(p.as_str().unwrap().contains("relative to the working folder"), "{}", name_of(d));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_as_the_agent_runs_them() {
+        let (state, cfg, scope, root) = world("run");
+        let cx = ToolCtx { state: &state, cfg: &cfg, scope: &scope, session_key: "websocket:t", chat_id: "t", reader: "run-test", cancel: None, wakes: false, approved: true, closed: None, net: None };
+        let run = async |name: &str, args: Value| execute_tool(cx, "c", name, &args).await;
+        // 50,000 characters of a file, not 32,000.
+        let ws = root.join("ws");
+        std::fs::write(ws.join("long.rs"), "let a = 1; // a line of code\n".repeat(1_400)).unwrap();
+        let r = run("read_file", json!({ "path": "long.rs" })).await;
+        assert!(r.output.contains("(End of file") && r.output.len() > 45_000, "{}", r.output.len());
+        // A patch that fits in part: what it broke in the file it wrote is said as well.
+        std::fs::write(ws.join("a.json"), "{ \"x\": 1 }\n").unwrap();
+        let r = run("apply_patch", json!({ "edits": [{ "path": "a.json", "old_text": "1 }", "new_text": "1" }, { "path": "a.json", "old_text": "nothing", "new_text": "x" }] })).await;
+        assert!(r.is_error && r.file_edits.len() == 1 && r.output.contains("a.json:"), "{}", r.output);
+        // Which commands there are.
+        assert!(run("exec_session", json!({})).await.output.contains("\"sessions\":[]"));
+        assert!(reads_only(&state, "exec_session", &json!({})) && !reads_only(&state, "exec_session", &json!({ "session_id": "x" })) && !reads_only(&state, "exec_session", &json!({ "action": "start", "command": "x" })));
+        // A read that was cut afterwards counts as not read.
+        let args = json!({ "path": "a.json" });
+        run("read_file", args.clone()).await;
+        read_not_delivered(&scope, "run-test", &args);
+        assert!(!run("read_file", args.clone()).await.output.starts_with("[File unchanged"));
+        assert!(run("read_file", args).await.output.starts_with("[File unchanged"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

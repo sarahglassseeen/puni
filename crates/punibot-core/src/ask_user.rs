@@ -86,7 +86,7 @@ static OPEN: Waiting<Asked, Reply> = Waiting::new();
 pub fn tool_definition() -> Value {
     json!({ "type": "function", "function": {
         "name": "ask_user",
-        "description": "Let the user choose between options; the work waits for the answer. Only for decisions that are theirs and change what you do (what they want, a trade-off, something costly or hard to undo); not for what you can find out, small choices with an obvious default, or whether to go on. Ask everything in one call, the recommended option first with its label ending in \"(Recommended)\", no \"Other\" option. When the request itself is unclear, ask in plain words instead. Write in the user's language.",
+        "description": "Let the user choose between options; the work waits for the answer. Only for decisions that are theirs and change what you do, not for what you can find out, small choices or whether to go on. Everything in one call, the recommended option first with its label ending in \"(Recommended)\", no \"Other\" option, in the user's language.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -97,8 +97,8 @@ pub fn tool_definition() -> Value {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "header": { "type": "string", "description": "What it is about, at most 12 characters: 'Database'." },
-                            "question": { "type": "string", "description": "The whole question, clear without the conversation." },
+                            "header": { "type": "string", "description": "At most 12 characters: 'Database'" },
+                            "question": { "type": "string", "description": "Clear without the conversation" },
                             "options": {
                                 "type": "array",
                                 "minItems": 2,
@@ -106,13 +106,13 @@ pub fn tool_definition() -> Value {
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "label": { "type": "string", "description": "1 to 5 words." },
-                                        "description": { "type": "string", "description": "What it means for the user: the gain and the price." }
+                                        "label": { "type": "string", "description": "1 to 5 words" },
+                                        "description": { "type": "string", "description": "The gain and the price" }
                                     },
                                     "required": ["label", "description"]
                                 }
                             },
-                            "multi_select": { "type": "boolean", "description": "Several options may be picked together (default false)." }
+                            "multi_select": { "type": "boolean", "description": "Several may be picked" }
                         },
                         "required": ["header", "question", "options"]
                     }
@@ -123,12 +123,11 @@ pub fn tool_definition() -> Value {
     }})
 }
 
-/// Whether the tool makes sense in a turn: somebody sits in front of this chat
-/// and sees the options. Not in channel chats and background work, not on the
-/// island (it shows text only), and not when the user spoke: then the agent
-/// asks aloud, in its answer.
-pub fn offered(session_key: &str, from_user: bool, spoken: bool) -> bool {
-    from_user && !spoken && session_key.starts_with(LOCAL_SESSION_PREFIX) && chat_id_from_key(session_key) != crate::island::chat_id()
+/// Whether a chat has the tool: somebody can sit in front of it and see the
+/// options. Not chat channels, and not the island (it shows text only). A turn
+/// nobody watches, or one that is spoken, says so when the tool is called.
+pub fn offered(session_key: &str) -> bool {
+    session_key.starts_with(LOCAL_SESSION_PREFIX) && chat_id_from_key(session_key) != crate::island::chat_id()
 }
 
 // ---------------------------------------------------------------- arguments
@@ -786,10 +785,8 @@ pub(crate) mod tests {
 
     #[test]
     fn offered_only_where_somebody_can_pick() {
-        assert!(offered("websocket:abc", true, false));
-        assert!(!offered("websocket:abc", false, false) && !offered("websocket:abc", true, true));
-        assert!(!offered("telegram:1", true, false));
-        assert!(!offered(&local_session_key(&crate::island::chat_id()), true, false));
+        assert!(offered("websocket:abc") && !offered("telegram:1"));
+        assert!(!offered(&local_session_key(&crate::island::chat_id())));
         assert_eq!(tool_definition()["function"]["name"], "ask_user");
     }
 }

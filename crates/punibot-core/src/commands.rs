@@ -26,7 +26,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "Thinking effort of this chat: /effort [auto|none|low|medium|high|xhigh|max]"),
     ("/theme", "Customize, create or switch PUNI's desktop UI theme with AI: /theme [preset|list|light|dark|reset|<description>]"),
     ("/memory", "Show memory, vault search/history/stats, or undo: /memory [search|history|stats|undo]"),
-    ("/rules", "Show active RULES.md, enforcement layers, or test text (/rules check <text>)"),
+    ("/rules", "Show the rules (RULES.md) that apply here: what code enforces, what the AI is told; try an answer or a command: /rules check <text>"),
     ("/dream", "Work the journal of past conversations into memory"),
     ("/dream-log", "List saved versions of memory"),
     ("/dream-restore", "Restore a memory version: /dream-restore <id>"),
@@ -64,7 +64,7 @@ pub const COMMANDS_VI: &[(&str, &str)] = &[
     ("/effort", "Mức suy luận của chat này: /effort [tự chọn|tắt|thấp|vừa|cao|rất cao|tối đa]"),
     ("/theme", "Chỉnh hoặc tạo giao diện PUNI bằng AI: /theme [tên giao diện|list|light|dark|reset|<mô tả>]"),
     ("/memory", "Xem trí nhớ, tìm/lịch sử/thống kê kho vault, hoặc hoàn tác: /memory [search|history|stats|undo]"),
-    ("/rules", "Xem RULES.md đang áp dụng, các lớp kiểm soát hoặc kiểm tra văn bản (/rules check <văn bản>)"),
+    ("/rules", "Xem các quy tắc (RULES.md) đang áp dụng: câu nào PUNI tự chặn, câu nào chỉ nhắc AI; thử một câu hay một lệnh: /rules kiểm tra <nội dung>"),
     ("/dream", "Gom nhật ký các cuộc trò chuyện vào trí nhớ"),
     ("/dream-log", "Xem các bản lưu trước của trí nhớ"),
     ("/dream-restore", "Khôi phục một bản trí nhớ cũ: /dream-restore <mã>"),
@@ -92,12 +92,12 @@ pub const COMMANDS_VI: &[(&str, &str)] = &[
 const HELP_GUIDE: &str = "**How commands work.** A command starts with `/` and does something in the app instead of being sent to the model. \
 Type `/` in the message box to see the list; keep typing to narrow it, press Tab or click a row to pick one, then Enter to run it. \
 Words in `<angle brackets>` are what you fill in (`/goal write a backup script`); words in `[square brackets]` are optional. \
-A line that starts with `!` runs a PowerShell command in the working folder.";
+A line that starts with `!` runs a command in the working folder.";
 
 const HELP_GUIDE_VI: &str = "**Cách dùng lệnh.** Lệnh bắt đầu bằng dấu `/` và làm một việc ngay trong app, không gửi cho model. \
 Gõ `/` vào ô soạn tin để xem danh sách; gõ tiếp để lọc, bấm Tab hoặc nhấp vào một dòng để chọn, rồi Enter để chạy. \
 Chữ trong `<ngoặc nhọn>` là phần bạn tự điền (ví dụ `/goal viết script sao lưu ảnh`); chữ trong `[ngoặc vuông]` có thể bỏ qua. \
-Dòng bắt đầu bằng `!` sẽ chạy một lệnh PowerShell trong thư mục làm việc.";
+Dòng bắt đầu bằng `!` sẽ chạy một lệnh trong thư mục làm việc.";
 
 /// The built-in commands with their descriptions in the app's language.
 pub fn command_list() -> &'static [(&'static str, &'static str)] {
@@ -726,8 +726,9 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
 
     if let Some(arg) = arg_of(trimmed, "/rules") {
         let cfg = state.config.read().await.clone();
-        let ws = workspace(&cfg);
-        return Some(crate::rules::slash_command(&cfg, &ws, &session_key, arg, vi()));
+        // The rules of the project this chat works in hold as well.
+        let scope = state.resolve_session_scope(&session_key, chat_id).await;
+        return Some(crate::rules::slash_command(&cfg, std::path::Path::new(&scope.project_path), &session_key, arg, vi()));
     }
 
     if trimmed == "/dream" {
@@ -911,7 +912,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
             "chatgpt" => {
                 tokio::spawn(async move {
                     let msg = match crate::oauth_chatgpt::login(&st.http, open_url).await {
-                        Ok(summary) => l!(format!("{summary}  \nPick provider `chatgpt` in Settings → Models (or a model like `chatgpt/<model>`)."), format!("{summary}  \nChọn nhà cung cấp `chatgpt` ở Cài đặt → Model (hoặc model dạng `chatgpt/<model>`).")),
+                        Ok(summary) => l!(format!("{summary}  \nPick provider `chatgpt` in Settings → Providers (or a model like `chatgpt/<model>`)."), format!("{summary}  \nChọn nhà cung cấp `chatgpt` ở Cài đặt → Nhà cung cấp (hoặc model dạng `chatgpt/<model>`).")),
                         Err(e) => l!(format!("Sign in with ChatGPT failed: {e}"), format!("Đăng nhập bằng ChatGPT không được: {e}")),
                     };
                     side_reply(&st, &chat, &msg).await;
@@ -924,7 +925,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
                     let (code, uri) = (p.user_code.clone(), p.verification_uri.clone());
                     tokio::spawn(async move {
                         let msg = match crate::oauth_aizen::finish(&st.http, &p).await {
-                            Ok(summary) => l!(format!("{summary} Choose provider `aizen` in Settings → Models."), format!("{summary} Chọn nhà cung cấp `aizen` ở Cài đặt → Model.")),
+                            Ok(summary) => l!(format!("{summary} Choose provider `aizen` in Settings → Providers."), format!("{summary} Chọn nhà cung cấp `aizen` ở Cài đặt → Nhà cung cấp.")),
                             Err(e) => l!(format!("Aizen pairing failed: {e}"), format!("Ghép đôi Aizen không được: {e}")),
                         };
                         side_reply(&st, &chat, &msg).await;
@@ -938,7 +939,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     }
 
     if trimmed == "/help" {
-        let shell = if crate::island::ui_vi() { "`!<lệnh>`: chạy một lệnh PowerShell trong thư mục làm việc" } else { "`!<cmd>`: run a PowerShell command in the workspace" };
+        let shell = if crate::island::ui_vi() { "`!<lệnh>`: chạy một lệnh trong thư mục làm việc" } else { "`!<cmd>`: run a command in the working folder" };
         let guide = l!(HELP_GUIDE, HELP_GUIDE_VI);
         let lines: Vec<String> = command_list()
             .iter()
@@ -958,8 +959,8 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         let preset = input.model_preset.clone().or_else(|| meta.get("model_preset").and_then(Value::as_str).map(String::from));
         let chat_effort = crate::effort::of_chat(state, &session_key);
         let rt = crate::config::resolve_for_chat(&cfg, preset.as_deref(), chat_effort.as_deref());
-        let archive = crate::context::load_archive(&meta);
-        let used = crate::context::messages_tokens(&crate::context::wire_from(&msgs, &archive, false));
+        let archive = crate::context::load_archive(&meta).sent_to(&rt);
+        let used = crate::context::messages_tokens(&crate::context::wire_from(&msgs, &archive, false, crate::context::thinks_as(&rt).as_deref()));
         let mut lines = vec![
             format!("Model: `{}` {} `{}`{}", rt.model, l!("via", "qua"), rt.provider_name, if rt.preset_name != "default" { format!(" (preset `{}`)", rt.preset_name) } else { String::new() }),
             format!("{}: `{}` ({})", l!("Workspace", "Thư mục làm việc"), scope.project_path, if scope.restrict_to_workspace { l!("restricted", "giới hạn") } else { l!("full access", "toàn quyền") }),
@@ -1172,7 +1173,7 @@ pub async fn channel_command(state: &Arc<AppState>, session_key: &str, text: &st
             Some(mut g) => {
                 // The model wrote it: a forbidden phrase in it is not repeated.
                 let cfg = state.config.read().await.clone();
-                let rules = crate::rules::Settings::load(&cfg).guard_for(crate::rules::in_app(session_key), None).map(|g| g.rules).unwrap_or_default();
+                let rules = crate::rules::of_chat(state, &cfg, session_key).await;
                 if !crate::rules::forbidden_in(&g.objective, &rules).is_empty() {
                     g.objective = l!("(not shown: it breaks the owner's rules)", "(không hiện: trái quy tắc của chủ máy)").into();
                 }
@@ -1245,7 +1246,11 @@ pub async fn submit(state: &Arc<AppState>, input: UserInput) -> Submitted {
             } else {
                 let cfg = state.config.read().await.clone();
                 let (name, args) = (name.to_string(), args.to_string());
-                prompt = tokio::task::spawn_blocking(move || crate::skills::typed(&cfg, &scope, &name, &args)).await.ok().flatten();
+                let read = move || {
+                    let closed = crate::rules::Closed::now(&cfg, Path::new(&scope.project_path));
+                    crate::skills::typed(&cfg, &scope, &name, &args, closed.as_deref())
+                };
+                prompt = tokio::task::spawn_blocking(read).await.ok().flatten();
             }
         }
     }

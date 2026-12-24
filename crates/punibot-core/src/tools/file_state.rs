@@ -1,14 +1,16 @@
 //! What each conversation knows about the files on disk.
 //!
 //! Two things are kept per reader (a chat, or one subagent of it):
-//! - which text it was shown already, so reading an unchanged range again
-//!   costs one line. Only while that text is still in its context: after a
-//!   compaction [`context_cut`] forgets it;
-//! - the state of every file it read or wrote, so a whole file is never
-//!   overwritten unseen, nor over changes made since. What the agent's own
-//!   commands change (a formatter, a generator) counts as its own work
-//!   ([`before_command`], [`adopt`]); what others changed is told once at the
-//!   start of a turn ([`changed_elsewhere`]).
+//! - which text it was shown a moment ago, so reading an unchanged range again
+//!   costs one line, once. Only while that text is still in its context: after
+//!   a compaction [`context_cut`] forgets it;
+//! - the state of every file it read or wrote and which lines of it were shown,
+//!   so a whole file is never overwritten unseen, nor over changes made since.
+//!   What the agent's own commands change (a formatter, a generator) counts as
+//!   its own work ([`before_command`], [`adopt`]); what others changed is told
+//!   once at the start of a turn ([`changed_elsewhere`]);
+//! - the text of a whole-file write that was refused for that reason: to go
+//!   ahead, nobody has to write it again ([`keep_refused`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,18 +25,31 @@ fn meta_of(path: &Path) -> Option<Meta> {
     Some((m.len(), m.modified().ok()?))
 }
 
+/// 1-based first and last lines.
+type Lines = Vec<(usize, usize)>;
+
+/// Every line of a file, however many there are.
+const ALL: (usize, usize) = (1, usize::MAX);
+
 struct Seen {
     path: PathBuf,
     hash: u64,
     meta: Option<Meta>,
+    /// The lines the reader has seen or written.
+    lines: Lines,
 }
 
 #[derive(Default)]
 struct Reader {
     /// path → the content last read or written.
     files: HashMap<String, Seen>,
-    /// path|range → hash of the file when the range was shown.
-    shown: HashMap<String, u64>,
+    /// path|range → hash of the file when the range was shown, and at which call.
+    shown: HashMap<String, (u64, u64)>,
+    /// Tool calls so far.
+    calls: u64,
+    /// path → a text `write_file` did not write yet, and the hash of the file
+    /// it would have replaced.
+    refused: HashMap<String, (String, u64)>,
     /// For dropping the reader that was quiet longest.
     used: u64,
 }
@@ -48,6 +63,11 @@ struct Readers {
 static READERS: Mutex<Option<Readers>> = Mutex::new(None);
 const MAX_READERS: usize = 64;
 const MAX_FILES: usize = 4_000;
+/// "You have read this already" is only said about the last so many calls:
+/// what lies further back is a long way to look for a model, too.
+const RECENT_CALLS: u64 = 30;
+/// Refused texts kept at a time.
+const MAX_REFUSED: usize = 8;
 
 fn with<R>(reader: &str, f: impl FnOnce(&mut Reader) -> R) -> R {
     let mut g = READERS.lock().unwrap_or_else(|p| p.into_inner());
@@ -79,9 +99,31 @@ fn key(path: &Path) -> String {
     crate::workspaces::clean_win_path(path).to_lowercase()
 }
 
-/// The reader was shown `range` of the file and the file has not changed since.
+/// The reader makes a tool call.
+pub fn call_made(reader: &str) {
+    with(reader, |r| r.calls += 1);
+}
+
+/// The reader was shown `range` of the file a short while ago and the file has
+/// not changed since. Said once: whoever asks again did not find it and gets it.
 pub fn already_shown(reader: &str, path: &Path, range: &str, content: u64) -> bool {
-    with(reader, |r| r.shown.get(&format!("{}|{range}", key(path))) == Some(&content))
+    with(reader, |r| {
+        let Some((hash, at)) = r.shown.remove(&format!("{}|{range}", key(path))) else { return false };
+        hash == content && r.calls - at <= RECENT_CALLS
+    })
+}
+
+/// What a read returned did not reach the reader (it was cut afterwards, or
+/// the work was stopped): it has not seen the file.
+pub fn not_shown(reader: &str, path: &Path) {
+    let k = key(path);
+    let ranges = format!("{k}|");
+    with(reader, |r| {
+        r.shown.retain(|what, _| !what.starts_with(&ranges));
+        if let Some(s) = r.files.get_mut(&k) {
+            s.lines.clear();
+        }
+    });
 }
 
 /// Another text (an opened skill) that the reader may have in its context
@@ -89,39 +131,98 @@ pub fn already_shown(reader: &str, path: &Path, range: &str, content: u64) -> bo
 pub fn shown_before(reader: &str, what: &str, text: &str) -> bool {
     let h = hash(text.as_bytes());
     with(reader, |r| {
-        if r.shown.get(what) == Some(&h) {
+        if r.shown.get(what).is_some_and(|s| s.0 == h) {
             r.shown.remove(what);
             return true;
         }
-        r.shown.insert(what.to_string(), h);
+        r.shown.insert(what.to_string(), (h, r.calls));
         false
     })
 }
 
-/// Whether the reader has this text in its context; from now on it has.
-pub fn told_before(reader: &str, what: &str, text: &str) -> bool {
-    let h = hash(text.as_bytes());
-    with(reader, |r| r.shown.insert(what.to_string(), h) == Some(h))
+fn seen(path: &Path, hash: u64, lines: Lines) -> Seen {
+    Seen { path: PathBuf::from(crate::workspaces::clean_win_path(path)), hash, meta: meta_of(path), lines }
 }
 
-fn seen(path: &Path, hash: u64) -> Seen {
-    Seen { path: PathBuf::from(crate::workspaces::clean_win_path(path)), hash, meta: meta_of(path) }
-}
-
+/// The reader was shown the whole file.
 pub fn was_read(reader: &str, path: &Path, range: &str, content: u64) {
-    let s = seen(path, content);
+    lines_read(reader, path, range, content, ALL);
+}
+
+/// The reader was shown these lines of the file (1-based, first and last).
+pub fn lines_read(reader: &str, path: &Path, range: &str, content: u64, lines: (usize, usize)) {
+    let mut s = seen(path, content, vec![lines]);
     with(reader, |r| {
+        if let Some(old) = r.files.get_mut(&key(path)).filter(|old| old.hash == content) {
+            s.lines.append(&mut old.lines);
+        }
         r.files.insert(key(path), s);
-        r.shown.insert(format!("{}|{range}", key(path)), content);
+        r.shown.insert(format!("{}|{range}", key(path)), (content, r.calls));
     });
 }
 
-/// The reader changed the file itself: it knows the new content.
+/// The reader wrote the whole file: it knows the content.
 pub fn was_written(reader: &str, path: &Path, content: u64) {
-    let s = seen(path, content);
+    let s = seen(path, content, vec![ALL]);
     with(reader, |r| {
         r.files.insert(key(path), s);
     });
+}
+
+/// The reader changed parts of the file (`old` and `new`: text and hash). It
+/// knows the lines it wrote and those it had seen before, not the others.
+pub fn was_edited(reader: &str, path: &Path, old: (&str, u64), new: (&str, u64)) {
+    let known = seen_lines(reader, path, old.1).unwrap_or_default();
+    let lines = if known.contains(&ALL) {
+        vec![ALL]
+    } else {
+        let (a, b): (Vec<&str>, Vec<&str>) = (old.0.lines().collect(), new.0.lines().collect());
+        let (mut before, mut after) = (0, 0);
+        let mut out = Lines::new();
+        for (op, _) in super::edit_match::line_ops(&a, &b) {
+            before += usize::from(op != '+');
+            after += usize::from(op != '-');
+            if op == '-' || op == ' ' && !covers(&known, before) {
+                continue;
+            }
+            match out.last_mut() {
+                Some(l) if l.1 + 1 == after => l.1 = after,
+                _ => out.push((after, after)),
+            }
+        }
+        out
+    };
+    let s = seen(path, new.1, lines);
+    with(reader, |r| {
+        r.files.insert(key(path), s);
+    });
+}
+
+/// Whether `line` is one of `lines`.
+pub fn covers(lines: &[(usize, usize)], line: usize) -> bool {
+    lines.iter().any(|(from, to)| (*from..=*to).contains(&line))
+}
+
+/// The lines of this content the reader has seen; `None` when it never saw the
+/// file, or not since it was changed.
+pub fn seen_lines(reader: &str, path: &Path, content: u64) -> Option<Vec<(usize, usize)>> {
+    with(reader, |r| r.files.get(&key(path)).filter(|s| s.hash == content).map(|s| s.lines.clone()))
+}
+
+/// Keeps a text that was not written, because `disk` (the hash of the file it
+/// would replace) holds something the reader has not seen.
+pub fn keep_refused(reader: &str, path: &Path, text: String, disk: u64) {
+    with(reader, |r| {
+        if r.refused.len() >= MAX_REFUSED {
+            r.refused.clear();
+        }
+        r.refused.insert(key(path), (text, disk));
+    });
+}
+
+/// The text kept for this file, if there is one. It is given out once.
+pub fn take_refused(reader: &str, path: &Path) -> Option<(String, u64)> {
+    with(reader, |r| r.refused.remove(&key(path)))
 }
 
 /// The known files that are unchanged right before a command runs.
@@ -147,8 +248,8 @@ pub fn adopt(reader: &str, before: &Snapshot) -> Vec<PathBuf> {
             Some(bytes) => {
                 let h = hash(&bytes);
                 let same = with(reader, |r| {
-                    let was = r.files.get(k).map(|s| s.hash);
-                    r.files.insert(k.clone(), Seen { path: path.clone(), hash: h, meta: now });
+                    let (was, lines) = r.files.remove(k).map(|s| (s.hash, s.lines)).unzip();
+                    r.files.insert(k.clone(), Seen { path: path.clone(), hash: h, meta: now, lines: lines.unwrap_or_else(|| vec![ALL]) });
                     was == Some(h)
                 });
                 if !same {
@@ -212,11 +313,10 @@ pub fn context_cut(reader: &str) {
     with(reader, |r| r.shown.clear());
 }
 
-/// A new turn begins. Instructions for single folders (`rules:…`, see
-/// [`crate::coding::nested`]) are part of the turn they were told in, not of
-/// the history, so they have to be told again.
+/// A new turn begins: a refused text belongs to the turn it was refused in.
+/// What was shown stays known: it is kept with the history.
 pub fn new_turn(reader: &str) {
-    with(reader, |r| r.shown.retain(|what, _| !what.starts_with("rules:")));
+    with(reader, |r| r.refused.clear());
 }
 
 /// The conversation started over (or is gone).
@@ -235,14 +335,24 @@ mod tests {
         let (a, b) = (format!("a-{}", uuid::Uuid::new_v4()), format!("b-{}", uuid::Uuid::new_v4()));
         let p = Path::new(r"C:\x\File.txt");
         was_read(&a, p, "1|2000", 7);
-        assert!(already_shown(&a, Path::new(r"c:\X\file.txt"), "1|2000", 7));
-        assert!(!already_shown(&a, p, "1|2000", 8), "the file changed");
         assert!(!already_shown(&b, p, "1|2000", 7), "another chat never saw it");
+        assert!(already_shown(&a, Path::new(r"c:\X\file.txt"), "1|2000", 7));
+        assert!(!already_shown(&a, p, "1|2000", 7), "said once");
+        was_read(&a, p, "1|2000", 7);
+        assert!(!already_shown(&a, p, "1|2000", 8), "the file changed");
+        // Long ago: it is easier to read it again than to find it.
+        was_read(&a, p, "1|2000", 7);
+        (0..RECENT_CALLS).for_each(|_| call_made(&a));
+        assert!(already_shown(&a, p, "1|2000", 7));
+        was_read(&a, p, "1|2000", 7);
+        (0..=RECENT_CALLS).for_each(|_| call_made(&a));
+        assert!(!already_shown(&a, p, "1|2000", 7));
+        was_read(&a, p, "1|2000", 7);
         assert_eq!((known(&a, p, 7), known(&a, p, 8), known(&b, p, 7)), (Known::Current, Known::Stale, Known::Never));
-        // A turn's own notes end with it, what is in the history does not.
-        assert!(!told_before(&a, "rules:web/AGENTS.md", "use tabs") && told_before(&a, "rules:web/AGENTS.md", "use tabs"));
+        // What was shown is in the history, so the next turn knows it too.
         new_turn(&a);
-        assert!(!told_before(&a, "rules:web/AGENTS.md", "use tabs") && already_shown(&a, p, "1|2000", 7));
+        assert!(already_shown(&a, p, "1|2000", 7));
+        was_read(&a, p, "1|2000", 7);
         context_cut(&a);
         assert!(!already_shown(&a, p, "1|2000", 7));
         assert_eq!(known(&a, p, 7), Known::Current, "it still knows the file");
@@ -250,6 +360,35 @@ mod tests {
         assert_eq!(known(&a, p, 9), Known::Current);
         forget(&a);
         assert_eq!(known(&a, p, 9), Known::Never);
+    }
+
+    #[test]
+    fn only_lines_that_were_shown_are_known() {
+        let me = format!("l-{}", uuid::Uuid::new_v4());
+        let p = Path::new(r"C:\x\Long.txt");
+        let old: String = (1..=20).map(|i| format!("{i}\n")).collect();
+        lines_read(&me, p, "1|5", 1, (1, 5));
+        lines_read(&me, p, "9|2", 1, (9, 10));
+        let lines = seen_lines(&me, p, 1).unwrap();
+        assert!([1, 5, 9, 10].iter().all(|l| covers(&lines, *l)) && ![6, 8, 11].iter().any(|l| covers(&lines, *l)));
+        assert_eq!(seen_lines(&me, p, 2), None, "other content");
+        // An edit moves them along and adds what it wrote.
+        let new = old.replacen("3\n", "3\na\nb\n", 1).replacen("15\n", "fifteen\n", 1);
+        was_edited(&me, p, (&old, 1), (&new, 2));
+        assert_eq!(seen_lines(&me, p, 2).unwrap(), [(1, 7), (11, 12), (17, 17)]);
+        // Read, but cut before it arrived.
+        lines_read(&me, p, "1|2000", 3, ALL);
+        not_shown(&me, p);
+        assert!(!already_shown(&me, p, "1|2000", 3) && seen_lines(&me, p, 3).unwrap().is_empty());
+        assert_eq!(known(&me, p, 3), Known::Current, "changes from outside are still noticed");
+        was_written(&me, p, 4);
+        assert_eq!(seen_lines(&me, p, 4).unwrap(), [ALL]);
+        // A refused text is there once, and only in its turn.
+        keep_refused(&me, p, "text".into(), 4);
+        assert_eq!(take_refused(&me, p), Some(("text".into(), 4)));
+        keep_refused(&me, p, "text".into(), 4);
+        new_turn(&me);
+        assert_eq!(take_refused(&me, p), None);
     }
 
     #[test]

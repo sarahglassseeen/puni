@@ -7,16 +7,19 @@
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, Notify};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{oneshot, Mutex, Notify};
 
 use crate::coding::command_risk::Dialect;
+use crate::rules::net::{Net, Told};
 use crate::tools::output;
-use crate::tools::shell_env::decode_output;
+use crate::tools::shell_env::{self, decode_output};
+use crate::tools::{shell_pick, shell_pipes};
 
 /// How long `exec` waits before a command moves to the background.
 pub const DEFAULT_YIELD_MS: u64 = 120_000;
@@ -32,6 +35,11 @@ pub const MAX_OUTPUT_CHARS: usize = 50_000;
 const MAX_PENDING_CHARS: usize = 2_000_000;
 /// CreateProcess takes 32,767 characters; longer commands go through a file.
 const MAX_COMMAND_LINE: usize = 24_000;
+/// How long a program may take to read what is typed into it.
+const READS_WITHIN: Duration = Duration::from_secs(5);
+/// Git Bash silently cuts an argument after about 8,000 characters, runs what
+/// is left and says 0.
+const MAX_BASH_SCRIPT: usize = 6_000;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ShellKind {
@@ -69,6 +77,8 @@ pub struct ExecSpec {
     pub keep_stdin: bool,
     /// The session (chat) the command belongs to; empty for the user's own.
     pub owner: String,
+    /// Keeps it to the owner's rules while it runs.
+    pub net: Option<Arc<Net>>,
 }
 
 #[derive(Default)]
@@ -83,6 +93,8 @@ struct Output {
 #[derive(Default, Clone)]
 struct Finish {
     exit_code: Option<i32>,
+    /// About programs the command left behind when it ended.
+    left: Option<String>,
     reason: String, // exit | max_runtime | idle_timeout | terminated | execution_error
 }
 
@@ -96,12 +108,25 @@ struct Session {
     out: Arc<std::sync::Mutex<Output>>,
     finish: Arc<std::sync::Mutex<Option<Finish>>>,
     changed: Arc<Notify>,
-    stdin: Option<tokio::process::ChildStdin>,
+    stdin: Stdin,
     kill: Arc<Notify>,
     /// What happens with the result when nobody collects it.
     report: Report,
     /// A task waits for the end and reports it.
     reported: bool,
+    net: NetOf,
+    job: std::sync::Weak<crate::proc::Job>,
+}
+
+/// What is typed into a command goes through here, not under the lock of all
+/// sessions: a program that does not read would hold every one of them up.
+type Stdin = Arc<Mutex<Option<tokio::process::ChildStdin>>>;
+
+/// The net of a command: one that began without can get it later.
+type NetOf = Arc<std::sync::Mutex<Option<Arc<Net>>>>;
+
+fn net_of(n: &NetOf) -> Option<Arc<Net>> {
+    n.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
 /// What to do when a background command ends.
@@ -126,6 +151,10 @@ pub struct Poll {
     pub idle_s: f64,
     pub idle_timeout: u64,
     pub stdin_closed: bool,
+    /// About programs the command left behind when it ended.
+    pub left: Option<String>,
+    /// What the net below the owner's rules stopped or undid, once it is over.
+    pub told: Told,
 }
 
 /// A background command that ended before anybody collected its result.
@@ -185,6 +214,12 @@ pub struct Watch {
     changed: Arc<Notify>,
 }
 
+impl Session {
+    fn watch(&self) -> Watch {
+        Watch { out: self.out.clone(), finish: self.finish.clone(), changed: self.changed.clone() }
+    }
+}
+
 impl Watch {
     pub fn is_done(&self) -> bool {
         self.finish.lock().map(|f| f.is_some()).unwrap_or(true)
@@ -193,6 +228,11 @@ impl Watch {
     /// Whether unread output satisfies `f`.
     pub fn output_has(&self, f: impl Fn(&str) -> bool) -> bool {
         self.out.lock().map(|o| f(&o.pending)).unwrap_or(false)
+    }
+
+    /// For how long it has printed nothing, once it printed that it is ready.
+    pub fn quiet_since_ready(&self) -> Option<Duration> {
+        self.out.lock().ok().filter(|o| o.ready).and_then(|o| o.last_output).map(|t| t.elapsed())
     }
 
     /// Waits for new output or the end, at most until `until`.
@@ -217,44 +257,205 @@ impl Watch {
 /// 0 for `cargo check; Write-Output done` on broken code, 1 for every failing
 /// program whatever its code, and 1 for a program that worked but wrote to
 /// stderr under `2>&1`. (`__t`: the state of a rewritten `&&` chain.)
-const POWERSHELL_END: &str = "$__q=$?; if($LASTEXITCODE){exit $LASTEXITCODE}; if($__t -eq $false){exit 1}; if(-not $__q -and -not ($null -ne $LASTEXITCODE -and $Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*')){exit 1}";
-const POWERSHELL_START: &str = "$OutputEncoding = [Console]::OutputEncoding = [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false; $ProgressPreference = 'SilentlyContinue'";
+pub(crate) const POWERSHELL_END: &str = "$__q=$?; if($LASTEXITCODE){exit $LASTEXITCODE}; if($__t -eq $false){exit 1}; if(-not $__q -and -not ($null -ne $LASTEXITCODE -and $Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*')){exit 1}";
+pub(crate) const POWERSHELL_START: &str = "$OutputEncoding = [Console]::OutputEncoding = [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false; $ProgressPreference = 'SilentlyContinue'";
+/// 5.1 reads files in the PC's old code page and writes `>` in UTF-16, which
+/// ruins Vietnamese text and what other programs are to read. Its own UTF-8
+/// would begin with a BOM, on which Node and Python stumble: the encoding it
+/// takes for `utf8` is replaced by one without.
+const POWERSHELL_51_FILES: &str = "; $__f=[Text.Encoding].GetField('utf8Encoding',[Reflection.BindingFlags]'NonPublic,Static'); if($__f){$__f.SetValue($null,$OutputEncoding)}; foreach($__c in 'Out-File','Set-Content','Add-Content','Get-Content','Select-String','Import-Csv','Export-Csv'){$PSDefaultParameterValues[$__c+':Encoding']='utf8'}";
 
-/// The program and its arguments; the last one of `cmd.exe` must not be quoted.
-fn wrap_command(spec: &ExecSpec) -> std::io::Result<(PathBuf, Vec<String>, Option<String>)> {
-    let script_file = |ext: &str, text: &str| -> std::io::Result<String> {
+/// Which npm is meant, for a PowerShell command that calls one. Windows'
+/// PowerShell takes any file of that name further up in the PATH, also one it
+/// cannot run: it opens it in the editor, and nothing says that no test has
+/// run. Of the two starters beside the real one `npm.ps1` is taken: `npm.cmd`
+/// has cmd.exe read the arguments once more, and `--grep "login|cart"` starts
+/// a program `cart`. But an older one loses the `--` of `npm test -- -u`.
+fn node_tools(command: &str, path: impl Fn() -> String) -> String {
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '\\' | '/'));
+    let calls = |name: &str| command.match_indices(name).any(|(i, _)| !part(command[..i].chars().next_back()) && !part(command[i + name.len()..].chars().next()));
+    let called: Vec<&str> = ["npm", "npx", "pnpm", "yarn"].into_iter().filter(|n| calls(n)).collect();
+    // (Who changes the PATH in the command means what stands there then.)
+    if called.is_empty() || command.to_ascii_lowercase().contains("$env:path") {
+        return String::new();
+    }
+    let path = path();
+    let found = |name: &str| {
+        let dirs = path.split(';').map(|d| std::path::Path::new(d.trim().trim_matches('"')));
+        let cmd = dirs.filter(|d| d.is_absolute()).find_map(|d| ["exe", "cmd"].iter().map(|e| d.join(format!("{name}.{e}"))).find(|p| p.is_file())).filter(|p| p.extension().is_some_and(|e| e == "cmd"))?;
+        let script = cmd.with_extension("ps1");
+        let text = std::fs::read_to_string(&script).unwrap_or_default();
+        // (Since npm 10.9 it reads the line it was called with.)
+        let whole = text.contains("ScriptPosition") || !text.is_empty() && !command.contains(" -- ");
+        Some(if whole { script } else { cmd })
+    };
+    called.into_iter().filter_map(|n| Some(format!("; Set-Alias {n} '{}'", found(n)?.to_string_lossy().replace('\'', "''")))).collect()
+}
+
+/// Said in front of a Bash command, on its first line. `codes`: what
+/// [`shell_pipes::keep_codes`] needs.
+fn bash_start(command: &str, codes: &str, python3: impl Fn() -> shell_env::Python3) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let has = |words: &[&str]| words.iter().any(|w| command.contains(w));
+    if !codes.is_empty() {
+        out.push(codes.to_string());
+    }
+    out.extend(shell_pick::keep_routes(command).filter(|_| cfg!(windows)));
+    // Programs of Windows would write in the console's old code page.
+    if cfg!(windows) && shell_pick::needs_code_page(command) {
+        out.push("chcp.com 65001 >/dev/null 2>&1".into());
+    }
+    // The installer of Python brings python.exe, but no python3.exe.
+    if has(&["python3", "pip3", ".sh"]) {
+        if let shell_env::Python3::Is(python) = python3() {
+            out.push(format!("python3(){{ {python} \"$@\"; }}; export -f python3; command -v pip3 >/dev/null || {{ pip3(){{ {python} -m pip \"$@\"; }}; export -f pip3; }}"));
+        }
+    }
+    out.join("; ")
+}
+
+/// `text` as one argument for Git Bash. Its runtime takes the command line
+/// apart by rules of its own: inside quotes `\\` is one backslash wherever it
+/// stands, while Rust doubles only those in front of a quote. (The text must
+/// not begin like `C:`, or the rules are others.)
+fn quoted_for_bash(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+/// A command for a cmd.exe that another one starts: everything special made
+/// plain, so that the outer one passes it on as it is and changes nothing.
+fn passed_on(command: &str) -> String {
+    let mut out = String::with_capacity(command.len() + 16);
+    // `%^TEMP%` is no variable; the `^` goes later.
+    let mut after_percent = false;
+    for c in command.chars() {
+        if after_percent || matches!(c, '&' | '|' | '<' | '>' | '^' | '"' | '(' | ')') {
+            out.push('^');
+        }
+        out.push(c);
+        after_percent = c == '%';
+    }
+    out
+}
+
+/// `command` in a second cmd.exe below the first one: `dir` and `echo` go on
+/// writing in the code page their cmd.exe began with, and this one begins with
+/// UTF-8.
+pub(crate) fn in_second_cmd(command: &str) -> String {
+    format!("%ComSpec% /D /S /C ^\"{}^\"", passed_on(command))
+}
+
+/// How a command is started.
+struct Start {
+    program: PathBuf,
+    args: Vec<String>,
+    /// For cmd.exe and Git Bash, which read quotes their own way.
+    raw: Option<String>,
+    /// The script a long command stands in; deleted when it has run.
+    file: Option<PathBuf>,
+}
+
+fn wrap_command(spec: &ExecSpec) -> std::io::Result<Start> {
+    let mut file = None;
+    let mut script_file = |ext: &str, text: &str| -> std::io::Result<String> {
         let dir = std::env::temp_dir().join("puni-exec");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4().simple()));
         std::fs::write(&path, text)?;
+        file = Some(path.clone());
         Ok(path.to_string_lossy().into_owned())
     };
-    Ok(match &spec.shell {
+    let (program, args, raw) = match &spec.shell {
         ShellKind::PowerShell | ShellKind::Pwsh(_) => {
             let program = match &spec.shell {
                 ShellKind::Pwsh(p) => p.clone(),
                 _ => PathBuf::from("powershell.exe"),
             };
-            let script = format!("{POWERSHELL_START}\n{}\n{POWERSHELL_END}", spec.command);
+            let mut start = POWERSHELL_START.to_string();
+            if spec.shell == ShellKind::PowerShell {
+                start.push_str(POWERSHELL_51_FILES);
+            }
+            start.push_str(&node_tools(&spec.command, shell_env::current_path));
+            if spec.command.contains("python3") {
+                if let shell_env::Python3::Is(python) = shell_env::python3() {
+                    start.push_str(&format!("; function python3{{ {python} @args }}"));
+                }
+            }
+            let script = format!("{start}\n{}\n{POWERSHELL_END}", spec.command);
             let script = if script.len() > MAX_COMMAND_LINE {
                 let file = script_file("ps1", &format!("\u{feff}{}", spec.command))?;
-                format!("{POWERSHELL_START}\n. '{}'\n{POWERSHELL_END}", file.replace('\'', "''"))
+                format!("{start}\n. '{}'\n{POWERSHELL_END}", file.replace('\'', "''"))
             } else {
                 script
             };
             (program, vec!["-NoLogo".into(), "-NoProfile".into(), "-NonInteractive".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-Command".into(), script], None)
         }
         ShellKind::Cmd => {
-            let body = if spec.command.len() > 7_000 { format!("\"{}\"", script_file("cmd", &format!("@echo off\r\n{}", spec.command.replace("\r\n", "\n").replace('\n', "\r\n")))?) } else { spec.command.replace(['\r', '\n'], " ") };
+            // Lines after the first one only run from a file.
+            let command = spec.command.trim();
+            let one = in_second_cmd(command);
+            let body = if one.len() > 7_500 || command.contains('\n') { format!("\"{}\"", script_file("cmd", &format!("@echo off\r\n{}", command.replace("\r\n", "\n").replace('\n', "\r\n")))?) } else { one };
             (PathBuf::from("cmd.exe"), Vec::new(), Some(format!("/D /S /C \"chcp 65001>nul & {body}\"")))
         }
         ShellKind::Bash(path) => {
+            let command = spec.command.replace("\r\n", "\n");
             // A failed test run stays failed behind `| tail`.
-            let script = format!("set -o pipefail\n{}", spec.command.replace("\r\n", "\n"));
-            let args = if script.len() > MAX_COMMAND_LINE { vec![script_file("sh", &script)?.replace('\\', "/")] } else { vec!["-c".into(), script] };
-            (path.clone(), args, None)
+            let (codes, command) = shell_pipes::keep_codes(&command);
+            let script = format!("{}\n{command}", bash_start(&spec.command, codes, shell_env::python3));
+            if script.len() > MAX_BASH_SCRIPT {
+                (path.clone(), vec![script_file("sh", &script)?.replace('\\', "/")], None)
+            } else {
+                (path.clone(), Vec::new(), Some(format!("-c {}", quoted_for_bash(&script))))
+            }
         }
-    })
+    };
+    Ok(Start { program, args, raw, file })
+}
+
+/// Reads what a command prints, until everybody who can write there is gone;
+/// the receiver hears of that. On a thread of its own: a server may keep the
+/// pipe open for days, and a blocking task would hold the runtime's end up.
+fn listen(mut pipe: std::io::PipeReader, out: Arc<std::sync::Mutex<Output>>, finish: Arc<std::sync::Mutex<Option<Finish>>>, changed: Arc<Notify>) -> std::io::Result<oneshot::Receiver<()>> {
+    let (gone, heard) = oneshot::channel();
+    std::thread::Builder::new().name("exec-output".into()).spawn(move || {
+        let mut buf = vec![0u8; 65_536];
+        let mut carry: Vec<u8> = Vec::new();
+        loop {
+            let n = match pipe.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            // A program the command opened goes on talking: it is
+            // listened to (or it may stumble), but nobody reads it.
+            if finish.lock().is_ok_and(|f| f.is_some()) {
+                continue;
+            }
+            carry.extend_from_slice(&buf[..n]);
+            let text = take_text(&mut carry, false);
+            if let Ok(mut o) = out.lock() {
+                o.ready = o.ready || shell_pick::says_ready(&text);
+                o.pending.push_str(&text);
+                o.last_output = Some(Instant::now());
+                if o.pending.len() > MAX_PENDING_CHARS {
+                    let mut cut = o.pending.len() - MAX_PENDING_CHARS;
+                    while !o.pending.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    o.dropped += o.pending[..cut].chars().count();
+                    o.pending.drain(..cut);
+                }
+            }
+            changed.notify_waiters();
+        }
+        if !carry.is_empty() {
+            if let Ok(mut o) = out.lock() {
+                o.pending.push_str(&take_text(&mut carry, true));
+            }
+        }
+        let _ = gone.send(());
+    })?;
+    Ok(heard)
 }
 
 /// Text of the bytes read so far: whole lines, plus the start of the next
@@ -262,9 +463,7 @@ fn wrap_command(spec: &ExecSpec) -> std::io::Result<(PathBuf, Vec<String>, Optio
 fn take_text(carry: &mut Vec<u8>, end: bool) -> String {
     let mut out = String::new();
     if let Some(last) = carry.iter().rposition(|b| *b == b'\n') {
-        for line in carry[..=last].split_inclusive(|b| *b == b'\n') {
-            out.push_str(&decode_output(line));
-        }
+        out.push_str(&decode_output(&carry[..=last]));
         carry.drain(..=last);
     }
     let valid = match std::str::from_utf8(carry) {
@@ -276,13 +475,30 @@ fn take_text(carry: &mut Vec<u8>, end: bool) -> String {
     out
 }
 
+/// What to say about programs that still ran when their command had ended.
+fn left_behind(programs: &[(u32, String)], stays: bool) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    // (Git Bash starts that one for a moment when it ends another program.)
+    for (id, name) in programs.iter().filter(|(_, n)| !n.to_lowercase().starts_with("getprocaddr")) {
+        if !names.iter().any(|n| n.split(" (").next() == Some(name)) && names.len() < 4 {
+            names.push(if stays { format!("{name} (pid {id})") } else { name.clone() });
+        }
+    }
+    let names = names.join(", ");
+    match (names.is_empty(), stays) {
+        (true, _) => None,
+        (_, true) => Some(format!("still running on its own, outside PUNI: {names}")),
+        (_, false) => Some(format!("left in the background and ended together with this command: {names}. To keep a server running, start it in a call of its own without &: it stays up and you get a session_id")),
+    }
+}
+
 impl ExecSessionManager {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub async fn start(&self, spec: ExecSpec) -> Result<String, String> {
-        let (program, args, raw) = wrap_command(&spec).map_err(|e| format!("Could not prepare the command: {e}"))?;
+        let Start { program, args, raw, file } = wrap_command(&spec).map_err(|e| format!("Could not prepare the command: {e}"))?;
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(&args);
         #[cfg(windows)]
@@ -291,68 +507,36 @@ impl ExecSessionManager {
         }
         #[cfg(not(windows))]
         let _ = &raw;
+        // One pipe for both: with two, an error and the lines around it would
+        // come in any order.
+        let (pipe, writer) = std::io::pipe().map_err(|e| format!("Could not prepare the command: {e}"))?;
+        let errors = writer.try_clone().map_err(|e| format!("Could not prepare the command: {e}"))?;
         cmd.current_dir(&spec.cwd)
             .env_clear()
             .envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(if spec.keep_stdin { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(writer)
+            .stderr(errors)
             .kill_on_drop(true);
         if matches!(spec.shell, ShellKind::Bash(_)) {
             cmd.env("LANG", "C.UTF-8").env("LC_ALL", "C.UTF-8");
         }
-        crate::proc::hide(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| format!("Failed starting {}: {e}", spec.shell.label()))?;
-        let job = crate::proc::Job::assign(&child);
+        let (mut child, job) = crate::proc::start(&mut cmd, spec.net.as_ref().and_then(|n| n.warden())).map_err(|e| format!("Failed starting {}: {e}", spec.shell.label()))?;
+        // It holds our ends of the pipe for writing: the reader would never
+        // see the end.
+        drop(cmd);
+        let job = job.map(Arc::new);
+        if let Some(net) = &spec.net {
+            net.started(&[]);
+        }
+        let net: NetOf = Arc::new(std::sync::Mutex::new(spec.net));
+        let (its_net, its_job) = (net.clone(), job.as_ref().map(Arc::downgrade).unwrap_or_default());
         let stdin = child.stdin.take();
         let out = Arc::new(std::sync::Mutex::new(Output { last_output: Some(Instant::now()), ..Default::default() }));
         let finish = Arc::new(std::sync::Mutex::new(None::<Finish>));
         let changed = Arc::new(Notify::new());
         let kill = Arc::new(Notify::new());
-
-        let mut readers = Vec::new();
-        for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|p| Box::new(p) as Box<_>)].into_iter().flatten() {
-            let out = out.clone();
-            let changed = changed.clone();
-            let finish = finish.clone();
-            readers.push(tokio::spawn(async move {
-                let mut pipe = pipe;
-                let mut buf = vec![0u8; 16_384];
-                let mut carry: Vec<u8> = Vec::new();
-                loop {
-                    let n = match pipe.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    // A program the command opened goes on talking: it is
-                    // listened to (or it may stumble), but nobody reads it.
-                    if finish.lock().is_ok_and(|f| f.is_some()) {
-                        continue;
-                    }
-                    carry.extend_from_slice(&buf[..n]);
-                    let text = take_text(&mut carry, false);
-                    if let Ok(mut o) = out.lock() {
-                        o.ready = o.ready || crate::tools::shell_pick::says_ready(&text);
-                        o.pending.push_str(&text);
-                        o.last_output = Some(Instant::now());
-                        if o.pending.len() > MAX_PENDING_CHARS {
-                            let mut cut = o.pending.len() - MAX_PENDING_CHARS;
-                            while !o.pending.is_char_boundary(cut) {
-                                cut += 1;
-                            }
-                            o.dropped += o.pending[..cut].chars().count();
-                            o.pending.drain(..cut);
-                        }
-                    }
-                    changed.notify_waiters();
-                }
-                if !carry.is_empty() {
-                    if let Ok(mut o) = out.lock() {
-                        o.pending.push_str(&take_text(&mut carry, true));
-                    }
-                }
-            }));
-        }
+        let heard = listen(pipe, out.clone(), finish.clone(), changed.clone()).map_err(|e| format!("Could not listen to the command: {e}"))?;
 
         // Monitor: exit, terminate, hard runtime, idle.
         {
@@ -360,13 +544,21 @@ impl ExecSessionManager {
             let deadline = spec.max_runtime.map(|d| tokio::time::Instant::now() + d);
             let (idle, idle_terminate) = (spec.idle_timeout, spec.idle_terminate);
             tokio::spawn(async move {
-                let kill_tree = |job: &Option<crate::proc::Job>| {
+                let kill_tree = |job: &Option<Arc<crate::proc::Job>>| {
                     if let Some(j) = job {
                         j.terminate();
                     }
                 };
                 let reason;
                 let mut code = None;
+                // (For the rules, which may come later: who made a file?)
+                let mut diary = crate::proc::Diary::default();
+                let mut note = |job: &Option<Arc<crate::proc::Job>>| {
+                    if let Some(j) = job {
+                        diary.note(j);
+                    }
+                };
+                note(&job);
                 loop {
                     let tick = tokio::time::sleep(Duration::from_millis(500));
                     let runtime = async {
@@ -394,6 +586,7 @@ impl ExecSessionManager {
                             break;
                         }
                         _ = tick => {
+                            note(&job);
                             if idle > 0 && idle_terminate {
                                 let silent = out.lock().ok().and_then(|o| o.last_output).map(|t| t.elapsed().as_secs()).unwrap_or(0);
                                 if silent >= idle {
@@ -406,19 +599,34 @@ impl ExecSessionManager {
                         }
                     }
                 }
-                // Let the readers drain; a grandchild may still hold the pipes,
+                // Let the reader drain; a grandchild may still hold the pipe,
                 // so end it after a grace period. What the command opened in a
-                // window of its own stays: `notepad` holds them, too.
-                let drained = tokio::time::timeout(Duration::from_secs(2), futures_util::future::join_all(readers)).await.is_ok();
+                // window of its own stays: `notepad` holds it, too.
+                let drained = tokio::time::timeout(Duration::from_secs(2), heard).await.is_ok();
+                let mut left = None;
+                let mut free = None;
+                note(&job);
                 if let Some(job) = job {
-                    if reason == "exit" && (drained || job.has_window_program()) {
+                    let stays = drained || job.has_window_program();
+                    if reason == "exit" {
+                        left = left_behind(&job.left(), stays);
+                    }
+                    if reason == "exit" && stays {
                         job.release();
+                        free = Some(job);
                     } else {
                         job.terminate();
                     }
                 }
+                if let Some(file) = file {
+                    let _ = std::fs::remove_file(file);
+                }
+                if let Some(net) = net_of(&net) {
+                    net.keeps(diary.told());
+                    net.end(free.as_ref()).await;
+                }
                 if let Ok(mut f) = finish.lock() {
-                    *f = Some(Finish { exit_code: code, reason: reason.to_string() });
+                    *f = Some(Finish { exit_code: code, left, reason: reason.to_string() });
                 }
                 changed.notify_waiters();
             });
@@ -437,40 +645,96 @@ impl ExecSessionManager {
                 out,
                 finish,
                 changed,
-                stdin,
+                stdin: Arc::new(Mutex::new(stdin)),
                 kill,
                 report: Report::Wake,
                 reported: false,
+                net: its_net,
+                job: its_job,
             },
         );
         Ok(id)
     }
 
+    /// The net of a running command.
+    pub async fn net(&self, id: &str) -> Option<Arc<Net>> {
+        self.sessions.lock().await.get(id).and_then(|s| net_of(&s.net))
+    }
+
+    /// Puts `net` around a command that runs already.
+    pub async fn attach(&self, id: &str, net: &Arc<Net>) {
+        let sessions = self.sessions.lock().await;
+        let Some((s, job)) = sessions.get(id).and_then(|s| Some((s, s.job.upgrade()?))) else { return };
+        if s.finish.lock().is_ok_and(|f| f.is_some()) {
+            return;
+        }
+        match net.warden() {
+            // What runs already when the watch begins is not judged any more ...
+            Some(warden) => {
+                let run = job.ids();
+                net.started(&run);
+                job.watch(warden, &run);
+            }
+            // ... but what was born under it a moment ago is.
+            None => net.started(&[]),
+        }
+        *s.net.lock().unwrap_or_else(|p| p.into_inner()) = Some(net.clone());
+    }
+
     pub async fn watch(&self, id: &str) -> Option<Watch> {
-        self.sessions.lock().await.get(id).map(|s| Watch { out: s.out.clone(), finish: s.finish.clone(), changed: s.changed.clone() })
+        self.sessions.lock().await.get(id).map(Session::watch)
     }
 
     fn unknown(&self, id: &str) -> String {
         let gone = self.gone.lock().unwrap_or_else(|p| p.into_inner());
         match gone.iter().find(|(g, _)| g == id) {
             Some((_, what)) => format!("Session {id} is over: {what}. Its result was given already."),
-            None => format!("Unknown exec session '{id}'. Use list_exec_sessions to see active sessions."),
+            None => format!("Unknown exec session '{id}'. exec_session without a session_id lists the commands of this chat."),
         }
     }
 
-    /// Writes to a session's stdin, and closes it when asked to.
-    pub async fn send(&self, id: &str, input: Option<&str>, close: bool) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().await;
-        let Some(s) = sessions.get_mut(id) else { return Err(self.unknown(id)) };
+    /// Writes to a session's stdin, and closes it when asked to. `Some`: what
+    /// there is to say about text the program did not take.
+    pub async fn send(&self, id: &str, input: Option<&str>, close: bool) -> Result<Option<&'static str>, String> {
+        let (stdin, watch) = {
+            let sessions = self.sessions.lock().await;
+            let Some(s) = sessions.get(id) else { return Err(self.unknown(id)) };
+            (s.stdin.clone(), s.watch())
+        };
+        const OVER: &str = "The program ended before it had read all of that text.";
+        let mut said = None;
+        // Handed over: what waits in the pipe then is not lost.
+        let given = std::sync::atomic::AtomicBool::new(false);
         if let Some(text) = input {
-            let stdin = s.stdin.as_mut().ok_or("stdin is closed for this session (start the command again with stdin=true to type into it)")?;
-            stdin.write_all(text.as_bytes()).await.map_err(|e| format!("Failed writing to stdin: {e}"))?;
-            let _ = stdin.flush().await;
+            let write = async {
+                let mut stdin = stdin.lock().await;
+                let to = stdin.as_mut().ok_or("stdin is closed for this session (start the command again with stdin=true to type into it)")?;
+                to.write_all(text.as_bytes()).await.map_err(|e| format!("Failed writing to stdin: {e}"))?;
+                given.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = to.flush().await;
+                Ok::<(), String>(())
+            };
+            // (Text that waits in the pipe is not lost: it is there as soon as
+            // the program reads.)
+            tokio::select! {
+                biased;
+                written = write => match written {
+                    Err(e) if e.starts_with("Failed") && watch.is_done() => said = Some(OVER),
+                    written => written?,
+                },
+                _ = watch.done() => said = Some(OVER),
+                _ = tokio::time::sleep(READS_WITHIN) => {
+                    if !given.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err("The program has not read what was typed before, so this was not typed. Wait for it, or end the session.".into());
+                    }
+                    said = Some("The program has not read all of that text yet: it is busy, or it does not wait for input.");
+                }
+            }
         }
         if close {
-            s.stdin = None;
+            *stdin.lock().await = None;
         }
-        Ok(())
+        Ok(said)
     }
 
     /// Optionally write stdin, wait, then return new output. A finished
@@ -503,6 +767,20 @@ impl ExecSessionManager {
             self.remember_gone(id, what);
         }
         Ok(poll)
+    }
+
+    /// The command of a session and the folder it began in.
+    pub async fn begun(&self, id: &str) -> Option<(String, PathBuf)> {
+        self.sessions.lock().await.get(id).map(|s| (s.command.clone(), PathBuf::from(&s.cwd)))
+    }
+
+    /// Gives back text that is not to be shown yet: it comes again with what
+    /// follows it.
+    pub async fn put_back(&self, id: &str, text: &str) {
+        let Some(out) = self.sessions.lock().await.get(id).map(|s| s.out.clone()) else { return };
+        if let Ok(mut o) = out.lock() {
+            o.pending.insert_str(0, text);
+        };
     }
 
     fn remember_gone(&self, id: &str, what: String) {
@@ -549,7 +827,7 @@ impl ExecSessionManager {
                 && s.reported
                 && s.report == Report::Wake
                 && s.finish.lock().is_ok_and(|f| f.is_none())
-                && !crate::tools::shell_pick::is_server(&s.command)
+                && !shell_pick::is_server(&s.command)
                 && !s.out.lock().is_ok_and(|o| o.ready)
         })
     }
@@ -604,17 +882,20 @@ fn poll_of(s: &Session) -> Result<Poll, String> {
         (std::mem::take(&mut o.pending), std::mem::replace(&mut o.dropped, 0), idle_s)
     };
     let elapsed = s.started.elapsed();
+    let failed = |f: &Finish| f.reason != "exit" || f.exit_code != Some(0);
     Ok(Poll {
+        told: fin.as_ref().and_then(|f| Some(net_of(&s.net)?.take(&pending, failed(f)))).unwrap_or_default(),
         output: output::tidy(&pending).trim_end().trim_start_matches('\n').to_string(),
         dropped_chars: dropped,
         done: fin.is_some(),
         exit_code: fin.as_ref().and_then(|f| f.exit_code),
+        left: fin.as_ref().and_then(|f| f.left.clone()),
         reason: fin.map(|f| f.reason).unwrap_or_default(),
         elapsed_s: elapsed.as_secs_f64(),
         remaining_s: s.max_runtime.map(|m| m.saturating_sub(elapsed).as_secs_f64()),
         idle_s,
         idle_timeout: s.idle_timeout,
-        stdin_closed: s.stdin.is_none(),
+        stdin_closed: s.stdin.try_lock().is_ok_and(|to| to.is_none()),
     })
 }
 
@@ -637,7 +918,8 @@ pub fn format_poll(id: &str, p: &Poll, max_chars: usize) -> String {
     if !p.output.is_empty() {
         // Errors and totals come last: a failed command shows more of its end.
         let failed = p.done && p.exit_code != Some(0);
-        parts.push(output::fit(&p.output, max_chars.clamp(1_000, MAX_OUTPUT_CHARS), if failed { 0.3 } else { 0.45 }));
+        let max = max_chars.clamp(1_000, MAX_OUTPUT_CHARS);
+        parts.push(if failed { output::fit_failed(&p.output, max) } else { output::fit(&p.output, max, 0.45) });
     } else if p.done {
         parts.push("(no output)".into());
     }
@@ -653,6 +935,7 @@ pub fn format_poll(id: &str, p: &Poll, max_chars: usize) -> String {
             None if p.reason == "exit" => parts.push("Exit code: unknown".into()),
             None => {}
         }
+        parts.extend(p.left.as_ref().map(|l| format!("({l})")));
     } else {
         parts.push(format!("Process running. session_id: {id}"));
         if p.idle_timeout > 0 && p.idle_s >= p.idle_timeout as f64 {
@@ -685,6 +968,7 @@ mod tests {
             idle_terminate: false,
             keep_stdin: true,
             owner: "t".into(),
+            net: None,
         }
     }
 
@@ -715,6 +999,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn powershell_runs_the_npm_that_is_meant() {
+        let dir = std::env::temp_dir().join(format!("puni-npm-{}", uuid::Uuid::new_v4().simple()));
+        for (f, t) in [("sys/npm", ""), ("node/npm", "#!/bin/sh\n"), ("node/npm.cmd", "@echo off\r\necho ran %*\r\nexit /b 3\r\n"), ("node/npm.ps1", "Write-Output wrong\n"), ("volta/npx.exe", ""), ("node/npx.cmd", "")] {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, t).unwrap();
+        }
+        let path = ["sys", "volta", "node"].map(|d| dir.join(d).to_string_lossy().into_owned()).join(";");
+        let said = |c: &str| node_tools(c, || path.clone());
+        assert!(said("$env:CI='1'; npm test").starts_with("; Set-Alias npm '") && said("npm test").ends_with("node\\npm.ps1'") && said("npm test -- -u").ends_with("node\\npm.cmd'"), "{}", said("npm test"));
+        for c in ["npx tsc", "Get-Content npm-debug.log", ".\\npm test", "npm.cmd test", "Write-Output pnpmx", "$env:PATH = 'C:\\n16;' + $env:PATH; npm test", "cargo test"] {
+            assert_eq!(said(c), "", "{c}");
+        }
+        // As it runs: its output, its code, and `--` stays.
+        let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &format!("$x = 1{}\nnpm test -- -u\n{POWERSHELL_END}", said("npm test -- -u"))]).env("PATH", format!("{path};{}", std::env::var("PATH").unwrap())).output().unwrap();
+        assert_eq!((String::from_utf8_lossy(&out.stdout).trim(), out.status.code()), ("ran test -- -u", Some(3)), "{}", String::from_utf8_lossy(&out.stderr));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn powershell_tells_the_true_exit_code() {
         let m = ExecSessionManager::new();
         let chain = crate::tools::shell_pick::chains_for_ps51;
@@ -752,6 +1056,8 @@ mod tests {
         let m = ExecSessionManager::new();
         let p = run(&m, with("echo \"a b\" & exit /b 3", ShellKind::Cmd)).await;
         assert_eq!((p.output.trim(), p.exit_code), ("\"a b\"", Some(3)));
+        let p = run(&m, with("set X=1\necho a%X%b\nexit /b 4\n", ShellKind::Cmd)).await;
+        assert_eq!((p.output.trim(), p.exit_code), ("a1b", Some(4)), "every line runs");
         if let Some(bash) = crate::tools::shell_env::shells().bash {
             let b = || ShellKind::Bash(bash.clone());
             let p = run(&m, with("cat <<'EOF' | head -1\nxin chào \"bạn\"\nhai\nEOF", b())).await;
@@ -761,6 +1067,218 @@ mod tests {
             let p = run(&m, with("false && echo no || echo yes", b())).await;
             assert_eq!(p.output.trim(), "yes");
         }
+    }
+
+    /// Text that has to reach a file as it is written.
+    const HARD: &[&str] = &[
+        r#"{"dir": "C:\\Users\\PC\\app", "re": "^\\d+$"}"#,
+        r"new RegExp('^\\d+\\.\\w$').test(x) || a\\\\b\\",
+        r#"say "xin chào" \"b\" \\"c\\" \"#,
+        "tab\there, `tick`, $HOME, %TEMP%, !x!, ^a, 'one' \"two\"",
+        r"\\server\share\ \n \t \0 \\\ end",
+    ];
+
+    /// Every script says the same whether Bash gets it as an argument or from a
+    /// file; Git Bash takes an argument apart by rules of its own.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bash_gets_every_character() {
+        let Some(bash) = shell_env::shells().bash else { return };
+        let m = ExecSessionManager::new();
+        let dir = std::env::temp_dir().join(format!("puni-quote-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("a.js"), "// TODO one\n").unwrap();
+        let at = |c: &str| ExecSpec { cwd: dir.clone(), env: shell_env::build_env(&Default::default()), ..with(c, ShellKind::Bash(bash.clone())) };
+        // Heredocs, printf and Python with hard text.
+        let body = HARD.join("\n") + "\n";
+        let p = run(&m, at(&format!("cat > a.txt <<'EOF'\n{body}EOF\ncat a.txt"))).await;
+        assert_eq!((p.output.as_str(), std::fs::read_to_string(dir.join("a.txt")).unwrap()), (body.trim_end(), body.clone()));
+        let here = dir.to_string_lossy().replace('\\', "/");
+        for (c, want) in [
+            (r"echo 'a\b' | sed 's/\\/\//g'", "a/b"),
+            (r#"printf '%s\n' "a\\b" 'c\\d' "\"e\"" \\\\f"#, "a\\b\nc\\\\d\n\"e\"\n\\\\f"),
+            (r"echo 'x1y' | grep -E '^x\d?[0-9]\w$'; echo 'C:\a\b\' | tr '\\' '/'", "x1y\nC:/a/b/"),
+            (r"findstr TODO src\\a.js", "// TODO one"),
+            (r#"cmd //c "type src\a.js""#, "// TODO one"),
+            (&format!("{here}/src/../src/a.sh; echo $?"), "127"),
+            ("\"C:/no such\\\\dir/x\"; echo $?", "127"),
+        ] {
+            let p = run(&m, at(c)).await;
+            assert!(p.output.trim_end().ends_with(want), "{c}: {}", p.output);
+        }
+        // Random scripts, as an argument and from a file. (What is shown of
+        // them has lost the blanks at the ends of its lines.)
+        let mut seed = 11u64;
+        let mut dice = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        const BITS: &[&str] = &["\\", "\\\\", "\"", "'", "`", "$", " ", "  ", "a", "C:", "/", "\\n", "\\\"", "%", "^", "&", "|", "<", ">", "(", ")", "!", "ế", "{", "}", "*", "?", "~", "\t", ";", "#", "="];
+        let texts: Vec<String> = (0..40).map(|_| (0..dice(40) + 1).map(|_| BITS[dice(BITS.len())]).collect()).collect();
+        let long = "#".repeat(MAX_BASH_SCRIPT);
+        for (part, end) in texts.chunks(10).map(|part| (part, "")).chain([(&texts[..], long.as_str())]) {
+            let script: String = part.iter().map(|t| format!("cat <<'E_O_F'\n{t}\nE_O_F\n")).collect();
+            assert!(!end.is_empty() || script.len() + 200 < MAX_BASH_SCRIPT, "it is to be an argument");
+            run(&m, at(&format!("exec > out.txt\n{script}{end}"))).await;
+            assert_eq!(std::fs::read_to_string(dir.join("out.txt")).unwrap(), part.iter().map(|t| format!("{t}\n")).collect::<String>());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A pipeline ends as Bash ends it, unless a real program in front failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn codes_behind_pipes() {
+        let Some(bash) = shell_env::shells().bash else { return };
+        let m = ExecSessionManager::new();
+        let b = |c: &str| with(c, ShellKind::Bash(bash.clone()));
+        let cases = [
+            ("yes | head -2 && echo NEXT", "y\ny\nNEXT", 0),
+            ("seq 1 99999 | grep 7 | head -1 && echo NEXT", "7\nNEXT", 0),
+            ("echo a | grep zzz | head -5 && echo '---'", "---", 0),
+            ("if echo a | grep b; then echo yes; else echo no; fi", "no", 0),
+            ("(echo x; exit 3) | tail -1 && echo no", "x", 3),
+            ("(echo x; exit 3) | cat | tail -1 || echo failed", "x\nfailed", 0),
+            ("(exit 3) | true; echo $?", "3", 0),
+            ("(exit 3) | tail -1 | (exit 5)", "", 3),
+            // It was cut off: whether it would have worked nobody knows.
+            ("bash -c 'yes' | head -1 && echo NEXT", "y", 141),
+            // But a question is answered as Bash answers it.
+            ("if bash -c 'yes' | head -1; then echo found; else echo no; fi", "y\nfound", 0),
+            ("if bash -c 'echo ok; yes' | grep -q ok; then echo found; else echo no; fi", "found", 0),
+            ("bash -c 'yes' | grep -q y || echo no", "", 0),
+            ("if bash -c 'echo x; exit 3' | tail -1; then echo passed; else echo failed; fi", "x\nfailed", 0),
+            ("x=$(bash -c 'echo 1; exit 2' | tail -1); echo \"$x $?\"", "1 2", 0),
+            ("for i in 1 2; do bash -c \"exit $i\" | cat; echo $?; done | tail -1", "2", 0),
+            ("! bash -c 'exit 1' | cat; echo $?", "0", 0),
+            ("set -e; bash -c 'exit 4' | cat\necho no", "", 4),
+            ("bash -c 'echo a >&2; exit 6' |& cat", "a", 6),
+            ("bash -c 'exit 7' | cat; true", "", 0),
+            ("bash -c 'exit 7' | cat; echo ${PIPESTATUS[0]}", "7", 0),
+        ];
+        let got = futures_util::future::join_all(cases.iter().map(|(c, ..)| run(&m, b(c)))).await;
+        for ((c, output, code), p) in cases.iter().zip(&got) {
+            assert_eq!((p.output.trim_end(), p.exit_code), (*output, Some(*code)), "{c}");
+        }
+    }
+
+    /// cmd.exe prints in the code page it began with.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cmd_shows_every_name_and_does_what_it_did() {
+        let m = ExecSessionManager::new();
+        let dir = std::env::temp_dir().join(format!("puni-cmd việt {}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("đọc tệp")).unwrap();
+        std::fs::write(dir.join("đọc tệp").join("ghi chú.txt"), "có\r\n").unwrap();
+        let at = |c: &str| ExecSpec { cwd: dir.clone(), ..with(c, ShellKind::Cmd) };
+        let full = dir.to_string_lossy().into_owned();
+        let cases = [
+            ("dir /s /b *.txt", format!(r"{full}\đọc tệp\ghi chú.txt"), 0),
+            ("cd", full.clone(), 0),
+            ("cd \"đọc tệp\" && for %f in (*.txt) do @echo %~nf: %f", "ghi chú: ghi chú.txt".into(), 0),
+            ("echo a^&b ^| \"c & d | e\" ^%OS%^% 100% (x) ! ^^", "a&b | \"c & d | e\" Windows_NT% 100% (x) ! ^".into(), 0),
+            ("set X=1& echo %X% %OS%", "%X% Windows_NT".into(), 0),
+            ("echo %OS:~0,3%%OS% %%OS%%", "WinWindows_NT %Windows_NT%".into(), 0),
+            ("(echo a & echo b) | findstr b & exit /b 3", "b".into(), 3),
+            ("type nothere 2>nul || echo gone", "gone".into(), 0),
+            ("echo \"a b\"> \"o t.txt\" & type \"o t.txt\"", "\"a b\"".into(), 0),
+            ("if exist \"o t.txt\" (echo có) else echo no", "có".into(), 0),
+        ];
+        for (c, output, code) in &cases {
+            let p = run(&m, at(c)).await;
+            let said: Vec<&str> = p.output.lines().map(str::trim_end).collect();
+            assert_eq!((said.join("\n").trim_end(), p.exit_code), (output.as_str(), Some(*code)), "{c}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Errors stand among the other lines where they were written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn both_streams_come_in_their_order() {
+        let m = ExecSessionManager::new();
+        let lines = |a: &str, b: &str| format!("{a} 1\n{b} 1\n{a} 2\n{b} 2\n{a} 3");
+        let mut runs = vec![(with("echo out 1 & echo err 1 1>&2 & echo out 2 & echo err 2 1>&2 & echo out 3", ShellKind::Cmd), lines("out", "err"))];
+        if let Some(bash) = shell_env::shells().bash {
+            for _ in 0..3 {
+                runs.push((with("for i in 1 2; do echo out $i; echo err $i >&2; done; echo out 3", ShellKind::Bash(bash.clone())), lines("out", "err")));
+            }
+            runs.push((with("for i in 1 2; do echo out $i; echo err $i >&2; done 2>/dev/null", ShellKind::Bash(bash.clone())), "out 1\nout 2".into()));
+            // And much of it comes whole.
+            let p = run(&m, with("seq 1 300000 | tail -n +1; seq 1 9 >&2", ShellKind::Bash(bash))).await;
+            assert!(p.output.ends_with("\n300000\n1\n2\n3\n4\n5\n6\n7\n8\n9") && p.exit_code == Some(0), "{}", p.output.len());
+        }
+        for (spec, want) in runs {
+            let p = run(&m, spec).await;
+            let said: Vec<&str> = p.output.lines().map(str::trim_end).collect();
+            assert_eq!(said.join("\n"), want);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bash_gets_long_scripts_whole() {
+        let Some(bash) = shell_env::shells().bash else { return };
+        let m = ExecSessionManager::new();
+        let dir = std::env::temp_dir().join(format!("puni-long-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: String = (0..400).map(|i| format!("dòng {i}: \"a\" 'b' $c `d` \\n\n")).collect();
+        let at = |c: String| ExecSpec { cwd: dir.clone(), ..with(&c, ShellKind::Bash(bash.clone())) };
+        let (a, b) = tokio::join!(run(&m, at(format!("printf 'START\\n'; # {}\nprintf 'DONE\\n'; exit 6", "a ".repeat(5_000)))), run(&m, at(format!("cat > a.txt <<'EOF'\n{body}EOF\necho end"))));
+        assert_eq!((a.output.as_str(), a.exit_code), ("START\nDONE", Some(6)));
+        assert_eq!((b.output.as_str(), std::fs::read_to_string(dir.join("a.txt")).unwrap()), ("end", body));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vietnamese_text_survives_every_shell() {
+        let m = ExecSessionManager::new();
+        let dir = std::env::temp_dir().join(format!("puni tiếng việt {}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("đọc.txt"), "tiếng Việt\nữ ơ").unwrap();
+        let at = |c: &str, shell: ShellKind| ExecSpec { cwd: dir.clone(), env: shell_env::build_env(&Default::default()), ..with(c, shell) };
+        let read = |n: &str| String::from_utf8(std::fs::read(dir.join(n)).unwrap()).unwrap().replace('\r', "").trim_end().to_string();
+        // 5.1 reads and writes files in UTF-8, and without a BOM.
+        let p = run(&m, at("Get-Content đọc.txt; (Get-Content đọc.txt) -replace 'x','y' | Set-Content b.txt; 'chào' > c.txt; Add-Content c.txt 'ế'; Set-Content d.json '{\"a\":1}'; (Get-ChildItem *.txt).Name; Set-Content env:ZZ 1; (Select-String 'Việt' đọc.txt).Line", ShellKind::PowerShell)).await;
+        assert_eq!((p.output.as_str(), p.exit_code), ("tiếng Việt\nữ ơ\nb.txt\nc.txt\nđọc.txt\ntiếng Việt", Some(0)));
+        assert_eq!((read("b.txt").as_str(), read("c.txt").as_str(), read("d.json").as_str()), ("tiếng Việt\nữ ơ", "chào\nế", "{\"a\":1}"));
+        let node = "node -e 'console.log(process.argv[1], require(\"fs\").readFileSync(\"đọc.txt\", \"utf8\").split(\"\\n\")[1])' \"ữ a\"";
+        let has = |exe: &str| shell_env::current_path().split(';').any(|d| std::path::Path::new(d).join(exe).is_file() && !d.contains("WindowsApps"));
+        if let Some(bash) = shell_env::shells().bash {
+            let b = || ShellKind::Bash(bash.clone());
+            let p = run(&m, at("cat đọc.txt | head -1; ls đ*; echo 'ặ' > \"é ô.txt\"; cat é*; powershell -NoProfile -Command \"'chữ ' + (Get-ChildItem đ*).Name\"; cmd //c \"echo tiếng\"", b())).await;
+            assert_eq!(p.output, "tiếng Việt\nđọc.txt\nặ\nchữ đọc.txt\ntiếng");
+            if has("node.exe") {
+                assert_eq!(run(&m, at(node, b())).await.output, "ữ a ữ ơ");
+            }
+            if has("python.exe") {
+                let p = run(&m, at("python -c \"import sys; print(sys.argv[1], open('đọc.txt').readline().strip())\" 'đi'; python3 -c 'print(\"ổn\")'", b())).await;
+                assert_eq!((p.output.as_str(), p.exit_code), ("đi tiếng Việt\nổn", Some(0)));
+            }
+        }
+        if has("python.exe") {
+            let p = run(&m, at("python -c \"import sys; print(sys.argv[1], 'chữ')\" 'đi'; python3 -c 'print(1)'", ShellKind::PowerShell)).await;
+            assert_eq!((p.output.as_str(), p.exit_code), ("đi chữ\n1", Some(0)));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn python3_stands_in_only_where_it_is_missing() {
+        let (is, works) = (|| shell_env::Python3::Is("python"), || shell_env::Python3::Works);
+        assert!(bash_start("python3 a.py", "", is).contains("python3(){ python \"$@\"; }"));
+        assert_eq!((bash_start("python3 a.py", "set -o pipefail", works), bash_start("python a.py", "", is)), ("set -o pipefail".into(), "".into()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_a_command_leaves_behind_is_told() {
+        let Some(bash) = shell_env::shells().bash else { return };
+        let m = ExecSessionManager::new();
+        let b = |c: &str| with(c, ShellKind::Bash(bash.clone()));
+        let (ended, stays) = tokio::join!(run(&m, b("ping -n 30 127.0.0.1 & echo hi")), run(&m, b("ping -n 8 127.0.0.1 > /dev/null 2>&1 & echo hi")));
+        assert!(ended.exit_code == Some(0) && ended.output.contains("hi"), "{}", ended.output);
+        let told = format_poll("x", &ended, 1_000);
+        assert!(told.contains("ended together with this command: PING.EXE") && ended.elapsed_s < 10.0, "{told}");
+        let told = format_poll("x", &stays, 1_000);
+        assert!(told.contains("still running on its own, outside PUNI: PING.EXE (pid "), "{told}");
+        assert_eq!(run(&m, b("echo hi")).await.left, None);
     }
 
     /// A window program without a window, which answers as long as it lives.
@@ -815,6 +1333,12 @@ mod tests {
         assert!(a.appears("up", 100).await && b.appears("up", 100).await);
         let (alive_a, alive_b) = tokio::join!(a.alive(), b.alive());
         assert!(alive_a && alive_b, "{alive_a} {alive_b}");
+        if let Some(bash) = shell_env::shells().bash {
+            let e = Opened::new();
+            let p = run(&m, with(&format!("start \"\" wscript //B '{}'", e.script()), ShellKind::Bash(bash))).await;
+            assert!(p.exit_code == Some(0) && p.elapsed_s < 8.0, "{} {}", p.output, p.elapsed_s);
+            assert!(e.appears("up", 100).await && e.alive().await && p.left.is_some_and(|l| l.contains("wscript")));
+        }
         // Stop ends all of it.
         let c = Opened::new();
         let id = m.start(spec(&format!("Start-Process wscript -ArgumentList '//B','{}'; Start-Sleep -Seconds 30", c.script()))).await.unwrap();

@@ -353,7 +353,14 @@ fn model_settings(ui: &mut egui::Ui, id: &str, t: &Tr, preset: &mut ModelPresetC
         limit_field(ui, t, &mut preset.context_window_tokens, 128_000, 4_096..=10_000_000, 1024.0);
         ui.end_row();
         ui.label(t.temperature);
-        crate::style::slider(ui, &mut preset.temperature, 0.0..=2.0, 0.05, Some(2));
+        ui.vertical(|ui| {
+            crate::style::slider(ui, &mut preset.temperature, 0.0..=2.0, 0.05, Some(2));
+            if punibot_core::providers::thinks_at_one(&preset.model, preset.reasoning_effort.as_deref()) {
+                // (It counts in a chat with thinking switched off, and for titles.)
+                let muted = crate::style::palette(ui).muted_fg;
+                ui.label(RichText::new(t.temperature_own).size(12.0).color(muted));
+            }
+        });
         ui.end_row();
         ui.label(t.reasoning_effort);
         effort_combo(ui, &format!("{id}-effort"), t, &mut preset.reasoning_effort);

@@ -1,6 +1,8 @@
-//! `apply_patch`: changes to one or more files as a single step. Every edit is
-//! tried on a copy first; only when all of them fit is anything written, and
-//! when writing fails half-way the files already written are put back.
+//! `apply_patch`: changes to one or more files in one call. Every edit is tried
+//! on a copy first. What fits is written, what does not is reported with its
+//! number and the closest text, so that only that edit has to be sent again and
+//! not the whole patch. A file is written whole or stays as it was; files that a
+//! move ties together are written all or none.
 //!
 //! Two forms are read: the `edits` list of the schema, and patch text in the
 //! envelope GPT models are trained on (`*** Begin Patch`, `*** Update File: …`,
@@ -11,11 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::edit_match::{self, edit_text, Pick};
-use super::files::{file_edit, FileCtx};
+use super::files::{file_edit, shown, FileCtx};
 use super::text_file::{self, Encoding};
-use super::{err, file_state, ok, ToolExecutionResult};
+use super::file_state::{self, Known};
+use super::{err, ok, ToolExecutionResult};
 use crate::state::WorkspaceScope;
-use crate::workspaces::{clean_win_path, resolve_scoped_path};
+use crate::workspaces::{native_path, path_is_within, resolve_file};
 
 /// Where a hunk belongs, as far as its `@@` lines say.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -32,21 +35,33 @@ struct Spot {
     at_end: bool,
 }
 
+/// The lines of a change before and after it.
+type Lines = (Vec<String>, Vec<String>);
+
 #[derive(Debug, Clone, PartialEq)]
 struct Hunk {
     spot: Spot,
-    old: String,
-    new: String,
+    lines: Lines,
+    /// Read once more, for a patch whose unchanged lines stand as they are in
+    /// the file, without the blank that marks them: `        x = 1` has eight.
+    unmarked: Option<Lines>,
+}
+
+impl Hunk {
+    fn texts(&self) -> (String, String) {
+        (self.lines.0.join("\n"), self.lines.1.join("\n"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Action {
-    Replace { old: String, new: String },
-    /// Creates the file, or appends to it.
-    Add(String),
-    /// Creates the file (patch text: `*** Add File`).
+    Replace { old: String, new: String, all: bool, line: Option<usize> },
+    /// Creates the file; one that holds something already is left alone.
     Create(String),
-    Hunks(Vec<Hunk>),
+    /// Adds text at the end of the file (or creates it).
+    Append(String),
+    /// One change of patch text; `first`: a new section for the file begins.
+    Hunk { hunk: Hunk, first: bool },
     Delete,
     Move(String),
 }
@@ -57,20 +72,29 @@ struct Step {
     action: Action,
 }
 
+/// An edit that cannot be read, and why.
+#[derive(Debug, Clone, PartialEq)]
+struct Unread {
+    path: String,
+    why: String,
+}
+
+type Edit = Result<Step, Unread>;
+
 fn field<'a>(v: &'a Value, names: &[&str]) -> Option<&'a str> {
     names.iter().find_map(|n| v.get(*n).and_then(Value::as_str))
 }
 
 // ----------------------------------------------------------------- reading
 
-fn steps_from_edits(edits: &Value) -> Result<Vec<Step>, String> {
+const PATH: &[&str] = &["path", "file_path", "file", "filename"];
+
+/// `outer`: the path given beside the list, for edits that name none.
+fn steps_from_edits(edits: &Value, outer: &str) -> Result<Vec<Edit>, String> {
     let parsed;
     let list = match edits {
         Value::Array(a) => a,
-        Value::Object(_) => {
-            parsed = vec![edits.clone()];
-            &parsed
-        }
+        Value::Object(_) => std::slice::from_ref(edits),
         // Some models send the list as a string.
         Value::String(s) => match serde_json::from_str::<Value>(s) {
             Ok(Value::Array(a)) => {
@@ -82,52 +106,64 @@ fn steps_from_edits(edits: &Value) -> Result<Vec<Step>, String> {
         _ => return Err("missing 'edits' array".into()),
     };
     let mut out = Vec::new();
-    for (i, e) in list.iter().enumerate() {
-        let n = i + 1;
-        let path = field(e, &["path", "file_path", "file", "filename"]).unwrap_or("").trim().to_string();
-        if path.is_empty() {
-            return Err(format!("edit {n} has no 'path'"));
+    for e in list {
+        match e.get("edits") {
+            // The edits of one file, grouped under its path.
+            Some(own) if own.is_array() => out.extend(steps_from_edits(own, field(e, PATH).unwrap_or(outer))?),
+            _ => out.push(read_edit(e, outer)),
         }
-        let old = field(e, &["old_text", "old_string", "old_str", "search", "old"]).unwrap_or("").to_string();
-        let new = field(e, &["new_text", "new_string", "new_str", "replace", "new", "content"]).map(str::to_string);
-        let to = field(e, &["new_path", "to", "move_to", "target"]).map(str::to_string);
-        let action = field(e, &["action", "type", "op"]).unwrap_or(if to.is_some() { "move" } else if old.is_empty() { "add" } else { "replace" }).to_ascii_lowercase();
-        let action = match action.as_str() {
-            "replace" | "update" | "edit" | "modify" => {
-                if old.is_empty() {
-                    return Err(format!("edit {n} ({path}): old_text is required for replace"));
-                }
-                Action::Replace { old, new: new.ok_or_else(|| format!("edit {n} ({path}): new_text is required for replace"))? }
-            }
-            "add" | "create" | "append" => Action::Add(new.ok_or_else(|| format!("edit {n} ({path}): new_text is required for add"))?),
-            "delete" | "remove" => Action::Delete,
-            "move" | "rename" => Action::Move(to.filter(|t| !t.trim().is_empty()).ok_or_else(|| format!("edit {n} ({path}): new_path is required for move"))?),
-            other => return Err(format!("edit {n} ({path}): unknown action '{other}' (replace, add, delete or move)")),
-        };
-        out.push(Step { path, action });
     }
     Ok(out)
 }
 
-/// Hunk lines → the text before and after. A line without a prefix is taken
-/// as context (models drop the space in front of empty lines).
-fn hunk_texts(lines: &[&str]) -> (String, String) {
+fn read_edit(e: &Value, outer: &str) -> Edit {
+    let filled = |names: &[&str]| field(e, names).map(str::trim).filter(|t| !t.is_empty());
+    let path = filled(PATH).unwrap_or(outer.trim()).to_string();
+    let fail = |why: &str| Err(Unread { path: path.clone(), why: why.to_string() });
+    if path.is_empty() {
+        return fail("it has no 'path'");
+    }
+    let old = field(e, &["old_text", "old_string", "old_str", "search", "old"]).unwrap_or("").to_string();
+    let new = field(e, &["new_text", "new_string", "new_str", "replace", "new", "content"]).map(str::to_string);
+    let to = filled(&["new_path", "to", "move_to", "target"]).map(str::to_string);
+    let action = filled(&["action", "type", "op"]).unwrap_or(if to.is_some() { "move" } else if old.is_empty() { "create" } else { "replace" }).to_ascii_lowercase();
+    let action = match (action.as_str(), new) {
+        ("replace" | "update" | "edit" | "modify" | "add" | "create" | "append", None) => return fail("new_text is missing"),
+        ("replace" | "update" | "edit" | "modify", Some(new)) if !old.is_empty() => {
+            let all = ["replace_all", "replaceAll", "allow_multiple"].iter().any(|k| e.get(*k).and_then(Value::as_bool) == Some(true));
+            let line = e.get("line_hint").and_then(Value::as_u64).filter(|n| *n > 0).map(|n| n as usize);
+            Action::Replace { old, new, all, line }
+        }
+        // Nothing to look for: the text of a new file.
+        ("replace" | "update" | "edit" | "modify" | "add" | "create", Some(new)) => Action::Create(new),
+        ("append", Some(new)) => Action::Append(new),
+        ("delete" | "remove", _) => Action::Delete,
+        ("move" | "rename", _) => match to {
+            Some(to) => Action::Move(to),
+            None => return fail("new_path is missing"),
+        },
+        (other, _) => return fail(&format!("there is no action '{other}' (replace, create, append, delete or move)")),
+    };
+    Ok(Step { path, action })
+}
+
+/// Hunk lines → the lines before and after. A line without a prefix is taken
+/// as context (models drop the space in front of empty lines). `marked`: the
+/// blank in front of the others is no part of them.
+fn hunk_lines(lines: &[&str], marked: bool) -> Lines {
     let (mut old, mut new) = (Vec::new(), Vec::new());
     for l in lines {
         match l.chars().next() {
-            Some('+') => new.push(&l[1..]),
-            Some('-') => old.push(&l[1..]),
-            Some(' ') => {
-                old.push(&l[1..]);
-                new.push(&l[1..]);
-            }
-            _ => {
-                old.push(l);
-                new.push(l);
+            Some('+') => new.push(l[1..].to_string()),
+            Some('-') => old.push(l[1..].to_string()),
+            c => {
+                let text = if marked && c == Some(' ') { &l[1..] } else { l };
+                old.push(text.to_string());
+                new.push(text.to_string());
             }
         }
     }
-    (old.join("\n"), new.join("\n"))
+    (old, new)
 }
 
 fn unquote(path: &str) -> String {
@@ -136,14 +172,17 @@ fn unquote(path: &str) -> String {
 }
 
 /// Reads a `*** Begin Patch` envelope or a unified diff.
-fn steps_from_text(text: &str) -> Result<Vec<Step>, String> {
+fn steps_from_text(text: &str) -> Result<Vec<Edit>, String> {
     let text = text.replace("\r\n", "\n");
-    let lines: Vec<&str> = text.lines().collect();
-    let envelope = lines.iter().any(|l| l.starts_with("*** Update File:") || l.starts_with("*** Add File:") || l.starts_with("*** Delete File:"));
-    if envelope {
-        return envelope_steps(&lines);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // A diff in a fence of Markdown: the closing one is no line of a file.
+    let inked = |l: &&str| !l.trim().is_empty();
+    if let Some(from) = lines.iter().position(|l| inked(l)).filter(|i| lines[*i].trim_start().starts_with("```")) {
+        let to = lines.iter().rposition(|l| inked(l)).filter(|i| *i > from && lines[*i].trim() == "```").unwrap_or(lines.len());
+        lines = lines[from + 1..to].to_vec();
     }
-    let steps = diff_steps(&lines);
+    let envelope = lines.iter().any(|l| l.starts_with("*** Update File:") || l.starts_with("*** Add File:") || l.starts_with("*** Delete File:"));
+    let steps = if envelope { envelope_steps(&lines) } else { diff_steps(&lines) };
     if steps.is_empty() {
         return Err("the patch text has no file sections. Use '*** Begin Patch', then '*** Update File: <path>' with '@@' hunks of ' ', '-' and '+' lines, '*** Add File: <path>' with '+' lines, or '*** Delete File: <path>', then '*** End Patch'.".into());
     }
@@ -165,8 +204,8 @@ fn hunks(body: &[&str]) -> Vec<Hunk> {
             while cur.last().is_some_and(|l| l.is_empty()) {
                 cur.pop();
             }
-            let (old, new) = hunk_texts(cur);
-            out.push(Hunk { spot: std::mem::take(spot), old, new });
+            let unmarked = cur.iter().any(|l| l.starts_with(' ')).then(|| hunk_lines(cur, false));
+            out.push(Hunk { spot: std::mem::take(spot), lines: hunk_lines(cur, true), unmarked });
         }
         cur.clear();
     }
@@ -226,7 +265,12 @@ fn no_anchor(lines: &[&str], anchor: &str, name: &str) -> String {
     format!("the line `{anchor}` that @@ names is not in {name}.{near}")
 }
 
-fn envelope_steps(lines: &[&str]) -> Result<Vec<Step>, String> {
+/// The changes of one file section, each an edit of its own.
+fn hunk_steps(path: &str, hunks: Vec<Hunk>) -> impl Iterator<Item = Edit> + '_ {
+    hunks.into_iter().enumerate().map(move |(i, hunk)| Ok(Step { path: path.to_string(), action: Action::Hunk { hunk, first: i == 0 } }))
+}
+
+fn envelope_steps(lines: &[&str]) -> Vec<Edit> {
     let is_head = |l: &str| l.starts_with("*** ") && !l.starts_with("*** End of File") && !l.starts_with("*** Move to:");
     let mut out = Vec::new();
     let mut i = 0;
@@ -240,9 +284,9 @@ fn envelope_steps(lines: &[&str]) -> Result<Vec<Step>, String> {
         let body = &lines[from..i];
         if let Some(p) = l.strip_prefix("*** Add File:") {
             let text: Vec<&str> = body.iter().map(|l| l.strip_prefix('+').unwrap_or(l)).collect();
-            out.push(Step { path: unquote(p), action: Action::Create(if text.is_empty() { String::new() } else { format!("{}\n", text.join("\n")) }) });
+            out.push(Ok(Step { path: unquote(p), action: Action::Create(if text.is_empty() { String::new() } else { format!("{}\n", text.join("\n")) }) }));
         } else if let Some(p) = l.strip_prefix("*** Delete File:") {
-            out.push(Step { path: unquote(p), action: Action::Delete });
+            out.push(Ok(Step { path: unquote(p), action: Action::Delete }));
         } else if let Some(p) = l.strip_prefix("*** Update File:") {
             let path = unquote(p);
             let (to, body) = match body.first().and_then(|b| b.strip_prefix("*** Move to:")) {
@@ -251,51 +295,78 @@ fn envelope_steps(lines: &[&str]) -> Result<Vec<Step>, String> {
             };
             let h = hunks(body);
             if h.is_empty() && to.is_none() {
-                return Err(format!("the section for {path} has no '-' or '+' lines"));
+                out.push(Err(Unread { path: path.clone(), why: "its section has no '-' or '+' lines".into() }));
             }
-            if !h.is_empty() {
-                out.push(Step { path: path.clone(), action: Action::Hunks(h) });
-            }
+            out.extend(hunk_steps(&path, h));
             if let Some(to) = to {
-                out.push(Step { path, action: Action::Move(to) });
+                out.push(Ok(Step { path, action: Action::Move(to) }));
             }
         }
     }
-    Ok(out)
+    out
 }
 
-fn diff_steps(lines: &[&str]) -> Vec<Step> {
+/// The names of `diff --git a/x b/x`, where both are the same.
+fn git_name(names: &str) -> Option<String> {
+    let half = names.len() / 2;
+    let (a, b) = (names.get(..half)?, names.get(half + 1..)?);
+    let own = |t: &str, side: &str| unquote(t).strip_prefix(side).map(str::to_string).unwrap_or_else(|| unquote(t));
+    Some(own(b, "b/")).filter(|n| *n == own(a, "a/"))
+}
+
+/// A diff, one file after the other. Each begins with git's own lines
+/// (`diff --git`, `rename from`), or with `---` and `+++`.
+fn diff_steps(lines: &[&str]) -> Vec<Edit> {
     let side = |l: &str| -> Option<String> {
         let p = unquote(l);
         (p != "/dev/null").then(|| p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(&p).to_string())
     };
+    let sides = |i: usize| Some((lines.get(i)?.strip_prefix("--- ")?, lines.get(i + 1)?.strip_prefix("+++ ")?));
+    let git = |i: usize| lines.get(i).and_then(|l| l.strip_prefix("diff --git "));
     let mut out = Vec::new();
     let mut i = 0;
-    while i + 1 < lines.len() {
-        let (Some(a), Some(b)) = (lines[i].strip_prefix("--- "), lines[i + 1].strip_prefix("+++ ")) else {
+    while i < lines.len() {
+        if git(i).is_none() && sides(i).is_none() {
             i += 1;
             continue;
-        };
-        let (old, new) = (side(a), side(b));
-        i += 2;
-        let from = i;
-        while i < lines.len() && !lines[i].starts_with("diff --git") && !(lines[i].starts_with("--- ") && lines.get(i + 1).is_some_and(|l| l.starts_with("+++ "))) {
-            i += 1;
         }
+        let names = git(i);
+        let from = i + usize::from(names.is_some());
+        let at = (from..lines.len()).find(|n| sides(*n).is_some() || git(*n).is_some() || lines[*n].starts_with("@@")).unwrap_or(lines.len());
+        let (head, pair) = (&lines[from..at], sides(at));
+        let from = at + if pair.is_some() { 2 } else { 0 };
+        i = (from..lines.len()).find(|n| sides(*n).is_some() || git(*n).is_some()).unwrap_or(lines.len());
         let body = &lines[from..i];
+        let says = |what: &str| head.iter().find_map(|l| l.strip_prefix(what)).map(unquote);
+        let is = |what: &str| head.iter().any(|l| l.starts_with(what));
+        let name = || names.and_then(git_name).unwrap_or_else(|| names.unwrap_or_default().to_string());
+        let (old, new) = match (pair, says("rename from "), says("rename to ")) {
+            (Some((a, b)), ..) => (side(a), side(b)),
+            (None, Some(a), Some(b)) => (Some(a), Some(b)),
+            _ => (Some(name()).filter(|_| !is("new file mode")), Some(name()).filter(|_| !is("deleted file mode"))),
+        };
+        let unread = |path: String, why: &str| Err(Unread { path, why: why.to_string() });
+        if let Some(from) = says("copy from ") {
+            out.push(unread(says("copy to ").unwrap_or_default(), &format!("it is a copy of {from}, which a patch cannot make: copy the file with exec first, then send the changes to the copy")));
+            continue;
+        }
+        let binary = is("Binary files ") || is("GIT binary patch");
         match (old, new) {
-            (Some(path), None) => out.push(Step { path, action: Action::Delete }),
+            (Some(path), None) => out.push(Ok(Step { path, action: Action::Delete })),
+            (_, Some(path)) if binary => out.push(unread(path, "it is a binary file, whose content a patch as text cannot change")),
             (None, Some(path)) => {
-                let text: Vec<&str> = body.iter().filter_map(|l| l.strip_prefix('+')).collect();
-                out.push(Step { path, action: Action::Create(format!("{}\n", text.join("\n"))) });
+                let text: String = body.iter().filter_map(|l| l.strip_prefix('+')).map(|l| format!("{l}\n")).collect();
+                out.push(Ok(Step { path, action: Action::Create(text) }));
             }
             (Some(old), Some(new)) => {
-                let h = hunks(body);
-                if !h.is_empty() {
-                    out.push(Step { path: old.clone(), action: Action::Hunks(h) });
+                let hunks = hunks(body);
+                if hunks.is_empty() && old == new {
+                    let why = if is("old mode ") { "only its mode changes there, which this tool does not do: leave it out" } else { "its section has no '-' or '+' lines" };
+                    out.push(unread(old.clone(), why));
                 }
+                out.extend(hunk_steps(&old, hunks));
                 if old != new {
-                    out.push(Step { path: old, action: Action::Move(new) });
+                    out.push(Ok(Step { path: old, action: Action::Move(new) }));
                 }
             }
             (None, None) => {}
@@ -304,12 +375,12 @@ fn diff_steps(lines: &[&str]) -> Vec<Step> {
     out
 }
 
-fn steps(args: &Value) -> Result<Vec<Step>, String> {
+fn steps(args: &Value) -> Result<Vec<Edit>, String> {
     let mut steps = named_steps(args)?;
     // A patch that came through the shell is seen from the folder it ran in.
     if let Some(dir) = field(args, &["working_dir"]).map(str::trim).filter(|d| !d.is_empty()) {
-        let inside = |p: &mut String| *p = Path::new(dir).join(&*p).to_string_lossy().into_owned();
-        for s in &mut steps {
+        let inside = |p: &mut String| *p = Path::new(&native_path(dir)).join(native_path(p)).to_string_lossy().into_owned();
+        for s in steps.iter_mut().flatten() {
             inside(&mut s.path);
             if let Action::Move(to) = &mut s.action {
                 inside(to);
@@ -319,14 +390,20 @@ fn steps(args: &Value) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
-fn named_steps(args: &Value) -> Result<Vec<Step>, String> {
+fn named_steps(args: &Value) -> Result<Vec<Edit>, String> {
+    let outer = field(args, PATH).unwrap_or("");
     if let Some(text) = field(args, &["patch", "input", "diff", "patch_text"]).filter(|t| !t.trim().is_empty()) {
-        return steps_from_text(text);
+        let mut steps = steps_from_text(text)?;
+        // Edits beside the patch are meant as well.
+        if let Some(more) = args.get("edits").filter(|e| e.as_array().is_some_and(|a| !a.is_empty())) {
+            steps.extend(steps_from_edits(more, outer)?);
+        }
+        return Ok(steps);
     }
     match args.get("edits").or_else(|| args.get("changes")) {
-        Some(e) => steps_from_edits(e),
+        Some(e) => steps_from_edits(e, outer),
         // One edit given without the list around it.
-        None if field(args, &["path", "file_path"]).is_some() => steps_from_edits(args),
+        None if !outer.is_empty() => Ok(vec![read_edit(args, outer)]),
         None => Err("missing 'edits' array".into()),
     }
 }
@@ -334,38 +411,84 @@ fn named_steps(args: &Value) -> Result<Vec<Step>, String> {
 /// What each step of a call replaces and what it puts there (empty for
 /// what it only creates or appends), for the owner's forbidden phrases: a
 /// phrase counts only where a call adds it. `None` when the call cannot be
-/// read (it will be refused as it stands).
+/// read (it will be refused as it stands); an edit that cannot be read writes
+/// nothing.
 pub fn texts(args: &Value) -> Option<Vec<(String, String)>> {
-    let steps = named_steps(args).ok()?;
-    Some(
-        steps
-            .into_iter()
-            .filter_map(|s| match s.action {
-                Action::Replace { old, new } => Some((old, new)),
-                Action::Add(t) | Action::Create(t) => Some((String::new(), t)),
-                Action::Hunks(h) => Some((h.iter().map(|x| x.old.as_str()).collect::<Vec<_>>().join("\n"), h.iter().map(|x| x.new.as_str()).collect::<Vec<_>>().join("\n"))),
-                Action::Delete | Action::Move(_) => None,
-            })
-            .collect(),
-    )
+    let mut out: Vec<(String, String)> = Vec::new();
+    for s in named_steps(args).ok()?.into_iter().flatten() {
+        match s.action {
+            Action::Replace { old, new, .. } => out.push((old, new)),
+            Action::Append(t) | Action::Create(t) => out.push((String::new(), t)),
+            // One section is one text: what moves inside it is not new.
+            Action::Hunk { hunk, first: false } => {
+                if let Some((old, new)) = out.last_mut() {
+                    let (o, n) = hunk.texts();
+                    old.push_str(&format!("\n{o}"));
+                    new.push_str(&format!("\n{n}"));
+                }
+            }
+            Action::Hunk { hunk, .. } => out.push(hunk.texts()),
+            Action::Delete | Action::Move(_) => {}
+        }
+    }
+    Some(out)
+}
+
+/// Every path a call of `apply_patch` touches, as the call names them (seen
+/// from its `working_dir`): of edits, patch text and diffs, moves with both.
+pub fn paths(args: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in steps(args).unwrap_or_default() {
+        let names = match s {
+            Ok(Step { path, action: Action::Move(to) }) => vec![path, to],
+            Ok(Step { path, .. }) | Err(Unread { path, .. }) => vec![path],
+        };
+        for n in names {
+            if !n.is_empty() && !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// What one step of a call does to its file, for the owner's rules.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// Text it takes out, and what it puts there.
+    Text { old: String, new: String },
+    /// A new file with this text, or text behind what a file holds.
+    Added(String),
+    Deleted,
+    MovedTo(String),
+}
+
+/// Every step of a call with the file it is about, as the tool finds it; an
+/// edit that cannot be read does nothing. `None` when the call cannot be read
+/// (it will be refused as it stands).
+pub fn effects(args: &Value) -> Option<Vec<(String, Effect)>> {
+    let mut out = Vec::new();
+    for s in steps(args).ok()?.into_iter().flatten() {
+        let effect = match s.action {
+            Action::Replace { old, new, .. } => Effect::Text { old, new },
+            Action::Append(t) | Action::Create(t) => Effect::Added(t),
+            Action::Hunk { hunk, .. } => {
+                let (old, new) = hunk.texts();
+                Effect::Text { old, new }
+            }
+            Action::Delete => Effect::Deleted,
+            Action::Move(to) => Effect::MovedTo(to),
+        };
+        out.push((s.path, effect));
+    }
+    Some(out)
 }
 
 /// The files a call would change, for checkpoints.
 pub fn touched(args: &Value, scope: &WorkspaceScope) -> Vec<PathBuf> {
-    let names: Vec<String> = match steps(args) {
-        Ok(list) => list
-            .into_iter()
-            .flat_map(|s| match s.action {
-                Action::Move(to) => vec![s.path, to],
-                _ => vec![s.path],
-            })
-            .collect(),
-        // It will be refused as it stands; what it names is still what it is about.
-        Err(_) => args.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|e| e.get("path").and_then(Value::as_str).map(str::to_string)).collect(),
-    };
     let mut out: Vec<PathBuf> = Vec::new();
-    for n in names {
-        if let Ok(p) = resolve_scoped_path(&n, scope) {
+    for n in paths(args) {
+        if let Ok(p) = resolve_file(&n, scope) {
             if !out.contains(&p) {
                 out.push(p);
             }
@@ -421,12 +544,56 @@ struct Staged {
     before: Option<Vec<u8>>,
     old_text: String,
     encoding: Encoding,
-    /// `None`: the file will be deleted.
+    /// `None` with no `raw`: the file will be deleted.
     text: Option<String>,
-    /// Not text: can only be moved or deleted.
-    raw: bool,
+    /// Content that is not text: it can only be moved or deleted.
+    raw: Option<Vec<u8>>,
     moved_from: Option<PathBuf>,
+    /// Files with the same number are written all or none: a move ties two.
+    group: usize,
     notes: Vec<String>,
+    /// First and last line of each change, and whether it was a loose match.
+    places: Vec<(usize, usize, bool)>,
+    /// Where the last hunk of the current section ended.
+    trail: Trail,
+}
+
+/// How far the hunks of one section have come.
+#[derive(Clone, Default)]
+struct Trail {
+    /// Lines the file had before the first of them.
+    lines: usize,
+    after: usize,
+    /// What the hunk before named.
+    anchors: Option<Vec<String>>,
+    /// One did not fit: the order of the others says less.
+    broken: bool,
+}
+
+impl Staged {
+    fn lines(&self) -> usize {
+        self.text.as_deref().unwrap_or("").matches('\n').count()
+    }
+
+    fn holds_nothing(&self) -> bool {
+        self.text.is_none() && self.raw.is_none()
+    }
+
+    /// Text went in or out: places below it move along.
+    fn changed(&mut self, first: usize, last: usize, now_to: usize, loose: bool) {
+        for p in self.places.iter_mut().filter(|p| p.0 > last) {
+            (p.0, p.1) = (p.0 + now_to - last, p.1 + now_to - last);
+        }
+        self.places.push((first, now_to, loose));
+    }
+
+    /// The bytes the file will have; `None`: it will not be there.
+    fn after(&self) -> Result<Option<Vec<u8>>, String> {
+        match &self.text {
+            Some(t) => text_file::encode(t, self.encoding).map(Some),
+            None => Ok(self.raw.clone()),
+        }
+    }
 }
 
 struct Stage<'a> {
@@ -436,7 +603,7 @@ struct Stage<'a> {
 
 impl Stage<'_> {
     fn open(&mut self, name: &str) -> Result<usize, String> {
-        let path = resolve_scoped_path(name, self.cx.scope).map_err(|(_, m)| format!("{name}: {m}"))?;
+        let path = resolve_file(name, self.cx.scope).map_err(|(_, m)| m)?;
         if let Some(i) = self.files.iter().position(|f| f.path == path) {
             return Ok(i);
         }
@@ -444,58 +611,84 @@ impl Stage<'_> {
             return Err(format!("{name} is a folder"));
         }
         let before = if path.exists() { Some(text_file::read(&path).map_err(|e| format!("{name}: {}", text_file::explain(&e)))?) } else { None };
-        let (mut text, mut encoding, mut raw) = (None, Encoding::Utf8, false);
+        let (mut text, mut encoding, mut raw) = (None, Encoding::Utf8, None);
         if let Some(b) = &before {
             match text_file::decode(b) {
                 Ok((t, e)) => (text, encoding) = (Some(t), e),
-                Err(_) => raw = true,
+                Err(_) => raw = Some(b.clone()),
             }
         }
-        self.files.push(Staged { path, before, old_text: text.clone().unwrap_or_default(), encoding, text, raw, moved_from: None, notes: Vec::new() });
-        Ok(self.files.len() - 1)
+        let group = self.files.len();
+        self.files.push(Staged { path, before, old_text: text.clone().unwrap_or_default(), encoding, text, raw, moved_from: None, group, notes: Vec::new(), places: Vec::new(), trail: Trail::default() });
+        Ok(group)
     }
 
-    fn step(&mut self, s: &Step) -> Result<(), String> {
+    /// Tries one edit; returns the file it changed. An edit that does not fit
+    /// leaves everything as it was.
+    fn step(&mut self, s: &Step) -> Result<usize, String> {
         let name = s.path.as_str();
         let i = self.open(name)?;
-        let gone = self.files[i].text.is_none() && !self.files[i].raw;
-        if self.files[i].raw && !matches!(s.action, Action::Delete | Action::Move(_)) {
+        if self.files[i].raw.is_some() && !matches!(s.action, Action::Delete | Action::Move(_)) {
             return Err(format!("{name} is a binary file"));
         }
-        if gone && !matches!(s.action, Action::Add(_) | Action::Create(_)) {
-            return Err(super::files::not_found(name, &self.files[i].path, self.cx.scope));
+        if self.files[i].holds_nothing() && !matches!(s.action, Action::Append(_) | Action::Create(_)) {
+            let gone = &self.files[i];
+            return Err(match self.files.iter().find(|f| f.moved_from.as_ref() == Some(&gone.path)) {
+                Some(to) => format!("an earlier edit of this call moved {name} to {}", shown(self.cx.scope, &to.path)),
+                None if gone.before.is_some() => format!("an earlier edit of this call deleted {name}"),
+                None => super::files::not_found(name, &gone.path, self.cx.scope),
+            });
         }
         match &s.action {
-            Action::Replace { old, new } => {
-                self.change(i, name, old, new, &Pick::default(), true)?;
+            Action::Replace { old, new, all, line } => {
+                let (old, new) = text_file::restored(self.files[i].text.as_deref().unwrap_or(""), old, new);
+                self.change(i, name, (&old, &new), None, &Pick { all: *all, line: *line, ..Pick::default() }, true)?;
             }
-            Action::Hunks(list) => {
-                let count = |f: &Staged| f.text.as_deref().unwrap_or("").matches('\n').count() as i64;
-                let before = count(&self.files[i]);
-                let mut after = 0;
-                for (n, h) in list.iter().enumerate() {
-                    let grown = count(&self.files[i]) - before;
-                    // The same @@ lines once more: the next change in that function.
-                    let again = n > 0 && list[n - 1].spot.anchors == h.spot.anchors;
-                    after = self.hunk(i, name, h, after, grown, again)?;
+            Action::Hunk { hunk, first } => {
+                let f = &mut self.files[i];
+                if *first {
+                    f.trail = Trail { lines: f.lines(), ..Trail::default() };
+                }
+                let grown = f.lines() as i64 - f.trail.lines as i64;
+                // The same @@ lines once more: the next change in that function.
+                let again = f.trail.anchors.as_ref() == Some(&hunk.spot.anchors);
+                let after = f.trail.after;
+                let done = self.hunk(i, name, hunk, after, grown, again);
+                let t = &mut self.files[i].trail;
+                t.anchors = Some(hunk.spot.anchors.clone());
+                match done {
+                    Ok(end) => t.after = end,
+                    Err(e) => {
+                        t.broken = true;
+                        return Err(e);
+                    }
                 }
             }
-            Action::Add(new) | Action::Create(new) => {
+            Action::Create(new) | Action::Append(new) => {
                 if let Some(line) = edit_match::omission(new, "", &self.files[i].old_text) {
                     return Err(omission_error(name, &line));
                 }
-                let appends = matches!(s.action, Action::Add(_));
+                if let Some(why) = Some(new).filter(|t| !t.trim().is_empty()).and_then(|_| super::files::no_text_format(name, &self.files[i].path)) {
+                    return Err(why);
+                }
+                let appends = matches!(s.action, Action::Append(_));
                 let f = &mut self.files[i];
                 match &mut f.text {
                     Some(t) if !t.trim().is_empty() => {
-                        if !appends {
-                            return Err(format!("{name} exists already; use '*** Update File' to change it"));
-                        }
                         let eol = edit_match::line_break(t);
-                        if !t.ends_with('\n') && !new.starts_with('\n') {
+                        let new = edit_match::with_line_breaks(new, eol);
+                        if *t == new && !appends {
+                            return Ok(i);
+                        }
+                        let lines = t.lines().count();
+                        if !appends {
+                            return Err(format!("{name} exists already ({lines} lines) and stays as it is. To change a part of it give old_text (in patch text: '*** Update File'); to add at its end use action \"append\"; to replace all of it use write_file."));
+                        }
+                        if !t.ends_with('\n') && !new.starts_with(['\n', '\r']) {
                             t.push_str(eol);
                         }
-                        t.push_str(&edit_match::with_line_breaks(new, eol));
+                        t.push_str(&new);
+                        f.notes.push(format!("appended at its end, from line {} on", lines + 1));
                     }
                     _ => {
                         let text = text_file::breaks_for_new(&f.path, new);
@@ -508,29 +701,33 @@ impl Stage<'_> {
             }
             Action::Delete => {
                 self.files[i].text = None;
-                self.files[i].raw = false;
+                self.files[i].raw = None;
             }
             Action::Move(to) => {
                 let j = self.open(to)?;
                 if j == i {
                     return Err(format!("{name} is moved onto itself"));
                 }
-                if self.files[j].text.is_some() || self.files[j].raw {
+                if !self.files[j].holds_nothing() {
                     return Err(format!("cannot move {name}: {to} exists already"));
                 }
+                let (one, other) = (self.files[i].group, self.files[j].group);
+                self.files.iter_mut().filter(|f| f.group == other).for_each(|f| f.group = one);
                 let f = &mut self.files[i];
-                let (text, raw, encoding, old_text, from) = (f.text.take(), std::mem::take(&mut f.raw), f.encoding, f.old_text.clone(), f.path.clone());
-                let notes = std::mem::take(&mut f.notes);
+                let (text, raw, encoding, old_text, from) = (f.text.take(), f.raw.take(), f.encoding, f.old_text.clone(), f.path.clone());
+                let (notes, places) = (std::mem::take(&mut f.notes), std::mem::take(&mut f.places));
                 let t = &mut self.files[j];
-                (t.text, t.raw, t.encoding, t.old_text, t.moved_from, t.notes) = (text, raw, encoding, old_text, Some(from), notes);
+                (t.text, t.raw, t.encoding, t.old_text, t.moved_from, t.notes, t.places) = (text, raw, encoding, old_text, Some(from), notes, places);
+                return Ok(j);
             }
         }
-        Ok(())
+        Ok(i)
     }
 
-    /// Replaces text in a staged file; returns the line the change ended at.
-    /// Unless the place is `sure`, others that fit as well are told.
-    fn change(&mut self, i: usize, name: &str, old: &str, new: &str, pick: &Pick, sure: bool) -> Result<usize, String> {
+    /// Replaces text in a staged file, `hunk` the lines of it where they stand
+    /// there just so; returns the line the change ended at. Unless the place is
+    /// `sure`, others that fit as well are told.
+    fn change(&mut self, i: usize, name: &str, (old, new): (&str, &str), hunk: Option<&Hunk>, pick: &Pick, sure: bool) -> Result<usize, String> {
         let hay = self.files[i].text.clone().unwrap_or_default();
         if old == new {
             return Err(format!("old_text and new_text are the same for {name}"));
@@ -538,18 +735,24 @@ impl Stage<'_> {
         if let Some(line) = edit_match::omission(new, old, &hay) {
             return Err(omission_error(name, &line));
         }
-        let e = edit_text(&hay, old, new, name, pick)?;
+        let readings = hunk.into_iter().flat_map(|h| std::iter::once(&h.lines).chain(&h.unmarked));
+        let exact = readings.into_iter().find_map(|(old, new)| edit_match::edit_lines(&hay, old, new, name, pick));
+        let e = exact.unwrap_or_else(|| edit_text(&hay, old, new, name, pick))?;
         let f = &mut self.files[i];
-        if let Some(note) = e.how.note() {
-            f.notes.push(format!("line {}: {note}", e.first_line));
-        }
         if !sure && !e.others.is_empty() && pick.near != Some(e.first_line) {
             let others: Vec<String> = e.others.iter().take(6).map(usize::to_string).collect();
-            f.notes.push(format!("line {}: the same text is also at line {}; if another place was meant, name it with an @@ line (its class or function)", e.first_line, others.join(", ")));
+            let others = others.join(", ");
+            if f.trail.broken {
+                return Err(format!("the old text is at line {} of {name} and also at line {others}, and the change before it, which would have told which one is meant, did not fit. Name the place with an @@ line (its class or function)", e.first_line));
+            }
+            f.notes.push(format!("line {}: the same text is also at line {others}; if another place was meant, name it with an @@ line (its class or function)", e.first_line));
         }
-        let grown = e.text.matches('\n').count() as i64 - hay.matches('\n').count() as i64;
+        for note in e.how.note().map(str::to_string).into_iter().chain(e.note) {
+            f.notes.push(format!("line {}: {note}", e.first_line));
+        }
         f.text = Some(e.text);
-        Ok((e.last_line as i64 + grown).max(0) as usize)
+        f.changed(e.first_line, e.last_line, e.now_to, e.how.rewrites());
+        Ok(e.now_to)
     }
 
     /// One hunk of patch text, behind line `after`, where the last one ended;
@@ -569,7 +772,23 @@ impl Stage<'_> {
                 other => (other, false),
             },
         };
-        if h.old.is_empty() {
+        let (old, new) = &h.lines;
+        let eol = edit_match::line_break(&hay);
+        let empty = |l: &str| l.trim().is_empty();
+        if old.iter().all(|l| empty(l)) {
+            let lines: Vec<&str> = hay.split_inclusive('\n').collect();
+            let text = |new: &[String]| new.iter().map(|l| format!("{l}{eol}")).collect::<String>();
+            // Empty lines are the same everywhere: the ones at the line number
+            // or right behind the @@ line are meant.
+            let named = line.map(|(n, _)| n.saturating_sub(1)).or(anchor.as_ref().ok().filter(|(_, first)| first.len() == 1).map(|(at, _)| *at));
+            if let Some(at) = named.filter(|at| !old.is_empty() && all.get(*at..at + old.len()).is_some_and(|l| l.iter().all(|l| empty(l)))) {
+                self.files[i].text = Some(lines[..at].concat() + &text(new) + &lines[at + old.len()..].concat());
+                self.files[i].changed(at + 1, at + old.len(), at + new.len(), false);
+                return Ok(at + new.len());
+            }
+            if new.iter().filter(|l| empty(l)).count() < old.len() {
+                return Err(format!("this change takes only empty lines out of {name}, and those are the same everywhere: give the unchanged lines above and below them, too"));
+            }
             // Only additions: nothing but the @@ line tells where.
             let at = match (&anchor, line) {
                 (Err(a), _) => return Err(format!("{} Copy it from the file, or give a few unchanged lines around the new ones.", no_anchor(&all, a, name))),
@@ -585,19 +804,21 @@ impl Stage<'_> {
                 (_, Some((n, count))) => if count == 0 { n } else { n.saturating_sub(1) },
                 _ => all.len(),
             };
-            let eol = edit_match::line_break(&hay);
-            let lines: Vec<&str> = hay.split_inclusive('\n').collect();
             let at = at.min(lines.len());
-            let mut text: String = lines[..at].concat();
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push_str(eol);
+            let mut whole: String = lines[..at].concat();
+            if !whole.is_empty() && !whole.ends_with('\n') {
+                whole.push_str(eol);
             }
-            text.push_str(&edit_match::with_line_breaks(&h.new, eol));
-            text.push_str(eol);
-            text.push_str(&lines[at..].concat());
-            self.files[i].text = Some(text);
-            return Ok(at + h.new.lines().count());
+            self.files[i].text = Some(whole + &text(new) + &lines[at..].concat());
+            self.files[i].changed(at + 1, at, at + new.len(), false);
+            return Ok(at + new.len());
         }
+        let (mut old, mut new) = h.texts();
+        // An empty line in their stead is not the same as none.
+        if h.lines.1.len() == 1 && new.is_empty() {
+            (old, new) = (old + "\n", "\n".into());
+        }
+        let texts = (old.as_str(), new.as_str());
         // In order first (the anchor line itself may be part of the hunk); a
         // hunk out of order is still found when it is unique.
         let mut pick = Pick { after: Some(after), near: line.map(|l| l.0), last: *at_end, ..Default::default() };
@@ -606,7 +827,7 @@ impl Stage<'_> {
             // Without that line the text alone has to say where it belongs.
             Err(a) => {
                 let note = no_anchor(&all, a, name);
-                let end = self.change(i, name, &h.old, &h.new, &Pick::default(), true).map_err(|e| format!("{note} {e}"))?;
+                let end = self.change(i, name, texts, Some(h), &Pick::default(), true).map_err(|e| format!("{note} {e}"))?;
                 self.files[i].notes.push(format!("{note} The old text was found at one place only, so it was changed there"));
                 return Ok(end);
             }
@@ -621,7 +842,7 @@ impl Stage<'_> {
             }
             _ => {}
         }
-        self.change(i, name, &h.old, &h.new, &pick, sure)
+        self.change(i, name, texts, Some(h), &pick, sure)
     }
 }
 
@@ -629,87 +850,112 @@ pub fn omission_error(name: &str, line: &str) -> String {
     format!("the new text for {name} contains the placeholder line `{line}`, which would be written into the file as it is. Write the full text, or use smaller replacements that leave the unchanged parts out of both old_text and new_text.")
 }
 
-fn rel(scope: &WorkspaceScope, path: &Path) -> String {
-    let full = clean_win_path(path);
-    let root = clean_win_path(&std::fs::canonicalize(&scope.project_path).unwrap_or_else(|_| PathBuf::from(&scope.project_path)));
-    Path::new(&full).strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or(full)
+/// Edits that are not in the files: their numbers, the file, and why.
+struct Failed {
+    edits: Vec<usize>,
+    path: String,
+    why: String,
+}
+
+/// Writes files that belong together; when one cannot be written, all of them
+/// are put back as they were.
+fn write_together(files: &[Staged], plan: &[(usize, Option<Vec<u8>>)]) -> Result<(), (usize, std::io::Error)> {
+    for (n, (i, after)) in plan.iter().enumerate() {
+        let f = &files[*i];
+        let done = match after {
+            Some(b) => text_file::write_whole(&f.path, b, f.before.as_deref()),
+            None => text_file::remove(&f.path),
+        };
+        if let Err(e) = done {
+            plan[..n].iter().rev().for_each(|(j, _)| text_file::put_back(&files[*j].path, files[*j].before.as_deref()));
+            return Err((*i, e));
+        }
+    }
+    Ok(())
+}
+
+/// "edit 3", "edits 3 and 5", "edits 3, 5 and 6".
+fn named(edits: &[usize]) -> String {
+    let all: Vec<String> = edits.iter().map(usize::to_string).collect();
+    match all.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("edits {} and {last}", rest.join(", ")),
+        _ => format!("edit {}", all.concat()),
+    }
 }
 
 pub fn apply_patch(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
-    let steps = match steps(args) {
+    let edits = match steps(args) {
         Ok(s) if s.is_empty() => return err("the patch has no edits"),
         Ok(s) => s,
         Err(e) => return err(&e),
     };
-    let mut stage = Stage { cx, files: Vec::new() };
-    let mut failures: Vec<String> = Vec::new();
-    for (i, s) in steps.iter().enumerate() {
-        if let Err(e) = stage.step(s) {
-            failures.push(if steps.len() > 1 { format!("edit {} of {}: {e}", i + 1, steps.len()) } else { e });
-        }
-    }
-    if !failures.is_empty() {
-        let shown = failures.len().min(4);
-        let mut msg = failures[..shown].join("\n\n");
-        if failures.len() > shown {
-            msg.push_str(&format!("\n\n… and {} more edit(s) that do not fit.", failures.len() - shown));
-        }
-        if steps.len() > 1 {
-            msg.push_str(&format!("\n\nNothing was written. Fix {} and send the whole patch again.", if failures.len() == 1 { "this edit" } else { "these edits" }));
-        }
-        return err(&msg);
-    }
-    // Encode everything before the first write.
-    let mut plan: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
-    for (i, f) in stage.files.iter().enumerate() {
-        let after = match (&f.text, f.raw) {
-            (Some(t), _) => match text_file::encode(t, f.encoding) {
-                Ok(b) => Some(b),
-                Err(e) => return err(&format!("{}: {e}", rel(cx.scope, &f.path))),
-            },
-            // A binary file, moved here or untouched.
-            (None, true) => match &f.moved_from {
-                Some(m) => stage.files.iter().find(|x| x.path == *m).and_then(|x| x.before.clone()),
-                None => f.before.clone(),
-            },
-            (None, false) => None,
-        };
-        if after != f.before {
-            plan.push((i, after));
-        }
-    }
     let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-    if !dry {
-        let mut done: Vec<usize> = Vec::new();
-        for (i, after) in &plan {
-            let f = &stage.files[*i];
-            let res = match after {
-                Some(b) => text_file::write(&f.path, b),
-                None => std::fs::remove_file(&f.path),
-            };
-            if let Err(e) = res {
-                for j in done.iter().rev() {
-                    let d = &stage.files[*j];
-                    let _ = match &d.before {
-                        Some(b) => text_file::write(&d.path, b),
-                        None => std::fs::remove_file(&d.path),
-                    };
-                }
-                return err(&format!("could not write {}: {}. Nothing was changed.", rel(cx.scope, &f.path), text_file::explain(&e)));
-            }
-            done.push(*i);
+    let mut stage = Stage { cx, files: Vec::new() };
+    let mut failed: Vec<Failed> = Vec::new();
+    // Which file each edit that fits went into.
+    let mut fits: Vec<(usize, usize)> = Vec::new();
+    for (n, e) in edits.iter().enumerate().map(|(i, e)| (i + 1, e)) {
+        let done = match e {
+            Ok(s) => stage.step(s).map_err(|why| (s.path.clone(), why)),
+            Err(u) => Err((u.path.clone(), u.why.clone())),
+        };
+        match done {
+            Ok(file) => fits.push((n, file)),
+            Err((path, why)) => failed.push(Failed { edits: vec![n], path, why }),
         }
     }
+    // Later edits moved the lines: say where the closest text is now.
+    for f in &mut failed {
+        if let Some(Ok(Step { path, action: Action::Replace { old, new, all, line } })) = edits.get(f.edits[0] - 1).filter(|_| f.why.starts_with("old_text ")) {
+            let now = resolve_file(path, cx.scope).ok().and_then(|p| stage.files.iter().find(|x| x.path == p)).and_then(|x| x.text.as_deref());
+            if let Some(Err(why)) = now.map(|t| edit_text(t, old, new, path, &Pick { all: *all, line: *line, ..Pick::default() })) {
+                f.why = why;
+            }
+        }
+    }
+
+    let mut plan: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
+    let mut groups: Vec<usize> = stage.files.iter().map(|f| f.group).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    for g in groups {
+        let mut part: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
+        let mut why = None;
+        for (i, f) in stage.files.iter().enumerate().filter(|(_, f)| f.group == g) {
+            match f.after() {
+                Ok(after) if after != f.before => part.push((i, after)),
+                Ok(_) => {}
+                Err(e) => why = Some((i, e)),
+            }
+        }
+        // What is moved stands in its new place before the old one goes.
+        part.sort_by_key(|(_, after)| after.is_none());
+        if why.is_none() && !dry {
+            why = write_together(&stage.files, &part).err().map(|(i, e)| (i, format!("it could not be written: {}. The file is as it was", text_file::explain(&e))));
+        }
+        match why {
+            None => plan.extend(part),
+            Some((i, why)) => {
+                let lost: Vec<usize> = fits.iter().filter(|(_, file)| stage.files[*file].group == g).map(|(n, _)| *n).collect();
+                fits.retain(|(n, _)| !lost.contains(n));
+                failed.push(Failed { edits: lost, path: shown(cx.scope, &stage.files[i].path), why });
+            }
+        }
+    }
+    plan.sort_by_key(|(i, _)| *i);
+    failed.sort_by_key(|f| f.edits.first().copied());
+
     let mut rows = Vec::new();
     let mut events: Vec<Value> = Vec::new();
     for (i, after) in &plan {
         let f = &stage.files[*i];
-        let name = rel(cx.scope, &f.path);
+        let name = shown(cx.scope, &f.path);
         let new_text = f.text.clone().unwrap_or_default();
-        let mut ev = file_edit(cx.call_id, "apply_patch", &f.path, &f.old_text, &new_text, f.before.is_none() && f.moved_from.is_none());
+        let created = f.before.is_none() && f.moved_from.is_none();
+        let mut ev = file_edit(cx.call_id, "apply_patch", &f.path, &f.old_text, &new_text, created);
         let stats = format!("+{}/-{}", ev["added"], ev["deleted"]);
         match (after, &f.moved_from) {
-            (None, _) if stage.files.iter().any(|x| x.moved_from.as_ref() == Some(&f.path)) => continue,
+            (None, _) if plan.iter().any(|(j, _)| stage.files[*j].moved_from.as_ref() == Some(&f.path)) => continue,
             (None, _) => {
                 ev["action"] = json!("delete");
                 rows.push(format!("- deleted {name}"));
@@ -717,21 +963,78 @@ pub fn apply_patch(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
             (Some(_), Some(from)) => {
                 ev["action"] = json!("move");
                 let changed = if f.old_text == new_text { String::new() } else { format!(" ({stats})") };
-                rows.push(format!("- moved {} to {name}{changed}", rel(cx.scope, from)));
+                rows.push(format!("- moved {} to {name}{changed}", shown(cx.scope, from)));
             }
-            (Some(_), None) => rows.push(format!("- {} {name} ({stats})", if f.before.is_none() { "created" } else { "updated" })),
+            (Some(_), None) => rows.push(format!("- {} {name} ({stats})", if created { "created" } else { "updated" })),
         }
         events.push(ev);
         rows.extend(f.notes.iter().map(|n| format!("  ({n})")));
-        if let (Some(b), false) = (after, dry) {
-            file_state::was_written(cx.reader, &f.path, file_state::hash(b));
+        let (Some(b), Some(_)) = (after, &f.text) else { continue };
+        let old_hash = f.before.as_deref().map(file_state::hash);
+        let stale = f.moved_from.is_none() && old_hash.is_some_and(|h| file_state::known(cx.reader, &f.path, h) == Known::Stale);
+        if stale {
+            rows.push("  (the file had changed on disk since you last read it, and those changes are kept)".into());
+        }
+        if !created {
+            rows.extend(edit_match::moved(&f.old_text, &new_text).map(|m| format!("  ({m})")));
+        }
+        for (from, to, _) in f.places.iter().filter(|p| p.2 || stale).take(3) {
+            rows.push(format!("  now there:\n{}", edit_match::numbered(&new_text, *from, *to)));
+        }
+        if !dry {
+            match old_hash.filter(|_| f.moved_from.is_none()) {
+                Some(old) => file_state::was_edited(cx.reader, &f.path, (&f.old_text, old), (&new_text, file_state::hash(b))),
+                None => file_state::was_written(cx.reader, &f.path, file_state::hash(b)),
+            }
         }
     }
-    if rows.is_empty() {
-        return ok("The files already have this content; nothing changed.".into());
-    }
-    let head = if dry { "Dry run: every edit fits. Nothing was written." } else { "Patch applied:" };
-    let mut r = ok(format!("{head}\n{}", rows.join("\n")));
+
+    let body = rows.join("\n");
+    let mut r = match (failed.is_empty(), rows.is_empty(), dry) {
+        (true, true, _) => ok("The files already have this content; nothing changed.".into()),
+        (true, _, true) => ok(format!("Dry run: every edit fits. Nothing was written.\n{body}")),
+        (true, ..) => ok(format!("Patch applied:\n{body}")),
+        (false, none, _) => {
+            // An edit that named a file by the name it had before this call.
+            let gone_to = |path: &str| {
+                // (The old name is gone by now: compared as paths, not letter by letter.)
+                let p = resolve_file(path, cx.scope).ok()?;
+                plan.iter().map(|(i, _)| &stage.files[*i]).find(|f| f.moved_from.as_ref().is_some_and(|m| path_is_within(m, &p) && path_is_within(&p, m))).map(|f| shown(cx.scope, &f.path))
+            };
+            let mut numbers: Vec<usize> = failed.iter().flat_map(|f| f.edits.iter().copied()).collect();
+            numbers.sort_unstable();
+            let which = named(&numbers);
+            let one = numbers.len() == 1;
+            let reasons: Vec<String> = failed
+                .iter()
+                .enumerate()
+                .map(|(k, f)| {
+                    // The closest text of many misses would push out the first ones.
+                    let why = if k < 6 { f.why.as_str() } else { f.why.lines().next().unwrap_or("") };
+                    let now = gone_to(&f.path).filter(|n| !why.contains(n)).map(|n| format!(" (The file is {n} now.)")).unwrap_or_default();
+                    if edits.len() == 1 {
+                        return if f.path.is_empty() || why.contains(&f.path) { why.to_string() } else { format!("{}: {why}", f.path) };
+                    }
+                    let path = if f.path.is_empty() { String::new() } else { format!(" ({})", f.path) };
+                    format!("{}{path}: {why}{now}", named(&f.edits))
+                })
+                .collect();
+            let reasons = reasons.join("\n\n");
+            if edits.len() == 1 {
+                err(&reasons)
+            } else if none {
+                err(&format!("none of the {} edits is in the files; nothing was changed.\n\n{reasons}\n\nCorrect {} and send the call again.", edits.len(), if one { "it" } else { "them" }))
+            } else {
+                let (does, wrote) = if dry { ("would fit", "Nothing was written, this was a dry run. These would change") } else { ("are in the files", "Written") };
+                err(&format!(
+                    "{} of {} edits {does}, {which} {} not.\n\n{reasons}\n\n{wrote}:\n{body}\n\nSend only {which} again, corrected; do not repeat the others.",
+                    edits.len() - numbers.len(),
+                    edits.len(),
+                    if one { "is" } else { "are" }
+                ))
+            }
+        }
+    };
     if !dry {
         r.file_edits = events;
     }
@@ -773,6 +1076,21 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_and_edits_beside_a_patch_are_read_as_meant() {
+        let w = Ws::new();
+        w.put("a.txt", "one\ntwo\nthree\n");
+        let r = w.run(json!({ "patch": "```diff\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n```" }));
+        assert!(!r.is_error && w.read("a.txt") == "one\nTWO\nthree\n", "{}", r.output);
+        // A fence inside of a file stays there.
+        let r = w.run(json!({ "patch": "*** Begin Patch\n*** Add File: doc.md\n+```\n+x\n+```\n*** End Patch", "edits": [{ "path": "b.txt", "action": "create", "new_text": "b\n" }] }));
+        assert!(!r.is_error && w.read("doc.md") == "```\nx\n```\n" && w.read("b.txt") == "b\n", "{}", r.output);
+        assert_eq!(paths(&json!({ "patch": "*** Begin Patch\n*** Delete File: c.txt\n*** End Patch", "edits": [{ "path": "d.txt", "action": "delete" }] })), ["c.txt", "d.txt"]);
+        // Text is no workbook.
+        let r = w.run(json!({ "edits": [{ "path": "a.xlsx", "action": "create", "new_text": "1,2\n" }] }));
+        assert!(r.is_error && r.output.contains(".xlsx is no text format") && !w.dir.join("a.xlsx").exists(), "{}", r.output);
+    }
+
+    #[test]
     fn edits_crlf_files_and_reports_every_file() {
         let ws = Ws::new();
         ws.put("a.rs", "one\r\ntwo\r\nthree\r\n");
@@ -780,7 +1098,7 @@ mod tests {
         let r = ws.run(json!({ "edits": [
             { "path": "a.rs", "action": "replace", "old_text": "one\ntwo", "new_text": "one\n2" },
             { "path": "a.rs", "action": "replace", "old_text": "three", "new_text": "3\n4" },
-            { "path": "b.txt", "action": "add", "new_text": "y" },
+            { "path": "b.txt", "action": "append", "new_text": "y" },
             { "path": "sub/new.md", "action": "add", "new_text": "# Hi\n" },
         ] }));
         assert!(!r.is_error, "{}", r.output);
@@ -789,11 +1107,55 @@ mod tests {
         assert_eq!(ws.read("sub/new.md"), "# Hi\n");
         assert_eq!(r.file_edits.len(), 3);
         assert!(r.file_edits[0]["diff"].as_str().unwrap().contains("+2"));
+        assert!(r.output.contains("- updated b.txt (+1/-0)\n  (appended at its end, from line 2 on)"), "{}", r.output);
         assert!(r.output.contains("- updated a.rs (+3/-2)") && r.output.contains("- created sub/new.md"), "{}", r.output);
     }
 
     #[test]
-    fn nothing_is_written_when_one_edit_does_not_fit() {
+    fn creating_never_appends() {
+        let ws = Ws::new();
+        ws.put("a.py", "one\n");
+        for edit in [json!({ "action": "add" }), json!({ "action": "create" }), json!({ "old_text": "" }), json!({ "action": "replace", "old_text": "" })] {
+            let mut e = json!({ "path": "a.py", "new_text": "all of it\n" });
+            e.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+            let r = ws.run(json!({ "edits": [e.clone()] }));
+            assert!(r.is_error && r.output.contains("a.py exists already (1 lines)") && r.output.contains("\"append\""), "{}", r.output);
+            assert_eq!(ws.read("a.py"), "one\n");
+            // Where there is nothing it makes the file, also over a blank one.
+            ws.put("blank.py", "\n");
+            for path in ["blank.py", "new.py"] {
+                e["path"] = json!(path);
+                assert!(!ws.run(json!({ "edits": [e.clone()] })).is_error);
+                assert_eq!(ws.read(path), "all of it\n");
+                fs::remove_file(ws.dir.join(path)).unwrap();
+            }
+        }
+        // The same text again is no mistake.
+        assert!(ws.run(json!({ "edits": [{ "path": "a.py", "action": "create", "new_text": "one\n" }] })).output.contains("nothing changed"));
+        assert!(!ws.run(json!({ "edits": [{ "path": "a.py", "action": "append", "new_text": "two\n" }] })).is_error);
+        assert_eq!(ws.read("a.py"), "one\ntwo\n");
+    }
+
+    #[test]
+    fn shapes_of_other_tools() {
+        let ws = Ws::new();
+        ws.put("a.txt", "x x x\ny\n");
+        // One path for the list, and every occurrence.
+        let r = ws.run(json!({ "path": "a.txt", "edits": [{ "old_text": "x", "new_text": "z", "replace_all": true }, { "oldText": "", "old_string": "y", "new_string": "w" }] }));
+        assert!(!r.is_error, "{}", r.output);
+        assert_eq!(ws.read("a.txt"), "z z z\nw\n");
+        // Grouped by file.
+        let r = ws.run(json!({ "edits": [{ "path": "a.txt", "edits": [{ "old_text": "w", "new_text": "v" }] }] }));
+        assert!(!r.is_error && ws.read("a.txt") == "z z z\nv\n", "{}", r.output);
+        let all = |args: Value| paths(&args);
+        assert_eq!(all(json!({ "path": "a", "edits": [{ "old_text": "x", "new_text": "y" }, { "path": "b", "action": "move", "new_path": "c" }, { "path": "d", "action": "what" }] })), ["a", "b", "c", "d"]);
+        assert_eq!(all(json!({ "patch": "*** Begin Patch\n*** Update File: src/c.rs\n@@\n-a\n+b\n@@\n-c\n+d\n*** Add File: e.rs\n+x\n*** End Patch" })), ["src/c.rs", "e.rs"]);
+        assert_eq!(all(json!({ "patch": "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n" })), ["x.rs"]);
+        assert!(all(json!({})).is_empty());
+    }
+
+    #[test]
+    fn what_fits_is_written_and_the_rest_is_reported() {
         let ws = Ws::new();
         ws.put("a.txt", "alpha\nbeta\ngamma\n");
         ws.put("b.txt", "1\n");
@@ -801,10 +1163,103 @@ mod tests {
             { "path": "b.txt", "action": "replace", "old_text": "1", "new_text": "2" },
             { "path": "a.txt", "action": "replace", "old_text": "alpha\nbeto\ngamma", "new_text": "x" },
             { "path": "missing.txt", "action": "replace", "old_text": "q", "new_text": "w" },
+            { "path": "a.txt", "action": "replace", "old_text": "alpha", "new_text": "0\nalpha" },
+            { "path": "new.txt", "action": "create", "new_text": "n\n" },
         ] }));
         assert!(r.is_error);
-        assert_eq!(ws.read("b.txt"), "1\n");
-        assert!(r.output.contains("edit 2 of 3") && r.output.contains("! 2| beta") && r.output.contains("edit 3 of 3") && r.output.contains("Nothing was written"), "{}", r.output);
+        assert_eq!((ws.read("b.txt").as_str(), ws.read("a.txt").as_str(), ws.read("new.txt").as_str()), ("2\n", "0\nalpha\nbeta\ngamma\n", "n\n"));
+        assert!(r.output.starts_with("Error: 3 of 5 edits are in the files, edits 2 and 3 are not."), "{}", r.output);
+        // The closest text with the line it has now.
+        assert!(r.output.contains("edit 2 (a.txt): old_text not found") && r.output.contains("! 3| beta") && r.output.contains("edit 3 (missing.txt): File not found"), "{}", r.output);
+        assert!(r.output.contains("Written:\n- updated b.txt (+1/-1)\n- updated a.txt (+1/-0)\n") && r.output.ends_with("Send only edits 2 and 3 again, corrected; do not repeat the others."), "{}", r.output);
+        assert_eq!(r.file_edits.len(), 3, "what was written shows up as such");
+        // Nothing fits: nothing is written, and it says so.
+        let r = ws.run(json!({ "edits": [{ "path": "a.txt", "old_text": "no", "new_text": "x" }, { "path": "b.txt", "action": "what", "new_text": "x" }] }));
+        assert!(r.output.contains("none of the 2 edits") && r.output.contains("no action 'what'") && r.file_edits.is_empty(), "{}", r.output);
+        let r = ws.run(json!({ "dry_run": true, "edits": [{ "path": "b.txt", "old_text": "2", "new_text": "3" }, { "path": "b.txt", "old_text": "no", "new_text": "x" }] }));
+        assert!(r.is_error && r.output.contains("dry run") && ws.read("b.txt") == "2\n" && r.file_edits.is_empty(), "{}", r.output);
+    }
+
+    #[test]
+    fn deletes_and_moves_that_cannot_be_done_stop_nothing() {
+        let ws = Ws::new();
+        ws.put("a.txt", "a\n");
+        ws.put("b.txt", "b\n");
+        ws.put("c.txt", "c\n");
+        let r = ws.run(json!({ "edits": [
+            { "path": "gone.txt", "action": "delete" },
+            { "path": "a.txt", "action": "move", "new_path": "b.txt" },
+            { "path": "c.txt", "old_text": "k", "new_text": "C" },
+            { "path": "c.txt", "action": "move", "new_path": "d.txt" },
+            { "path": "c.txt", "old_text": "c", "new_text": "C" },
+            { "path": "a.txt", "old_text": "a", "new_text": "A" },
+        ] }));
+        assert!(r.is_error && r.output.contains("edit 1 (gone.txt)") && r.output.contains("b.txt exists already"), "{}", r.output);
+        assert!(r.output.contains("edit 3 (c.txt): old_text not found") && r.output.contains("(The file is d.txt now.)"), "{}", r.output);
+        assert!(r.output.contains("edit 5 (c.txt): an earlier edit of this call moved c.txt to d.txt"), "{}", r.output);
+        assert_eq!((ws.read("a.txt").as_str(), ws.read("b.txt").as_str(), ws.read("d.txt").as_str(), ws.dir.join("c.txt").exists()), ("A\n", "b\n", "c\n", false));
+        // Moved on, swapped, moved and deleted: no content is lost on the way.
+        fs::write(ws.dir.join("x.bin"), [0u8, 1]).unwrap();
+        fs::write(ws.dir.join("y.bin"), [0u8, 2]).unwrap();
+        let step = |from: &str, to: &str| json!({ "path": from, "action": "move", "new_path": to });
+        let r = ws.run(json!({ "edits": [step("x.bin", "t.bin"), step("y.bin", "x.bin"), step("t.bin", "y.bin")] }));
+        assert!(!r.is_error, "{}", r.output);
+        assert_eq!((fs::read(ws.dir.join("x.bin")).unwrap(), fs::read(ws.dir.join("y.bin")).unwrap()), (vec![0u8, 2], vec![0u8, 1]));
+        let r = ws.run(json!({ "edits": [step("x.bin", "z.bin"), { "path": "z.bin", "action": "delete" }] }));
+        assert!(!r.is_error && r.output.contains("deleted x.bin") && !ws.dir.join("x.bin").exists(), "{}", r.output);
+    }
+
+    /// A file that cannot be written: it stays whole, so does what was to be
+    /// moved there, and the other files are written.
+    #[test]
+    fn a_file_that_cannot_be_written_stops_only_itself() {
+        let ws = Ws::new();
+        ws.put("a.txt", "a\n");
+        ws.put("locked.txt", "l\n");
+        ws.put("m.txt", "m\n");
+        ws.put("plain", "a file, not a folder");
+        let mut rights = fs::metadata(ws.dir.join("locked.txt")).unwrap().permissions();
+        rights.set_readonly(true);
+        fs::set_permissions(ws.dir.join("locked.txt"), rights.clone()).unwrap();
+        let r = ws.run(json!({ "edits": [
+            { "path": "locked.txt", "old_text": "l", "new_text": "L" },
+            { "path": "a.txt", "old_text": "a", "new_text": "A" },
+            { "path": "m.txt", "action": "move", "new_path": "plain/m.txt" },
+        ] }));
+        assert!(r.is_error && r.output.contains("edit 1 (locked.txt): it could not be written") && r.output.contains("The file is as it was") && r.output.contains("edits 1 and 3 are not"), "{}", r.output);
+        assert_eq!((ws.read("a.txt").as_str(), ws.read("locked.txt").as_str(), ws.read("m.txt").as_str()), ("A\n", "l\n", "m\n"));
+        #[allow(clippy::permissions_set_readonly_false)]
+        rights.set_readonly(false);
+        fs::set_permissions(ws.dir.join("locked.txt"), rights).unwrap();
+    }
+
+    #[test]
+    fn hunks_that_fit_are_written() {
+        let ws = Ws::new();
+        ws.put("a.txt", "1\n2\n3\n4\n5\n6\n");
+        let r = ws.run(json!({ "patch": "*** Begin Patch\n*** Update File: a.txt\n@@\n-1\n+one\n@@\n-nine\n+9\n@@\n-6\n+six\n*** End Patch" }));
+        assert!(r.is_error && r.output.contains("2 of 3 edits are in the files, edit 2 is not") && ws.read("a.txt") == "one\n2\n3\n4\n5\nsix\n", "{}", r.output);
+        // Which of two equal places is meant is not guessed once the order is broken.
+        ws.put("b.txt", "x\n-\nx\n");
+        let r = ws.run(json!({ "patch": "*** Begin Patch\n*** Update File: b.txt\n@@\n-gone\n+here\n@@\n-x\n+y\n*** End Patch" }));
+        assert!(r.is_error && ws.read("b.txt") == "x\n-\nx\n" && r.output.contains("did not fit"), "{}", r.output);
+    }
+
+    #[test]
+    fn loose_matches_and_changed_files_are_shown() {
+        let ws = Ws::new();
+        ws.put("a.py", "def f():\n    one()\n    two()\n\nend = 1\n");
+        let r = ws.run(json!({ "edits": [
+            { "path": "a.py", "old_text": "  one()\n  two()", "new_text": "  one()\n  2()" },
+            { "path": "a.py", "old_text": "def f():\n", "new_text": "import x\n\ndef f():\n" },
+        ] }));
+        assert!(r.output.contains("different indentation") && r.output.contains("4|     one()\n5|     2()"), "with the lines they have in the end: {}", r.output);
+        assert!(r.output.contains("moved by +2"), "{}", r.output);
+        fs::write(ws.dir.join("a.py"), "end = 1\nother = 2\n").unwrap();
+        let r = ws.run(json!({ "edits": [{ "path": "a.py", "old_text": "end = 1", "new_text": "end = 2" }] }));
+        assert!(r.output.contains("changed on disk") && r.output.contains("1| end = 2\n2| other = 2"), "{}", r.output);
+        let r = ws.run(json!({ "edits": [{ "path": "a.py", "old_text": "end = 2", "new_text": "end = 3" }] }));
+        assert_eq!(r.output, "Patch applied:\n- updated a.py (+1/-1)");
     }
 
     #[test]
@@ -855,6 +1310,9 @@ mod tests {
         assert!(!r.is_error && ws.read("sub/deep/a.txt") == "x\n", "{}", r.output);
         let moved = touched(&json!({ "patch": "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n*** End Patch", "working_dir": "sub" }), &ws.scope);
         assert!(moved.len() == 2 && moved.iter().all(|p| p.parent().unwrap().ends_with("sub")), "checkpoints see the same files: {moved:?}");
+        if cfg!(windows) {
+            assert_eq!(paths(&json!({ "patch": "*** Begin Patch\n*** Delete File: /d/x.txt\n*** End Patch", "working_dir": "/c/app" })), ["D:/x.txt"], "a full path stays one");
+        }
         // A rename with a change.
         let r = ws.run(json!({ "patch": "*** Begin Patch\n*** Update File: new.txt\n*** Move to: hi.txt\n@@\n-hello\n+hi\n*** End Patch" }));
         assert!(!r.is_error, "{}", r.output);
@@ -952,6 +1410,163 @@ mod tests {
         assert!(!r.is_error, "{}", r.output);
         assert_eq!(ws.read("a.txt"), "1\ntwo\n3\n4\n5\n6\n7\n8\n8.5\n9\n");
         assert_eq!(ws.read("n.txt"), "new\n");
+    }
+
+    /// A unified diff from one text to another, with so many lines around.
+    fn unified(old: &[&str], new: &[&str], around: usize) -> String {
+        let ops = edit_match::line_ops(old, new);
+        let mut out = String::from("--- a/t.txt\n+++ b/t.txt\n");
+        let changes: Vec<usize> = (0..ops.len()).filter(|i| ops[*i].0 != ' ').collect();
+        let mut i = 0;
+        while i < changes.len() {
+            let mut last = i;
+            while last + 1 < changes.len() && changes[last + 1] - changes[last] <= 2 * around + usize::from(around == 0) {
+                last += 1;
+            }
+            let (from, to) = (changes[i].saturating_sub(around), (changes[last] + around + 1).min(ops.len()));
+            let count = |r: &[(char, &str)], not: char| r.iter().filter(|o| o.0 != not).count();
+            let part = &ops[from..to];
+            let (o, n) = (count(part, '+'), count(part, '-'));
+            let (a, b) = (count(&ops[..from], '+') + usize::from(o > 0), count(&ops[..from], '-') + usize::from(n > 0));
+            out.push_str(&format!("@@ -{a},{o} +{b},{n} @@\n"));
+            part.iter().for_each(|(op, l)| out.push_str(&format!("{op}{l}\n")));
+            i = last + 1;
+        }
+        out
+    }
+
+    /// Diffs of random texts, among them lines that are a part of others, and
+    /// empty ones.
+    #[test]
+    fn a_diff_makes_the_new_text_whatever_it_changes() {
+        let ws = Ws::new();
+        let mut seed = 7u64;
+        let mut dice = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        const LINES: &[&str] = &["import os", "import os.path", "", "x", "    x", "    x = 1", "}", "", "| A | 5% |", "tháng 1"];
+        for round in 0..600 {
+            let old: Vec<&str> = (0..dice(12) + 1).map(|_| LINES[dice(10) as usize]).collect();
+            let mut new = old.clone();
+            for _ in 0..dice(3) + 1 {
+                let at = dice(new.len() as u64 + 1) as usize;
+                match dice(3) {
+                    0 if at < new.len() => {
+                        new.remove(at);
+                    }
+                    1 if at < new.len() => new[at] = LINES[dice(10) as usize],
+                    _ => new.insert(at, LINES[dice(10) as usize]),
+                }
+            }
+            if new == old || new.is_empty() {
+                continue;
+            }
+            let eol = if round % 2 == 0 { "\n" } else { "\r\n" };
+            let text = |lines: &[&str]| lines.iter().map(|l| format!("{l}{eol}")).collect::<String>();
+            let diff = unified(&old, &new, [0, 1, 3][round % 3]);
+            ws.put("t.txt", &text(&old));
+            let r = ws.run(json!({ "patch": diff }));
+            assert!(!r.is_error, "{old:?}\n{diff}\n{}", r.output);
+            // (A file that had no line break at all gets the usual one.)
+            assert_eq!(ws.read("t.txt"), text(&new), "{old:?}\n{diff}");
+        }
+    }
+
+    #[test]
+    fn lines_that_go_leave_no_empty_line() {
+        let ws = Ws::new();
+        let table = "| Thuế | Mức |\n|---|---|\n| A | 5% |\n| B | 10% |\n| C | 8% |\n";
+        assert_eq!(update(&ws, table, "@@\n-| B | 10% |").unwrap().0, table.replace("| B | 10% |\n", ""));
+        let code = "import os.path\nimport os\nimport re\n\ndef main():\n    print(a)\n    print(b)\n";
+        assert_eq!(update(&ws, code, "@@\n-import os").unwrap().0, code.replace("import os\n", ""));
+        assert_eq!(update(&ws, code, "@@ def main():\n-    print(a)").unwrap().0, code.replace("    print(a)\n", ""));
+        // The next change begins right where the lines were.
+        assert_eq!(update(&ws, code, "@@\n-import os\n@@\n-import re\n+import sys\n@@\n-    print(a)\n@@\n-    print(b)\n+    pass").unwrap().0, "import os.path\nimport sys\n\ndef main():\n    pass\n");
+        // An empty line in its place, and empty lines that go.
+        assert_eq!(update(&ws, code, "@@\n-import re\n+").unwrap().0, code.replace("import re\n", "\n"));
+        assert_eq!(update(&ws, code, "@@ import re\n-").unwrap().0, code.replace("re\n\n", "re\n"));
+        let e = update(&ws, code, "@@\n-").unwrap_err();
+        assert!(e.contains("takes only empty lines out of t.py") && e.contains("above and below"), "{e}");
+        // What moved is told by the right number.
+        ws.put("t.py", code);
+        let r = ws.run(json!({ "edits": [{ "path": "t.py", "old_text": "import re", "new_text": "" }] }));
+        assert!(ws.read("t.py") == code.replace("import re\n", "") && r.output.contains("from 4 on moved by -1"), "{}", r.output);
+    }
+
+    #[test]
+    fn unchanged_lines_without_their_blank_are_taken_as_they_stand() {
+        let ws = Ws::new();
+        let py = "def f(self):\n        x = 1\n        y = 2\n";
+        for hunk in ["@@ def f(self):\n        x = 1\n+        z = 3\n        y = 2", "@@\n+        z = 3\n        y = 2", "@@\n def f(self):\n         x = 1\n+        z = 3\n         y = 2"] {
+            let (now, said) = update(&ws, py, hunk).unwrap();
+            assert_eq!(now, "def f(self):\n        x = 1\n        z = 3\n        y = 2\n", "{hunk}");
+            assert!(!said.contains("indentation"), "{said}");
+        }
+        let (now, _) = update(&ws, "f() {\n  const x = 1;\n  return x;\n}\n", "@@\n  const x = 1;\n+  const y = 2;\n-  return x;\n+  return x + y;\n}").unwrap();
+        assert_eq!(now, "f() {\n  const x = 1;\n  const y = 2;\n  return x + y;\n}\n");
+        let (now, _) = update(&ws, "app:\n    image: a\n    ports: 1\n", "@@\n    image: a\n+    env: b\n    ports: 1").unwrap();
+        assert_eq!(now, "app:\n    image: a\n    env: b\n    ports: 1\n");
+        // With its blank, and with other indentation, it is as it was.
+        let (now, _) = update(&ws, py, "@@\n         x = 1\n-        y = 2\n+        y = 3").unwrap();
+        assert_eq!(now, py.replace("y = 2", "y = 3"));
+        let (now, said) = update(&ws, py, "@@\n     x = 1\n-    y = 2\n+    y = 3").unwrap();
+        assert!(now == py.replace("y = 2", "y = 3") && said.contains("indentation"), "{said}");
+    }
+
+    #[test]
+    fn what_git_says_outside_of_the_lines_is_done_or_told() {
+        let ws = Ws::new();
+        ws.put("old.txt", "x\n");
+        ws.put("t.py", "a\n");
+        ws.put("gone.py", "");
+        ws.put("run.sh", "x\n");
+        ws.put("a b.txt", "1\n");
+        let change = "diff --git a/t.py b/t.py\nindex 1..2 100644\n--- a/t.py\n+++ b/t.py\n@@ -1 +1 @@\n-a\n+b\n";
+        let diff = format!(
+            "diff --git a/old.txt b/dir/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to dir/new.txt\n\
+             diff --git a/pkg/__init__.py b/pkg/__init__.py\nnew file mode 100644\nindex 0000000..e69de29\n{change}\
+             diff --git a/gone.py b/gone.py\ndeleted file mode 100644\nindex e69de29..0000000\n\
+             diff --git a/a b.txt b/a b.txt\n@@ -1 +1 @@\n-1\n+2\n"
+        );
+        let r = ws.run(json!({ "patch": diff }));
+        assert!(!r.is_error, "{}", r.output);
+        assert_eq!((ws.read("dir/new.txt").as_str(), ws.read("pkg/__init__.py").as_str(), ws.read("t.py").as_str(), ws.read("a b.txt").as_str()), ("x\n", "", "b\n", "2\n"));
+        assert!(!ws.dir.join("old.txt").exists() && !ws.dir.join("gone.py").exists());
+        for said in ["moved old.txt to dir/new.txt", "created pkg/__init__.py", "deleted gone.py", "updated t.py (+1/-1)"] {
+            assert!(r.output.contains(said), "{said}: {}", r.output);
+        }
+        // Only a rename.
+        assert!(!ws.run(json!({ "patch": "diff --git a/dir/new.txt b/n.txt\nsimilarity index 100%\nrename from dir/new.txt\nrename to n.txt\n" })).is_error && ws.dir.join("n.txt").exists());
+        // What it cannot do is said, and the rest is done.
+        ws.put("t.py", "a\n");
+        let r = ws.run(json!({ "patch": format!(
+            "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n\
+             diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n\
+             diff --git a/n.txt b/m.txt\nsimilarity index 90%\ncopy from n.txt\ncopy to m.txt\n--- a/n.txt\n+++ b/m.txt\n@@ -1 +1 @@\n-x\n+y\n{change}"
+        ) }));
+        assert!(r.is_error && r.output.contains("1 of 4 edits are in the files, edits 1, 2 and 3 are not"), "{}", r.output);
+        for said in ["(run.sh): only its mode changes", "(i.png): it is a binary file", "(m.txt): it is a copy of n.txt"] {
+            assert!(r.output.contains(said), "{said}: {}", r.output);
+        }
+        assert_eq!((ws.read("n.txt").as_str(), ws.read("t.py").as_str(), ws.dir.join("m.txt").exists()), ("x\n", "b\n", false));
+        assert_eq!(paths(&json!({ "patch": "diff --git a/x b/y\nrename from x\nrename to y\n" })), ["x", "y"], "the rules see both names");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_that_are_none_and_names_from_a_mac() {
+        use unicode_normalization::UnicodeNormalization;
+        let ws = Ws::new();
+        let r = ws.run(json!({ "edits": [{ "path": "note: one.md", "action": "create", "new_text": "x\n" }, { "path": "aux.md", "action": "create", "new_text": "x\n" }, { "path": "a.md", "action": "create", "new_text": "x\n" }, { "path": "a.md", "action": "move", "new_path": "bb:c.md" }] }));
+        assert!(r.is_error && r.output.contains("\"note - one.md\"") && r.output.contains("\"_aux.md\"") && r.output.contains("\"bb-c.md\"") && r.output.contains("created a.md"), "{}", r.output);
+        assert_eq!(fs::read_dir(&ws.dir).unwrap().count(), 1, "no empty file either");
+        let mac: String = "tài liệu.txt".nfd().collect();
+        ws.put(&mac, &"tiếng Việt ổn\n".nfd().collect::<String>());
+        let args = json!({ "patch": "*** Begin Patch\n*** Update File: tài liệu.txt\n@@\n-tiếng Việt ổn\n+tiếng Việt tốt\n*** End Patch" });
+        assert!(touched(&args, &ws.scope)[0].exists(), "the checkpoint keeps that file");
+        let r = ws.run(args);
+        assert!(!r.is_error && ws.read(&mac).nfc().eq("tiếng Việt tốt\n".chars()), "{}", r.output);
     }
 
     #[test]

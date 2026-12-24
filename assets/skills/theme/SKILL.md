@@ -1,6 +1,7 @@
 ---
 name: theme
-description: Customize PUNI's appearance with curated presets, custom WCAG AA color palettes, font scale, corner radius, and wallpaper. Use when the user asks to change colors, switch light/dark mode, or runs `/theme`.
+description: >
+  PUNI's colours, light or dark, font size, corners and wallpaper: "/theme", "đổi màu", "giao diện tối".
 ---
 
 # Theme

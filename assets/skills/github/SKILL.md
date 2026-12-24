@@ -24,7 +24,7 @@ gh run view 123456789 --log-failed
 gh release list
 gh search repos "egui table" --sort stars --limit 10
 ```
-`--json` with the fields you need keeps answers short, `--jq` picks from them. PowerShell 5.1 drops double quotes inside an argument, so write filters without any:
+`--json` with the fields you need keeps answers short, `--jq` picks from them. In PowerShell 5.1 (no Git Bash installed) double quotes inside an argument are dropped, so write filters without any:
 ```powershell
 gh pr list --json number,title,author --jq '.[] | [.number, .author.login, .title] | @tsv'
 gh api repos/owner/name --jq '[.stargazers_count, .license.spdx_id, .pushed_at] | @tsv'
