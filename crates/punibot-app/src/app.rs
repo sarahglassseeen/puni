@@ -4,11 +4,11 @@ use eframe::egui::{self, Color32, Key, RichText, Stroke};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use punibot_core::commands::{self, UserInput};
 use punibot_core::goals::Goal;
-use punibot_core::events::{local_session_key, AgentEvent, BusEvent, LOCAL_SESSION_PREFIX};
+use punibot_core::events::{chat_id_from_key, local_session_key, AgentEvent, BusEvent, LOCAL_SESSION_PREFIX};
 use punibot_core::plan_mode;
 use punibot_core::runtime::Runtime;
 use punibot_core::session_search::{fold, Hit, Passage};
-use punibot_core::sessions::{self, SessionSummary};
+use punibot_core::sessions::{self, SessionSummary, Truncated};
 use punibot_core::state::{AppState, WorkspaceScope};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,8 +21,12 @@ use crate::platform;
 use crate::prefs::{Prefs, ThemeChoice};
 use crate::settings::SettingsWindow;
 use crate::style;
-use crate::thread::{Item, Thread, ToolStatus};
+use crate::thread::{Item, Live, Thread, ToolStatus};
 use crate::tray::{self, Tray, TrayAction};
+
+/// How many events of a chat's history are read at first, and with each click
+/// on "Show older messages".
+const HISTORY: usize = 600;
 
 struct Chat {
     chat_id: String,
@@ -38,16 +42,162 @@ struct Chat {
     modes: plan_mode::Modes,
     /// The thinking level chosen for this chat (`None`: the model's own).
     effort: Option<String>,
+    /// How many events of its history are on screen at most, and whether there
+    /// are older ones.
+    reach: usize,
+    older: bool,
 }
 
 /// What the user picked in a message's context menu.
 enum ItemAction {
     Copy(String),
-    Edit(String, i64),
+    /// Write this message anew: its words, its files, when it was sent.
+    Edit(String, Vec<String>, i64),
     /// Fork keeping everything created before this time (`None`: everything).
     Fork(Option<i64>),
     /// Read an answer aloud.
     Speak(String),
+}
+
+/// What stands in the composer.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Composed {
+    text: String,
+    files: Vec<String>,
+}
+
+impl Composed {
+    /// The user's newest message in a chat.
+    fn last_sent(items: &[Item]) -> Option<Composed> {
+        items.iter().rev().find_map(|i| match i {
+            Item::User { text, attachments, .. } => Some(Composed { text: text.clone(), files: attachments.clone() }),
+            _ => None,
+        })
+    }
+
+    /// This, with `other` behind it.
+    fn and(mut self, other: Composed) -> Composed {
+        if self.text.trim().is_empty() {
+            self.text = other.text;
+        } else if !other.text.trim().is_empty() {
+            self.text = format!("{}\n{}", self.text, other.text);
+        }
+        for f in other.files {
+            if !self.files.contains(&f) {
+                self.files.push(f);
+            }
+        }
+        self
+    }
+
+    /// The message that goes out when `words` were spoken while this stood in
+    /// the composer, and what stays there: nobody has sent the draft, and it
+    /// may be out of sight. Files without a word belong to what is said about
+    /// them, except for `others`.
+    fn spoken(self, words: &str, others: &[String]) -> (Composed, Composed) {
+        let (along, stay) = if self.text.trim().is_empty() { self.files.into_iter().partition(|f| !others.contains(f)) } else { (Vec::new(), self.files) };
+        (Composed { text: words.trim().to_string(), files: along }, Composed { text: self.text, files: stay })
+    }
+}
+
+/// An older message that is being changed in the composer. It stays in the
+/// chat, with all that follows it, until the new one is sent ([`PunibotApp::send`]).
+struct Editing {
+    /// The key of its chat.
+    key: String,
+    /// When it was sent and what it says: by that it is found again.
+    at_ms: i64,
+    text: String,
+    /// Its files as they went into the composer.
+    files: Vec<String>,
+    /// What had stood in the composer.
+    before: Composed,
+}
+
+impl Editing {
+    /// What the composer holds when the edit ends and nothing was sent (`now`
+    /// is in it): what was changed, in front of what had stood there. Words
+    /// nobody touched are still in the chat.
+    fn unsent(self, now: Composed) -> Composed {
+        if now.text.trim() == self.text.trim() && now.files == self.files { self.before } else { now.and(self.before) }
+    }
+}
+
+/// What there is to say about an edit, right above the composer.
+enum EditNote {
+    /// Files of the message that are not there any more, by name.
+    FilesGone(Vec<String>),
+    /// It was not sent: a turn runs in the chat.
+    Busy,
+    /// The older message is not in the chat any more: there is nothing to replace.
+    Gone,
+    /// It was not sent: the older message could not be taken out.
+    Failed,
+}
+
+/// The files that are still where they were, and the names of the others.
+fn still_there(files: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let (there, gone): (Vec<String>, Vec<String>) = files.into_iter().partition(|f| {
+        let p = std::path::Path::new(f);
+        // (Of messages of old versions only the name is known.)
+        p.is_absolute() && p.exists()
+    });
+    let name = |f: &String| std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
+    (there, gone.iter().map(name).collect())
+}
+
+/// The model of a chat (`own`: the one it has). While nothing was said in it
+/// (`empty`) that is the main model, by name, so that it stays with the chat when
+/// another one becomes the main model later. `None`: what the defaults say.
+fn preset_of(cfg: &punibot_core::config::Config, own: Option<String>, empty: bool) -> Option<String> {
+    if empty {
+        return punibot_core::config::main_model(cfg);
+    }
+    own.filter(|p| cfg.agents.defaults.model_presets.contains_key(p))
+}
+
+/// The folders that were chosen for new chats since the start. A chat in one of
+/// them has none of its own: it goes along when another one is chosen.
+#[derive(Default)]
+struct GivenFolders(Vec<String>);
+
+impl GivenFolders {
+    /// The settings at the start, and after each change.
+    fn note(&mut self, cfg: &punibot_core::config::Config) {
+        // (PUNI's own folder too: `/restart` may bring another one.)
+        for folder in [cfg.agents.defaults.project_folder.trim(), cfg.agents.defaults.workspace.as_str()] {
+            if !folder.is_empty() && !self.0.iter().any(|f| f == folder) {
+                self.0.push(folder.to_string());
+            }
+        }
+    }
+
+    /// The user picked it for a chat, which keeps it from now on.
+    fn picked(&mut self, folder: &str) {
+        self.0.retain(|f| f != folder);
+    }
+}
+
+/// Whether a pairing request pops up by itself. One that has waited for a day
+/// stands in Settings → Channels, or it would come up again with every start.
+fn pops_up(request: &serde_json::Value, now: f64) -> bool {
+    request["created_at"].as_f64().is_some_and(|at| now - at < 86_400.0)
+}
+
+/// Whether this text becomes a message when it is sent. Most commands only
+/// answer, or switch something: they take the place of no older message.
+fn becomes_a_message(text: &str) -> bool {
+    let (head, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    match head {
+        "/init" | "/review" => true,
+        "/goal" => !rest.trim().is_empty(),
+        "/plan" => plan_mode::gives_task(text),
+        "/crew" => punibot_core::crew::is_ai_subcommand(rest).is_some(),
+        "/theme" => punibot_core::theme::is_request(rest),
+        // These are commands only when they stand alone (`commands::submit`).
+        "/new" | "/stop" | "/cancel_goal" | "/status" | "/dream" | "/dream-log" | "/usage" | "/todos" | "/commands" | "/agents" | "/restart" | "/help" => !rest.trim().is_empty(),
+        _ => !text.starts_with('!') && !commands::COMMANDS.iter().any(|(c, _)| *c == head),
+    }
 }
 
 /// Cached grouped sidebar indices, rebuilt only when `sessions_rev`, `search`, or the calendar day changes.
@@ -99,9 +249,10 @@ pub struct PunibotApp {
     search_hits: (String, Vec<Hit>),
     search_result: Arc<Mutex<Option<(String, Vec<Hit>)>>>,
     searching: bool,
-    running: HashSet<String>,
-    /// How long the turn of each running chat has worked (for "12 s" next to Thinking).
-    run_started: HashMap<String, RunClock>,
+    running: Running,
+    /// What the chats at work are writing and running just now, which is in no
+    /// history yet: one that is opened then shows it from its beginning.
+    live: HashMap<String, Live>,
     /// The models to pick from under the composer, by provider.
     models: crate::model_menu::ModelMenu,
 
@@ -111,6 +262,14 @@ pub struct PunibotApp {
     last_font_check: (usize, u64),
     focus_composer: bool,
     attachments: Vec<String>,
+    /// Those that lay there when "Hey PUNI" was heard: whoever calls from
+    /// elsewhere does not talk about them.
+    before_call: Vec<String>,
+    given_folders: GivenFolders,
+    /// The pencil: an older message of the open chat is being changed in the
+    /// composer, and what there is to say about that.
+    editing: Option<Editing>,
+    edit_note: Option<EditNote>,
     /// Pictures pasted with Ctrl+V, written to PNG files on a thread of their own.
     pasted: Arc<Mutex<Vec<Result<String, String>>>>,
     /// Ctrl+V was down last frame (for files copied in Explorer).
@@ -179,6 +338,8 @@ pub struct PunibotApp {
     heard_shown: Option<String>,
     /// The loaded background picture and the path it came from.
     background: Option<(String, egui::TextureHandle)>,
+    /// Quick Remote QR button & popover state in the chat header.
+    remote_quick: crate::remote_page::RemoteQuick,
     /// The context inspector window is open.
     context_open: bool,
     /// Interactive 2D mascot in the bottom-right corner.
@@ -277,6 +438,36 @@ impl RunClock {
     fn elapsed(&self) -> std::time::Duration {
         let waited = self.waited + self.waiting_since.map(|s| s.elapsed()).unwrap_or_default();
         self.started.elapsed().saturating_sub(waited)
+    }
+}
+
+/// The chats a turn runs in, and how long each has worked (for "12 s" next to
+/// Thinking). Turns of channel chats run under the whole key; here they stand
+/// by the chat id the list of chats has.
+#[derive(Default)]
+struct Running(HashMap<String, RunClock>);
+
+impl Running {
+    fn contains(&self, chat_id: &str) -> bool {
+        self.0.contains_key(chat_id)
+    }
+
+    fn begins(&mut self, id: &str) {
+        self.0.entry(chat_id_from_key(id).to_string()).or_insert_with(RunClock::new);
+    }
+
+    fn ends(&mut self, id: &str) {
+        self.0.remove(chat_id_from_key(id));
+    }
+
+    /// The turns there are now ([`sessions::running`]): not what the list of
+    /// chats says, which lacks temporary and archived chats and a new one
+    /// whose row is not written yet.
+    fn are(&mut self, at_work: &HashSet<String>) {
+        self.0.retain(|c, _| at_work.contains(c));
+        for c in at_work {
+            self.begins(c);
+        }
     }
 }
 
@@ -416,6 +607,8 @@ impl PunibotApp {
 
         let chat_id = rt.block_on(sessions::new_chat(&state, None));
         let scope = rt.block_on(sessions::scope_for(&state, &chat_id));
+        let mut given_folders = GivenFolders::default();
+        given_folders.note(&*rt.block_on(state.config.read()));
         let talk = crate::talk::Talk::new(&rt, state.clone(), ctx.clone());
         let mut app = Self {
             state,
@@ -437,8 +630,8 @@ impl PunibotApp {
             search_hits: Default::default(),
             search_result: Default::default(),
             searching: false,
-            running: HashSet::new(),
-            run_started: HashMap::new(),
+            running: Running::default(),
+            live: HashMap::new(),
             models: Default::default(),
             chat: Chat {
                 key: local_session_key(&chat_id),
@@ -451,12 +644,18 @@ impl PunibotApp {
                 goal: None,
                 modes: Default::default(),
                 effort: None,
+                reach: HISTORY,
+                older: false,
             },
             thread_cache: ThreadViewCache::default(),
             composer: String::new(),
             last_font_check: (0, 0),
             focus_composer: true,
             attachments: Vec::new(),
+            before_call: Vec::new(),
+            given_folders,
+            editing: None,
+            edit_note: None,
             pasted: Default::default(),
             paste_down: false,
             md_cache: CommonMarkCache::default(),
@@ -499,6 +698,7 @@ impl PunibotApp {
             talk,
             heard_shown: None,
             background: None,
+            remote_quick: Default::default(),
             context_open: false,
             mascot: crate::mascot::Mascot::new(),
             reveal: HashMap::new(),
@@ -575,7 +775,7 @@ impl PunibotApp {
         if self.show_archived {
             list.extend(self.rt.block_on(sessions::list(&self.state, true)));
         }
-        self.running = list.iter().filter(|s| s.running).map(|s| s.chat_id.clone()).collect();
+        self.running.are(&self.rt.block_on(sessions::running(&self.state)));
         for s in &list {
             crate::fonts::ensure_for(&self.ctx, &s.title);
         }
@@ -586,17 +786,34 @@ impl PunibotApp {
     pub fn reload_presets(&mut self) {
         let cfg = self.rt.block_on(async { self.state.config.read().await.clone() });
         self.models.reload(&cfg);
-        if self.chat.preset.as_ref().is_some_and(|p| !self.models.has(p)) {
-            self.chat.preset = None;
+        self.chat.preset = preset_of(&cfg, self.chat.preset.take(), self.is_empty_chat());
+    }
+
+    /// Settings were saved: a chat nothing was said in yet works in the folder
+    /// that is chosen for new chats now.
+    fn follow_folder(&mut self) {
+        let cfg = self.rt.block_on(async { self.state.config.read().await.clone() });
+        self.given_folders.note(&cfg);
+        if self.chat.external || self.chat.temporary || !self.is_empty_chat() {
+            return;
+        }
+        let scope = self.chat.scope.for_next_chat(&cfg, &self.given_folders.0);
+        if scope != self.chat.scope {
+            self.rt.block_on(sessions::set_scope(&self.state, &self.chat.chat_id, scope.clone()));
+            self.chat.scope = scope;
         }
     }
 
     fn reload_thread(&mut self) {
-        let events = self.rt.block_on(sessions::thread_events(&self.state, &self.chat.key, 600));
+        // One more than is shown tells whether there are older ones.
+        let mut events = self.rt.block_on(sessions::thread_events(&self.state, &self.chat.key, self.chat.reach + 1));
+        let more = if self.chat.temporary { 0 } else { events.len().saturating_sub(self.chat.reach) };
+        self.chat.older = more > 0;
+        events.drain(..more);
         self.chat.thread = if events.is_empty() && self.chat.external {
             Thread::from_messages(&self.rt.block_on(sessions::messages(&self.state, &self.chat.key)))
         } else {
-            Thread::from_events(&events)
+            Thread::at_work(&events, self.live.get(&self.chat.chat_id), sessions::queued(&self.state, &self.chat.chat_id))
         };
         for item in &self.chat.thread.items {
             crate::fonts::ensure_for(&self.ctx, item.text());
@@ -610,6 +827,38 @@ impl PunibotApp {
         } else {
             sessions::goal(&self.state, &self.chat.key)
         };
+        // An edit outlives this, unless its message is what has gone.
+        if self.editing.as_ref().is_some_and(|e| e.key == self.chat.key && !sessions::has_message(&self.state, &e.key, e.at_ms, &e.text)) {
+            self.edit_is_gone();
+        }
+    }
+
+    /// Reads a longer part of the history; what was at the top stays there.
+    fn show_older(&mut self) {
+        let history = self.rt.block_on(sessions::thread_events(&self.state, &self.chat.key, usize::MAX));
+        self.chat.reach += HISTORY;
+        let added = if let Some((added, older)) = self.chat.thread.put_before(&history, HISTORY) {
+            self.chat.older = older;
+            for item in &self.chat.thread.items[..added] {
+                crate::fonts::ensure_for(&self.ctx, item.text());
+            }
+            added
+        } else {
+            let before = self.chat.thread.items.len();
+            self.reload_thread();
+            self.chat.thread.items.len().saturating_sub(before)
+        };
+        self.scroll_to_item = Some(added);
+        // Aimed at more than once, as in a chat that has just been opened.
+        self.drawn.1 = 0;
+        // They were there before: none of them is news, nor fades in as such.
+        if let Some(d) = self.detached.as_mut() {
+            d.at += added;
+        }
+        self.appear = (self.chat.key.clone(), self.chat.thread.items.len(), HashMap::new());
+        self.prompt_cursor = None;
+        self.hover_item = None;
+        self.copied_feedback = None;
     }
 
     fn open_session(&mut self, s: &SessionSummary) {
@@ -617,6 +866,12 @@ impl PunibotApp {
         self.page = None;
         self.settings = None;
         self.middle_scroll.cancel();
+        // The same chat once more (a click on its notification) keeps what is
+        // being written in it.
+        if s.key != self.chat.key {
+            self.leave_edit();
+            self.attachments.clear();
+        }
         let external = !s.key.starts_with(LOCAL_SESSION_PREFIX);
         let scope = self.rt.block_on(self.state.resolve_session_scope(&s.key, &s.chat_id));
         self.discard_temporary();
@@ -633,12 +888,13 @@ impl PunibotApp {
             goal: None,
             modes: Default::default(),
             effort: None,
+            reach: if s.key == self.chat.key { self.chat.reach } else { HISTORY },
+            older: false,
         };
         self.reload_thread();
         self.subagents.clear();
         self.subagents_at = None;
         self.subagent_open = None;
-        self.attachments.clear();
         self.focus_composer = true;
         // A chat imported from another CLI is brought up to date with it.
         if !external && punibot_core::coding::foreign::is_imported(&self.state, &s.key) {
@@ -667,26 +923,30 @@ impl PunibotApp {
         self.page = None;
         self.settings = None;
         self.middle_scroll.cancel();
+        self.leave_edit();
         self.discard_temporary();
         let chat_id = if temporary {
             self.rt.block_on(sessions::new_temporary_chat(&self.state))
         } else {
             // Keep the folder of the chat the user was in.
-            let scope = (!self.chat.external && !self.chat.temporary).then(|| self.chat.scope.clone());
+            let scope = (!self.chat.external && !self.chat.temporary).then(|| self.rt.block_on(async { self.chat.scope.for_next_chat(&*self.state.config.read().await, &self.given_folders.0) }));
             self.rt.block_on(sessions::new_chat(&self.state, scope))
         };
         let scope = self.rt.block_on(sessions::scope_for(&self.state, &chat_id));
+        let preset = self.rt.block_on(async { preset_of(&*self.state.config.read().await, None, true) });
         self.chat = Chat {
             key: local_session_key(&chat_id),
             chat_id,
             temporary,
             external: false,
             scope,
-            preset: self.chat.preset.clone(),
+            preset,
             thread: Thread::default(),
             goal: None,
             modes: Default::default(),
             effort: None,
+            reach: HISTORY,
+            older: false,
         };
         self.attachments.clear();
         self.subagents.clear();
@@ -695,24 +955,134 @@ impl PunibotApp {
         self.focus_composer = true;
     }
 
+    fn take_composed(&mut self) -> Composed {
+        Composed { text: std::mem::take(&mut self.composer), files: std::mem::take(&mut self.attachments) }
+    }
+
+    fn put_composed(&mut self, c: Composed) {
+        (self.composer, self.attachments) = (c.text, c.files);
+    }
+
+    /// The files of a message that comes back into the composer. Those that are
+    /// gone are named above it.
+    fn files_again(&mut self, files: Vec<String>) -> Vec<String> {
+        let (there, gone) = still_there(files);
+        if !gone.is_empty() {
+            self.edit_note = Some(EditNote::FilesGone(gone));
+        }
+        there
+    }
+
+    /// The pencil: the words and files of an older message go into the composer.
+    /// Nothing is removed before the new one is sent.
+    fn begin_edit(&mut self, text: String, files: Vec<String>, at_ms: i64) {
+        self.focus_composer = true;
+        if self.editing.as_ref().is_some_and(|e| e.at_ms == at_ms && e.text == text) {
+            return;
+        }
+        self.leave_edit();
+        let files = self.files_again(files);
+        let before = self.take_composed();
+        self.put_composed(Composed { text: text.clone(), files: files.clone() });
+        self.editing = Some(Editing { key: self.chat.key.clone(), at_ms, text, files, before });
+    }
+
+    /// "Huỷ", Esc: the older message stays as it is, and what had stood in the
+    /// composer comes back.
+    fn cancel_edit(&mut self) {
+        self.edit_note = None;
+        if let Some(e) = self.editing.take() {
+            self.put_composed(e.before);
+            self.focus_composer = true;
+        }
+    }
+
+    /// The edit ends because something else begins: nothing is removed, and
+    /// nothing typed is lost. False when there was none.
+    fn leave_edit(&mut self) -> bool {
+        self.edit_note = None;
+        let Some(e) = self.editing.take() else { return false };
+        let now = self.take_composed();
+        self.put_composed(e.unsent(now));
+        true
+    }
+
+    /// The older message is not in the chat any more. What stands in the
+    /// composer may be all that is left of it.
+    fn edit_is_gone(&mut self) {
+        if let Some(e) = self.editing.take() {
+            let now = self.take_composed();
+            self.put_composed(now.and(e.before));
+            self.edit_note = Some(EditNote::Gone);
+        }
+    }
+
     fn send(&mut self) {
-        self.send_with(false);
+        let text = self.composer.trim().to_string();
+        let Some(e) = self.editing.as_ref().filter(|_| !text.is_empty() || !self.attachments.is_empty()) else {
+            return self.send_with(false, false);
+        };
+        // Only now, and only for a message that takes its place, does the older
+        // one go with all that follows it.
+        let replaces = becomes_a_message(&text);
+        if replaces {
+            let made_room = if self.running.contains(&self.chat.chat_id) { Truncated::Busy } else { self.rt.block_on(sessions::truncate_from(&self.state, &e.key, e.at_ms, &e.text)) };
+            match made_room {
+                Truncated::Done => {}
+                Truncated::Busy => {
+                    self.edit_note = Some(EditNote::Busy);
+                    return;
+                }
+                Truncated::Gone => return self.edit_is_gone(),
+                Truncated::Failed => {
+                    self.edit_note = Some(EditNote::Failed);
+                    return;
+                }
+            }
+        }
+        let before = self.editing.take().map(|e| e.before).unwrap_or_default();
+        if replaces {
+            self.reload_thread();
+            self.chat.thread.clear_interrupted();
+        }
+        self.send_with(false, replaces);
+        self.put_composed(before);
     }
 
     /// Sends what was said into the microphone: the answer is read aloud.
     fn send_spoken(&mut self, text: &str) {
-        if !self.composer.trim().is_empty() {
-            self.composer.push(' ');
+        // A chat of a channel is only read here: the words begin a chat of their
+        // own, behind the page or the settings that may be open.
+        if self.chat.external {
+            let (page, settings) = (self.page, self.settings.take());
+            self.start_new_chat(false);
+            (self.page, self.settings) = (page, settings);
         }
-        self.composer.push_str(text.trim());
-        self.send_with(true);
+        // It is a message of its own: neither an older one that is being changed
+        // nor a draft goes out with it. They wait in the composer. Only files
+        // that were attached there and then talked about go along.
+        let editing = self.leave_edit();
+        let composed = self.take_composed();
+        let others = if editing {
+            composed.files.clone()
+        } else if self.talk.was_called() {
+            self.before_call.clone()
+        } else {
+            Vec::new()
+        };
+        let (said, stays) = composed.spoken(text, &others);
+        self.put_composed(said);
+        self.send_with(true, false);
+        self.put_composed(stays);
     }
 
-    fn send_with(&mut self, voice: bool) {
+    /// `replaces`: it takes the place of an older message.
+    fn send_with(&mut self, voice: bool, replaces: bool) {
         let text = self.composer.trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
+        self.edit_note = None;
         self.guiding = None;
         // The user follows the turn they start.
         self.detached = None;
@@ -732,11 +1102,13 @@ impl PunibotApp {
         }
         self.docks.hand_over(&self.chat.chat_id);
         let is_goal = (text.starts_with("/goal ") && text.len() > 6) || plan_mode::gives_task(&text);
-        if (text.starts_with('/') || text.starts_with('!')) && !is_goal {
-            // Commands are not stored, so echo them locally.
-            self.chat.thread.push_user_echo(text.clone());
-        }
         let is_command = (text.starts_with('/') || text.starts_with('!')) && !is_goal;
+        if is_command || replaces && !is_goal {
+            // Commands are not stored, so echo them locally. And until a message
+            // is there that replaces the first one, the chat would look like a
+            // new one, with the home screen.
+            self.chat.thread.push_user_echo(text.clone(), self.attachments.clone());
+        }
         let speak = self.talk.config().speak_replies.clone();
         if !is_command && !self.chat.external && ((voice && speak != "off") || speak == "all") {
             self.talk.begin_reply(&self.chat.chat_id);
@@ -780,12 +1152,7 @@ impl PunibotApp {
     fn apply_item_action(&mut self, action: ItemAction) {
         match action {
             ItemAction::Copy(text) => self.ctx.copy_text(text),
-            ItemAction::Edit(text, created_at_ms) => {
-                self.rt.block_on(sessions::truncate_from(&self.state, &self.chat.key, created_at_ms));
-                self.reload_thread();
-                self.composer = text;
-                self.focus_composer = true;
-            }
+            ItemAction::Edit(text, files, at_ms) => self.begin_edit(text, files, at_ms),
             ItemAction::Fork(until) => {
                 if let Some(id) = self.rt.block_on(sessions::fork(&self.state, &self.chat.key, until)) {
                     self.open_chat_id(&id);
@@ -823,14 +1190,34 @@ impl PunibotApp {
 
     fn handle_events(&mut self, ctx: &egui::Context) {
         if self.lagged.swap(false, Ordering::SeqCst) {
+            // Words and ends of it are among what was missed.
+            self.live.clear();
             self.reload_sessions();
             self.reload_thread();
         }
         let mut sessions_dirty = false;
+        let mut config_dirty = false;
         while let Ok(ev) = self.events_rx.try_recv() {
             let parsed = ev.parsed();
+            if let Some(c) = &ev.chat_id {
+                match &parsed {
+                    AgentEvent::TurnEnd { .. } | AgentEvent::GoalStatus { .. } | AgentEvent::HistoryInvalidated => {
+                        self.live.remove(c);
+                    }
+                    AgentEvent::Delta { .. } | AgentEvent::ReasoningDelta { .. } | AgentEvent::Message { .. } => self.live.entry(c.clone()).or_default().note(&parsed, &ev.payload),
+                    _ => {
+                        if let Some(live) = self.live.get_mut(c) {
+                            live.note(&parsed, &ev.payload);
+                        }
+                    }
+                }
+            }
             if ev.payload.get("event").and_then(serde_json::Value::as_str) == Some("pairing_changed") {
                 self.pairing_dirty = true;
+            }
+            // `/restart` read config.json again.
+            if ev.payload.get("event").and_then(serde_json::Value::as_str) == Some("config_changed") {
+                config_dirty = true;
             }
             // An imported chat got what was said in the other CLI since.
             if ev.payload.get("event").and_then(serde_json::Value::as_str) == Some("thread_synced") && ev.chat_id.as_deref() == Some(self.chat.chat_id.as_str()) && !self.running.contains(&self.chat.chat_id) {
@@ -901,13 +1288,15 @@ impl PunibotApp {
                         self.mascot.on_tool_activity("edit_file");
                     }
                 }
+                // An answer that breaks off is none to read out or to tell of.
+                AgentEvent::StreamEnd { cut: true, .. } => {}
                 // Text that pauses for tool calls: the turn is doing work.
                 AgentEvent::StreamEnd { resuming: true, .. } => {
                     if let Some(c) = ev.chat_id.as_deref() {
                         self.talk.on_tool(c);
                     }
                 }
-                AgentEvent::StreamEnd { stream_id, text, resuming: false } => {
+                AgentEvent::StreamEnd { stream_id, text, resuming: false, .. } => {
                     if let Some(c) = &ev.chat_id {
                         self.last_answer.insert(c.clone(), punibot_core::tts::strip_audio_tags(text).into_owned());
                         self.talk.on_final_answer(c, stream_id, text);
@@ -1010,16 +1399,21 @@ impl PunibotApp {
                     }
                     if let Some(c) = &ev.chat_id {
                         if status == "running" {
-                            self.running.insert(c.clone());
-                            self.run_started.entry(c.clone()).or_insert_with(RunClock::new);
+                            self.running.begins(c);
                         } else {
-                            self.running.remove(c);
-                            self.run_started.remove(c);
+                            self.running.ends(c);
+                            // What an edit had to wait for is over.
+                            if *c == self.chat.chat_id && matches!(self.edit_note, Some(EditNote::Busy)) {
+                                self.edit_note = None;
+                            }
                         }
                     }
                     sessions_dirty = true;
                 }
+                // `/model`, or a pick on the phone. The main model may be another one too.
+                AgentEvent::ChatModel { .. } => self.reload_presets(),
                 AgentEvent::ThemeChanged => self.sync_theme(ctx, true),
+                AgentEvent::RemoteChanged => ctx.request_repaint(),
                 _ => {}
             }
             if ev.chat_id.as_deref() == Some(self.chat.chat_id.as_str()) {
@@ -1033,6 +1427,7 @@ impl PunibotApp {
                         AgentEvent::GoalState { goal } => self.chat.goal = serde_json::from_value(goal.clone()).ok(),
                         AgentEvent::PlanMode { on, asking } => self.chat.modes = plan_mode::Modes { planning: *on, asking: *asking },
                         AgentEvent::ChatEffort { effort } => self.chat.effort = effort.clone(),
+                        AgentEvent::ChatModel { preset } => self.chat.preset = preset.clone().filter(|p| self.models.has(p)),
                         AgentEvent::ApprovalRequest { .. } | AgentEvent::QuestionRequest { .. } | AgentEvent::QuestionResolved { .. } | AgentEvent::Plan { .. } => {
                             crate::fonts::ensure_for(&self.ctx, &ev.payload.to_string());
                         }
@@ -1047,6 +1442,11 @@ impl PunibotApp {
                     }
                 }
             }
+        }
+        if config_dirty {
+            self.reload_presets();
+            self.follow_folder();
+            self.talk.reload_config(&self.state);
         }
         if sessions_dirty {
             self.reload_sessions();
@@ -1533,6 +1933,9 @@ impl PunibotApp {
             ui.close();
         }
         if style::menu_action(ui, if s.archived { Icon::ARCHIVE_RESTORE } else { Icon::ARCHIVE }, if s.archived { t.unarchive } else { t.archive }, false).clicked() {
+            if !s.archived && s.key == self.chat.key {
+                self.leave_edit();
+            }
             self.rt.block_on(sessions::set_archived(&self.state, &s.key, !s.archived));
             ui.close();
         }
@@ -1568,12 +1971,19 @@ impl PunibotApp {
             }
             let title = self.sessions.iter().find(|s| s.key == self.chat.key).map(|s| s.display_title()).unwrap_or_default();
             if !title.is_empty() {
-                let room = (ui.available_width() - 250.0).max(60.0);
+                let room = (ui.available_width() - 286.0).max(60.0);
                 ui.allocate_ui_with_layout(egui::vec2(room, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(style::strong(title, 14.0).color(p.fg)).truncate());
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let open_remote = self.remote_quick.show_header_button(ui, &self.prefs.language, &self.rt, &self.state);
+                if open_remote {
+                    self.open_settings();
+                    if let Some(win) = self.settings.as_mut() {
+                        win.show_remote();
+                    }
+                }
                 if !self.chat.external {
                     if temp_button(ui, t.temp_chat, self.chat.temporary).clicked() {
                         self.start_new_chat(!self.chat.temporary);
@@ -2029,6 +2439,7 @@ impl PunibotApp {
         let mut action: Option<ItemAction> = None;
         let mut copied_idx: Option<usize> = None;
         let mut resume = false;
+        let mut show_older = false;
         let hovered_prev = self.hover_item;
         let mut hovered_now: Option<usize> = None;
         let editable = !self.chat.external && !self.chat.temporary;
@@ -2135,10 +2546,10 @@ impl PunibotApp {
         if running && quiet_for < 0.5 {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(0.5 - quiet_for));
         }
-        if let Some(clock) = self.run_started.get_mut(&self.chat.chat_id) {
+        if let Some(clock) = self.running.0.get_mut(&self.chat.chat_id) {
             clock.set_waiting(waits || undecided);
         }
-        let worked = self.run_started.get(&self.chat.chat_id).map(RunClock::elapsed);
+        let worked = self.running.0.get(&self.chat.chat_id).map(RunClock::elapsed);
         let thinking_detail = worked.filter(|d| d.as_secs() >= 2).map(|d| elapsed_label(t, d));
         if let (true, Some(d)) = (show_thinking, worked) {
             style::repaint_next_second(ui.ctx(), d);
@@ -2239,6 +2650,10 @@ impl PunibotApp {
                             ui.set_width(width);
                             ui.set_max_width(width);
                             ui.add_space(10.0);
+                        if self.chat.older {
+                            show_older = ui.vertical_centered(|ui| style::pill_with(ui, Some(Icon::HISTORY), t.older_messages, true, false).clicked()).inner;
+                            ui.add_space(8.0);
+                        }
                         let mut idx = 0;
                         while idx < items_len {
                             if let Some(len) = self.thread_cache.runs[idx] {
@@ -2450,9 +2865,9 @@ impl PunibotApp {
                                                             copied_idx = Some(idx);
                                                         }
                                                         if editable && !running {
-                                                            if let Item::User { text, created_at_ms, .. } = item {
+                                                            if let Item::User { text, attachments, created_at_ms } = item {
                                                                 if *created_at_ms > 0 && style::icon_button_sized(&mut bar_ui, Icon::PENCIL, t.edit_resend, 24.0, false).clicked() {
-                                                                    action = Some(ItemAction::Edit(text.clone(), *created_at_ms));
+                                                                    action = Some(ItemAction::Edit(text.clone(), attachments.clone(), *created_at_ms));
                                                                 }
                                                             }
                                                             if style::icon_button_sized(&mut bar_ui, Icon::FORK, t.fork_here, 24.0, false).clicked() {
@@ -2599,6 +3014,9 @@ impl PunibotApp {
         }
         if resume {
             self.resume();
+        }
+        if show_older {
+            self.show_older();
         }
         if let Some(a) = action {
             self.apply_item_action(a);
@@ -2911,11 +3329,15 @@ impl PunibotApp {
         ui.add_space(4.0);
         if let Some((id, edit)) = take {
             // Gone only if the turn had not read it yet; else it is in the chat.
-            if let Some(text) = punibot_core::agent::unqueue(&self.state, &self.chat.chat_id, &id) {
+            if let Some(input) = punibot_core::agent::unqueue(&self.state, &self.chat.chat_id, &id) {
                 self.chat.thread.queued.retain(|(q, _)| *q != id);
                 self.chat.thread.revision = self.chat.thread.revision.wrapping_add(1);
                 if edit {
-                    self.composer = if self.composer.trim().is_empty() { text } else { format!("{text}\n{}", self.composer) };
+                    self.leave_edit();
+                    let text = input.as_typed();
+                    let files = self.files_again(input.attachments);
+                    let now = self.take_composed();
+                    self.put_composed(Composed { text, files }.and(now));
                     self.focus_composer = true;
                 }
             }
@@ -3046,9 +3468,12 @@ impl PunibotApp {
             return;
         }
 
+        // (Asking starts a program: only while Crew is in use.)
+        let last = self.crew_dock_members.lock().unwrap().as_ref().map(|m| !m.is_empty());
         let should_poll = self
             .crew_dock_last
-            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(4));
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(4))
+            && punibot_core::crew::worth_asking(last);
         let busy = *self.crew_dock_busy.lock().unwrap();
         if should_poll && !busy {
             if let Ok(cfg) = self.state.config.try_read().map(|c| c.clone()) {
@@ -3058,16 +3483,13 @@ impl PunibotApp {
                 let busy_flag = self.crew_dock_busy.clone();
                 let ctx = ui.ctx().clone();
                 self.rt.spawn(async move {
-                    let running = if punibot_core::crew::detect_runtime(&cfg).binary.is_some() {
-                        punibot_core::crew::list_members(&cfg, true)
-                            .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|m| m.running)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                    let mut members = punibot_core::crew::list_members(&cfg, true).await;
+                    // One failure says nothing about who is running.
+                    if members.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                        members = punibot_core::crew::list_members(&cfg, true).await;
+                    }
+                    let running = members.unwrap_or_default().into_iter().filter(|m| m.running).collect();
                     *out.lock().unwrap() = Some(running);
                     *busy_flag.lock().unwrap() = false;
                     ctx.request_repaint();
@@ -3134,7 +3556,8 @@ impl PunibotApp {
             let requests = payload["requests"].as_array().cloned().unwrap_or_default();
             let live: HashSet<String> = requests.iter().filter_map(|r| r["code"].as_str().map(str::to_string)).collect();
             self.pairing_popups.retain(|r| r["code"].as_str().is_some_and(|c| live.contains(c)));
-            for r in requests {
+            let now = chrono::Utc::now().timestamp() as f64;
+            for r in requests.into_iter().filter(|r| pops_up(r, now)) {
                 let code = r["code"].as_str().unwrap_or("").to_string();
                 if !code.is_empty() && self.pairing_seen.insert(code) {
                     self.pairing_popups.push(r);
@@ -3144,7 +3567,7 @@ impl PunibotApp {
         let Some(r) = self.pairing_popups.first().cloned() else { return };
         let t = self.t();
         let code = r["code"].as_str().unwrap_or("").to_string();
-        let mut done = false;
+        let (mut done, mut expired) = (false, false);
         egui::Window::new(t.pairing)
             .id(egui::Id::unique(("pairing-popup", code.clone())))
             .frame(style::dialog_frame(&ctx.global_style()))
@@ -3154,12 +3577,19 @@ impl PunibotApp {
             .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
             .show(ctx, |ui| {
                 style::dialog_title(ui, t.pairing, None);
+                // Approved too late: the card says so before it goes.
+                if r["expired"] == true {
+                    ui.label(crate::channels_page::expired_text(t, &r));
+                    ui.add_space(4.0);
+                    done = style::secondary_button(ui, None, t.close).clicked();
+                    return;
+                }
                 ui.label(t.pairing_request.replace("{channel}", r["channel"].as_str().unwrap_or("")).replace("{sender}", r["sender_id"].as_str().unwrap_or("")));
                 ui.label(RichText::new(&code).monospace().size(18.0).strong());
                 ui.horizontal(|ui| {
                     if style::primary_button(ui, Some(Icon::CHECK), t.approve).clicked() {
-                        let _ = punibot_core::pairing::approve_code(&code);
-                        done = true;
+                        expired = punibot_core::pairing::approve_code(&code).is_err();
+                        done = !expired;
                     }
                     if style::secondary_button(ui, None, t.deny).clicked() {
                         let _ = punibot_core::pairing::deny_code(&code);
@@ -3170,7 +3600,9 @@ impl PunibotApp {
                     }
                 });
             });
-        if done {
+        if expired {
+            self.pairing_popups[0]["expired"] = true.into();
+        } else if done {
             self.pairing_popups.remove(0);
         }
     }
@@ -3225,6 +3657,15 @@ impl PunibotApp {
         }
     }
 
+    /// Spoken words go into the composer, behind what stands there.
+    fn write_down(&mut self, words: &str) {
+        if !self.composer.trim().is_empty() {
+            self.composer.push(' ');
+        }
+        self.composer.push_str(words);
+        self.focus_composer = true;
+    }
+
     /// Every frame, even with the window hidden: the microphone's pause
     /// detection and transcript, "Hey PUNI", the mascot's lines and feelings,
     /// and the loudness of a spoken reply for her mouth.
@@ -3244,14 +3685,19 @@ impl PunibotApp {
             } else if self.talk.config().auto_send || self.talk.in_conversation() {
                 self.send_spoken(&text);
             } else {
-                if !self.composer.trim().is_empty() {
-                    self.composer.push(' ');
-                }
-                self.composer.push_str(&text);
-                self.focus_composer = true;
+                self.write_down(&text);
             }
         }
+        // Not sent by itself: its end is missing. (It is a message of its own,
+        // no part of an older one that is being changed.)
+        let unsent = self.talk.take_unsent();
+        if let Some(words) = &unsent {
+            self.leave_edit();
+            self.write_down(words);
+        }
         if self.talk.take_called() {
+            let draft = self.editing.iter().flat_map(|e| &e.before.files);
+            self.before_call = self.attachments.iter().chain(draft).cloned().collect();
             self.mascot.called();
         }
         self.talk.collect_errors();
@@ -3283,6 +3729,10 @@ impl PunibotApp {
             if let Some(p) = plain {
                 self.talk.error = Some(p.to_string());
             }
+        }
+        if let (Some(_), Some(e)) = (&unsent, self.talk.error.as_mut()) {
+            e.push(' ');
+            e.push_str(t.voice_unsent);
         }
         if let Some(e) = self.talk.take_new_error() {
             self.mascot.caption(&e);
@@ -3382,6 +3832,7 @@ impl PunibotApp {
                 self.focus_composer = true;
             }
         }
+        self.edit_bar(ui);
 
         let focus_t = ui.ctx().animate_bool_responsive(egui::Id::unique("composer-ring"), self.composer_focused);
         // The focused input: the hairline darkens a step and the card lifts
@@ -3456,8 +3907,10 @@ impl PunibotApp {
                 }
                 // Up in an empty composer: the last message, to send again or fix.
                 if resp.has_focus() && self.composer.is_empty() && ui.input(|i| i.key_pressed(Key::ArrowUp) && i.modifiers.is_none()) {
-                    if let Some(Item::User { text, .. }) = self.chat.thread.items.iter().rev().find(|i| matches!(i, Item::User { .. })) {
-                        self.composer = text.clone();
+                    if let Some(last) = Composed::last_sent(&self.chat.thread.items) {
+                        let files = self.files_again(last.files);
+                        let now = self.take_composed();
+                        self.put_composed(now.and(Composed { text: last.text, files }));
                         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
                             let end = egui::text::CCursor::new(self.composer.chars().count());
                             state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
@@ -3466,7 +3919,10 @@ impl PunibotApp {
                     }
                 }
                 self.composer_focused = resp.has_focus();
-                let enter = (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt);
+                // Not while the key is held down: what comes back into the composer
+                // behind an edited message would go out as well.
+                let enter = (resp.has_focus() || resp.lost_focus())
+                    && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. })) && !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt);
                 if self.talk.speaking() && style::icon_button(ui, Icon::SPEAKER_SLASH, t.stop_speaking).clicked() {
                     self.talk.stop_speaking();
                 }
@@ -3524,6 +3980,7 @@ impl PunibotApp {
                 if style::pill_with(ui, Some(Icon::FOLDER), &short, false, true).on_hover_text(format!("{}: {}\n{}", t.workspace, self.chat.scope.project_path, t.choose_folder)).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().set_directory(&self.chat.scope.project_path).pick_folder() {
                         let path = punibot_core::workspaces::clean_win_path(&dir);
+                        self.given_folders.picked(&path);
                         let scope = WorkspaceScope::new(&path, self.chat.scope.restrict_to_workspace);
                         self.rt.block_on(sessions::set_scope(&self.state, &self.chat.chat_id, scope));
                         self.chat.scope = self.rt.block_on(sessions::scope_for(&self.state, &self.chat.chat_id));
@@ -3545,6 +4002,54 @@ impl PunibotApp {
                 }
         });
         ui.add_space(4.0);
+    }
+
+    /// Right above the text: that an older message is being changed and what
+    /// sending it does, or why it did not go out.
+    fn edit_bar(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        let p = *style::palette(ui);
+        let editing = self.editing.is_some();
+        let note = self.edit_note.as_ref().map(|n| match n {
+            EditNote::FilesGone(names) => t.edit_files_gone.replace("{x}", &names.join(", ")),
+            EditNote::Busy => t.edit_busy.to_string(),
+            EditNote::Gone => t.edit_gone.to_string(),
+            EditNote::Failed => t.edit_failed.to_string(),
+        });
+        if !editing && note.is_none() {
+            return;
+        }
+        let mut close = false;
+        egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let font = egui::FontId::proportional(13.0);
+            // The text wraps beside the button.
+            let button = if editing { ui.painter().layout_no_wrap(t.cancel.to_string(), font.clone(), p.fg).size().x + 24.0 } else { 28.0 };
+            let part = |color| egui::TextFormat { color, font_id: font.clone(), ..Default::default() };
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = (ui.available_width() - 22.0 - button - 10.0).max(80.0);
+            if editing {
+                job.append(t.edit_bar, 0.0, part(p.body));
+            }
+            if let Some(n) = &note {
+                if editing {
+                    job.append("\n", 0.0, part(p.body));
+                }
+                job.append(n, 0.0, part(p.warn));
+            }
+            let text = ui.painter().layout_job(job);
+            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), text.size().y.max(28.0)), egui::Sense::hover());
+            let y = row.center().y;
+            icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(row.left() + 7.0, y), egui::vec2(14.0, 14.0)), if editing { Icon::PENCIL } else { Icon::INFO }, p.muted_fg);
+            ui.painter().galley(egui::pos2(row.left() + 22.0, y - text.size().y / 2.0), text, p.body);
+            let spot = egui::Rect::from_min_max(egui::pos2(row.right() - button, y - 14.0), egui::pos2(row.right(), y + 14.0));
+            let mut right = ui.new_child(egui::UiBuilder::new().id_salt("edit-bar").max_rect(spot).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            close = if editing { style::pill_with(&mut right, None, t.cancel, true, false).clicked() } else { style::icon_button(&mut right, Icon::X, t.close).clicked() };
+        });
+        ui.add_space(6.0);
+        if close {
+            self.cancel_edit();
+        }
     }
 
     fn open_settings(&mut self) {
@@ -3679,8 +4184,9 @@ impl PunibotApp {
 
     /// The keys every desktop chat app has: Ctrl+Tab / Ctrl+Shift+Tab to the
     /// next or previous chat in the sidebar's order, Ctrl+B to fold the
-    /// sidebar, Esc to stop the answer, Up in an empty composer for the last
-    /// message, Ctrl+/ for the list of them all.
+    /// sidebar, Esc to leave the edit of an older message or to stop the
+    /// answer, Up in an empty composer for the last message, Ctrl+/ for the
+    /// list of them all.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Tab));
         let next = !back && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Tab));
@@ -3737,8 +4243,13 @@ impl PunibotApp {
             || self.settings.is_some()
             || self.page.is_some()
             || docks::need(&self.chat.chat_id).is_some();
-        if running && !busy_elsewhere && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.stop();
+        if esc && !busy_elsewhere {
+            // What is being written comes first; once more, and the answer stops.
+            if self.editing.is_some() {
+                self.cancel_edit();
+            } else if running {
+                self.stop();
+            }
         }
     }
 
@@ -3861,6 +4372,18 @@ impl PunibotApp {
             }
         }
 
+        // config.json could not be read, or the settings could not be saved.
+        if let Some(text) = punibot_core::config::trouble() {
+            style::modal(ctx, "config-trouble").show(ctx, |ui| {
+                ui.set_width(440.0);
+                style::dialog_title(ui, t.settings, Some(&text));
+                style::dialog_footer(ui, |ui| {
+                    if style::primary_button(ui, None, "OK").clicked() {
+                        punibot_core::config::trouble_read();
+                    }
+                });
+            });
+        }
     }
     fn sync_theme(&mut self, ctx: &egui::Context, from_event: bool) {
         let resolved = punibot_core::theme::resolved_active();
@@ -4417,7 +4940,9 @@ fn draw_item(
                 job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                 let tip = if hint.is_empty() { name.as_str() } else { hint.as_str() };
                 ui.allocate_ui_with_layout(egui::vec2(room, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(job).selectable(false)).on_hover_text(tip);
+                    // (In a row a label takes the job's own width for none, and a long
+                    // command would push everything below it out of the window.)
+                    ui.add(egui::Label::new(job).selectable(false).truncate()).on_hover_text(tip);
                 });
                 if let Some(took) = &took {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4467,7 +4992,7 @@ fn draw_item(
                             toggle = true;
                         }
                         if !path.is_empty() && style::icon_button_sized(ui, Icon::EXTERNAL, t.open_file, 26.0, false).on_hover_text(path).clicked() {
-                            crate::platform::open(path);
+                            platform::open_file(path);
                         }
                     });
                 });
@@ -4539,7 +5064,7 @@ fn draw_item(
                         ui.data_mut(|d| d.insert_temp(chosen_id, !open));
                     }
                     if !plan.path.is_empty() && style::icon_button(ui, Icon::EXTERNAL, t.plan_open_file).clicked() {
-                        platform::open(&plan.path);
+                        platform::open_file(&plan.path);
                     }
                     if style::icon_button(ui, Icon::COPY, t.copy).clicked() {
                         ui.ctx().copy_text(plan.plan.clone());
@@ -4816,7 +5341,7 @@ impl eframe::App for PunibotApp {
         self.handle_events(ctx);
         self.voice_tick(ctx);
         // Every running chat's clock leaves out its waits, seen or not.
-        for (chat, clock) in self.run_started.iter_mut() {
+        for (chat, clock) in self.running.0.iter_mut() {
             clock.set_waiting(docks::need(chat).is_some());
         }
         // The open chat, on screen in a window in front, has been read.
@@ -4990,6 +5515,7 @@ impl eframe::App for PunibotApp {
                 }
                 if outcome.config_saved {
                     self.reload_presets();
+                    self.follow_folder();
                     self.talk.reload_config(&self.state);
                 }
                 if let Some((text, cfg)) = outcome.speak_test.clone() {
@@ -5064,7 +5590,7 @@ impl eframe::App for PunibotApp {
                 self.detached = None;
                 self.scroll_to_end = true;
                 self.docks.hand_over(&self.chat.chat_id);
-                self.chat.thread.push_user_echo(cmd.clone());
+                self.chat.thread.push_user_echo(cmd.clone(), Vec::new());
                 let input = UserInput {
                     chat_id: self.chat.chat_id.clone(),
                     text: cmd,
@@ -5211,6 +5737,173 @@ fn hit_row(ui: &mut egui::Ui, hit: &Hit, untitled: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn composed(text: &str, files: &[&str]) -> Composed {
+        Composed { text: text.into(), files: files.iter().map(|f| f.to_string()).collect() }
+    }
+
+    /// The chat is left, or something is spoken, while an older message is being
+    /// changed: what was typed stays, and what had stood there comes back.
+    #[test]
+    fn an_edit_that_is_not_sent_loses_no_words() {
+        let edit = |before: Composed| Editing { key: "websocket:a".into(), at_ms: 5, text: "dịch câu này".into(), files: vec!["C:\\a.png".into()], before };
+        let draft = composed("mai nhắc mình", &["C:\\b.pdf"]);
+        // Nobody touched it: it is still in the chat.
+        assert_eq!(edit(draft.clone()).unsent(composed("dịch câu này ", &["C:\\a.png"])), draft);
+        assert_eq!(edit(draft.clone()).unsent(composed("", &[])), draft);
+        // Changed words, or another file.
+        assert_eq!(edit(draft.clone()).unsent(composed("dịch cả đoạn", &["C:\\a.png"])), composed("dịch cả đoạn\nmai nhắc mình", &["C:\\a.png", "C:\\b.pdf"]));
+        assert_eq!(edit(Composed::default()).unsent(composed("dịch câu này", &["C:\\a.png", "C:\\c.png"])), composed("dịch câu này", &["C:\\a.png", "C:\\c.png"]));
+        // The same file is not attached twice.
+        assert_eq!(composed("a", &["C:\\b.pdf"]).and(draft), composed("a\nmai nhắc mình", &["C:\\b.pdf"]));
+    }
+
+    /// The Stop button, Esc and "Thinking" go by this in every chat, also in one
+    /// that no list of chats has.
+    #[test]
+    fn a_chat_at_work_stays_so_until_its_turn_ends() {
+        let ids = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<HashSet<String>>();
+        let mut running = Running::default();
+        running.begins("temporary");
+        let began = running.0["temporary"].started;
+        // The list of chats is read again in the same frame.
+        running.are(&ids(&["temporary", "another"]));
+        assert!(running.contains("temporary") && running.contains("another"));
+        assert_eq!(running.0["temporary"].started, began, "its clock goes on");
+        running.ends("temporary");
+        running.are(&ids(&["another"]));
+        assert!(!running.contains("temporary") && running.contains("another"));
+        running.are(&ids(&[]));
+        assert!(running.0.is_empty());
+        // A chat of a channel: its turn has the whole key, its row the part behind it.
+        running.begins("telegram:77");
+        assert!(running.contains("77"));
+        running.ends("telegram:77");
+        assert!(running.0.is_empty());
+    }
+
+    /// "Hey PUNI, mấy giờ rồi?" with a draft in the composer: the question goes
+    /// out alone, and the draft waits as it was.
+    #[test]
+    fn a_draft_does_not_go_out_with_spoken_words() {
+        let draft = composed("mai nhắc mình", &["C:\\b.pdf"]);
+        for others in [Vec::new(), draft.files.clone()] {
+            assert_eq!(draft.clone().spoken(" mấy giờ rồi ", &others), (composed("mấy giờ rồi", &[]), draft.clone()));
+        }
+        assert_eq!(Composed::default().spoken("mấy giờ rồi", &[]), (composed("mấy giờ rồi", &[]), Composed::default()));
+        // A picture that was attached to be talked about goes along, but not
+        // with a call from somewhere else.
+        let picture = composed(" ", &["C:\\a.png"]);
+        assert_eq!(picture.clone().spoken("đây là hoa gì", &[]), (composed("đây là hoa gì", &["C:\\a.png"]), composed(" ", &[])));
+        assert_eq!(picture.clone().spoken("mấy giờ rồi", &picture.files), (composed("mấy giờ rồi", &[]), picture.clone()));
+        // One that was pasted while they talked is what the next words are about.
+        let pasted = composed(" ", &["C:\\a.png", "C:\\b.png"]);
+        assert_eq!(pasted.spoken("hình này là gì", &picture.files), (composed("hình này là gì", &["C:\\b.png"]), picture));
+    }
+
+    /// Settings → "Default working folder": one is chosen, then another, then
+    /// none. A chat nothing was said in and the next one go along every time,
+    /// and a folder that was picked under the composer stays.
+    #[test]
+    fn a_chat_without_a_folder_of_its_own_follows_the_one_for_new_chats() {
+        let root = std::env::temp_dir().join(format!("puni-given-{}", std::process::id()));
+        let [home, first, second, own] = ["home", "dự án", "dự án 2", "riêng"].map(|n| {
+            std::fs::create_dir_all(root.join(n)).unwrap();
+            root.join(n).to_string_lossy().to_string()
+        });
+        let mut cfg = punibot_core::config::Config::default();
+        cfg.agents.defaults.workspace = home.clone();
+        let mut given = GivenFolders::default();
+        given.note(&cfg);
+        let (mut open, picked) = (WorkspaceScope::from_default(&cfg), WorkspaceScope::new(&own, true));
+        for (chosen, works_in) in [(&first, &first), (&second, &second), (&String::new(), &home), (&second, &second)] {
+            cfg.agents.defaults.project_folder = chosen.clone();
+            given.note(&cfg);
+            open = open.for_next_chat(&cfg, &given.0);
+            assert_eq!(&open.project_path, works_in);
+            assert_eq!(picked.for_next_chat(&cfg, &given.0), picked);
+        }
+        // Also one that new chats had before.
+        let picked = WorkspaceScope::new(&first, true);
+        assert_eq!(picked.for_next_chat(&cfg, &given.0).project_path, second);
+        given.picked(&first);
+        assert_eq!(picked.for_next_chat(&cfg, &given.0), picked);
+        // PUNI's own folder is another one now (config.json edited, `/restart`).
+        let before = WorkspaceScope::of_home(&cfg);
+        cfg.agents.defaults.workspace = root.join("nhà mới").to_string_lossy().to_string();
+        cfg.agents.defaults.project_folder.clear();
+        given.note(&cfg);
+        assert_eq!(before.for_next_chat(&cfg, &given.0), WorkspaceScope::of_home(&cfg));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_files_that_are_there_are_attached_again() {
+        let dir = std::env::temp_dir().join(format!("puni-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ảnh.png");
+        std::fs::write(&file, "x").unwrap();
+        let (file, moved) = (file.to_string_lossy().to_string(), dir.join("đã xoá.pdf").to_string_lossy().to_string());
+        // (Of a message of an old version only the name is known.)
+        let (there, gone) = still_there(vec![file.clone(), moved, "a.png".into()]);
+        assert_eq!((there, gone), (vec![file], vec!["đã xoá.pdf".to_string(), "a.png".to_string()]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Not the model of the chat that was open before it, and not the one that
+    /// was the main model when it was opened.
+    #[test]
+    fn a_new_chat_gets_the_main_model() {
+        let mut cfg = punibot_core::config::Config::default();
+        assert_eq!(preset_of(&cfg, None, true), None);
+        for name in ["nhanh", "mạnh"] {
+            cfg.agents.defaults.model_presets.insert(name.into(), Default::default());
+        }
+        cfg.agents.defaults.model_preset = Some("nhanh".into());
+        let of = |cfg: &punibot_core::config::Config, own: &str, empty: bool| preset_of(cfg, Some(own.to_string()), empty).unwrap_or_default();
+        assert_eq!((of(&cfg, "mạnh", true), of(&cfg, "mạnh", false)), ("nhanh".into(), "mạnh".into()));
+        // `/model mạnh`, or another main model saved in Settings.
+        cfg.agents.defaults.model_preset = Some("mạnh".into());
+        assert_eq!((of(&cfg, "nhanh", true), of(&cfg, "nhanh", false)), ("mạnh".into(), "nhanh".into()));
+        // The chat's model was removed there.
+        cfg.agents.defaults.model_presets.remove("nhanh");
+        assert_eq!(of(&cfg, "nhanh", false), "");
+    }
+
+    #[test]
+    fn a_command_that_only_answers_replaces_no_message() {
+        for text in ["dịch câu này", "", "/init", "/review lỗi bảo mật", "/goal viết báo cáo", "/plan đổi màu nút", "/lệnh-riêng x", "/crew run dọn dẹp", "/theme", "/theme xanh dương nhạt", "/theme tối màu xanh ngọc", "/status của tôi", "/help mình với"] {
+            assert!(becomes_a_message(text), "{text}");
+        }
+        for text in ["/status", "/new", "/goal", "/plan off", "/plan", "/model nhanh", "/crew status", "!dir", "/theme dark", "/theme Mặc định", "/theme dùng tokyo-night", "/theme tokyo-night", "/dream-log"] {
+            assert!(!becomes_a_message(text), "{text}");
+        }
+    }
+
+    /// Up in an empty composer: the last message with its files, behind those
+    /// that are attached already.
+    #[test]
+    fn the_last_message_comes_back_with_its_files() {
+        let said = |text: &str, files: &[&str]| Item::User { text: text.into(), attachments: files.iter().map(|f| f.to_string()).collect(), created_at_ms: 1 };
+        let answer = Item::Assistant { stream_id: String::new(), text: "Đây ạ.".into(), streaming: false };
+        let items = [said("chào", &["C:\\x.png"]), said("xem giúp mình", &["C:\\a.png", "C:\\b.pdf"]), answer];
+        let last = Composed::last_sent(&items).unwrap();
+        assert_eq!(composed("", &["C:\\b.pdf"]).and(last), composed("xem giúp mình", &["C:\\b.pdf", "C:\\a.png"]));
+        assert_eq!(Composed::last_sent(&[said("", &["C:\\a.png"])]), Some(composed("", &["C:\\a.png"])));
+        assert_eq!(Composed::last_sent(&items[2..]), None);
+    }
+
+    #[test]
+    fn an_old_pairing_request_does_not_pop_up() {
+        let made = |at: f64| serde_json::json!({ "code": "AB12-CD34", "channel": "email", "sender_id": "lan@example.com", "created_at": at });
+        assert!(pops_up(&made(1_000_000.0), 1_000_000.0) && pops_up(&made(1_000_000.0), 1_080_000.0));
+        assert!(!pops_up(&made(1_000_000.0), 1_086_400.0) && !pops_up(&serde_json::json!({ "code": "x" }), 0.0));
+        // Approved too late: both languages say whose code it was.
+        for lang in [crate::i18n::Lang::Vi, crate::i18n::Lang::En] {
+            let said = crate::channels_page::expired_text(tr(&lang), &made(0.0));
+            assert!(said.contains("AB12-CD34") && said.contains("lan@example.com") && said.contains("email") && !said.contains('{'), "{said}");
+        }
+    }
 
     /// A chat that is found by its title only can be seen and opened too.
     #[test]

@@ -52,6 +52,20 @@ async fn transcribe(state: &AppState, cfg: &Config, path: &Path) -> Result<Strin
     crate::media_ai::transcribe_audio_bytes(&state.http, cfg, &name, "", bytes).await
 }
 
+/// Drivers that call a chat direct, so that a stranger gets his code there,
+/// although others read along: a Linear session stands under an issue.
+const READ_BY_OTHERS: &[&str] = &["linear"];
+
+/// Whether this is the private chat of somebody the owner has let in as a
+/// person: approved by pairing, or with an entry of his own in `allowFrom`.
+/// Whoever is let in by `*` or along with a whole group can be anybody, and
+/// does not decide who else gets in.
+fn known_in_private(ctx: &ChannelContext, msg: &Inbound) -> bool {
+    let lists = [ctx.list("allowFrom"), ctx.list("dm.allowFrom")];
+    let own = |id: &str| id != "*" && (lists.iter().flatten().any(|a| a == id) || crate::pairing::is_approved(&ctx.name, id));
+    msg.is_dm && !READ_BY_OTHERS.contains(&ctx.name.as_str()) && (own(&msg.sender_id) || msg.authorization_id.as_deref().is_some_and(own))
+}
+
 pub(crate) async fn receive(ctx: &ChannelContext, channel: Arc<dyn Channel>, msg: Inbound) -> bool {
     let state = &ctx.state;
     let cfg = state.config.read().await.clone();
@@ -82,7 +96,8 @@ pub(crate) async fn receive(ctx: &ChannelContext, channel: Arc<dyn Channel>, msg
     let mut goal = false;
     let trimmed = text.trim().to_string();
     if trimmed.starts_with('/') {
-        match crate::commands::channel_command(state, &session_key, &trimmed).await {
+        let known = known_in_private(ctx, &msg).then_some((ctx.name.as_str(), msg.sender_id.as_str()));
+        match crate::commands::channel_command(state, &session_key, &trimmed, known).await {
             crate::commands::ChannelCommand::Reply(reply) => {
                 if !reply.trim().is_empty() {
                     let out = Outbound::text(target, reply, OutKind::Command);

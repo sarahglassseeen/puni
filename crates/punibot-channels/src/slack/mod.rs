@@ -2,9 +2,14 @@
 //! in, the Web API (bot token) sends replies, files and reactions.
 //! Ported from nanobot's `channels/slack/runtime.py` + `validation.py`.
 //!
-//! Access follows nanobot's channel-aware policy (`dm.*`, `groupPolicy`,
-//! `groupAllowFrom`); a non-empty `allowFrom` further limits who may talk
-//! to the bot. Hidden setting (for tests): `apiBase`.
+//! Access: people in `allowFrom` (for direct messages also `dm.allowFrom`;
+//! `*` is everybody) and those approved by pairing. A stranger who writes in
+//! private gets a pairing code, in a channel he is not answered. nanobot lets
+//! everybody in by default; here only `dm.policy: open` and `groupPolicy: open`
+//! do, and `groupPolicy: allowlist` in the channels of `groupAllowFrom`; a
+//! non-empty `allowFrom` still limits who may talk to the bot then. As on the
+//! other channels, `groupPolicy: mention` says when the bot answers, not whom.
+//! Hidden setting (for tests): `apiBase`.
 
 pub mod mrkdwn;
 use crate::ws;
@@ -92,7 +97,7 @@ pub(crate) struct Settings {
     group_allow_from: Vec<String>,
     group_require_mention: bool,
     dm_enabled: bool,
-    /// `open` (default) or `allowlist`.
+    /// `allowlist` (default) or `open`.
     dm_policy: String,
     dm_allow_from: Vec<String>,
 }
@@ -104,6 +109,10 @@ fn str_setting(ctx: &ChannelContext, key: &str, default: &str) -> String {
 
 impl Settings {
     fn from_ctx(ctx: &ChannelContext) -> Result<Self, String> {
+        let (allow_from, dm_allow_from) = (ctx.list("allowFrom"), ctx.list("dm.allowFrom"));
+        // Nobody gets in unseen, unless the owner says so: with this policy or with a `*`.
+        let everybody = allow_from.iter().chain(&dm_allow_from).any(|a| a == "*");
+        let dm_policy = ctx.str_or("dm.policy", if everybody { "open" } else { "allowlist" }).to_ascii_lowercase();
         let s = Self {
             bot_token: ctx.str("botToken"),
             app_token: ctx.str("appToken"),
@@ -113,13 +122,13 @@ impl Settings {
             done_emoji: str_setting(ctx, "doneEmoji", "white_check_mark"),
             include_thread_context: ctx.bool("includeThreadContext", true),
             thread_context_limit: ctx.int("threadContextLimit", 20),
-            allow_from: ctx.list("allowFrom"),
+            allow_from,
             group_policy: ctx.str_or("groupPolicy", "mention").to_ascii_lowercase(),
             group_allow_from: ctx.list("groupAllowFrom"),
             group_require_mention: ctx.bool("groupRequireMention", false),
             dm_enabled: ctx.bool("dm.enabled", true),
-            dm_policy: ctx.str_or("dm.policy", "open").to_ascii_lowercase(),
-            dm_allow_from: ctx.list("dm.allowFrom"),
+            dm_policy,
+            dm_allow_from,
         };
         if s.bot_token.is_empty() || s.app_token.is_empty() {
             return Err("Slack needs both the bot token (xoxb-…) and the app token (xapp-…).".into());
@@ -192,22 +201,24 @@ impl Api {
 
 /// The `allowFrom` list core checks for this message (`*` = everyone), or
 /// `None` when the message is dropped (DMs off, channel not allowlisted).
+/// Paired senders are allowed by core as well.
 pub(crate) fn allow_list(cfg: &Settings, channel_type: &str, chat_id: &str) -> Option<Vec<String>> {
-    let base = || if cfg.allow_from.is_empty() { vec!["*".to_string()] } else { cfg.allow_from.clone() };
+    // A policy that opens the door opens it for everybody, unless `allowFrom` names people.
+    let open = || if cfg.allow_from.is_empty() { vec!["*".to_string()] } else { cfg.allow_from.clone() };
     if channel_type == "im" {
         if !cfg.dm_enabled {
             return None;
         }
-        if cfg.dm_policy == "allowlist" {
-            // Paired senders are allowed by core as well.
-            return Some(cfg.dm_allow_from.iter().chain(&cfg.allow_from).filter(|a| *a != "*").cloned().collect());
+        if cfg.dm_policy == "open" {
+            return Some(open());
         }
-        return Some(base());
+        return Some(cfg.dm_allow_from.iter().chain(&cfg.allow_from).filter(|a| *a != "*").cloned().collect());
     }
-    if cfg.group_policy == "allowlist" && !cfg.group_allow_from.iter().any(|c| c == chat_id) {
-        return None;
+    match cfg.group_policy.as_str() {
+        "open" => Some(open()),
+        "allowlist" => cfg.group_allow_from.iter().any(|c| c == chat_id).then(open),
+        _ => Some(cfg.allow_from.clone()),
     }
-    Some(base())
 }
 
 pub(crate) fn is_mention(event_type: &str, text: &str, bot_id: Option<&str>) -> bool {
@@ -916,6 +927,28 @@ mod tests {
             thread_context_limit: 20,
             ..Default::default()
         }
+    }
+
+    /// `mention` is no such word, written down or not.
+    #[test]
+    fn strangers_are_let_in_only_by_the_owners_word() {
+        let mut c = Settings { group_policy: "mention".into(), dm_enabled: true, dm_policy: "allowlist".into(), ..Default::default() };
+        assert_eq!(allow_list(&c, "im", "D1"), Some(vec![]));
+        assert_eq!(allow_list(&c, "channel", "C1"), Some(vec![]));
+        c.allow_from = vec!["U1".into()];
+        assert_eq!(allow_list(&c, "channel", "C1"), Some(vec!["U1".to_string()]));
+        c.allow_from = vec!["*".into()];
+        assert_eq!(allow_list(&c, "channel", "C1"), Some(vec!["*".to_string()]));
+        c.allow_from.clear();
+        c.group_policy = "open".into();
+        assert_eq!(allow_list(&c, "channel", "C1"), Some(vec!["*".to_string()]));
+        assert_eq!(allow_list(&c, "im", "D1"), Some(vec![]));
+        c.dm_policy = "open".into();
+        assert_eq!(allow_list(&c, "im", "D1"), Some(vec!["*".to_string()]));
+        // `allowFrom` still limits who that is.
+        c.allow_from = vec!["U1".into()];
+        assert_eq!(allow_list(&c, "channel", "C1"), Some(vec!["U1".to_string()]));
+        assert_eq!(allow_list(&c, "im", "D1"), Some(vec!["U1".to_string()]));
     }
 
     #[test]

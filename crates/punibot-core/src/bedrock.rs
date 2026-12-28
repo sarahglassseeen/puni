@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use tokio::sync::mpsc;
 
 use crate::config::ResolvedModelRuntime;
-use crate::providers::{claude_thinking, convert_messages_to_anthropic, net_error, stopped, stream_idle_timeout, ErrorKind, LlmResponse, ProviderError, StreamChunk, ToolCall};
+use crate::providers::{claude_thinking, convert_messages_to_anthropic, headers_timeout, send, silent_for, stopped, stream_idle_timeout, ErrorKind, LlmResponse, ProviderError, StreamChunk, ToolCall};
 
 pub struct Credentials {
     pub access_key: String,
@@ -310,17 +310,8 @@ pub async fn stream(
     for (k, v) in &runtime.extra_headers {
         req = req.header(k, v);
     }
-    let req = req.body(body).timeout(std::time::Duration::from_secs(3600));
-    let resp = tokio::select! {
-        r = req.send() => r.map_err(net_error)?,
-        _ = stopped(cancel_rx) => return Err(ProviderError::cancelled()),
-    };
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let after = crate::model_errors::wait_in_headers(resp.headers(), status);
-        let text = resp.text().await.unwrap_or_default();
-        return Err(ProviderError::from_status(status, after, &text));
-    }
+    let idle = stream_idle_timeout(runtime);
+    let resp = send(req.body(body), headers_timeout(runtime), &chunk_tx, cancel_rx).await?;
 
     use futures_util::StreamExt;
     let mut out = LlmResponse::default();
@@ -328,10 +319,9 @@ pub async fn stream(
     let mut thinking: BTreeMap<u64, Value> = BTreeMap::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
-    let idle = stream_idle_timeout(runtime);
     loop {
         let next = tokio::select! {
-            c = tokio::time::timeout(idle, stream.next()) => c.map_err(|_| ProviderError::new(ErrorKind::Timeout, format!("The model sent nothing for {} seconds.", idle.as_secs())))?,
+            c = tokio::time::timeout(idle, stream.next()) => c.map_err(|_| silent_for(idle))?,
             _ = stopped(cancel_rx) => return Err(ProviderError::cancelled()),
         };
         let Some(item) = next else { break };

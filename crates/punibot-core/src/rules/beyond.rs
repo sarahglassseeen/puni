@@ -13,6 +13,7 @@ use regex::Regex;
 
 use super::actions::{git_words, run_matches};
 use super::reach::git_dir;
+use crate::coding::command_files::{effects, Role};
 use crate::coding::command_risk::Run;
 use crate::coding::launchers;
 
@@ -300,6 +301,25 @@ pub(super) fn fetches_page(r: &Run) -> bool {
     }
 }
 
+/// Whether a command puts a file from the web on this PC: `wget`, `curl -o`,
+/// `curl … > a.zip`. (`-o /dev/null` and `wget -O -` keep none.) `dir`: where it
+/// runs.
+pub(super) fn downloads(r: &Run, dir: Option<&Path>) -> bool {
+    let words: Vec<&str> = r.args.iter().map(|w| w.text.as_str()).collect();
+    let web = || far(&words.join("\n")) == Some(true);
+    match r.program.as_str() {
+        "start-bitstransfer" | "bitsadmin" | "aria2c" | "yt-dlp" | "youtube-dl" => web(),
+        "certutil" => web() && words.iter().any(|w| w.trim_start_matches(['-', '/']).eq_ignore_ascii_case("urlcache")),
+        _ => fetches_page(r) && effects(r, dir).iter().any(|e| e.role == Role::Writes),
+    }
+}
+
+/// ... and whether the text of a program does.
+pub(super) fn text_downloads(text: &str) -> bool {
+    static SAVES: LazyLock<Regex> = LazyLock::new(|| re(r"\burlretrieve\b|\bDownloadFile(?:Async|TaskAsync)?\s*\(|(?i:\bInvoke-WebRequest\b[^\n]*\s-OutFile\b|\bStart-BitsTransfer\b)"));
+    SAVES.is_match(text) && far(text) != Some(false)
+}
+
 // ----------------------------------------------------------------- messages
 
 /// Programs that send a mail.
@@ -453,6 +473,20 @@ mod tests {
 
     fn any(cmd: &str, f: impl Fn(&Run, &str) -> bool) -> bool {
         runs(cmd, Dialect::Posix, None).iter().any(|r| f(r, cmd))
+    }
+
+    #[test]
+    fn a_file_from_the_web_is_told_from_a_page_that_is_read() {
+        let dir = std::env::temp_dir();
+        let saves = |c: &str| any(c, |r, _| downloads(r, Some(&dir)));
+        for c in ["curl -O https://a.vn/x.zip", "curl -fsSLo x.zip https://a.vn/x", "curl https://a.vn/x > x.zip", "wget https://a.vn/x.zip", "wget -q -O x.zip https://a.vn/x", "aria2c https://a.vn/x.iso", "yt-dlp https://a.vn/v", "certutil -urlcache -f https://a.vn/x.exe x.exe"] {
+            assert!(saves(c), "{c}");
+        }
+        for c in ["curl https://a.vn", "curl -s https://a.vn | grep -o gia", "curl -s -o /dev/null -w '%{http_code}' https://a.vn", "wget -O - https://a.vn", "curl -o x.json http://localhost:3000/api", "git pull", "npm install", "start https://a.vn", "echo curl > a.txt"] {
+            assert!(!saves(c), "{c}");
+        }
+        assert!(text_downloads("import urllib.request\nurllib.request.urlretrieve('https://a.vn/x.zip', 'x.zip')"));
+        assert!(!text_downloads("import requests\nprint(requests.get('https://a.vn').text)") && !text_downloads("urlretrieve('http://localhost:8000/x', 'x')"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::config::{Config, ExecToolConfig};
 use crate::exec_sessions::{self, end_of, format_poll, ExecSessionManager, ExecSpec, Poll, Report, Wait};
 use crate::rules::Closed;
 use crate::state::{AppState, WorkspaceScope};
-use crate::workspaces::{path_is_within, resolve_scoped_path};
+use crate::workspaces::{path_is_within, resolve_command_folder};
 
 pub use super::shell_env::build_env;
 
@@ -82,7 +82,7 @@ pub fn risk_of(command: &str, shell: Option<&str>, scope: &WorkspaceScope, worki
     // The command as the model wrote it: rewritten chains read worse.
     let dialect = shell_pick::pick(command, shell).map(|p| p.dialect()).unwrap_or(Dialect::PowerShell);
     let root = PathBuf::from(&scope.project_path);
-    let cwd = working_dir.filter(|d| !d.trim().is_empty()).and_then(|d| resolve_scoped_path(d, scope).ok()).unwrap_or_else(|| root.clone());
+    let cwd = working_dir.filter(|d| !d.trim().is_empty()).and_then(|d| resolve_command_folder(d, scope).ok()).unwrap_or_else(|| root.clone());
     (command_risk::classify(command, dialect, Some(&Place { cwd: Some(&cwd), workspace: &root })), dialect)
 }
 
@@ -161,7 +161,7 @@ pub async fn guard_command(cfg: &Config, scope: &WorkspaceScope, command: &str, 
     if let Some(why) = guard_text(cfg, command, &risk, true, settled).await {
         return Some(why);
     }
-    let cwd = working_dir.filter(|d| !d.trim().is_empty()).and_then(|d| resolve_scoped_path(d, scope).ok());
+    let cwd = working_dir.filter(|d| !d.trim().is_empty()).and_then(|d| resolve_command_folder(d, scope).ok());
     boundary(scope, command, dialect, cwd.as_deref())
 }
 
@@ -273,12 +273,53 @@ enum Woke {
     Stopped,
 }
 
-fn user_waits(state: &AppState, chat_id: &str) -> bool {
+/// The user has written while the turn works, and it has not read that yet.
+pub(crate) fn user_waits(state: &AppState, chat_id: &str) -> bool {
     state.pending.lock().unwrap().get(chat_id).is_some_and(|v| v.iter().any(|i| i.origin == crate::agent::InputOrigin::User))
 }
 
 /// How long a command that said it is ready must be quiet to count as a server.
+/// (Words alone do not make it one: `exec_sessions::Watch::is_up`.)
 const QUIET: Duration = Duration::from_secs(5);
+
+/// How long a command has run before a message of the user ends the wait for
+/// it: he may have written while the model was still thinking, and then no
+/// command of its reply would be waited for at all.
+pub(crate) const HEARD_AFTER: Duration = Duration::from_secs(10);
+
+/// A model that waits no longer than this wants the command in the background.
+const NO_WAIT_MS: u64 = 2_000;
+
+/// Nobody waits so little for a build or for tests, but for a server to start.
+const SHORT_WAIT_MS: u64 = 15_000;
+
+/// How long a command that has printed nothing must have done nothing either
+/// before it is said to wait at a keyboard: a build behind `| tail` is silent
+/// to its end.
+const DOES_NOTHING: Duration = Duration::from_secs(30);
+
+/// Whether a command nobody knew for a server is one that is up, at the end of
+/// the `ms` the model wanted to wait; `quiet`: seconds since it last printed.
+/// Tests start servers of their own, and some builds a daemon: after a longer
+/// wait it also has to have said so.
+fn is_up_by_now(watch: &exec_sessions::Watch, ms: u64, quiet: f64) -> bool {
+    if ms <= SHORT_WAIT_MS {
+        quiet >= 1.0 && (watch.serves() || watch.is_up())
+    } else {
+        quiet >= QUIET.as_secs_f64() && watch.is_up()
+    }
+}
+
+/// A server that came up only after the wait for it is not ended by the general
+/// limit either (`left`: seconds until then): shortly before, somebody looks.
+fn spare_if_up(state: Arc<AppState>, id: String, left: f64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs((left as u64).saturating_sub(5))).await;
+        if state.exec_sessions.watch(&id).await.is_some_and(|w| w.is_up()) {
+            state.exec_sessions.lift_limit(&id).await;
+        }
+    });
+}
 
 /// What a wait may end with, besides the end of the command.
 #[derive(Clone, Copy, PartialEq)]
@@ -291,10 +332,14 @@ enum Expect<'a> {
     Anything,
 }
 
-/// Waits for a session; a message from the user or Stop ends the wait early.
-async fn wait_for(cx: &ToolCtx<'_>, id: &str, ms: u64, expect: Expect<'_>) -> Woke {
+/// Waits for a session; Stop ends the wait at once, a message from the user
+/// when the command has had some time ([`HEARD_AFTER`]). `typed`: something was
+/// typed into it just now, and its answer takes a moment.
+async fn wait_for(cx: &ToolCtx<'_>, id: &str, ms: u64, expect: Expect<'_>, typed: bool) -> Woke {
     let Some(watch) = cx.state.exec_sessions.watch(id).await else { return Woke::Done };
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    let begun = tokio::time::Instant::now();
+    let deadline = begun + Duration::from_millis(ms);
+    let heard = begun + HEARD_AFTER.saturating_sub(watch.age()).max(Duration::from_millis(if typed { 1_500 } else { 0 }));
     let stopped = || cx.cancel.is_some_and(|c| *c.borrow());
     loop {
         if watch.is_done() {
@@ -303,16 +348,20 @@ async fn wait_for(cx: &ToolCtx<'_>, id: &str, ms: u64, expect: Expect<'_>) -> Wo
         if stopped() {
             return Woke::Stopped;
         }
-        if cx.wakes && user_waits(cx.state, cx.chat_id) {
+        if cx.wakes && tokio::time::Instant::now() >= heard && user_waits(cx.state, cx.chat_id) {
             return Woke::Message;
         }
         if matches!(expect, Expect::Text(n) if watch.output_has(|o| o.contains(n))) {
             return Woke::Ready;
         }
-        if expect == Expect::Anything && watch.quiet_since_ready().is_some_and(|q| q >= QUIET) {
+        if expect == Expect::Anything && watch.quiet_since_ready().is_some_and(|q| q >= QUIET) && watch.is_up() {
             return Woke::LooksUp;
         }
-        if expect == Expect::Server && watch.output_has(shell_pick::says_ready) {
+        // (`npm run build && npm start`: the build says such things too. One in a
+        // container or in WSL has its port elsewhere: there an address counts,
+        // once nothing has followed it for a while.)
+        let far = || watch.quiet_since_ready().is_some_and(|q| q >= 2 * QUIET) && watch.output_has(shell_pick::says_serving);
+        if expect == Expect::Server && watch.output_has(shell_pick::says_ready) && (watch.is_up() || far()) {
             // A moment more for the lines that follow (and for an early crash).
             tokio::time::sleep(Duration::from_millis(700)).await;
             return if watch.is_done() { Woke::Done } else { Woke::Ready };
@@ -328,10 +377,24 @@ async fn wait_for(cx: &ToolCtx<'_>, id: &str, ms: u64, expect: Expect<'_>) -> Wo
     }
 }
 
-/// What the model should know about a command that goes on.
-fn goes_on(woke: &Woke, cx: &ToolCtx<'_>, id: &str, server: bool, waited: f64) -> String {
+/// What a command looks like that waits at a keyboard nobody has: its console
+/// is hidden, and what is read there (a password) comes from nowhere else.
+/// `asks`: [`exec_sessions::Watch::asks`]. `quote`: the question may be shown.
+fn at_keyboard(asks: &str, quote: bool) -> String {
+    let seen = match asks {
+        "" => "It has printed nothing at all".to_string(),
+        q if quote => format!("Its output ends with a question, \"{q}\""),
+        _ => "Its output ends with a question".to_string(),
+    };
+    format!("{seen}. If it waits for something typed at the keyboard (a password, a yes), nobody can type there: end it, and give the value another way (an option such as --yes, a variable, a file).")
+}
+
+/// What the model should know about a command that goes on. `asks`: it seems to
+/// wait at a keyboard. `limit`: it is ended after so many seconds more, which
+/// the model has not asked for.
+fn goes_on(woke: &Woke, cx: &ToolCtx<'_>, id: &str, server: bool, waited: f64, asks: Option<String>, limit: Option<f64>) -> String {
     if matches!(woke, Woke::LooksUp) {
-        return format!("It printed that it is listening and has been quiet since, so it looks like a server that is up; it keeps running. End it with exec_session: session_id {id}, terminate=true. If it is not a server, wait for it with until_exit=true.");
+        return format!("It is listening and quiet now, so it looks like a server that is up; it keeps running. End it with exec_session: session_id {id}, terminate=true. If it is not a server, wait for it with until_exit=true.");
     }
     let mut t = match woke {
         Woke::Message => "The user sent a message, so the wait ended early; the command goes on in the background.".to_string(),
@@ -345,6 +408,13 @@ fn goes_on(woke: &Woke, cx: &ToolCtx<'_>, id: &str, server: bool, waited: f64) -
         t.push_str(" You will get a message with its result when it ends. Do not poll, sleep or start it again: go on with other work, or end your reply if there is nothing else to do.");
     } else {
         t.push_str(&format!(" Wait for it with exec_session: session_id {id}, until_exit=true."));
+    }
+    if let Some(s) = limit.filter(|_| !server) {
+        t.push_str(&format!(" It is ended in {:.0} minutes at the latest; one that takes longer needs max_runtime.", (s / 60.0).max(1.0)));
+    }
+    // (Many builds say nothing for a while: only after a longer one that is worth a word.)
+    if let Some(q) = asks.filter(|q| !server && (!q.is_empty() || matches!(woke, Woke::Time) && waited >= 60.0)) {
+        t.push_str(&format!(" {}", at_keyboard(&q, cx.closed.is_none())));
     }
     t
 }
@@ -398,18 +468,70 @@ async fn covered(mgr: &ExecSessionManager, closed: Option<&Arc<Closed>>, folders
     p
 }
 
+/// When a command in the background seems to wait at a keyboard: so long it has
+/// neither printed nor done anything.
+#[derive(Clone, Copy)]
+struct Stuck {
+    after: Duration,
+    /// Also when it has printed nothing at all.
+    silent: bool,
+}
+
+/// Waits until a command looks like that; for ever when it is not to be told.
+async fn stuck(watch: &exec_sessions::Watch, when: Option<Stuck>) -> String {
+    let Some(s) = when else { return std::future::pending().await };
+    loop {
+        tokio::time::sleep(Duration::from_secs(5).min(s.after)).await;
+        // (A server without a word waits for others, not for a key.)
+        if let Some(q) = watch.asks().filter(|q| (s.silent || !q.is_empty()) && watch.idle() >= s.after && !watch.serves()) {
+            return q;
+        }
+    }
+}
+
+/// Tells the model once that a command it waits for may never end.
+async fn tell_stuck(state: &Arc<AppState>, id: &str, asks: &str, after: Duration, quote: bool) {
+    let Some((owner, report)) = state.exec_sessions.whose(id).await else { return };
+    let Some((command, _)) = state.exec_sessions.begun(id).await else { return };
+    let command: String = command.lines().next().unwrap_or("").chars().take(200).collect();
+    let text = format!(
+        "[PUNI] A command in the background seems to wait for somebody at its keyboard (session_id {id}): `{command}`. For {} it has neither printed nor done anything. {} If it only takes its time, leave it alone: you still get a message when it ends.",
+        if after.as_secs() >= 120 { format!("{} minutes", after.as_secs() / 60) } else { format!("{} seconds", after.as_secs()) },
+        at_keyboard(asks, quote)
+    );
+    let first: String = command.chars().take(80).collect();
+    match report {
+        Report::Drop => {}
+        Report::Hold => state.add_note(&owner, text),
+        Report::Wake => {
+            let shown = say!("A background command seems to wait for something typed at the keyboard: {first}", "Lệnh chạy nền có vẻ đang chờ gõ phím: {first}");
+            let (state, input) = (state.clone(), crate::agent::TurnInput::background(crate::agent::InputOrigin::Command, shown, text));
+            // (Beside the wait for its end: the turn this starts may take longer.)
+            tokio::spawn(async move {
+                crate::agent::deliver_background(&state, &owner, input).await;
+            });
+        }
+    }
+}
+
 /// Gives the model the result of a command that ended in the background.
-fn report_when_done(state: Arc<AppState>, id: String, closed: Option<Arc<Closed>>, folders: Vec<PathBuf>) {
+fn report_when_done(state: Arc<AppState>, id: String, closed: Option<Arc<Closed>>, folders: Vec<PathBuf>, when: Option<Stuck>) {
     tokio::spawn(async move {
         let Some(watch) = state.exec_sessions.watch(&id).await else { return };
-        state.exec_sessions.will_report(&id).await;
-        watch.done().await;
+        tokio::select! {
+            _ = watch.done() => {}
+            asks = stuck(&watch, when) => {
+                tell_stuck(&state, &id, &asks, when.map_or(Duration::ZERO, |s| s.after), closed.is_none()).await;
+                watch.done().await;
+            }
+        }
         // Whoever is waiting for it right now gets it first.
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         let Some(mut f) = state.exec_sessions.take_finished(&id).await else { return };
         f.poll = covered(&state.exec_sessions, closed.as_ref(), folders, &id, f.poll).await;
         let command: String = f.command.chars().take(400).collect();
         let how = end_of(&f.poll);
+        let began_ms = chrono::Utc::now().timestamp_millis() - (f.poll.elapsed_s * 1000.0) as i64;
         let text = format!(
             "[Background command finished. This is an automatic message, not the user.]\nCommand: {command}\nsession_id: {id}\n{}",
             [format_poll(&id, &f.poll, 6_000)].into_iter().chain(f.poll.told.lines.iter().cloned()).collect::<Vec<_>>().join("\n\n")
@@ -422,9 +544,9 @@ fn report_when_done(state: Arc<AppState>, id: String, closed: Option<Arc<Closed>
         }
         match f.report {
             Report::Drop => {}
-            Report::Hold => state.add_note(&f.owner, text),
+            Report::Hold => state.add_note_of(&f.owner, text, began_ms),
             Report::Wake => {
-                let input = crate::agent::TurnInput::background(crate::agent::InputOrigin::Command, shown, text);
+                let input = crate::agent::TurnInput { began_ms, ..crate::agent::TurnInput::background(crate::agent::InputOrigin::Command, shown, text) };
                 crate::agent::deliver_background(&state, &f.owner, input).await;
             }
         }
@@ -437,16 +559,17 @@ fn result(id: &str, p: &Poll, command: &str, dialect: Dialect, max_chars: usize,
     let mut out = format_poll(id, p, max_chars);
     let mut failed = p.done && p.exit_code != Some(0);
     if let (true, Some(code)) = (p.done, p.exit_code.filter(|c| *c != 0 || command.to_lowercase().contains("robocopy"))) {
-        // (Python says 120 for it.)
-        if (code == 141 || code == 120 && command.contains('|')) && dialect == Dialect::Posix {
+        if let Some(who) = shell_pick::cut_off(command, code, dialect, &p.output) {
             failed = false;
             let skipped = if command.split_once('|').is_some_and(|(_, rest)| rest.contains("&&")) { ", and what stands behind && did not run" } else { "" };
-            out.push_str(&format!("\n({code}: the next program in the pipe, as with | head, had read enough and cut this one off: not a failure, but it has not finished{skipped})"));
+            out.push_str(&format!("\n({code}: {who} had read enough and cut this one off: not a failure, but it has not finished{skipped})"));
         } else if let Some(m) = shell_pick::exit_meaning(command, code, dialect, &p.output) {
             failed = false;
             if code != 0 {
                 out.push_str(&format!("\n({m})"));
             }
+        } else if shell_pick::perhaps_cut_off(command, code, dialect, &p.output) {
+            out.push_str(&format!("\n({code}: | head had read enough and stopped reading, which may be all that went wrong; without it the exit code tells whether the program failed)"));
         }
     }
     for n in notes {
@@ -470,7 +593,7 @@ pub async fn exec(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult {
         return ToolExecutionResult::error(blocked);
     }
     let cwd: PathBuf = match working_dir {
-        Some(wd) => match crate::workspaces::resolve_file(wd, cx.scope) {
+        Some(wd) => match resolve_command_folder(wd, cx.scope) {
             Ok(p) if p.is_dir() => p,
             Ok(_) => return err(&format!("working_dir is not a directory: {wd}")),
             Err((_, m)) => return err(&format!("{m}{WORKSPACE_NOTE}")),
@@ -541,10 +664,10 @@ pub async fn exec(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult {
     });
     let expect = match (server, given) {
         (true, _) => Expect::Server,
-        (_, None) => Expect::Anything,
+        (_, None) if !shell_pick::ends_by_itself(command) => Expect::Anything,
         _ => Expect::Nothing,
     };
-    let woke = wait_for(cx, &id, wait.min(exec_sessions::MAX_YIELD_MS), expect).await;
+    let woke = wait_for(cx, &id, wait.min(exec_sessions::MAX_YIELD_MS), expect, false).await;
     if matches!(woke, Woke::Stopped) {
         let told = mgr.terminate(&id).await.map(|p| p.told).unwrap_or_default();
         return ToolExecutionResult { told, ..err("the user stopped this command; it may have done part of its work") };
@@ -564,12 +687,42 @@ pub async fn exec(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult {
         }
     }
     if !p.done {
-        if let Some(net) = cx.net.filter(|_| matches!(woke, Woke::LooksUp)) {
-            net.serves();
+        // The wait had an end before anybody could tell a server from something
+        // that takes its time. (Tests that hang are none, whatever they started.)
+        let may_serve = !server && !background && !shell_pick::ends_by_itself(command);
+        let up = match given.filter(|_| may_serve && matches!(woke, Woke::Time | Woke::Message)) {
+            Some(ms) => mgr.watch(&id).await.is_some_and(|w| is_up_by_now(&w, ms, p.idle_s)),
+            None => false,
+        };
+        let woke = if up { Woke::LooksUp } else { woke };
+        if matches!(woke, Woke::LooksUp) {
+            if let Some(net) = cx.net {
+                net.serves();
+            }
+            // (The model is told that it keeps running.)
+            if n(args, "max_runtime").is_none() {
+                mgr.lift_limit(&id).await;
+            }
         }
-        r.output.push_str(&format!("\n{}", goes_on(&woke, cx, &id, server, p.elapsed_s)));
+        // (With its stdin open it can be typed into.)
+        let watch = if keeps_stdin { None } else { mgr.watch(&id).await };
+        let asks = watch.and_then(|w| w.asks().filter(|q| !q.is_empty() || w.idle() >= DOES_NOTHING));
+        let limit = p.remaining_s.filter(|_| n(args, "max_runtime").is_none());
+        if let Some(left) = limit.filter(|_| may_serve && !matches!(woke, Woke::LooksUp)) {
+            spare_if_up(cx.state.clone(), id.clone(), left);
+        }
+        r.output.push_str(&format!("\n{}", goes_on(&woke, cx, &id, server, p.elapsed_s, asks, limit)));
+        // (A server, or what was sent to the background, runs beside what follows.)
+        if !server && !background && !matches!(woke, Woke::LooksUp) && given.is_none_or(|ms| ms > NO_WAIT_MS) {
+            r.goes_on = Some(id.clone());
+        }
         if cx.wakes {
-            report_when_done(cx.state.clone(), id, cx.closed.cloned(), folders);
+            // (One that was sent to the background, or only sleeps, may well say nothing.)
+            let silent = !background && !command.to_lowercase().contains("sleep");
+            let when = (ex.idle_timeout > 0 && !server && !keeps_stdin).then(|| Stuck { after: Duration::from_secs(ex.idle_timeout as u64), silent });
+            // (Known before this call returns: the end of the turn may be near.)
+            mgr.will_report(&id).await;
+            report_when_done(cx.state.clone(), id, cx.closed.cloned(), folders, when);
         }
     }
     r
@@ -701,7 +854,7 @@ pub async fn exec_session(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult
     } else {
         timeout.unwrap_or(if input.is_some() { 1_500 } else { exec_sessions::DEFAULT_POLL_MS }).min(exec_sessions::MAX_YIELD_MS)
     };
-    let woke = wait_for(cx, id, ms, needle.map_or(Expect::Nothing, Expect::Text)).await;
+    let woke = wait_for(cx, id, ms, needle.map_or(Expect::Nothing, Expect::Text), input.is_some_and(|t| !t.is_empty())).await;
     let folders = places_of(cx, id).await;
     match mgr.collect(id).await {
         Ok(p) => {
@@ -713,11 +866,17 @@ pub async fn exec_session(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult
                 r.output.push_str(&format!("\n({said})"));
             }
             if !p.done {
+                if b(args, "until_exit") {
+                    r.goes_on = Some(id.to_string());
+                }
                 match woke {
                     Woke::Message => r.output.push_str("\nThe user sent a message, so the wait ended early; the command goes on."),
                     Woke::Stopped => r.output.push_str("\nThe user pressed Stop; the command goes on in the background."),
                     _ if cx.wakes => r.output.push_str("\nYou will get a message when it ends; there is no need to look again."),
                     _ => {}
+                }
+                if let Some(q) = mgr.watch(id).await.and_then(|w| w.asks()).filter(|q| p.stdin_closed && !q.is_empty()) {
+                    r.output.push_str(&format!("\n{}", at_keyboard(&q, cx.closed.is_none())));
                 }
             }
             r
@@ -823,6 +982,26 @@ mod tests {
         output.split("session_id: ").nth(1).unwrap_or_else(|| panic!("{output}")).split_whitespace().next().unwrap().to_string()
     }
 
+    /// Over the share every Windows PC has of its own disk (administrators only).
+    #[cfg(windows)]
+    #[ignore = "needs \\\\localhost\\c$"]
+    #[tokio::test]
+    async fn a_command_runs_in_a_folder_of_the_network() {
+        let c = Chat::new();
+        let root = c.root.to_string_lossy().into_owned();
+        let share = format!(r"\\localhost\{}${}", &root[..1], &root[2..]);
+        std::fs::create_dir_all(c.root.join("sub")).unwrap();
+        std::fs::write(c.root.join("sub").join("here.txt"), "x").unwrap();
+        let scope = WorkspaceScope::new(&share, true);
+        let cx = ToolCtx { state: &c.state, cfg: &c.cfg, scope: &scope, session_key: "websocket:t", chat_id: "t", reader: "t", cancel: None, wakes: false, approved: true, closed: None, net: None };
+        for shell in ["powershell", "bash"] {
+            let r = exec(&cx, &json!({ "command": "ls", "working_dir": "sub", "shell": shell })).await;
+            assert!(!r.is_error && r.output.contains("here.txt"), "{shell}: {}", r.output);
+        }
+        let r = exec(&cx, &json!({ "command": "cd", "working_dir": "sub", "shell": "cmd" })).await;
+        assert!(r.is_error && !r.output.contains(r"C:\Windows"), "{}", r.output);
+    }
+
     #[tokio::test]
     async fn closed_files_of_the_folder_a_command_stands_in_are_known_later_too() {
         let c = Chat::new();
@@ -892,6 +1071,19 @@ mod tests {
         assert!(!a.is_error && a.output.starts_with("1\nNEXT\n1\nfound\n"), "{}", a.output);
         assert!(b.is_error && b.output.starts_with("1\n") && b.output.contains("Exit code: 3"), "{}", b.output);
         assert!(d.is_error && !d.output.contains("nothing matched"), "{}", d.output);
+        // A program that nobody listens to any more has not failed, one that
+        // fails by itself has.
+        let (a, b, d, e, f) = tokio::join!(
+            c.run(json!({ "command": "python -c \"while True: print(1)\" | head -3 && echo NEXT" })),
+            c.run(json!({ "command": "python -c \"open('a?b')\" | head -3" })),
+            c.run(json!({ "command": "node -e 'console.log(1); process.exit(1)' | head -3" })),
+            c.run(json!({ "command": "$l = cmd /c 'for /l %i in (1,0,2) do @echo x' | Select-Object -First 1; Write-Output $l", "shell": "powershell" })),
+            c.run(json!({ "command": "cmd /c exit -1", "shell": "powershell" })),
+        );
+        assert!(!a.is_error && a.output.starts_with("1\n1\n1\n") && a.output.contains("had read enough") && a.output.contains("behind && did not run") && !a.output.contains("NEXT"), "{}", a.output);
+        assert!(b.is_error && !b.output.contains("had read enough") && d.is_error && !d.output.contains("had read enough"), "{} {}", b.output, d.output);
+        assert!(!e.is_error && e.output.starts_with("x\n") && e.output.contains("Select-Object -First had read enough"), "{}", e.output);
+        assert!(f.is_error && f.output.contains("Exit code: -1"), "{}", f.output);
     }
 
     #[cfg(windows)]
@@ -902,8 +1094,11 @@ mod tests {
         }
         let c = Chat::new();
         let slow = async {
+            let r = c.run(json!({ "command": "sleep 6; echo later", "yield_time_ms": 2_500 })).await;
+            assert!(r.goes_on.is_some(), "what follows it in the same reply may need it: {}", r.output);
+            let _ = c.state.exec_sessions.terminate(&session(&r.output)).await;
             let r = c.run(json!({ "command": "sleep 3; echo done", "yield_time_ms": 500 })).await;
-            assert!(r.output.contains("Process running"), "{}", r.output);
+            assert!(r.output.contains("Process running") && r.output.contains("It is ended in 60 minutes at the latest"), "{}", r.output);
             let r = c.run(json!({ "session_id": session(&r.output), "until_exit": true })).await;
             assert!(r.output.contains("done") && r.output.contains("Exit code: 0"), "{}", r.output);
         };
@@ -914,17 +1109,142 @@ mod tests {
             assert!(c.state.exec_sessions.list(None).await.to_string().contains(&id));
             assert!(c.run(json!({ "session_id": id, "terminate": true })).await.output.contains("terminated"));
         };
-        // One nobody knew for a server, and one that only talks like it.
+        // One nobody knew for a server, and those that only talk like it.
         let up = async {
-            let r = c.run(json!({ "command": "echo 'listening on http://localhost:1'; sleep 60" })).await;
+            let r = c.run(json!({ "command": LISTENS, "shell": "powershell" })).await;
             assert!(r.output.contains("looks like a server"), "{}", r.output);
-            let _ = c.state.exec_sessions.terminate(&session(&r.output)).await;
+            let p = c.state.exec_sessions.terminate(&session(&r.output)).await.unwrap();
+            assert!(p.remaining_s.is_none(), "the limit for commands somebody waits for does not end it");
+        };
+        // The same when the model has said how long it waits, and in words nobody
+        // knows: what follows in the same reply, a request to it, may run.
+        let given = async {
+            let r = c.run(json!({ "command": LISTENS.replace("listening on http://localhost:1", "san sang"), "shell": "powershell", "yield_time_ms": 14_000 })).await;
+            assert!(r.output.contains("looks like a server") && r.goes_on.is_none(), "{}", r.output);
+            let p = c.state.exec_sessions.terminate(&session(&r.output)).await.unwrap();
+            assert!(p.remaining_s.is_none());
         };
         let talks = async {
             let r = c.run(json!({ "command": "for i in 1 2 3 4 5 6 7; do echo \"localhost:$i\"; sleep 1; done; exit 3" })).await;
             assert!(r.output.contains("Exit code: 3"), "{}", r.output);
         };
-        tokio::join!(slow, away, up, talks);
+        let tests = async {
+            let r = c.run(json!({ "command": "echo 'Compiled successfully, testing http://localhost:5432'; sleep 7; echo '2 failed'; exit 3" })).await;
+            assert!(r.output.contains("2 failed") && r.output.contains("Exit code: 3"), "{}", r.output);
+        };
+        // The line is over when what it asks the server has been answered.
+        let asks = async {
+            let r = c.run(json!({ "command": format!("powershell.exe -NoProfile -Command \"{}\" & sleep 8; echo answer; kill %1", LISTENS.replace('$', "\\$")) })).await;
+            assert!(r.output.contains("answer") && !r.output.contains("looks like a server"), "{}", r.output);
+        };
+        tokio::join!(slow, away, up, given, talks, tests, asks);
+    }
+
+    /// Tests that bring their server along are over when they are; a line that
+    /// only waits for its servers is not.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tests_with_a_server_are_waited_for_but_not_two_servers() {
+        if super::super::shell_env::shells().bash.is_none() {
+            return;
+        }
+        let c = Chat::new();
+        let listens = LISTENS.replace('$', "\\$");
+        std::fs::write(c.root.join("test.sh"), format!("powershell.exe -NoProfile -Command \"{}\"\necho '2 failed'\nexit 3\n", listens.replace("Sleep 60", "Sleep 8"))).unwrap();
+        let tests = async {
+            let r = c.run(json!({ "command": "bash test.sh" })).await;
+            assert!(r.output.contains("2 failed") && r.output.contains("Exit code: 3"), "{}", r.output);
+        };
+        let two = async {
+            let r = c.run(json!({ "command": format!("sleep 60 & powershell.exe -NoProfile -Command \"{listens}\" & wait") })).await;
+            assert!(r.output.contains("looks like a server"), "{}", r.output);
+            let _ = c.state.exec_sessions.terminate(&session(&r.output)).await;
+        };
+        tokio::join!(tests, two);
+    }
+
+    #[cfg(windows)]
+    const LISTENS: &str = "$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); 'listening on http://localhost:1'; Start-Sleep 60";
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_that_comes_up_after_the_wait_is_not_ended_either() {
+        let mut c = Chat::new();
+        c.cfg.tools.exec.max_runtime = 24;
+        let r = c.run(json!({ "command": LISTENS, "shell": "powershell", "yield_time_ms": 1 })).await;
+        assert!(r.output.contains("It is ended in 1 minutes at the latest"), "{}", r.output);
+        let id = session(&r.output);
+        let mut lifted = false;
+        for _ in 0..300 {
+            let p = c.state.exec_sessions.collect(&id).await.unwrap();
+            assert!(!p.done, "{}", p.output);
+            lifted = p.remaining_s.is_none();
+            if lifted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(lifted);
+        let _ = c.state.exec_sessions.terminate(&id).await;
+    }
+
+    /// What only computes prints nothing, reads nothing and writes nothing, and
+    /// is at work all the same; a server without a word waits for others.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn silent_work_is_not_taken_for_waiting() {
+        let c = Chat::new();
+        let told = async |name: &str, command: &str, secs: u64| {
+            let begun = c.root.join(name);
+            let r = c.run(json!({ "command": command.replace("BEGUN", &format!("Set-Content '{}' x", begun.display())), "shell": "powershell", "yield_time_ms": 1 })).await;
+            let id = session(&r.output);
+            // (PowerShell takes its time to start, and that is not looked at.)
+            for _ in 0..600 {
+                if begun.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let watch = c.state.exec_sessions.watch(&id).await.unwrap();
+            let when = Some(Stuck { after: Duration::from_secs(4), silent: true });
+            let told = tokio::time::timeout(Duration::from_secs(secs), stuck(&watch, when)).await.is_ok();
+            let _ = c.state.exec_sessions.terminate(&id).await;
+            told
+        };
+        let server = LISTENS.replace("'listening on http://localhost:1'", "BEGUN");
+        let (waits, computes, serves) = tokio::join!(told("a", "BEGUN; Start-Sleep 90", 40), told("b", "BEGUN; while ($true) { }", 11), told("c", &server, 11));
+        assert!(waits && !computes && !serves, "{waits} {computes} {serves}");
+    }
+
+    /// Its console is hidden: whoever reads a password there waits for ever.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_nobody_can_answer_is_told() {
+        let c = Chat::new();
+        let begin = async |stdin: bool| {
+            let r = c.run(json!({ "command": "[Console]::Write('Enter host password for user abc:'); Start-Sleep -Seconds 90", "shell": "powershell", "stdin": stdin, "yield_time_ms": 250 })).await;
+            let id = session(&r.output);
+            // (PowerShell takes its time to start.)
+            let watch = c.state.exec_sessions.watch(&id).await.unwrap();
+            for _ in 0..300 {
+                if watch.asks().is_some_and(|q| !q.is_empty()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            (c.run(json!({ "session_id": id, "timeout_ms": 100 })).await.output, id)
+        };
+        let (closed, id) = begin(false).await;
+        assert!(closed.contains("Its output ends with a question, \"Enter host password for user abc:\"") && closed.contains("nobody can type there"), "{closed}");
+        let _ = c.state.exec_sessions.terminate(&id).await;
+        // One whose stdin is open can be typed into.
+        let (open, id) = begin(true).await;
+        assert!(!open.contains("nobody can type there"), "{open}");
+        let _ = c.state.exec_sessions.terminate(&id).await;
+        // Without a word: only said once it has taken a while.
+        let cx = ToolCtx { state: &c.state, cfg: &c.cfg, scope: &c.scope, session_key: "websocket:t", chat_id: "t", reader: "t", cancel: None, wakes: true, approved: true, closed: None, net: None };
+        let said = |waited: f64| goes_on(&Woke::Time, &cx, "exec-1", false, waited, Some(String::new()), None);
+        assert!(said(120.0).contains("It has printed nothing at all. ") && !said(20.0).contains("nothing at all"), "{}", said(120.0));
     }
 
     #[cfg(windows)]

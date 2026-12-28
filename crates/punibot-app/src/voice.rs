@@ -431,7 +431,8 @@ impl Recorder {
     }
 
     /// The sound from a position of the microphone until now, and where it ends.
-    /// What comes before it is not needed any more.
+    /// It is kept until it was [`Recorder::understood`]: a piece that could not
+    /// be transcribed is asked for again.
     pub fn take(&self, from: u64) -> Result<(Vec<i16>, u64), String> {
         if let Some(e) = self.mic.error() {
             return Err(e);
@@ -441,8 +442,12 @@ impl Recorder {
         if samples.len() >= SAMPLE_RATE as usize / 2 && !self.mic.shared.alive.load(Ordering::Relaxed) {
             return Err(PRIVACY_HINT_SILENT.into());
         }
-        self.mic.shared.kept.lock().unwrap().keep = Some(end.saturating_sub(SAMPLE_RATE as u64));
         Ok((samples, end))
+    }
+
+    /// The words up to here are known: their sound is not needed any more.
+    pub fn understood(&self, upto: u64) {
+        self.mic.shared.kept.lock().unwrap().keep = Some(upto.saturating_sub(SAMPLE_RATE as u64));
     }
 }
 
@@ -920,6 +925,12 @@ mod tests {
         assert_eq!(end, mic.now());
         mic.hear(1_000, 1500, 0);
         assert_eq!(rec.take(end).unwrap().0.len(), 16_000);
+        // Its transcription fails half a minute later: it can be asked for again.
+        mic.hear(30_000, 1500, 0);
+        assert_eq!(rec.take(end).unwrap().0.len(), 16_000 + 480_000);
+        rec.understood(mic.now());
+        mic.hear(2_000, 1500, 0);
+        assert!(mic.read(0).0 > end, "what was understood is let go");
         drop(rec);
         mic.hear(20_000, 0, 0);
         assert!(mic.read(0).1.len() < REMEMBER + 2 * SAMPLE_RATE as usize);

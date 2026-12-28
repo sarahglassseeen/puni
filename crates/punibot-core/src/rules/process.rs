@@ -25,7 +25,7 @@ use super::reach::{Disk, Home, Meets, Target};
 use super::text::truncate_chars;
 use super::{real_path, Kind, Rule, Violation, REFUSED};
 use crate::coding::command_risk::{self, Dialect, Run, BUILD_DIRS};
-use crate::proc::{Born, Fate, Warden};
+use crate::proc::{Born, Diary, Fate, Warden};
 use crate::workspaces::{native_path, path_is_within};
 
 /// Stopped processes told of one command at most.
@@ -79,9 +79,9 @@ pub(super) fn bans(rules: &[Rule], asks: &[(usize, Item)], itself: bool) -> Vec<
         .enumerate()
         .flat_map(|(i, r)| r.items().into_iter().filter(|it| !matches!(it.check, Check::Ask(_))).map(move |it| (i, it, false)))
         .chain(asks.iter().map(|(i, it)| (*i, it.clone(), true)))
-        // (What holds only when a topic is talked about says nothing of commands.)
-        // (Nor what is only meant for one folder: where a process works is not
-        // always known.)
+        // (What is looked up or sent only under a topic was judged by the words of
+        // the call. And what is only meant for one folder is left out: where a
+        // process works is not always known.)
         .filter(|(_, it, _)| it.when.is_empty() && it.globs.is_empty())
         .collect();
     let mut out: Vec<Ban> = Vec::new();
@@ -106,6 +106,7 @@ pub(super) fn bans(rules: &[Rule], asks: &[(usize, Item)], itself: bool) -> Vec<
             Check::Delete(p) if p != "*/" => Bar::Delete(p.clone()),
             Check::Pages => Bar::Does(|r, _| beyond::fetches_page(r)),
             Check::Online => Bar::Does(|r, _| beyond::goes_online(r, r.cwd.as_deref())),
+            Check::Download => Bar::Does(|r, _| beyond::downloads(r, r.cwd.as_deref())),
             Check::Send => Bar::Does(|r, _| beyond::sends_message(r)),
             Check::Data => Bar::Does(beyond::clears_data),
             Check::Software => Bar::Does(|r, _| beyond::sets_up(r)),
@@ -169,6 +170,8 @@ pub struct Watch {
     broke: Mutex<Vec<Violation>>,
     /// The files that are held meanwhile.
     held: Mutex<Option<Arc<Held>>>,
+    /// What the command and all it started does, noted while it runs.
+    diary: Mutex<Option<Arc<Mutex<Diary>>>>,
     /// Somebody wants to know [`Watch::ran_code`].
     asked: AtomicBool,
     ran_code: AtomicBool,
@@ -182,7 +185,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Watch {
     pub(super) fn new(bans: Vec<Ban>, project: &Path) -> Self {
-        Self { bans: Mutex::new(bans), project: project.to_path_buf(), since: SystemTime::now(), tree: Mutex::default(), broke: Mutex::default(), held: Mutex::default(), asked: AtomicBool::new(false), ran_code: AtomicBool::new(false), over: AtomicBool::new(false) }
+        Self { bans: Mutex::new(bans), project: project.to_path_buf(), since: SystemTime::now(), tree: Mutex::default(), broke: Mutex::default(), held: Mutex::default(), diary: Mutex::default(), asked: AtomicBool::new(false), ran_code: AtomicBool::new(false), over: AtomicBool::new(false) }
     }
 
     /// The rules for what comes from now on.
@@ -220,7 +223,24 @@ impl Watch {
     }
 
     pub(super) fn beside(&self, held: Option<Arc<Held>>) {
+        held.iter().for_each(|h| self.tell(h));
         *lock(&self.held) = held;
+    }
+
+    /// Another command may be let at these files: who changed one of them then
+    /// is told by what this one did as well.
+    pub(super) fn tell(&self, held: &Held) {
+        let diary = lock(&self.diary).clone();
+        if let Some(d) = diary {
+            held.follow(d);
+        }
+    }
+
+    /// What the command has done until now; `None`: nobody noted it.
+    pub(super) fn did_so_far(&self) -> Option<Diary> {
+        let diary = lock(&self.diary).clone()?;
+        let so_far = lock(&diary).clone();
+        so_far.told()
     }
 
     pub fn is_needed(&self) -> bool {
@@ -502,6 +522,11 @@ pub(super) fn told(v: &Violation, undone: bool) -> String {
 
 impl Warden for Watch {
     fn born(&self, p: &Born, last: bool) -> Fate {
+        if works_elsewhere(&p.line) || works_elsewhere(&p.program.to_string_lossy()) {
+            if let Some(d) = &*lock(&self.diary) {
+                lock(d).elsewhere = true;
+            }
+        }
         let mut tree = lock(&self.tree);
         let first = tree.is_empty();
         let parent = tree.get(&p.parent).cloned().unwrap_or_else(|| Node::new(if first { Code::Own } else { Code::Tool }));
@@ -553,6 +578,12 @@ impl Warden for Watch {
         if let Some(n) = lock(&self.tree).get_mut(&pid) {
             n.ended = true;
         }
+    }
+
+    fn diary(&self, its: Arc<Mutex<Diary>>) {
+        *lock(&self.diary) = Some(its);
+        let held = lock(&self.held).clone();
+        held.iter().for_each(|h| self.tell(h));
     }
 }
 
@@ -738,6 +769,23 @@ const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "cmd", "powershell
 /// Programs that have something started by somebody who is not in the job:
 /// Task Scheduler, WMI, the desktop. Their words are all there is to see of it.
 const ELSEWHERE: &[&str] = &["schtasks", "at", "wmic", "sc", "runas", "psexec", "psexec64", "explorer", "pcalua"];
+
+/// Whether a command line has its work done by a program that runs all the time
+/// or that Windows starts: a container, the daemon of a build tool, Excel, a
+/// download service. What that one writes is counted for nobody here.
+pub(super) fn works_elsewhere(line: &str) -> bool {
+    has_a_word_of(line, &["gradle", "gradlew", "mvnd", "bazel", "dotnet", "msbuild"]) || is_handed_on(line)
+}
+
+/// ... and by one that does whatever it is told, with any file of this PC: a
+/// script in WSL, a task. (The daemon of a build tool builds.)
+pub(super) fn is_handed_on(line: &str) -> bool {
+    has_a_word_of(line, &["docker", "podman", "wsl", "pm2", "schtasks", "scheduledtask", "wmic", "wmimethod", "cimmethod", "bitsadmin", "bitstransfer", "comobject", "win32com", "cscript", "wscript"])
+}
+
+fn has_a_word_of(line: &str, words: &[&str]) -> bool {
+    line.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w))
+}
 
 /// Windows for a shell. The one that is open already may take over what they
 /// are given, so their words are read as well.

@@ -125,6 +125,21 @@ pub fn set_asking(state: &AppState, session_key: &str, on: bool) {
     publish(state, session_key);
 }
 
+/// Sets or clears a chat's own approval mode override (`"auto"`, `"smart"`,
+/// `"ask"`, or `None` to inherit the configured default).
+pub fn set_approval_mode(state: &AppState, session_key: &str, mode: Option<&str>) {
+    let norm = mode.map(|m| m.trim().to_ascii_lowercase());
+    change(state, session_key, |m| match norm.as_deref() {
+        Some(v @ ("auto" | "smart" | "ask")) => {
+            m.insert(APPROVAL.into(), json!(v));
+        }
+        _ => {
+            m.remove(APPROVAL);
+        }
+    });
+    publish(state, session_key);
+}
+
 /// Tells the front end (`plan_mode` event).
 fn publish(state: &AppState, session_key: &str) {
     let chat = chat_id_from_key(session_key).to_string();
@@ -316,6 +331,11 @@ static OPEN: Waiting<Proposed, (Decision, String)> = Waiting::new();
 /// Plans waiting in a chat, oldest first.
 pub fn pending(chat_id: &str) -> Vec<Proposed> {
     OPEN.of(chat_id)
+}
+
+/// Plans waiting across all chats as `(chat_id, proposed)`, oldest first.
+pub fn all_pending() -> Vec<(String, Proposed)> {
+    OPEN.all()
 }
 
 /// The user's decision. `remarks` go to the model with every decision. False

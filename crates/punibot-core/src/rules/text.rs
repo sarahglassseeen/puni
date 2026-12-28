@@ -305,7 +305,17 @@ const COMPOUNDS: &[(&str, &[&str])] = &[
 /// word, and not only as a part of another one.
 pub(super) fn speaks_of(text: &[char], topic: &[char]) -> bool {
     type Longer = std::collections::HashMap<Vec<char>, Vec<Vec<char>>>;
-    static LONGER: LazyLock<Longer> = LazyLock::new(|| COMPOUNDS.iter().map(|(t, l)| (comparable(t), l.iter().map(|w| comparable(w)).collect())).collect());
+    // (As they are written, and as they are typed without accents.)
+    static LONGER: LazyLock<Longer> = LazyLock::new(|| {
+        let mut all = Longer::new();
+        for (part, words) in COMPOUNDS {
+            for plainly in [false, true] {
+                let typed = |w: &str| if plainly { plain(&comparable(w)) } else { comparable(w) };
+                all.entry(typed(part)).or_default().extend(words.iter().map(|w| typed(w)));
+            }
+        }
+        all
+    });
     let longer = LONGER.get(topic).map(Vec::as_slice).unwrap_or_default();
     let alone = |at: usize| {
         !longer.iter().any(|w| {
@@ -316,6 +326,20 @@ pub(super) fn speaks_of(text: &[char], topic: &[char]) -> bool {
     };
     let found = positions(text, topic, Edges::Words).any(alone);
     found
+}
+
+/// `text` ([`comparable`]) as it is typed without accents.
+pub(super) fn plain(text: &[char]) -> Vec<char> {
+    text.iter().map(|c| bare(*c)).collect()
+}
+
+/// Whether a message may speak of `topic`, for a ban that holds under one. Where
+/// the message was typed without accents, or the rule was (`plainly`), they are
+/// compared without: "gia ao thun" asks for "giá". Such letters may be another
+/// word as well ("ve" is "vé" and "về"), but in doubt a ban holds.
+pub(super) fn may_speak_of(message: &[char], topic: &[char], plainly: bool) -> bool {
+    let typed = plain(message);
+    speaks_of(message, topic) || (plainly || typed == message) && speaks_of(&typed, &plain(topic))
 }
 
 // ------------------------------------------------------------------- emoji
@@ -530,11 +554,79 @@ fn settled(line: &str) -> usize {
 
 // ------------------------------------------------------------- code, lists
 
-/// A line that opens or closes a code block.
-pub(super) fn is_fence(line: &str) -> bool {
+/// The mark of a line that opens or closes a code block, how often it stands
+/// there, and whether nothing follows it: only then it closes one. `from`: where
+/// the text of the list item it belongs to begins.
+fn fence(line: &str, from: usize) -> Option<(char, usize, bool)> {
     let t = line.trim_start();
     // Four spaces in, it is a line of code, not a fence.
-    line.len() - t.len() < 4 && (t.starts_with("```") || t.starts_with("~~~"))
+    let mark = t.chars().next().filter(|c| matches!(c, '`' | '~') && line.len() - t.len() < from + 4)?;
+    let n = t.chars().take_while(|c| *c == mark).count();
+    let rest = t[n..].trim();
+    // "```npm run build```" on one line is no block.
+    (n >= 3 && !(mark == '`' && rest.contains('`'))).then_some((mark, n, rest.is_empty()))
+}
+
+/// A line that opens or closes a code block.
+pub(super) fn is_fence(line: &str) -> bool {
+    fence(line, 0).is_some()
+}
+
+/// Where a line of a document lies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Block {
+    Out,
+    /// It opens or closes a code block.
+    Edge,
+    In,
+    /// It opens one that is never closed.
+    Open,
+}
+
+/// Where each line of a document lies. A code block that is never closed ends
+/// where it began: whatever stands below would be lost in it, and here that is
+/// a rule nobody holds.
+pub(super) fn blocks<S: AsRef<str>>(lines: &[S]) -> Vec<Block> {
+    let lines: Vec<&str> = lines.iter().map(|l| l.as_ref()).collect();
+    // ("- ```bash": the first line of a list item may open one, too.)
+    let edge = |line: &str, from: usize| {
+        fence(line, from).map(|(mark, n, bare)| (mark, n, bare, 0)).or_else(|| {
+            let at = item_mark(line)?.len();
+            fence(&line[at..], 0).map(|(mark, n, _)| (mark, n, false, at))
+        })
+    };
+    // `left`: a line taken for the beginning of a block that is not closed.
+    let lie = |left: Option<usize>| {
+        let mut out = vec![Block::Out; lines.len()];
+        let mut i = 0;
+        while i < lines.len() {
+            if let Some((mark, n, _, from)) = edge(lines[i], 0) {
+                // The next line like it closes it; where that one opens another
+                // block ("```js"), nothing does.
+                let next = (i + 1..lines.len()).find_map(|k| edge(lines[k], from).filter(|e| e.0 == mark && e.1 >= n).map(|e| (k, e.2)));
+                match next.filter(|_| left != Some(i)) {
+                    Some((end, true)) => {
+                        out[i..=end].fill(Block::In);
+                        (out[i], out[end]) = (Block::Edge, Block::Edge);
+                        i = end;
+                    }
+                    _ => out[i] = Block::Open,
+                }
+            }
+            i += 1;
+        }
+        out
+    };
+    let first = lie(None);
+    let open = |all: &[Block]| all.iter().filter(|b| **b == Block::Open).count();
+    if open(&first) == 0 {
+        return first;
+    }
+    // Where all marks look the same, it may as well be an earlier block that
+    // was left open: the one whose end puts the fewest rules into code.
+    let lost = |all: &[Block]| all.iter().zip(&lines).filter(|(b, l)| **b == Block::In && (l.starts_with("##") || item_mark(l).is_some())).count();
+    let others = (0..lines.len()).filter(|i| first[*i] == Block::Edge).map(|i| lie(Some(i))).filter(|o| open(o) == open(&first));
+    others.min_by_key(|o| lost(o)).filter(|o| lost(o) < lost(&first)).unwrap_or(first)
 }
 
 /// The mark of a list item, with the spaces around it.
@@ -1552,9 +1644,42 @@ mod tests {
     }
 
     #[test]
+    fn a_block_that_is_never_closed_takes_nothing_with_it() {
+        let lie = |text: &str| {
+            let sign = |b: &Block| match b {
+                Block::Out => '.',
+                Block::Edge => '#',
+                Block::In => 'x',
+                Block::Open => '?',
+            };
+            blocks(&text.lines().collect::<Vec<_>>()).iter().map(sign).collect::<String>()
+        };
+        for (text, want) in [
+            ("a\n```bash\nx\n```\nb", ".#x#."),
+            ("~~~\n```\n~~~\nb", "#x#."),
+            ("````md\n```js\nx\n```\n````\nb", "#xxx#."),
+            // Opened and closed on one line.
+            ("```npm run build```\na", ".."),
+            ("```bash\nx\n\na", "?..."),
+            // Another one begins before it is closed.
+            ("```bash\nx\na\n```js\ny\n```\nb", "?..#x#."),
+            // As the first line of a list item.
+            ("- ```bash\n  x\n  ```\n- a\n- ```\n  y\n  ```", "#x#.#x#"),
+            ("10. ```bash\n    x\n    ```\n11. a", "#x#."),
+            ("- ```bash\n  x\n- a\n- ```js\n  y\n  ```", "?..#x#"),
+            // All marks look the same: which of them was left open?
+            ("```\nx\n\n## B\n- a\n```\ny\n```", "?....#x#"),
+            ("```\n- x\n```\n## B\n- a\n```\ny", "#x#..?."),
+            ("```\n## x\n- y\n```\na", "#xx#."),
+        ] {
+            assert_eq!(lie(text), want, "{text}");
+        }
+    }
+
+    #[test]
     fn a_topic_is_more_than_a_syllable() {
         let about = |t: &str, w: &str| speaks_of(&comparable(t), &comparable(w));
-        for t in ["Áo này giá 200.000đ ạ.", "Bảng giá mới nhất", "Giá trị đơn hàng và giá bán", "gia bao nhieu"].iter().take(3) {
+        for t in ["Áo này giá 200.000đ ạ.", "Bảng giá mới nhất", "Giá trị đơn hàng và giá bán"] {
             assert!(about(t, "giá"), "{t}");
         }
         for t in ["Mình đánh giá cao ý tưởng này.", "Biến x có giá trị bằng 5.", "Cái giá đỡ điện thoại", "Giá như trời đẹp"] {
@@ -1562,6 +1687,13 @@ mod tests {
         }
         assert!(about("Phí giao hàng là 20k", "giao hàng") && about("thuế GTGT", "thuế") && about("VAT 8%", "vat"));
         assert!(!about("Nhà hàng mở cửa hàng ngày", "hàng") && about("Hàng còn nhiều", "hàng"));
+        // Typed without accents: a ban goes by that, too, an answer does not.
+        let may = |t: &str, w: &str, plainly: bool| may_speak_of(&comparable(t), &comparable(w), plainly);
+        assert!(!about("gia ao thun bao nhieu", "giá") && may("gia ao thun bao nhieu", "giá", false) && may("Giá áo thun?", "gia", true) && may("phi giao hang bao nhieu", "giao", false));
+        for t in ["danh gia giup minh bai nay", "Áo của gia đình em", "sua giao dien giup minh"] {
+            assert!(!may(t, "giá", false) && !may(t, "giao", false), "{t}");
+        }
+        assert!(!may("Đánh giá giúp mình", "gia", true) && !may("Vật liệu gì vậy?", "VAT", false));
     }
 
     #[test]

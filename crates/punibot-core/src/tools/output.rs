@@ -40,27 +40,152 @@ pub fn save(text: &str) -> Option<PathBuf> {
 
 // ---------------------------------------------------------------- cleaning
 
-/// Text as a terminal would show it: escape sequences gone, a line that was
-/// rewritten with CR (progress bars) in its last state.
+/// All that moves in a progress display: bars, percentages, amounts, rates,
+/// counters, times.
+static MOVES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[█▓░▏▎▍▌▋▊▉━╸╺⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏#=>]+|\.{5,}|\d+(?:\.\d+)?\s*/\s*\d+(?:\.\d+)?|\d+(?::\d\d)+|\d+(?:[.,]\d+)*\s*(?:%|(?:[kKMGT]i?B?|B|bytes)(?:/s)?\b|it/s|[smh]\b)|\d{1,3}(?:,\d{3})+").expect("pattern"));
+
+/// What a state of a progress display says besides how far it is.
+fn words(s: &str) -> String {
+    MOVES.replace_all(s, "").chars().filter(|c| c.is_alphabetic()).collect()
+}
+
+/// How far it says it is: `45%`, `[3/20]` (a date is none).
+fn far(s: &str) -> Option<f32> {
+    static FAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*%|(?:^|[^/\d])(\d+(?:\.\d+)?)\s*/\s*\d+(?:\.\d+)?(?:[^/\d.]|$)").expect("pattern"));
+    let c = FAR.captures(s)?;
+    c.get(1).or(c.get(2))?.as_str().parse().ok()
+}
+
+/// A row of curl's table: a dozen columns of figures, some of them times.
+fn transfer(s: &str) -> bool {
+    let columns: Vec<&str> = s.split_whitespace().collect();
+    columns.len() >= 10 && columns.iter().all(|c| c.chars().all(|c| c.is_ascii_digit() || ".:-kMGTPdh".contains(c))) && columns.iter().filter(|c| c.matches(':').count() == 2).count() >= 2
+}
+
+/// Whether the pieces of a line are fields that a script put side by side, each
+/// with the CR its row has in a Windows file (`SP01\r SP02\r SP03`): every piece
+/// behind the first begins with what parts them, and the first does not. The
+/// states of a display all begin alike.
+fn side_by_side(pieces: &[String]) -> bool {
+    let mut said = pieces.iter().map(String::as_str).filter(|s| !s.trim().is_empty());
+    let Some(first) = said.next() else { return false };
+    let rest: Vec<&str> = said.collect();
+    let parted = |s: &str| s.starts_with([' ', '\t', ',', ';', ':', '|', '.', ')', ']', '}', '\'', '"']);
+    // (`- Loading`, `| Loading` is a sign that turns.)
+    let turns = first.starts_with(['/', '-', '\\']) && rest.iter().any(|s| s.starts_with('|'));
+    if turns || !rest.iter().all(|s| parted(s)) {
+        return false;
+    }
+    // What all of them begin with: `','` in `'SP01\r','SP02\r','SP03\r'`.
+    let mut signs = rest.iter().filter_map(|s| Some(&s[..s.find(char::is_alphanumeric)?]));
+    let mut sign = signs.next().unwrap_or_default();
+    for s in signs {
+        let same = sign.char_indices().zip(s.chars()).find(|((_, a), b)| a != b).map_or(sign.len().min(s.len()), |((i, _), _)| i);
+        sign = &sign[..same];
+    }
+    !parted(first) || !first.starts_with(sign)
+}
+
+/// Whether `new` was drawn over `old`, as progress displays do it, so that
+/// nothing is lost with `old`. A CR in the middle of a line does not say so by
+/// itself: the last field of every row of a Windows file ends with one, and a
+/// script that prints something behind that field has it in its line, too.
+/// `often`: the program went back to the beginning more than once. `fields`:
+/// the line is such a row (see [`side_by_side`]). `alone`: see [`settled`].
+fn drawn_over(old: &str, new: &str, often: bool, fields: bool, alone: bool) -> bool {
+    if new.trim().is_empty() {
+        // As many blanks as there was text wipe it out.
+        let blanks = new.chars().count();
+        return blanks > 3 && blanks >= old.trim_end().chars().count();
+    }
+    if progress(old).is_some() || transfer(old) && transfer(new) {
+        return true;
+    }
+    if fields {
+        return false;
+    }
+    if alone {
+        // The rows of a file may have the same words, too: `Áo 1;5%`, `Áo 2;8%`.
+        let rest = |s: &str| MOVES.replace_all(s, "").chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        return far(old).is_some() && far(new).is_some() && rest(old) == rest(new);
+    }
+    let (was, is) = (words(old), words(new));
+    if was.is_empty() && is.is_empty() {
+        // Figures alone: `10%`, `3/20` or a counter, not a price and a number beside it.
+        let number = |s: &str| s.trim().parse::<u64>().ok();
+        let of = |s: &str| s.trim().split_once('/').and_then(|(n, all)| Some((number(n)?, number(all)?).1));
+        let steps = |s: &str| s.contains('%') || !s.contains(char::is_alphanumeric);
+        often && (steps(old) && steps(new) || of(old).is_some_and(|all| of(new) == Some(all)) || number(old).zip(number(new)).is_some_and(|(a, b)| a.checked_add(1) == Some(b)))
+    } else {
+        was == is || !was.is_empty() && old.contains('%') && is.starts_with(&was)
+    }
+}
+
+/// A line whose program went back to its beginning: `under` is what stood on it
+/// each time, `last` what came in the end. What was only a state of a progress
+/// display goes, the rest stays. `alone`: the text has no other line ends, so
+/// each CR may be one (an old Mac file).
+fn settled(under: &mut Vec<String>, last: String, alone: bool) -> String {
+    /// So many states of a display that names something else each time are shown.
+    const STATES: usize = 10;
+    if under.is_empty() {
+        return last;
+    }
+    let pieces: Vec<String> = under.drain(..).chain([last]).collect();
+    let (often, fields) = (pieces.len() > 2, side_by_side(&pieces));
+    let mut kept: Vec<String> = Vec::new();
+    for s in pieces {
+        if kept.last().is_some_and(|old| drawn_over(old, &s, often, fields, alone)) {
+            kept.pop();
+        }
+        if !s.trim().is_empty() {
+            kept.push(s);
+        }
+    }
+    // `[7/50] Building a.obj`, `[8/50] Building b.obj`: what is left out is said.
+    if kept.len() > STATES && !fields {
+        let goes_on = |a: &str, b: &str| words(a) == words(b) || far(a).zip(far(b)).is_some_and(|(a, b)| a <= b);
+        if kept.windows(2).filter(|w| goes_on(&w[0], &w[1])).count() * 4 >= kept.len() * 3 {
+            return format!("{}\n[{} earlier states of this line, each ended with a CR, left out]\n{}", kept[0], kept.len() - 3, kept[kept.len() - 2..].join("\n"));
+        }
+    }
+    let mut out = String::new();
+    for s in kept {
+        // Two words must not become one, nor two states of a display.
+        if !out.is_empty() && (alone || s.starts_with(char::is_alphanumeric) || s.starts_with('[') && far(&s).is_some()) {
+            out.push('\n');
+        }
+        out.push_str(&s);
+    }
+    out
+}
+
+/// Text as a terminal would show it: escape sequences gone, a progress display
+/// that was rewritten with CR in its last state. Other text around a CR stays.
 pub fn plain_terminal(text: &str) -> String {
     if !text.contains(['\u{1b}', '\r', '\u{8}', '\u{9b}', '\0', '\u{7}']) {
         return text.to_string();
     }
+    let alone = !text.contains('\n');
     let mut out = String::with_capacity(text.len());
+    let mut under: Vec<String> = Vec::new();
     let mut line = String::new();
-    // CR seen: the next text overwrites the line.
-    let mut rewind = false;
+    // CR seen: the next text begins at the front of the line again, and what
+    // stands there was wiped out before (`ESC[K`) or not.
+    let (mut rewind, mut wiped) = (false, false);
     let mut it = text.chars().peekable();
     while let Some(c) = it.next() {
         match c {
             '\u{1b}' => match it.next() {
                 Some('[') => {
-                    while let Some(&n) = it.peek() {
-                        it.next();
+                    let mut what = String::new();
+                    for n in it.by_ref() {
+                        what.push(n);
                         if ('\u{40}'..='\u{7e}').contains(&n) {
                             break;
                         }
                     }
+                    wiped |= what == "2K" || rewind && matches!(what.as_str(), "K" | "0K");
                 }
                 Some(']' | 'P' | '^' | '_') => {
                     // Until BEL or ESC \.
@@ -84,10 +209,9 @@ pub fn plain_terminal(text: &str) -> String {
                 }
             }
             '\n' => {
-                out.push_str(&line);
+                out.push_str(&settled(&mut under, std::mem::take(&mut line), alone));
                 out.push('\n');
-                line.clear();
-                rewind = false;
+                (rewind, wiped) = (false, false);
             }
             '\r' => rewind = true,
             '\u{8}' => {
@@ -96,14 +220,19 @@ pub fn plain_terminal(text: &str) -> String {
             c if c.is_control() && c != '\t' => {}
             c => {
                 if rewind {
-                    line.clear();
-                    rewind = false;
+                    if wiped {
+                        under.clear();
+                        line.clear();
+                    } else if !line.is_empty() {
+                        under.push(std::mem::take(&mut line));
+                    }
                 }
+                (rewind, wiped) = (false, false);
                 line.push(c);
             }
         }
     }
-    out.push_str(&line);
+    out.push_str(&settled(&mut under, line, alone));
     out
 }
 
@@ -115,8 +244,6 @@ fn progress(line: &str) -> Option<(String, f32)> {
     static BAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[ .*~-]*[=#>][ =#>.*~-]*\]|%\s*\[\s*\]|\[\s{3,}\]|^[#=O\s-]*#[#=O\s-]*[\d.]+%$|\d%\|[\s\d]*#[#\s\d]*\||(?:\.{5,}\s+){2,}\d+%").expect("pattern"));
     static LEFT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\beta[:\s]*(?:\d+:\d|\d+\s*[smh]\b|-)").expect("pattern"));
     static COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d:\d\d|\(\d+/\d+\)").expect("pattern"));
-    // All that moves: bars, percentages, amounts, rates, counters, times.
-    static MOVES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[█▓░▏▎▍▌▋▊▉━╸╺⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏#=>]+|\.{5,}|\d+(?:\.\d+)?\s*/\s*\d+(?:\.\d+)?|\d+(?::\d\d)+|\d+(?:[.,]\d+)*\s*(?:%|(?:[kKMGT]i?B?|B|bytes)(?:/s)?\b|it/s|[smh]\b)|\d{1,3}(?:,\d{3})+").expect("pattern"));
     static PERCENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*%").expect("pattern"));
     let t = line.trim();
     if t.len() > 300 {
@@ -365,6 +492,80 @@ mod tests {
         let raw = "\u{1b}[1;32mok\u{1b}[0m done\r\n10%\r 50%\r100%\nab\u{8}c\u{1b}]0;title\u{7}!\n";
         assert_eq!(plain_terminal(raw), "ok done\n100%\nac!\n");
         assert_eq!(plain_terminal("chào\tbạn\n"), "chào\tbạn\n");
+        for (raw, want) in [
+            ("Receiving objects:  10% (1/10)\rReceiving objects:  20% (2/10)\rReceiving objects: 100% (10/10), done.\n", "Receiving objects: 100% (10/10), done.\n"),
+            ("Đang xử lý 1/40\rĐang xử lý 2/40\n", "Đang xử lý 2/40\n"),
+            ("| Loading\r/ Loading\r- Loading\r\\ Loading\r| Loading\rdone\n", "| Loading\ndone\n"),
+            ("[==>  ] 40%\r[=====] 100%\rerror: disk full\n", "error: disk full\n"),
+            ("1/3\r2/3\r3/3\n", "3/3\n"),
+            ("7\r8\r9\r10\n", "10\n"),
+            ("Loading data\r            \rready\n", "ready\n"),
+            ("fetching a\r\u{1b}[Klinking b\n", "linking b\n"),
+            ("fetching a\u{1b}[2K\rlinking b\n", "linking b\n"),
+            ("fetching a\u{1b}[2K, then b\r: c\n", "fetching a, then b: c\n"),
+            ("one\r\r\ntwo\r\n", "one\ntwo\n"),
+        ] {
+            assert_eq!(plain_terminal(raw), want, "{raw:?}");
+        }
+    }
+
+    /// A list from Excel, printed by a script: its lines end with CR LF, and the
+    /// script takes only the LF for the end.
+    #[test]
+    fn a_carriage_return_inside_a_line_costs_no_text() {
+        for (raw, want) in [
+            ("Áo thun: 150000\r đồng, còn 12\nMũ: 50000\r đồng, còn 5\n", "Áo thun: 150000 đồng, còn 12\nMũ: 50000 đồng, còn 5\n"),
+            ("tệp ds.txt\r: xong\n", "tệp ds.txt: xong\n"),
+            // Columns side by side (`paste`): figures, and the same words.
+            ("150000\r 12\n", "150000 12\n"),
+            ("150000\r\t160000\r\t170000\r\n", "150000\t160000\t170000\n"),
+            ("SP01\r SP02\r\n", "SP01 SP02\n"),
+            ("10%\r 50%\n", "10% 50%\n"),
+            // Three and more of them, whatever parts them.
+            ("SP01\r SP02\r SP03\r SP04\n", "SP01 SP02 SP03 SP04\n"),
+            ("10 cái\r\t20 cái\r\t30 cái\r\n", "10 cái\t20 cái\t30 cái\n"),
+            ("1\r 2\r 3\n", "1 2 3\n"),
+            ("5%\r 8%\r 10%\n", "5% 8% 10%\n"),
+            ("'SP01\r','SP02\r','SP03\r'\n", "'SP01','SP02','SP03'\n"),
+            ("| SP01\r | SP02\r |\n", "| SP01 | SP02 |\n"),
+            ("SP01\r.jpg SP02\r.jpg SP03\r.jpg\n", "SP01.jpg SP02.jpg SP03.jpg\n"),
+            ("/c/a/SP01.jpg\r /c/a/SP02.jpg\r /c/a/SP03.jpg\n", "/c/a/SP01.jpg /c/a/SP02.jpg /c/a/SP03.jpg\n"),
+            ("150000\r12\n", "150000\n12\n"),
+            // A short blank behind it wipes nothing out.
+            ("Áo thun\r \n", "Áo thun\n"),
+            ("grep\u{1b}[m\u{1b}[K: Áo\r còn\n", "grep: Áo còn\n"),
+            // An old Mac file has no other line ends.
+            ("a\rb\rc", "a\nb\nc"),
+            ("# Bảng giá\r- áo: 5\r- mũ: 7", "# Bảng giá\n- áo: 5\n- mũ: 7"),
+            ("Tên;Giá\rÁo 1;100\rÁo 2;200\rÁo 3;300", "Tên;Giá\nÁo 1;100\nÁo 2;200\nÁo 3;300"),
+            ("Áo 1;5%\rÁo 2;8%\rÁo 3;10%", "Áo 1;5%\nÁo 2;8%\nÁo 3;10%"),
+        ] {
+            assert_eq!(plain_terminal(raw), want, "{raw:?}");
+        }
+        // However many there are.
+        let codes: Vec<String> = (100..400).map(|i| format!("SP{i}")).collect();
+        assert_eq!(plain_terminal(&(codes.join("\r ") + "\r\n")), codes.join(" ") + "\n");
+        assert_eq!(tidy("Áo thun: 150000\r đồng, còn 12\r\n"), "Áo thun: 150000 đồng, còn 12\n");
+    }
+
+    /// Displays that draw no bar and repeat no words are short all the same.
+    #[test]
+    fn a_long_progress_display_does_not_fill_the_output() {
+        let head = "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\r\n                                 Dload  Upload   Total   Spent    Left  Speed\r\n";
+        let curl = "\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0\r 18 11.4M   18 2148k    0     0  2117k      0  0:00:05  0:00:01  0:00:04 2118k\r 83 11.4M   83 9765k    0     0  1969k      0  0:00:05  0:00:04  0:00:01 1969k\r100 11.4M  100 11.4M    0     0  1964k      0  0:00:05  0:00:05 --:--:-- 1930k";
+        let last = "100 11.4M  100 11.4M    0     0  1964k      0  0:00:05  0:00:05 --:--:-- 1930k";
+        assert_eq!(plain_terminal(&format!("{head}{curl}\r\n")), format!("{}{last}\n", head.replace('\r', "")));
+        // The part of it that one look at a running command gets.
+        assert_eq!(plain_terminal(curl), last);
+        // A name that changes with each state.
+        let builds: Vec<String> = (1..=50).map(|i| format!("[{i}/50] Building {}.obj", "x".repeat(i))).collect();
+        let short = format!("{}\n[47 earlier states of this line, each ended with a CR, left out]\n{}\n{}", builds[0], builds[48], builds[49]);
+        assert_eq!(plain_terminal(&builds.join("\r")), short);
+        assert_eq!(plain_terminal(&(builds.join("\r") + "\n")), short.clone() + "\n");
+        assert_eq!(plain_terminal(&(builds[..3].join("\r") + "\n")), builds[..3].join("\n") + "\n");
+        // Names without a count may be a list.
+        let names: Vec<&str> = ["Áo", "Mũ", "Quần", "Giày"].into_iter().cycle().take(20).collect();
+        assert_eq!(plain_terminal(&(names.join("\r") + "\n")), names.join("\n") + "\n");
     }
 
     #[test]

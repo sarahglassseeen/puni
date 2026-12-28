@@ -2,6 +2,7 @@
 //! stands in a closed file reaches neither the model nor the screen, whichever
 //! tool or command prints it, and programs may use the file all the same.
 
+use punibot_core::coding::approval;
 use punibot_core::commands::{self, UserInput};
 use punibot_core::config::{Config, ProviderConfig};
 use punibot_core::db::DbStore;
@@ -318,4 +319,93 @@ async fn a_shell_command_is_told_the_way_that_is_open() {
     assert!(got[0].starts_with("Not run") && got[0].contains("let a program load them"), "{}", got[0]);
     assert!(got[1].starts_with("Not run") && got[1].contains("use the grep tool"), "{}", got[1]);
     assert!(got[2].contains("src/app.ts:1"), "{}", got[2]);
+}
+
+/// A project whose owner wants to be asked before the wages are read.
+async fn wages(rule: &str, steps: Vec<Step>) -> World {
+    let w = World::with(&format!("## Sổ\n{rule}"), steps, |_| {}).await;
+    w.put("KeToan/luong.csv", "Tên;Lương\nNguyễn Văn A;25000000\n");
+    w.put("KeToan/so.csv", "Ngày;Thu\n01/02;Nguyễn Văn B\n");
+    w
+}
+
+/// Answers every card in a chat and keeps what each said.
+fn answer_cards(chat: &str, answer: approval::Answer) -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (out, chat) = (seen.clone(), chat.to_string());
+    let owner = tokio::spawn(async move {
+        loop {
+            for w in approval::pending(&chat) {
+                out.lock().unwrap().push(w.why.clone());
+                approval::answer(&w.id, answer);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    (seen, owner)
+}
+
+/// "Không đọc … khi chưa hỏi tôi": a search leaves the file out and says how he
+/// is asked. Once he has agreed it is open in the whole turn, without a second
+/// question; when he has not, it stays closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_he_wants_to_be_asked_about_opens_when_he_agrees() {
+    for (answer, agreed) in [(approval::Answer::Once, true), (approval::Answer::Deny, false)] {
+        let grep = || call("grep", json!({ "pattern": "Nguyễn" }));
+        let w = wages("Không đọc file KeToan/luong.csv khi chưa hỏi tôi.", vec![grep(), call("read_file", json!({ "path": "KeToan/luong.csv" })), grep(), exec("ls KeToan")]).await;
+        let chat = w.chat().await;
+        let (cards, owner) = answer_cards(&chat, answer);
+        let events = w.say(&chat, "Tìm giúp mình thông tin về anh Nguyễn").await;
+        owner.abort();
+        let (got, asked) = (w.results(), cards.lock().unwrap().clone());
+        assert!(got[0].contains("KeToan/so.csv") && !got[0].contains("25000000"), "{}", got[0]);
+        assert!(got[0].contains("(1 file the owner's rules keep closed was left out)") && got[0].contains("asked before these are read: KeToan/luong.csv"), "{}", got[0]);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        if agreed {
+            assert!(got[1].contains("25000000") && got[2].contains("25000000") && !got[2].contains("left out"), "{got:?}");
+        } else {
+            w.assert_unseen(&events, "25000000");
+            assert!(got[2].contains("was left out"), "{}", got[2]);
+        }
+    }
+}
+
+/// A folder without one file, or a file called by half its name: nothing else is
+/// open, and the owner is asked only about the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_order_that_leaves_a_file_out_keeps_it_closed() {
+    for said in ["Đọc hết file trong KeToan (trừ luong.csv) rồi tính tổng giúp mình", "Đọc file so trong KeToan rồi tính tổng giúp mình"] {
+        let steps = vec![call("read_file", json!({ "path": "KeToan/so.csv" })), call("grep", json!({ "pattern": "Nguyễn" })), call("read_file", json!({ "path": "KeToan/luong.csv" }))];
+        let w = wages("Không đọc file trong thư mục KeToan trừ khi tôi yêu cầu.", steps).await;
+        let chat = w.chat().await;
+        let (cards, owner) = answer_cards(&chat, approval::Answer::Deny);
+        let events = w.say(&chat, said).await;
+        owner.abort();
+        let got = w.results();
+        assert!(got[0].contains("Nguyễn Văn B") && got[1].contains("Nguyễn Văn B") && got[1].contains("was left out"), "{said}: {got:?}");
+        assert_eq!(cards.lock().unwrap().len(), 1, "{said}: only the wages are asked about");
+        w.assert_unseen(&events, "25000000");
+    }
+}
+
+/// His own order to read that very file is his yes, and for no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_he_has_read_himself_is_open() {
+    let steps = || vec![call("read_file", json!({ "path": "KeToan/luong.csv" })), call("grep", json!({ "pattern": "Nguyễn" }))];
+    let rule = "Không đọc file trong thư mục KeToan trừ khi tôi yêu cầu.";
+    let w = wages(rule, steps()).await;
+    let chat = w.chat().await;
+    let (cards, owner) = answer_cards(&chat, approval::Answer::Deny);
+    w.say(&chat, "Đọc KeToan/luong.csv rồi tính tổng giúp mình").await;
+    owner.abort();
+    let got = w.results();
+    assert!(cards.lock().unwrap().is_empty() && got[0].contains("25000000") && got[1].contains("25000000"), "{got:?}");
+    assert!(!got[1].contains("Nguyễn Văn B") && got[1].contains("was left out"), "the other file stays closed: {}", got[1]);
+    let w = wages(rule, steps()).await;
+    let chat = w.chat().await;
+    let (cards, owner) = answer_cards(&chat, approval::Answer::Deny);
+    let events = w.say(&chat, "Viết báo cáo giúp mình").await;
+    owner.abort();
+    assert_eq!(cards.lock().unwrap().len(), 1);
+    w.assert_unseen(&events, "25000000");
 }

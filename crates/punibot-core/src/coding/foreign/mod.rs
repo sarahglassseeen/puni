@@ -1119,18 +1119,6 @@ fn raw_fingerprint(raw: &[Msg]) -> String {
     fp.done()
 }
 
-/// Runs `f` as one transaction: a write that fails half-way leaves the chat
-/// as it was (a rebuild never leaves it emptied), and thousands of messages
-/// are written in one go while the session database is held.
-fn atomically<T>(db: &crate::db::DbStore, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    db.conn.execute_batch("SAVEPOINT foreign_import").map_err(|e| e.to_string())?;
-    let done = f().and_then(|v| db.conn.execute_batch("RELEASE foreign_import").map(|()| v).map_err(|e| e.to_string()));
-    if done.is_err() {
-        let _ = db.conn.execute_batch("ROLLBACK TO foreign_import; RELEASE foreign_import");
-    }
-    done
-}
-
 /// What [`import`] did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Imported {
@@ -1141,13 +1129,15 @@ pub struct Imported {
     pub added: usize,
 }
 
-/// Imports a transcript as a new local chat. One imported before (and not
-/// deleted since) is brought up to date instead.
+/// Imports a transcript as a new local chat. One imported before is brought up
+/// to date instead, unless its chat was deleted or started over with `/new`:
+/// whoever asks for it by hand gets it anew (the minute pass goes by the index,
+/// which still knows it, and leaves it alone).
 pub async fn import(state: &AppState, s: &ForeignSession) -> Result<Imported, String> {
     let _one = one_at_a_time(format!("conversation:{}", s.key())).await;
     if let Some(chat_id) = imported_chat(s) {
         let key = crate::events::local_session_key(&chat_id);
-        if state.db.lock().unwrap().session_exists(&key) {
+        if is_imported(state, &key) {
             let added = sync_chat(state, &key).await?;
             return Ok(Imported { chat_id, existed: true, added });
         }
@@ -1175,7 +1165,7 @@ pub async fn import(state: &AppState, s: &ForeignSession) -> Result<Imported, St
     });
     {
         let db = state.db.lock().unwrap();
-        atomically(&db, || {
+        db.atomically(|| {
             db.ensure_session(&key, Some(&scope), None).map_err(|e| e.to_string())?;
             write_messages(&db, &key, &msgs, base_ms)?;
             db.set_title_and_preview(&key, Some(&title), Some(&preview_of(&msgs)), chrono::Utc::now().timestamp_millis()).map_err(|e| e.to_string())?;
@@ -1262,8 +1252,9 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
         let db = state.db.lock().unwrap();
         // Asked again where no turn can start: one that began while the
         // transcript was read must not find its chat rebuilt under it, and one
-        // that begins now waits for this lock and reads the result.
-        if state.active_turns.try_read().map_or(true, |t| t.contains_key(&chat_id)) || !db.session_exists(key) {
+        // that begins now waits for this lock and reads the result. (And the
+        // chat may be gone, or have started over with `/new`.)
+        if state.active_turns.try_read().map_or(true, |t| t.contains_key(&chat_id)) || db.get_metadata(key).get("imported_from").is_none() {
             return Ok(0);
         }
         let current = db.get_messages(key).map_err(|e| e.to_string())?;
@@ -1280,8 +1271,9 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
         if untouched && msgs.is_empty() {
             return Ok(0);
         }
-        // The messages and what the chat knows of its source change together.
-        atomically(&db, || {
+        // The messages and what the chat knows of its source change together
+        // (a rebuild that fails half-way never leaves it emptied).
+        db.atomically(|| {
             let mut fields: Vec<(&str, Value)> = vec![("raw", json!(raw.len())), ("raw_fp", json!(raw_fp)), ("mtime", json!(mtime)), ("size", json!(size))];
             let (added, changed) = if untouched {
                 let same = msgs.len() == current.len() && msgs.iter().zip(&current).all(|(m, c)| m.role == c.role && m.content == c.content);
@@ -1290,6 +1282,15 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
                     db.clear_messages_and_events(key).map_err(|e| e.to_string())?;
                     write_messages(&db, key, &msgs, base_ms)?;
                     let _ = db.set_title_and_preview(key, None, Some(&preview_of(&msgs)), chrono::Utc::now().timestamp_millis());
+                    // A checkpoint stands for the messages it was made of, not
+                    // for what the source has in their place now.
+                    let stand = msgs.iter().zip(&current).take_while(|(m, c)| m.role == c.role && m.content == c.content).count();
+                    if db.get_metadata(key).get("archived_upto").and_then(Value::as_u64).is_some_and(|n| n > stand as u64) {
+                        db.update_metadata(key, |meta| crate::context::ARCHIVED.iter().for_each(|k| {
+                            meta.remove(*k);
+                        }))
+                        .map_err(|e| e.to_string())?;
+                    }
                 }
                 fields.push(("stored", json!(msgs.len())));
                 fields.push(("fp", json!(chat_fingerprint(msgs.iter().map(|m| (m.role.as_str(), m.content.as_str()))))));
@@ -1577,6 +1578,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A Claude Code transcript of (prompt, answer) turns.
+    fn transcript(file: &Path, turns: &[(&str, &str)]) {
+        let line = |v: Value| format!("{v}\n");
+        let lines: String = turns
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (q, a))| {
+                [
+                    line(json!({"type":"user","uuid":format!("u{i}{q}"),"message":{"role":"user","content":q}})),
+                    line(json!({"type":"assistant","uuid":format!("a{i}{a}"),"message":{"id":format!("m{i}{a}"),"role":"assistant","content":[{"type":"text","text":a}]}})),
+                ]
+            })
+            .collect();
+        fs::write(file, lines).unwrap();
+    }
+
+    fn of_claude(file: &Path) -> ForeignSession {
+        ForeignSession { source: "claude", path: file.to_path_buf(), id: file.to_string_lossy().to_string(), cwd: String::new(), title: "t".into(), turns: 1, modified_ms: 0 }
+    }
+
+    /// Another way is tried in a copy of an imported chat: what the other CLI
+    /// goes on with belongs to the chat that was imported, and to no other.
+    #[tokio::test]
+    async fn a_copy_of_an_imported_chat_does_not_follow_its_source() {
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+        let file = root.join("conv.jsonl");
+        let mut turns = vec![("p1", "r1"), ("p2", "r2")];
+        transcript(&file, &turns);
+        let key = crate::events::local_session_key(&import(&state, &of_claude(&file)).await.unwrap().chat_id);
+        let second = state.db.lock().unwrap().get_messages(&key).unwrap()[2].created_at_ms;
+        let mut copies = Vec::new();
+        for until in [None, Some(second)] {
+            copies.push(crate::events::local_session_key(&crate::sessions::fork(&state, &key, until).await.unwrap()));
+        }
+        turns.push(("p3", "r3"));
+        transcript(&file, &turns);
+        for (copy, own) in copies.iter().zip([4, 2]) {
+            assert!(!is_imported(&state, copy) && sync_chat(&state, copy).await.is_err());
+            assert_eq!(texts(copy).len(), own);
+        }
+        assert_eq!((sync_chat(&state, &key).await, texts(&key).len()), (Ok(2), 6));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The other CLI wound its conversation back: a checkpoint of what was said
+    /// there before would hide what is said there now.
+    #[tokio::test]
+    async fn a_checkpoint_goes_with_the_messages_it_was_made_of() {
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let file = root.join("conv.jsonl");
+        let mut turns = vec![("p1", "r1"), ("p2", "r2"), ("p3", "r3")];
+        transcript(&file, &turns);
+        let key = crate::events::local_session_key(&import(&state, &of_claude(&file)).await.unwrap().chat_id);
+        let upto = || state.db.lock().unwrap().get_metadata(&key).get("archived_upto").cloned();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .update_metadata(&key, |m| {
+                m.insert("archived_summary".into(), json!("S"));
+                m.insert("archived_upto".into(), json!(4));
+            })
+            .unwrap();
+        // It only grew: the checkpoint still stands for its beginning.
+        turns.push(("p4", "r4"));
+        transcript(&file, &turns);
+        assert_eq!((sync_chat(&state, &key).await, upto()), (Ok(2), Some(json!(4))));
+        transcript(&file, &[("p1", "r1"), ("another way", "yes"), ("p3", "r3"), ("p4", "r4"), ("p5", "r5")]);
+        assert_eq!((sync_chat(&state, &key).await, upto()), (Ok(2), None));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

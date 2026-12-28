@@ -244,9 +244,10 @@ fn nothing_is_handed_to_somebody_outside() {
 }
 
 #[test]
-fn a_rule_about_a_topic_says_nothing_of_commands() {
+fn a_rule_about_a_topic_stops_commands_all_the_same() {
     let rules = parse("## Khách\nKhi nói về giá, không xoá file.\nCấm lệnh: git push", "RULES.md");
-    assert!(bans(&rules, &[], false).iter().all(|b| b.said.contains("git push")), "{:?}", bans(&rules, &[], false));
+    let said: Vec<String> = bans(&rules, &[], false).into_iter().map(|b| b.said).collect();
+    assert!(said.iter().any(|s| s.contains("git push")) && said.iter().any(|s| s.contains("không xoá file")), "{said:?}");
 }
 
 #[test]
@@ -462,6 +463,42 @@ fn command_lines_are_taken_apart_as_programs_do() {
     let line = posix_line(["rm", "-rf", r"D:\a b", "it's", "--x=$HOME"].into_iter());
     assert_eq!(line, r"rm -rf 'D:\a b' 'it'\''s' --x=_HOME");
     assert_eq!(cmd_text(r#""C:\Windows\system32\cmd.exe" /d /s /c "del "a b" & x""#).as_deref(), Some(r#"del "a b" & x"#));
+}
+
+/// Who changed a file is told by what the command did then: the notes of its job
+/// come to those who ask, also of the files another command is let at.
+#[test]
+fn what_the_job_notes_is_known_here() {
+    let t = Tree::new("## A\nCấm lệnh: git push");
+    assert!(t.watch.did_so_far().is_none(), "nobody notes anything");
+    let its: Arc<Mutex<Diary>> = Arc::default();
+    t.watch.diary(its.clone());
+    assert!(t.watch.did_so_far().is_none(), "nothing is noted yet");
+    lock(&its).add(SystemTime::now(), crate::proc::Done { bytes: 5, writes: 1, acts: 2 });
+    let so_far = t.watch.did_so_far().unwrap();
+    assert!(so_far.total().bytes == 5 && !so_far.knows(SystemTime::now()), "it goes on");
+    // What a container writes is in no note: that one was at work is.
+    let npm = t.npm_run("node gen.js");
+    assert!(!t.watch.did_so_far().unwrap().elsewhere);
+    t.go(npm, r"C:\Program Files\Docker\Docker\resources\bin\docker.exe", r"docker run --rm -v D:\x:/x gen -o docs");
+    assert!(t.watch.did_so_far().unwrap().elsewhere);
+}
+
+#[test]
+fn who_has_its_work_done_elsewhere_is_known() {
+    for line in [
+        "docker-compose up", "podman run x", "./gradlew build", r"C:\x\gradlew.bat build", "dotnet build", r#""C:\Windows\System32\schtasks.exe" /run /tn x"#, "$x = New-Object -ComObject Excel.Application", r#"python -c "import win32com.client""#,
+        "Start-BitsTransfer -Source https://x -Destination a.zip",
+    ] {
+        assert!(works_elsewhere(line), "{line}");
+    }
+    for line in ["wsl bash setup.sh", "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='x'}", "Start-ScheduledTask -TaskName x"] {
+        assert!(is_handed_on(line) && works_elsewhere(line), "{line}");
+    }
+    assert!(!is_handed_on("./gradlew build"), "a daemon of builds builds");
+    for line in ["npm run build", "node newslug.js", "git commit -m 'look at this'", "python xuat.py", "cargo build", ""] {
+        assert!(!works_elsewhere(line), "{line}");
+    }
 }
 
 #[test]

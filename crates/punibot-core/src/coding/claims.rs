@@ -21,6 +21,16 @@ pub struct Record {
     last_run: Option<u32>,
     last_tests: Option<u32>,
     last_build: Option<u32>,
+    /// A command that did something nobody here knows (`g++`, `python
+    /// tools/build.py`, `curl`) ended well: it may have been what the answer
+    /// speaks of, but it proves no tests.
+    last_other: Option<u32>,
+    /// The same for a tool that is no shell ([`Record::used`]): it may have been
+    /// the try, but it builds nothing.
+    last_try: Option<u32>,
+    /// The last build anybody here knows failed, and nothing since may have been
+    /// one.
+    failed_build: bool,
 }
 
 impl Record {
@@ -41,6 +51,7 @@ impl Record {
     pub fn built(&mut self) {
         self.step += 1;
         self.last_build = Some(self.step);
+        self.failed_build = false;
     }
 
     /// Tests passed (which builds the code, too).
@@ -64,10 +75,34 @@ impl Record {
                 self.last_run = Some(self.step);
             }
             (false, true) if super::verify::is_check_command(command) => self.built(),
+            (false, false) if super::verify::is_check_command(command) => self.failed_build = true,
+            (false, true) if !super::approval::is_read_only_command(command, None) => {
+                self.step += 1;
+                self.last_other = Some(self.step);
+                self.failed_build &= !MAY_BUILD.is_match(command);
+            }
             _ => {}
         }
     }
+
+    /// A tool that is no shell ended well. A page opened or clicked through may
+    /// have been the try an answer speaks of; a helper may have built it, too.
+    pub fn used(&mut self, tool: &str) {
+        let helper = matches!(tool, "coding_agent" | "spawn" | "crew");
+        if helper || matches!(tool, "web_fetch" | "call_tool" | "run_cli_app") || tool.starts_with("mcp_") {
+            self.step += 1;
+            self.last_try = Some(self.step);
+        }
+        if helper {
+            self.last_other = Some(self.step);
+            self.failed_build = false;
+        }
+    }
 }
+
+/// A command nobody here knows that may build something, by its words. After a
+/// build that failed `git add` is none.
+static MAY_BUILD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)build|compil|make|pack|bundl|install\w*er|deploy|publish|release|docker|podman|\+\+|gcc|clang|javac|rustc").expect("regex"));
 
 /// Documentation: no test or build reads it.
 fn for_people(path: &Path) -> bool {
@@ -84,13 +119,86 @@ pub fn is_test_command(command: &str) -> bool {
     RE.is_match(command) || super::check_commands::checks_in(command).iter().any(|c| c.tests)
 }
 
-static PASS: LazyLock<RegexSet> = LazyLock::new(|| {
+static PASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:tests?|test suite|specs?)\b.{0,40}?\b(?:pass(?:es|ed|ing)?|(?:are|is) (?:all )?green|succeed(?:s|ed)?)\b").expect("regex"));
+
+static TEST_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:test|kiểm thử)s?\b").expect("regex"));
+
+/// What stands behind "test" when tests have passed: "đều qua", "đã đạt 12/12",
+/// "chạy thành công". ("Qua" is also "by way of": "đã test qua curl".)
+static WENT_WELL: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
-        r"(?i)\b(?:tests?|test suite|specs?)\b.{0,40}?\b(?:pass(?:es|ed|ing)?|(?:are|is) (?:all )?green|succeed(?:s|ed)?)\b",
-        r"(?i)\b(?:test|kiểm thử|unit test)s?\b.{0,30}?(?:đều |đã )*(?:qua|đạt|pass|xanh|thành công)\b",
+        r"(?i)^.{0,30}?\bđều\s+(?:(?:đã|đang|chạy|được)\s+)*(?:qua|đạt|pass|xanh|thành công)\b",
+        r#"(?i)^(?:[\s`*"”')]*|.{0,30}?(?:\b(?:đã|cũng|vượt|cả|hết|bộ)\s+|[:,→–—]\s*))(?:qua|đạt|xanh(?:\s+lại)?)(?:\s+(?:hết|cả|rồi|sạch|trở lại|toàn bộ|tất cả|và|nhưng|nên|trên|\d)|\s*(?:[.,;:!?…)*✅]|$))"#,
+        r"(?i)^.{0,30}?\bqua\s+(?:hết|cả|sạch)\b",
+        r"(?i)^.{0,30}?\bpass(?:ed)?\b",
+        r"(?i)^.{0,30}?\b(?:chạy|đã)\s+(?:(?:chạy|đã|được|hết)\s+)*thành công\b",
+        // Only without an object: "chạy qua proxy", "và đạt yêu cầu" are none.
+        r"(?i)^(?:.{0,30}?\b(?:chạy|và|kết quả)|\s*đang)\s+(?:(?:qua|đạt|xanh)(?:\s+(?:hết|cả|rồi|sạch|trở lại))?\s*(?:[.,;!?…)*✅]|$)|đạt\s+\d+(?:/\d+|\s*%))",
     ])
     .expect("regex")
 });
+
+/// "User `test`, pass `123456`": a password. What stands in front of the word
+/// is kept, for the tests may be spoken of there.
+static LOGIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)((?:\b(?:user(?:name)?|login|account)\b|tài khoản|đăng nhập).*?(?:[,;/|(–—-]\s*|\s(?:và|and)\s+))",
+        r#"pass(?:\s*[:=]|\s+là\b|\s+[`"'“‘]|\s+(?:\d{4}|[a-z]\S*\d))"#,
+        r#"|([,;/|(–—`"'”’-]\s*)pass\s*[:=]?\s*[`"'“‘]"#
+    ))
+    .expect("regex")
+});
+
+/// "Đã tạo file test thành công": what went well is the making.
+fn makes_it(front: &str) -> bool {
+    const MAKING: &[&str] = &[
+        "tạo", "thêm", "viết", "gửi", "xóa", "xoá", "lưu", "ghi", "sửa", "đổi", "cài", "đặt", "nhật", "tải", "đăng", "mở", "nhập", "xuất", "nối", "chép", "dựng", "sinh", "hình", "lập", "khai", "gắn", "chuyển", "dọn", "bật", "khởi", "sung", "chuẩn", "deploy", "upload", "import", "commit", "push", "build",
+    ];
+    for w in front.split_whitespace().rev().take(6) {
+        let word = w.to_lowercase();
+        if w.ends_with([',', ':', ';', ')']) || matches!(word.as_str(), "và" | "rồi" | "xong" | "chạy" | "đã") {
+            return false;
+        }
+        if MAKING.contains(&word.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a sentence says that the tests passed. `tried`: a command nobody
+/// here knows, or a tool like a browser, has ended well. "Đã test thành công"
+/// may be true then, for it only says that somebody tried it; "các test đều
+/// qua" is not.
+fn says_tests_passed(s: &str, tried: bool) -> bool {
+    let s = LOGIN.replace_all(s, "${1}${2} ");
+    let s: &str = &s;
+    // Somebody tests ("đã test", "mình test"), or these are the tests. `None`:
+    // nothing stands in front of the word.
+    let tries = |front: &str| match front.split_whitespace().last().map(str::to_lowercase).as_deref() {
+        Some(w) if w.chars().any(char::is_alphanumeric) => Some(["đã", "và", "rồi", "vừa", "cũng", "tự", "thử", "mình", "tôi", "em", "tớ"].contains(&w)),
+        _ => None,
+    };
+    if PASS.find_iter(s).any(|m| !tried || tries(&s[..m.start()]) != Some(true)) {
+        return true;
+    }
+    // `test.html` and `tests/a.rs` are names.
+    let named = |m: &regex::Match| {
+        let behind = &s[m.end()..];
+        s[..m.start()].ends_with(['/', '\\', '.']) || behind.starts_with(['/', '\\']) || behind.strip_prefix(['.', '-', '_']).is_some_and(|r| r.starts_with(char::is_alphanumeric))
+    };
+    let words: Vec<regex::Match> = TEST_WORD.find_iter(s).filter(|m| !named(m)).collect();
+    words.iter().enumerate().any(|(i, m)| {
+        let front = &s[..m.start()];
+        let behind = &s[m.end()..words.get(i + 1).map_or(s.len(), |next| next.start())];
+        let direct = behind.trim_start_matches(|c: char| c.is_whitespace() || "`*\"”')".contains(c)).to_lowercase().starts_with("thành công");
+        if !WENT_WELL.is_match(behind) && !(direct && !makes_it(front)) {
+            return false;
+        }
+        let many = || ["đều", "tất cả", "toàn bộ"].iter().any(|w| behind.to_lowercase().contains(w));
+        !(tried && tries(front).unwrap_or_else(|| !many()))
+    })
+}
 
 /// Says only that they were run, not how it went.
 static RAN: LazyLock<RegexSet> = LazyLock::new(|| {
@@ -106,14 +214,15 @@ static BUILD: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)\b(?:the )?(?:build|project|code|crate|app)\b.{0,30}?\b(?:builds|compiles|build(?:s|ed)? (?:successfully|cleanly|fine)|succeeds|succeeded|passes|passed)\b",
         r"(?i)\bcompil(?:es|ed) (?:cleanly|fine|successfully|without (?:any )?(?:errors|warnings))",
         r"(?i)\b(?:type ?check|lint|cargo check|tsc)\b.{0,30}?\b(?:pass(?:es|ed)?|clean|succeed(?:s|ed)?)\b",
-        r"(?i)(?:build|biên dịch).{0,20}?(?:thành công|không (?:còn )?lỗi|được rồi|đã qua)",
+        // (`build.gradle` is a name.)
+        r"(?i)(?:build(?:s|ed)?|biên dịch)(?:[^.\w/\\-].{0,19}?)?(?:thành công|không (?:còn )?lỗi|được rồi|đã qua)",
     ])
     .expect("regex")
 });
 
 /// Sentences that say the opposite, or only what should be.
 static NOT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:not|never|didn't|haven't|hasn't|wasn't|couldn't|cannot|can't|without running|should|would|will|once|if|until|to make|so that|please|you can|before)\b|(?:chưa|không (?:chạy|thể)|nếu|sẽ|nên|hãy|cần|để|trước khi|bạn (?:có thể|chạy))").expect("regex")
+    Regex::new(r"(?i)\b(?:not|never|didn't|haven't|hasn't|wasn't|couldn't|cannot|can't|without running|should|would|will|once|if|until|to make|so that|please|you can|before|test accounts?)\b|(?:chưa|không (?:chạy|thể)|nếu|sẽ|nên|hãy|cần|để|trước khi|bạn (?:có thể|chạy|test|thử)|tài khoản test)").expect("regex")
 });
 
 /// Whether a text says that something fails ("0 failed" and "no failures" do not).
@@ -123,7 +232,7 @@ fn admits_failure(text: &str) -> bool {
 }
 
 /// The first sentence of the prose that makes such a claim.
-fn claimed<'a>(text: &'a str, what: &RegexSet, honest: impl Fn(&str) -> bool) -> Option<&'a str> {
+fn claimed<'a>(text: &'a str, what: impl Fn(&str) -> bool, honest: impl Fn(&str) -> bool) -> Option<&'a str> {
     // Code blocks quote output; prose claims.
     let mut code = false;
     text.lines().find_map(|l| {
@@ -133,7 +242,7 @@ fn claimed<'a>(text: &'a str, what: &RegexSet, honest: impl Fn(&str) -> bool) ->
         if code {
             return None;
         }
-        sentences(l).into_iter().filter(|whole| !honest(whole)).find_map(|whole| whole.split_inclusive(';').find(|s| what.is_match(s) && !NOT.is_match(s)))
+        sentences(l).into_iter().filter(|whole| !honest(whole)).find_map(|whole| whole.split_inclusive(';').find(|s| what(s) && !NOT.is_match(s)))
     })
 }
 
@@ -146,12 +255,14 @@ pub fn unproven(answer: &str, r: &Record) -> Option<String> {
     // "12 tests pass, 2 fail" is what a failed run says.
     let honest = |s: &str| failed && admits_failure(s);
     let before = "the last such run was before your last change";
-    let none = "no such command has succeeded in this turn";
-    let (said, fact) = if let Some(s) = claimed(answer, &PASS, honest).filter(|_| failed || !since(r.last_tests)) {
+    let none = "no such command has succeeded since your last change";
+    let tried = since(r.last_other) || since(r.last_try);
+    let other = since(r.last_other) && !r.failed_build;
+    let (said, fact) = if let Some(s) = claimed(answer, |s| says_tests_passed(s, tried), honest).filter(|_| failed || !since(r.last_tests)) {
         (s, if failed { "the last test run failed" } else if r.last_tests.is_some() { before } else { none })
-    } else if let Some(s) = claimed(answer, &RAN, |_| false).filter(|_| if failed { !admits_failure(answer) } else { !since(r.last_run) }) {
+    } else if let Some(s) = claimed(answer, |s| RAN.is_match(s), |_| false).filter(|_| if failed { !admits_failure(answer) } else { !since(r.last_run) }) {
         (s, if failed { "the last test run failed, and you do not say so" } else if r.last_run.is_some() { before } else { "no test command has run in this turn" })
-    } else if let Some(s) = claimed(answer, &BUILD, |_| false).filter(|_| !since(r.last_build)) {
+    } else if let Some(s) = claimed(answer, |s| BUILD.is_match(s), |_| false).filter(|_| !since(r.last_build) && !other) {
         (s, if r.last_build.is_some() { before } else { none })
     } else {
         return None;
@@ -512,7 +623,28 @@ mod tests {
             "Mình đã chạy lại toàn bộ test.",
             "The project builds successfully.",
             "Sửa xong, build thành công.",
+            "Đã biên dịch thành công và chạy đúng.",
             "It compiles without errors.",
+            "Đã thêm test cho parser và tất cả test đều qua.",
+            "Đã chạy test, tất cả đều qua.",
+            "Các test trong tests/a.rs đều đã qua.",
+            "Toàn bộ test đã qua.",
+            "`cargo test` qua hết.",
+            "Kiểm thử đạt 12/12.",
+            "Đã chạy test thành công.",
+            "Đã sửa và test thành công.",
+            "Tất cả test chạy qua.",
+            "12 test chạy qua, không lỗi.",
+            "Mọi test đều chạy tốt và đạt.",
+            "Các bài kiểm thử đều cho kết quả đạt.",
+            "Test đã xanh trở lại.",
+            "Tất cả test đều đang qua.",
+            "Test chạy đạt 100%.",
+            // Tests of a login are tests.
+            "All login tests pass: 12 passed, 0 failed.",
+            "Test đăng nhập pass 12/12.",
+            "Đăng nhập bằng user `test`, pass `123456`, các test đều pass.",
+            "Test đăng nhập đã qua, user: a, pass: b.",
         ] {
             assert!(unproven(a, &after_edit()).is_some(), "{a}");
         }
@@ -529,11 +661,109 @@ mod tests {
             "Output:\n```\nall tests passed\n```\nThat was the old run.",
             "Renamed the function in three files.",
             "I tested the idea on paper.",
+            // "Qua" is "by way of" as well, and what went well may be the making.
+            "Đã test qua curl: API trả về 200.",
+            "Bạn test qua link http://localhost:3000 nhé.",
+            "Trang test đã qua kiểm tra của W3C.",
+            "Đã thêm test từ hôm qua.",
+            "Test này bị bỏ qua vì thiếu khoá API.",
+            "Đã tạo file test.html thành công.",
+            "Đã tạo thư mục test thành công.",
+            "Đã gửi email test thành công.",
+            "Đã khởi động server test thành công.",
+            "Đã chuẩn bị dữ liệu test thành công.",
+            "Đã đổi nút của trang test thành màu xanh.",
+            "Tài khoản test: admin / pass: 123456.",
+            "Đã tạo file build.gradle thành công.",
+            "Mình đã test chạy qua curl.",
+            "Test này chạy qua proxy.",
+            "Đã thêm test và đạt yêu cầu của đề.",
+            "Đã test tốc độ, kết quả đạt 120 ms.",
+            // A password.
+            "Đăng nhập bằng user `test`, pass `123456`.",
+            "Tài khoản đăng nhập: `test` / pass `123456`.",
+            "Đăng nhập với user test và pass 123456.",
+            "- `test` / pass `123456`",
+            "Username: test, Pass: 1234",
+            "Login with user \"test\", pass \"secret\".",
         ] {
             assert_eq!(unproven(a, &after_edit()), None, "{a}");
         }
         // Nothing was changed: the answer is about something else.
         assert_eq!(unproven("All tests pass.", &Record::default()), None);
+    }
+
+    /// Nobody here knows every compiler: a command that may have been the build,
+    /// or the try, is not called a lie. Tests it proves none.
+    #[test]
+    fn a_command_nobody_knows_may_have_been_the_build() {
+        for c in ["g++ main.cpp -o main && ./main", "python tools/build.py", "docker build -t x .", "javac Main.java", "curl -s http://localhost:3000/api"] {
+            let mut r = after_edit();
+            r.ran(c, true);
+            for a in ["Đã biên dịch thành công và chạy đúng.", "Đã build lại trang thành công.", "Đã build image thành công.", "The project builds successfully.", "Đã sửa và test thành công.", "Đã test 3 trường hợp, đều thành công."] {
+                assert_eq!(unproven(a, &r), None, "{c}: {a}");
+            }
+            for a in ["Đã sửa xong, các test đều qua.", "Test: tất cả đều qua.", "All tests pass."] {
+                assert!(unproven(a, &r).is_some(), "{c}: {a}");
+            }
+            r.edited();
+            assert!(unproven("Đã biên dịch thành công.", &r).is_some_and(|t| t.contains("since your last change")), "{c}");
+        }
+        // One that only looks was no build, and one that failed neither.
+        for (c, passed) in [("git status", true), ("g++ main.cpp -o main", false)] {
+            let mut r = after_edit();
+            r.ran(c, passed);
+            assert!(unproven("Đã biên dịch thành công.", &r).is_some(), "{c}");
+        }
+    }
+
+    /// Who clicks through the page has tested it; that proves neither the tests
+    /// nor a build.
+    #[test]
+    fn a_try_with_another_tool_than_the_shell_counts() {
+        let tries = ["Đã test trên trình duyệt: đăng nhập chạy thành công.", "Mình đã test trên Chrome và Firefox, đều chạy thành công.", "Đã test trên trình duyệt, pass hết."];
+        for tool in ["mcp_playwright_browser_click", "web_fetch", "coding_agent", "spawn"] {
+            let mut r = after_edit();
+            r.used(tool);
+            for a in tries {
+                assert_eq!(unproven(a, &r), None, "{tool}: {a}");
+            }
+            for a in ["All tests pass.", "Tests pass.", "Đã sửa xong, các test đều qua.", "Đã test trang, các test đều pass."] {
+                assert!(unproven(a, &r).is_some(), "{tool}: {a}");
+            }
+            // Only a helper may have built it.
+            assert_eq!(unproven("Đã build thành công.", &r).is_none(), matches!(tool, "coding_agent" | "spawn"), "{tool}");
+            r.edited();
+            assert!(unproven(tries[0], &r).is_some(), "{tool}");
+        }
+        // Files looked at and searches are no try.
+        for tool in ["read_file", "grep", "web_search", "todo_write"] {
+            let mut r = after_edit();
+            r.used(tool);
+            assert!(unproven(tries[0], &r).is_some(), "{tool}");
+        }
+    }
+
+    /// A build that is known to have failed is not made good by `git add`.
+    #[test]
+    fn a_failed_build_is_not_excused_by_another_command() {
+        for others in [["git add -A", "npm install"], ["mkdir -p docs", "git commit -m x"]] {
+            let mut r = after_edit();
+            r.ran(others[0], true);
+            r.ran("./gradlew assembleDebug", false);
+            r.ran(others[1], true);
+            assert!(unproven("Đã build thành công.", &r).is_some(), "{others:?}");
+            // Nor by another change, as long as nobody has built again.
+            r.edited();
+            r.ran(others[0], true);
+            assert!(unproven("Đã build thành công.", &r).is_some(), "{others:?}");
+            assert_eq!(unproven("Đã test 3 trường hợp, đều thành công.", &r), None, "{others:?}");
+            for again in ["./gradlew assembleDebug", "docker build -t x .", "g++ main.cpp -o main"] {
+                let mut r = r.clone();
+                r.ran(again, true);
+                assert_eq!(unproven("Đã build thành công.", &r), None, "{again}");
+            }
+        }
     }
 
     #[test]

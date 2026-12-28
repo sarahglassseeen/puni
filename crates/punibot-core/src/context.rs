@@ -355,10 +355,16 @@ fn role(m: &Value) -> &str {
     m.get("role").and_then(Value::as_str).unwrap_or("")
 }
 
+/// Stands in front of a chat that PUNI began itself (a scheduled job that could
+/// not run): the user answers what they read there, so the model has to see it.
+const WROTE_FIRST: &str = "You wrote first in this chat; the user had not written anything yet.";
+
 /// Makes a history valid for providers:
 /// - drops tool results whose call is not in the assistant message before them,
+/// - puts what PUNI wrote on its own while a tool ran (a scheduled job, the
+///   heartbeat) behind the result of that tool,
 /// - adds an "interrupted" result for every tool call left without one,
-/// - drops empty assistant messages and anything before the first user message,
+/// - drops empty assistant messages, and begins with a user message,
 /// - gives a tool call id that was used before (some servers count from zero
 ///   in every answer) a new one.
 pub fn repair(messages: Vec<Value>) -> Vec<Value> {
@@ -367,6 +373,10 @@ pub fn repair(messages: Vec<Value>) -> Vec<Value> {
     let mut answered: HashSet<String> = HashSet::new();
     let mut used: HashSet<String> = HashSet::new();
     let mut renamed: HashMap<String, String> = HashMap::new();
+    // Written between a call and its results, with the notes behind it.
+    let mut meanwhile: Vec<Value> = Vec::new();
+
+    let waits = |open: &[(String, String)], answered: &HashSet<String>| open.iter().any(|(id, _)| !answered.contains(id));
 
     fn close_open(out: &mut Vec<Value>, open: &mut Vec<(String, String)>, answered: &HashSet<String>) {
         for (id, name) in open.drain(..) {
@@ -389,19 +399,28 @@ pub fn repair(messages: Vec<Value>) -> Vec<Value> {
                 }
                 if open_calls.iter().any(|(oid, _)| *oid == id) && answered.insert(id) {
                     out.push(m);
+                    if !waits(&open_calls, &answered) {
+                        out.append(&mut meanwhile);
+                    }
                 }
             }
             "assistant" => {
-                close_open(&mut out, &mut open_calls, &answered);
-                answered.clear();
-                renamed.clear();
                 let ids = tool_call_ids(&m);
                 let empty_text = m.get("content").and_then(Value::as_str).map(|s| s.trim().is_empty()).unwrap_or(true);
                 if ids.is_empty() && empty_text {
                     continue;
                 }
+                let calls = m.get("tool_calls").and_then(Value::as_array).is_some_and(|c| !c.is_empty());
+                if !calls && waits(&open_calls, &answered) {
+                    meanwhile.push(m);
+                    continue;
+                }
+                close_open(&mut out, &mut open_calls, &answered);
+                out.append(&mut meanwhile);
+                answered.clear();
+                renamed.clear();
                 if out.is_empty() {
-                    continue; // history must start with a user message
+                    out.push(crate::prompt::note(WROTE_FIRST));
                 }
                 for c in m.get_mut("tool_calls").and_then(Value::as_array_mut).into_iter().flatten() {
                     let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -421,13 +440,19 @@ pub fn repair(messages: Vec<Value>) -> Vec<Value> {
                 out.push(m);
             }
             _ => {
+                if !meanwhile.is_empty() && m.get("content").and_then(Value::as_str).is_some_and(|t| t.starts_with("[PUNI] ")) {
+                    meanwhile.push(m);
+                    continue;
+                }
                 close_open(&mut out, &mut open_calls, &answered);
+                out.append(&mut meanwhile);
                 answered.clear();
                 out.push(m);
             }
         }
     }
     close_open(&mut out, &mut open_calls, &answered);
+    out.append(&mut meanwhile);
     out
 }
 
@@ -578,13 +603,20 @@ fn is_checkpoint(m: &Value) -> bool {
     m.get("content").and_then(Value::as_str).is_some_and(|s| s.starts_with(CHECKPOINT))
 }
 
-pub fn load_archive(meta: &Value) -> Archive {
-    Archive {
-        summary: meta.get("archived_summary").and_then(Value::as_str).unwrap_or("").to_string(),
-        upto: meta.get("archived_upto").and_then(Value::as_u64).unwrap_or(0) as usize,
-        condensed: meta.get("condensed").and_then(|c| serde_json::from_value(c.clone()).ok()).unwrap_or_default(),
-        heavy: 0,
+/// Where a session's metadata keep its checkpoint. `archived_at_ms`: nothing
+/// that was said later is in it.
+pub(crate) const ARCHIVED: [&str; 3] = ["archived_summary", "archived_upto", "archived_at_ms"];
+
+/// The archive of a chat that has `messages` messages. A checkpoint that stands
+/// for more than that was made of another conversation (one that has been
+/// erased or cut since): it would hide what is said in this one.
+pub fn load_archive(meta: &Value, messages: usize) -> Archive {
+    let condensed = meta.get("condensed").and_then(|c| serde_json::from_value(c.clone()).ok()).unwrap_or_default();
+    let upto = meta.get("archived_upto").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if upto > messages {
+        return Archive { condensed, ..Default::default() };
     }
+    Archive { summary: meta.get("archived_summary").and_then(Value::as_str).unwrap_or("").to_string(), upto, condensed, heavy: 0 }
 }
 
 /// Keeps where the running turn condensed its conversation: the stored messages
@@ -609,7 +641,18 @@ pub async fn load(state: &AppState, session_key: &str, temporary: Option<&str>) 
         return state.temporary_chats.read().await.get(chat).map(|t| (t.model_messages.clone(), t.archive.clone())).unwrap_or_default();
     }
     let db = state.db.lock().unwrap();
-    (db.get_messages(session_key).unwrap_or_default(), load_archive(&db.get_metadata(session_key)))
+    let meta = db.get_metadata(session_key);
+    let Ok(messages) = db.get_messages(session_key) else { return (Vec::new(), load_archive(&meta, usize::MAX)) };
+    let archive = load_archive(&meta, messages.len());
+    if archive.upto == 0 && meta.get("archived_upto").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+        // Left alone, it would count again once the chat has grown that long.
+        let _ = db.update_metadata(session_key, |m| {
+            for k in ARCHIVED {
+                m.remove(k);
+            }
+        });
+    }
+    (messages, archive)
 }
 
 /// Which part of a conversation stays as it is.
@@ -649,9 +692,15 @@ fn cut_at(messages: &[StoredMessage], from: usize, keep: Keep) -> Option<usize> 
         Keep::Tail(tokens) => {
             let mut sum = 0;
             let mut cut = None;
+            let mut results = false;
             for i in (from..messages.len()).rev() {
-                sum += stored_tokens(&messages[i]);
-                if messages[i].role == "tool" {
+                let m = &messages[i];
+                sum += stored_tokens(m);
+                // What PUNI wrote on its own may stand among the results of a
+                // step ([`repair`]).
+                let calls = m.tool_calls.as_ref().and_then(Value::as_array).is_some_and(|c| !c.is_empty());
+                results = m.role == "tool" || results && m.role == "assistant" && !calls;
+                if results {
                     continue;
                 }
                 // The newest step stays even when it alone is too large.
@@ -777,7 +826,8 @@ fn unusable(r: &crate::providers::LlmResponse, older: usize) -> Option<String> {
     let text = r.content.trim();
     if !r.tool_calls.is_empty() {
         Some(say!("the model called a tool instead", "model lại gọi công cụ"))
-    } else if r.finish_reason == "length" {
+    } else if r.finish_reason == "length" || r.broke_off.is_some() {
+        // What is still to be done stands at the end of a checkpoint.
         Some(say!("it was cut off", "bị cắt giữa chừng"))
     } else if text.is_empty() {
         Some(say!("it was empty", "không có nội dung"))
@@ -795,8 +845,16 @@ pub async fn can_compact(state: &AppState, session_key: &str, temporary: Option<
     cut_at(&messages, old.upto.min(messages.len()), keep).is_some()
 }
 
+/// Whether a conversation still begins with the messages `then`, which a
+/// checkpoint was made of.
+fn begins_with(now: &[StoredMessage], then: &[StoredMessage]) -> bool {
+    now.len() >= then.len() && now.iter().zip(then).all(|(a, b)| (a.created_at_ms, &a.role, &a.tool_call_id, &a.content) == (b.created_at_ms, &b.role, &b.tool_call_id, &b.content))
+}
+
 /// Replaces the older part of a conversation by a checkpoint the model writes.
-/// Returns the new archive, or `Ok(None)` when there is too little to gain.
+/// Returns the archive the chat has then, or `Ok(None)` when there is too little to gain.
+/// An error, and nothing is changed, when those messages are no longer there
+/// by the time the model has answered.
 pub async fn compact(state: &AppState, rt: &ResolvedModelRuntime, c: Compact<'_>) -> Result<Option<Archive>, String> {
     let (messages, old) = load(state, c.session_key, c.temporary).await;
     let from = old.upto.min(messages.len());
@@ -811,6 +869,8 @@ pub async fn compact(state: &AppState, rt: &ResolvedModelRuntime, c: Compact<'_>
     let quiet = rt.clone();
     let chain = std::slice::from_ref(&quiet);
     let mut reply = None;
+    // The time of the newest message the checkpoint knows of.
+    let mut knows = messages[..cut].last().map_or(0, |m| m.created_at_ms);
     // First at the end of the running conversation: everything before the
     // question is in the provider's cache already.
     if let Some(live) = c.live.as_ref().filter(|l| l.size + 6_000 < rt.context_window_tokens as usize) {
@@ -821,6 +881,10 @@ pub async fn compact(state: &AppState, rt: &ResolvedModelRuntime, c: Compact<'_>
         let msgs = [live.messages, &[json!({ "role": "user", "content": prompt })]].concat();
         if let Ok((r, _)) = crate::runner::ask_counted_as(state, "compact", std::slice::from_ref(&rt), live.system, &msgs, live.tools, c.cancel.clone()).await {
             reply = unusable(&r, older).is_none().then_some(r.content);
+            if reply.is_some() {
+                // All of it was in front of the model, not only the older part.
+                knows = Utc::now().timestamp_millis();
+            }
         }
     }
     if *c.cancel.borrow() {
@@ -852,20 +916,43 @@ pub async fn compact(state: &AppState, rt: &ResolvedModelRuntime, c: Compact<'_>
     }
 
     let archive = Archive { summary, upto: cut, ..Default::default() };
+    // The conversation may have been ended or cut while the model wrote (`/new`,
+    // an edited message): in front of another one the checkpoint would stand
+    // for as many messages of that, and the model never see them. When only
+    // the checkpoint is another one (`/compact` in the middle of a turn, or
+    // twice), that one counts: it was made of the same messages.
+    let gone = || say!("the conversation has changed meanwhile", "cuộc trò chuyện đã thay đổi trong lúc tóm tắt");
+    let other = |now: &[StoredMessage], stored: Archive| match begins_with(now, &messages[..cut]) {
+        true if stored.summary == old.summary => Ok(None),
+        true if !stored.summary.trim().is_empty() => Ok(Some(stored)),
+        _ => Err(gone()),
+    };
     match c.temporary {
         Some(chat) => {
-            if let Some(t) = state.temporary_chats.write().await.get_mut(chat) {
-                t.archive = archive.clone();
+            let mut chats = state.temporary_chats.write().await;
+            let Some(t) = chats.get_mut(chat) else { return Err(gone()) };
+            if let Some(stored) = other(&t.model_messages, t.archive.clone())? {
+                return Ok(Some(stored));
             }
+            t.archive = archive.clone();
         }
         None => {
-            let _ = state.db.lock().unwrap().forget_unseen(c.session_key, archive.upto);
-            let _ = state.db.lock().unwrap().update_metadata(c.session_key, |m| {
-                m.insert("archived_summary".into(), json!(archive.summary));
-                m.insert("archived_upto".into(), json!(archive.upto));
-                m.insert("archived_at_ms".into(), json!(Utc::now().timestamp_millis()));
-                m.remove("condensed");
-            });
+            {
+                let db = state.db.lock().unwrap();
+                let Ok(now) = db.get_messages(c.session_key) else { return Err(gone()) };
+                if let Some(stored) = other(&now, load_archive(&db.get_metadata(c.session_key), now.len()))? {
+                    return Ok(Some(stored));
+                }
+                let _ = db.forget_unseen(c.session_key, archive.upto);
+                let _ = db.update_metadata(c.session_key, |m| {
+                    // The checkpoint before this one is part of it.
+                    let knew = m.get("archived_at_ms").and_then(Value::as_i64).filter(|_| old.upto > 0).unwrap_or(0);
+                    m.insert("archived_summary".into(), json!(archive.summary));
+                    m.insert("archived_upto".into(), json!(archive.upto));
+                    m.insert("archived_at_ms".into(), json!(knows.max(knew)));
+                    m.remove("condensed");
+                });
+            }
             if !facts.is_empty() {
                 let ws = state.config.read().await.agents.defaults.workspace.clone();
                 let _ = crate::memory::MemoryStore::new(&ws).append_history(c.session_key, &facts);
@@ -877,15 +964,35 @@ pub async fn compact(state: &AppState, rt: &ResolvedModelRuntime, c: Compact<'_>
     Ok(Some(archive))
 }
 
-/// [`compact`] outside a turn (`/compact`, idle chats).
+/// Summaries that are written outside a turn, each with the key of its chat.
+pub type Summing = Mutex<Vec<(String, watch::Sender<bool>)>>;
+
+/// The conversation is over: nobody needs the summary that is being written of it.
+pub(crate) fn stop_summing(state: &AppState, session_key: &str) {
+    let all = state.summing.lock().unwrap_or_else(|p| p.into_inner());
+    for (_, stop) in all.iter().filter(|(key, _)| key == session_key) {
+        let _ = stop.send(true);
+    }
+}
+
+/// [`compact`] outside a turn (`/compact`, idle chats). The error is empty when
+/// the conversation was ended meanwhile: then there is nobody to tell.
 pub async fn compact_session(state: &AppState, session_key: &str, rt: &ResolvedModelRuntime, keep: Keep, focus: &str) -> Result<Option<String>, String> {
-    let (_keep_open, cancel) = watch::channel(false);
+    let (stop, cancel) = watch::channel(false);
+    {
+        let mut all = state.summing.lock().unwrap_or_else(|p| p.into_inner());
+        all.retain(|(_, s)| !s.is_closed());
+        all.push((session_key.to_string(), stop.clone()));
+    }
     let temporary = {
         let chat = crate::events::chat_id_from_key(session_key);
         state.temporary_chats.read().await.contains_key(chat).then(|| chat.to_string())
     };
     let c = Compact { session_key, temporary: temporary.as_deref(), keep, live: None, focus, cancel };
-    Ok(compact(state, rt, c).await?.map(|a| a.summary))
+    match compact(state, rt, c).await {
+        Err(_) if *stop.borrow() => Err(String::new()),
+        done => Ok(done?.map(|a| a.summary)),
+    }
 }
 
 // ---------------------------------------------------------------- pictures from tools
@@ -1075,10 +1182,76 @@ mod tests {
             json!({"role": "assistant", "content": "  "}),
         ];
         let out = repair(msgs);
-        let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
-        assert_eq!(roles, vec!["user", "assistant", "tool", "user", "assistant", "tool"]);
-        assert_eq!(out[2]["content"], INTERRUPTED_TOOL_RESULT);
-        assert_eq!(out[5]["content"], "ok");
+        // What stands in front of the greeting is the app's.
+        assert!(is_automatic(&out[0]) && out[1]["content"] == "orphan greeting");
+        assert_eq!(roles(&out[2..]), ["user", "assistant", "tool", "user", "assistant", "tool"]);
+        assert_eq!(out[4]["content"], INTERRUPTED_TOOL_RESULT);
+        assert_eq!(out[7]["content"], "ok");
+    }
+
+    fn roles(msgs: &[Value]) -> Vec<&str> {
+        msgs.iter().map(role).collect()
+    }
+
+    /// A scheduled job could not run and said so in a chat of its own: the user
+    /// asks about what they read there.
+    #[test]
+    fn what_puni_wrote_first_is_shown_to_the_model() {
+        let notice = "“Nhắc uống thuốc” không chạy được: hết mạng";
+        let mut history = vec![stored("assistant", notice), stored("user", "vì sao vậy?")];
+        let first = wire_from(&history, &Archive::default(), false, None);
+        assert_eq!(roles(&first), ["user", "assistant", "user"]);
+        assert!(is_automatic(&first[0]) && first[1]["content"] == notice && first[2]["content"] == "vì sao vậy?", "{first:?}");
+        assert_eq!(user_starts(&first), [2], "the line in front is not taken for the user's words");
+        history.extend([stored("assistant", "Lúc đó máy không có mạng."), stored("user", "chạy lại đi")]);
+        assert_eq!(wire_from(&history, &Archive::default(), false, None)[..3], first[..]);
+        assert!(repair(vec![json!({"role": "assistant", "content": " "})]).is_empty());
+    }
+
+    /// A scheduled job spoke up while a command ran: the command's result is
+    /// what the model has to go by.
+    #[test]
+    fn a_notice_during_a_step_does_not_cost_its_result() {
+        let user = |s: &str| json!({ "role": "user", "content": s });
+        let says = |s: &str| json!({ "role": "assistant", "content": s });
+        let result = |id: &str, s: &str| json!({ "role": "tool", "tool_call_id": id, "content": s });
+        let two = json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}, {"id": "b", "type": "function", "function": {"name": "f", "arguments": "{}"}}]});
+        let note = user("[PUNI] A note that was told behind it.");
+        let out = repair(vec![user("build"), two.clone(), result("a", "1"), says("“X” lần này không chạy được"), note.clone(), result("b", "Exit code: 0"), says("Xong."), user("tiếp")]);
+        assert_eq!(out, [user("build"), two.clone(), result("a", "1"), result("b", "Exit code: 0"), says("“X” lần này không chạy được"), note.clone(), says("Xong."), user("tiếp")]);
+        // It was cut off for good: all stands where it stood.
+        let out = repair(vec![user("build"), tc("a"), says("“X” lần này không chạy được"), note.clone(), says("Hm."), user("tiếp"), tc("c"), says("“Y” nữa")]);
+        assert_eq!(roles(&out), ["user", "assistant", "tool", "assistant", "user", "assistant", "user", "assistant", "tool", "assistant"]);
+        assert!(out[2]["content"] == INTERRUPTED_TOOL_RESULT && out[3]["content"] == "“X” lần này không chạy được" && out[8]["content"] == INTERRUPTED_TOOL_RESULT && out[9]["content"] == "“Y” nữa", "{out:?}");
+
+        // Nor is the conversation cut in two there.
+        let mut h = vec![stored("user", "do a long job")];
+        for i in 0..6 {
+            let [call, done] = step(&format!("c{i}"), "exec", json!({"command": "x"}), &"o".repeat(4_000));
+            h.extend([call, stored("assistant", "“X” lần này không chạy được"), stored("assistant", "“Y” nữa"), done]);
+        }
+        for tokens in [10, 1_200, 2_400, 3_600] {
+            let cut = cut_at(&h, 0, Keep::Tail(tokens)).unwrap();
+            assert!(h[cut].tool_calls.is_some(), "{tokens}: {cut}");
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_of_another_conversation_does_not_count() {
+        let meta = |upto: usize| json!({ "archived_summary": "They talked about tea.", "archived_upto": upto });
+        let history: Vec<StoredMessage> = ["chào", "Chào bạn.", "tên mình là Lan", "Chào Lan."].iter().enumerate().map(|(i, t)| stored(["user", "assistant"][i % 2], t)).collect();
+        let sent = |upto: usize| wire_from(&history, &load_archive(&meta(upto), history.len()), false, None);
+        assert_eq!(sent(195), wire_from(&history, &Archive::default(), false, None));
+        assert_eq!((sent(4).len(), sent(2).len()), (1, 3), "one that stands for all of the chat is as it should be");
+    }
+
+    #[test]
+    fn half_a_checkpoint_is_none() {
+        let reply = || crate::providers::LlmResponse { content: "## Goal\nTidy up the parser. ".repeat(9), finish_reason: "stop".into(), ..Default::default() };
+        assert!(unusable(&reply(), 9_000).is_none());
+        let broke_off = Some(crate::model_errors::ProviderError::new(crate::model_errors::ErrorKind::Network, "closed"));
+        assert!(unusable(&crate::providers::LlmResponse { broke_off, ..reply() }, 9_000).is_some());
+        assert!(unusable(&crate::providers::LlmResponse { finish_reason: "length".into(), ..reply() }, 9_000).is_some());
     }
 
     #[test]

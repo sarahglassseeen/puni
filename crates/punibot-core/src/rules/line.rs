@@ -19,7 +19,7 @@ use crate::coding::check_commands;
 use crate::coding::command_risk::{self, Dialect, Risk, Run};
 use crate::coding::project_commands::only_talks;
 use crate::state::WorkspaceScope;
-use crate::tools::shell_pick::as_run;
+use crate::tools::shell_pick::{as_run, calculation, HereDoc};
 
 /// Shells in shells, scripts that run scripts: how deep they are followed.
 const DEEPEST: usize = 5;
@@ -73,6 +73,11 @@ fn behind(c: &[char], i: usize, d: Dialect) -> usize {
         q => q,
     };
     let quote = close == c[i];
+    // Here-documents whose text begins with the next line. (Inside `$( )` more
+    // than its word may stand in the last one; in `(( ))` a `<<` moves bits.)
+    let mut docs: Vec<HereDoc> = Vec::new();
+    let inserted = (close == ')' && i > 0 && matches!(c[i - 1], '$' | '<' | '>')).then_some(')');
+    let feeds = d == Dialect::Posix && !quote && calculation(c, i).filter(|_| close == ')').is_none();
     let mut k = i + 1;
     while k < c.len() {
         let x = c[k];
@@ -89,6 +94,14 @@ fn behind(c: &[char], i: usize, d: Dialect) -> usize {
             _ if x == escape_of(d) => k + 2,
             '$' if quote && c.get(k + 1) == Some(&'(') => behind(c, k + 1, d),
             _ if quote => k + 1,
+            '<' if feeds && c[k - 1] != '<' && c.get(k + 1) == Some(&'<') && c.get(k + 2) != Some(&'<') => match HereDoc::read(c, k + 2) {
+                Some((doc, end)) => {
+                    docs.push(doc);
+                    end
+                }
+                None => k + 2,
+            },
+            '\n' if !docs.is_empty() => std::mem::take(&mut docs).iter().fold(k + 1, |at, doc| doc.end(c, at, inserted).filter(|e| !e.loose).map_or(c.len(), |e| e.next)),
             '\'' if d != Dialect::Cmd => behind(c, k, d),
             '"' | '(' | '{' => behind(c, k, d),
             '`' if d == Dialect::Posix => behind(c, k, d),
@@ -107,9 +120,11 @@ fn parts(text: &str, d: Dialect) -> Vec<Part> {
     let mut out: Vec<Part> = Vec::new();
     let mut cur = String::new();
     let mut from = 0;
-    // Heredocs whose text begins with the next line, and whose they are.
-    let mut tags: Vec<(String, usize)> = Vec::new();
+    // Here-documents whose text begins with the next line, and whose they are.
+    let mut docs: Vec<(HereDoc, usize)> = Vec::new();
     let mut feeds: Vec<(usize, String)> = Vec::new();
+    // Up to here a `<<` moves bits: `${a[1<<2]}`, `$[1<<2]`.
+    let mut sums = 0;
     let mut i = 0;
     while i < c.len() {
         let (x, next) = (c[i], c.get(i + 1).copied());
@@ -119,11 +134,16 @@ fn parts(text: &str, d: Dialect) -> Vec<Part> {
         if fresh && !x.is_whitespace() {
             from = bytes[i];
         }
+        if posix && x == '$' && matches!(next, Some('{' | '[')) {
+            sums = sums.max(calculation(&c, i).unwrap_or(0));
+        }
         let mut span = 1;
         let op = match x {
             _ if x == escape_of(d) => {
-                // Before a line break it joins the lines.
+                // Before a line break it joins the lines; Bash puts nothing in
+                // its place.
                 match next {
+                    Some('\n') if posix => {}
                     Some('\n') => cur.push(' '),
                     n => {
                         cur.push(x);
@@ -149,14 +169,10 @@ fn parts(text: &str, d: Dialect) -> Vec<Part> {
                 i = end;
                 continue;
             }
-            '<' if posix && next == Some('<') && c.get(i + 2) != Some(&'<') && before != Some('<') => {
-                let mut k = i + 2 + usize::from(c.get(i + 2) == Some(&'-'));
-                while matches!(c.get(k), Some(' ' | '\t')) {
-                    k += 1;
-                }
-                let word: String = c[k..].iter().take_while(|x| !x.is_whitespace() && !matches!(x, ';' | '|' | '&' | ')' | '<' | '>')).collect();
-                i = k + word.chars().count();
-                tags.push((word.replace(['\'', '"', '\\'], ""), out.len()));
+            '<' if posix && i >= sums && next == Some('<') && c.get(i + 2) != Some(&'<') && before != Some('<') => {
+                let read = HereDoc::read(&c, i + 2);
+                i = read.as_ref().map_or(i + 2, |(_, end)| *end);
+                docs.extend(read.map(|(doc, _)| (doc, out.len())));
                 continue;
             }
             // In Bash `{` is a block only as a word of its own.
@@ -204,18 +220,11 @@ fn parts(text: &str, d: Dialect) -> Vec<Part> {
         };
         i += span;
         if x == '\n' {
-            for (tag, whose) in std::mem::take(&mut tags) {
-                let mut body = String::new();
-                while i < c.len() {
-                    let line: String = c[i..].iter().take_while(|x| **x != '\n').collect();
-                    i = (i + line.chars().count() + 1).min(c.len());
-                    if line.trim() == tag {
-                        break;
-                    }
-                    body.push_str(&line);
-                    body.push('\n');
-                }
-                feeds.push((whose, body));
+            for (doc, whose) in std::mem::take(&mut docs) {
+                // (Without a proper end all that is left is its text to Bash.)
+                let end = doc.end(&c, i, None).filter(|e| !e.loose);
+                feeds.push((whose, doc.text(&c[i..end.map_or(c.len(), |e| e.text)])));
+                i = end.map_or(c.len(), |e| e.next);
             }
         }
         // (A line break behind `&&` or `|` goes on with the same line.)

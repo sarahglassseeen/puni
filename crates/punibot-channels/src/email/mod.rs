@@ -1,12 +1,16 @@
 //! Email channel: polls an IMAP mailbox for unseen mail and answers by SMTP
 //! (ported from nanobot's `channels/email`).
 //!
-//! - Inbound: every `pollIntervalSeconds`, `UID SEARCH UNSEEN`; for each
-//!   message the headers are fetched first and checked (own address, auto
-//!   replies, SPF/DKIM from a trusted `Authentication-Results` header,
-//!   `allowFrom`); only accepted mail is fetched whole. Unknown senders get
-//!   the pairing code by mail (core sends it). Delivered mail is marked
-//!   `\Seen` and then deleted or moved when `postAction` says so.
+//! - Inbound: every `pollIntervalSeconds`, a search for unseen mail that came
+//!   after the channel was switched on (`state.rs`); for each message the
+//!   headers are fetched first and checked (own address, auto replies, SPF/DKIM
+//!   from a trusted `Authentication-Results` header, `allowFrom`); only accepted
+//!   mail is fetched whole. Delivered mail is marked `\Seen` and then deleted or
+//!   moved when `postAction` says so.
+//! - The mail of strangers stays unread for the owner, whose normal mailbox
+//!   this often is. A stranger gets the pairing code by mail (core sends it),
+//!   but no second mail while that code is good, a few strangers an hour at
+//!   most, and never in answer to a list, a newsletter or an automatic mail.
 //! - Outbound: one plain-text mail per answer (progress and tool hints are
 //!   not mailed), threaded with `In-Reply-To`/`References`, attachments as
 //!   multipart/mixed. `autoReplyEnabled: false` makes the channel receive
@@ -20,13 +24,16 @@ pub mod imap;
 pub mod mime;
 mod net;
 pub mod smtp;
+mod state;
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop};
+use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::util;
@@ -186,6 +193,19 @@ pub fn is_auto_generated(msg: &mime::Part) -> bool {
     low("Return-Path").is_some_and(|v| v == "<>")
 }
 
+/// Whether nobody waits for an answer to this mail: automatic mail, lists and
+/// newsletters (`List-Id`, `List-Unsubscribe` …), senders whose address says
+/// that it is not read. Only strangers are judged by it; what somebody in
+/// `allowFrom` sends through a list is his mail all the same.
+fn expects_no_answer(msg: &mime::Part, sender: &str) -> bool {
+    static NOT_READ: OnceLock<Regex> = OnceLock::new();
+    let not_read = NOT_READ.get_or_init(|| {
+        Regex::new(r"(?:^|[^a-z])(?:no|dont|do[._-]?not)[._-]?repl(?:y|ies)|^(?:mailer-daemon|postmaster|bounces?)\b").expect("valid regex")
+    });
+    let list = |name: &str| name.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("list-"));
+    is_auto_generated(msg) || msg.headers.iter().any(|(name, _)| list(name)) || not_read.is_match(sender)
+}
+
 /// Shell-style `*`/`?` match (fnmatch), case-insensitive.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.to_lowercase().chars().collect(), text.to_lowercase().chars().collect());
@@ -240,28 +260,23 @@ fn agent_text(sender: &str, subject: &str, date: &str, body: &str, max_body: usi
 struct Email {
     ctx: ChannelContext,
     s: Settings,
+    /// The mail server took a pairing text (core sends it, and tells nobody).
+    pairing_sent: AtomicBool,
 }
 
 /// What the poller remembers between polls.
 #[derive(Default)]
 struct PollState {
-    uidvalidity: Option<u32>,
-    /// UIDs already handled (delivered or skipped); `\Seen` is the main
-    /// dedup, this is the safety net (and the only one when `markSeen` is off).
-    processed: HashSet<String>,
+    /// Which mail was handled already (delivered or skipped), also before a
+    /// restart, and who got the pairing text.
+    book: state::Book,
+    /// Mail of allowed people that failed the check of its sender. Perhaps only
+    /// the settings are wrong: the next start looks at it again, this run does not.
+    refused: HashSet<u32>,
     /// Delivered, but marking `\Seen` failed: retried every poll.
     pending_seen: BTreeSet<String>,
     /// Waiting for their post-action (after `\Seen` succeeded).
     deferred: BTreeSet<String>,
-}
-
-impl PollState {
-    fn remember(&mut self, uid: &str) {
-        if self.processed.len() > 100_000 {
-            self.processed.clear();
-        }
-        self.processed.insert(uid.to_string());
-    }
 }
 
 enum Fail {
@@ -279,11 +294,11 @@ impl From<imap::Error> for Fail {
     }
 }
 
-async fn imap_session(s: &Settings, read_only: bool) -> Result<(imap::Imap, Option<u32>), imap::Error> {
+async fn imap_session(s: &Settings, read_only: bool) -> Result<(imap::Imap, imap::Opened), imap::Error> {
     let mut im = imap::Imap::connect(&s.imap_host, s.imap_port, s.imap_ssl).await?;
     im.login(&s.imap_user, &s.imap_pass).await?;
-    let validity = im.select(&s.mailbox, read_only).await?;
-    Ok((im, validity))
+    let opened = im.select(&s.mailbox, read_only).await?;
+    Ok((im, opened))
 }
 
 async fn smtp_session(s: &Settings) -> Result<smtp::Smtp, smtp::Error> {
@@ -295,21 +310,33 @@ async fn smtp_session(s: &Settings) -> Result<smtp::Smtp, smtp::Error> {
 impl Email {
     async fn poll(self: &Arc<Self>, st: &mut PollState) -> Result<(), Fail> {
         let s = &self.s;
-        let (mut im, validity) = imap_session(s, false).await?;
+        let (mut im, opened) = imap_session(s, false).await?;
         self.ctx.set_connected(Some(s.imap_user.clone()));
-        let result = self.poll_session(&mut im, validity, st).await;
+        let result = self.poll_session(&mut im, opened, st).await;
+        st.book.save();
         im.logout().await;
         result
     }
 
-    async fn poll_session(self: &Arc<Self>, im: &mut imap::Imap, validity: Option<u32>, st: &mut PollState) -> Result<(), Fail> {
+    async fn poll_session(self: &Arc<Self>, im: &mut imap::Imap, opened: imap::Opened, st: &mut PollState) -> Result<(), Fail> {
         let s = &self.s;
-        let Some(validity) = validity.filter(|v| *v != 0) else {
+        let Some(validity) = opened.uidvalidity.filter(|v| *v != 0) else {
             return Err(Fail::Retry("IMAP UIDVALIDITY missing or invalid; refusing UID operations".into()));
         };
-        if st.uidvalidity != Some(validity) {
-            // A new UID epoch: old UIDs mean nothing now.
-            *st = PollState { uidvalidity: Some(validity), ..Default::default() };
+        let next = match opened.uidnext {
+            Some(n) => Some(n),
+            None => im.uidnext(&s.mailbox).await?,
+        };
+        let Some(next) = next.filter(|n| *n != 0) else {
+            // Without it old mail cannot be told from new.
+            return Err(Fail::Retry("IMAP UIDNEXT missing or invalid; refusing to read the mailbox".into()));
+        };
+        if st.book.open(validity, next) {
+            // A mailbox never seen before, or a new UID epoch: old UIDs mean nothing now.
+            st.refused.clear();
+            st.pending_seen.clear();
+            st.deferred.clear();
+            st.book.save();
         }
 
         // Retry acknowledgements that failed last time.
@@ -319,26 +346,45 @@ impl Email {
             }
         }
 
+        let mut found = im.uid_search(&format!("UID {}:* UNSEEN", st.book.mark())).await;
+        if matches!(found, Err(imap::Error::Server(_))) {
+            // Some servers refuse a range that no mail lies in.
+            found = im.uid_search("UNSEEN").await;
+        }
+        // (`*` stands for the newest mail, also when that lies below the mark.)
+        let unread: BTreeSet<u32> = found?.iter().filter_map(|u| u.parse().ok()).collect();
+        let mut new = st.book.new_among(&unread);
+        new.retain(|n| !st.refused.contains(n));
+
         let mut delivered = Vec::new();
         let mut skipped = Vec::new();
-        for uid in im.uid_search("UNSEEN").await? {
-            if st.processed.contains(&uid) {
+        for n in new {
+            let uid = n.to_string();
+            let Some(head) = im.uid_fetch(&uid, "BODY.PEEK[HEADER]").await? else {
+                st.book.look_again(n);
                 continue;
-            }
-            let Some(head) = im.uid_fetch(&uid, "BODY.PEEK[HEADER]").await? else { continue };
+            };
             let headers = mime::parse(&head);
             let from_raw = headers.header("From").unwrap_or("");
             let (sender_name, sender) = mime::parse_addr(from_raw);
             if sender.is_empty() || !sender.contains('@') {
-                st.remember(&uid);
+                st.book.settle(n);
                 continue;
             }
-            if s.self_addresses.contains(&sender) || is_auto_generated(&headers) {
+            let allowed = self.ctx.is_allowed(&sender);
+            if s.self_addresses.contains(&sender) || allowed && is_auto_generated(&headers) {
                 eprintln!("email: ignoring mail from {sender} (own address or automatic reply)");
-                st.remember(&uid);
+                st.book.settle(n);
                 if s.mark_seen {
                     im.uid_store_flag(&uid, "\\Seen").await?;
                 }
+                skipped.push(uid);
+                continue;
+            }
+            // A stranger's mail is the owner's to read: it is never marked.
+            let now = chrono::Utc::now().timestamp();
+            if !allowed && (expects_no_answer(&headers, &sender) || !st.book.may_write_to(&sender, now)) {
+                st.book.settle(n);
                 skipped.push(uid);
                 continue;
             }
@@ -347,7 +393,12 @@ impl Email {
                 if (s.verify_spf && !spf) || (s.verify_dkim && !dkim) {
                     let which = if s.verify_spf && !spf { "SPF" } else { "DKIM" };
                     eprintln!("email: mail from {sender} rejected: {which} verification failed (no aligned pass from a trusted Authentication-Results header)");
-                    st.remember(&uid);
+                    if allowed {
+                        st.book.look_again(n);
+                        st.refused.insert(n);
+                    } else {
+                        st.book.settle(n);
+                    }
                     skipped.push(uid);
                     continue;
                 }
@@ -369,14 +420,14 @@ impl Email {
                 meta,
                 ..Default::default()
             };
-            if !self.ctx.is_allowed(&sender) {
+            if !allowed {
                 // Core mails the pairing code; the body is never downloaded.
                 let me: Arc<dyn Channel> = self.clone();
+                self.pairing_sent.store(false, Ordering::SeqCst);
                 self.ctx.receive(me, inbound(String::new(), Vec::new(), meta)).await;
-                st.remember(&uid);
-                if s.mark_seen {
-                    im.uid_store_flag(&uid, "\\Seen").await?;
-                }
+                st.book.wrote_to(&sender, now, self.pairing_sent.load(Ordering::SeqCst));
+                st.book.settle(n);
+                st.book.save();
                 skipped.push(uid);
                 continue;
             }
@@ -385,7 +436,10 @@ impl Email {
                 Some(raw) => raw,
                 None => match im.uid_fetch(&uid, "RFC822").await? {
                     Some(raw) => raw,
-                    None => continue,
+                    None => {
+                        st.book.look_again(n);
+                        continue;
+                    }
                 },
             };
             let msg = mime::parse(&raw);
@@ -398,11 +452,15 @@ impl Email {
             let text = agent_text(&sender, &subject, &date, &body, s.max_body, &saved);
             let me: Arc<dyn Channel> = self.clone();
             if !self.ctx.receive(me, inbound(text, saved, meta)).await {
+                st.book.look_again(n);
                 continue;
             }
-            st.remember(&uid);
+            // At once: what is being answered must not be answered again after a restart.
+            st.book.settle(n);
+            st.book.save();
             delivered.push(uid);
         }
+        st.book.read_up_to(next);
 
         if s.mark_seen {
             for uid in &delivered {
@@ -502,7 +560,8 @@ impl Channel for Email {
         if !s.verify_spf && !s.verify_dkim {
             eprintln!("email: DKIM and SPF verification are both off; mail with a forged From is accepted");
         }
-        let mut st = PollState::default();
+        let mailbox = format!("{}@{}/{}", s.imap_user.to_lowercase(), s.imap_host.to_lowercase(), s.mailbox);
+        let mut st = PollState { book: state::Book::load(state::path(), &mailbox), ..Default::default() };
         let mut failures = 0;
         loop {
             let result = tokio::select! {
@@ -582,6 +641,9 @@ impl Channel for Email {
             Ok::<(), smtp::Error>(())
         }
         .await;
+        if result.is_ok() && msg.kind == OutKind::Pairing {
+            self.pairing_sent.store(true, Ordering::SeqCst);
+        }
         result.map_err(|e| match e {
             smtp::Error::Temp(m) => SendError::retry(format!("email to {to}: {m}")),
             e => SendError::fatal(format!("email to {to}: {e}")),
@@ -607,7 +669,13 @@ impl ChannelFactory for Factory {
             Some(Value::String(a)) => *a = a.to_lowercase(),
             _ => {}
         }
-        Ok(Arc::new(Email { ctx, s }))
+        Ok(Arc::new(Email { ctx, s, pairing_sent: AtomicBool::new(false) }))
+    }
+
+    /// What comes into the mailbox now is the owner's alone, also once the
+    /// channel is on again.
+    fn switched_off(&self) {
+        state::Book::load(state::path(), "").save();
     }
 
     async fn verify(&self, ctx: &ChannelContext) -> Result<String, String> {
@@ -654,5 +722,21 @@ mod tests {
         assert!(is_auto_generated(&p("Return-Path: <>")));
         assert!(is_auto_generated(&p("X-Autoreply: yes")));
         assert!(!is_auto_generated(&p("Precedence: first-class")));
+    }
+
+    #[test]
+    fn mail_nobody_waits_for_an_answer_to() {
+        let none = |header: &str, sender: &str| expects_no_answer(&mime::parse(format!("{header}\r\nFrom: {sender}\r\n\r\nx").as_bytes()), sender);
+        for header in ["List-Unsubscribe: <https://x.example/u>", "list-id: News <news.x.example>", "Auto-Submitted: auto-generated", "Precedence: bulk", "Return-Path: <>"] {
+            assert!(none(header, "shop@x.example"), "{header}");
+        }
+        for sender in ["noreply@x.example", "no-reply-accounts@x.example", "orders.no_reply@x.example", "do-not-reply@x.example", "donotreply@x.example", "bot@noreply.x.example", "mailer-daemon@x.example", "bounces+17@x.example"] {
+            assert!(none("Subject: hi", sender), "{sender}");
+        }
+        // People, also those with a name like that.
+        for sender in ["lan@x.example", "bruno@reply.example", "casino-reply@x.example", "bouncer@x.example", "reply@x.example"] {
+            assert!(!none("Subject: Re: no-reply", sender), "{sender}");
+        }
+        assert!(!none("Listen: up", "lan@x.example"));
     }
 }

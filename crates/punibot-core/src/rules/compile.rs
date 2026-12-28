@@ -27,7 +27,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use super::checks::{At, Check, GitStep, Item, Lang, Place, Unit, BANS};
 use super::names;
-use super::text::{bare, is_emoji, is_fence, one_spelling};
+use super::text::{bare, blocks, is_emoji, one_spelling, Block};
 
 /// How a sentence is dealt with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +102,56 @@ pub fn lines(title: &str, text: &str) -> Arc<Vec<Line>> {
     }
     all.insert(key, l.clone());
     l
+}
+
+/// What a heading above the headings of the rules is, going by its words and the
+/// lines right `below` it: whether it begins a rule itself, and whether it is a ban
+/// on what the rules under it name ("# Những điều cấm" above "## Git"). The name of
+/// a document ("Quy tắc khi dùng PUNI", "Website bán hàng") is neither: it says
+/// nothing of the lines below it.
+pub(super) fn title_says(title: &str, below: &str) -> (bool, bool) {
+    static LETTERS: LazyLock<Set> = LazyLock::new(|| Set::new("email|emails|e-mail|e-mails|mail|mails|thư|thư ngỏ|thư mời|công văn|tin nhắn|báo giá|letter|letters|cover letter|cover letters|message|messages|quotation|quotations|thank-you note|thank-you notes"));
+    static RULES: LazyLock<Set> = LazyLock::new(|| Set::new("quy tắc|nguyên tắc|quy định|nội quy|rule|rules|guideline|guidelines"));
+    // They only begin like "không" and "chỉ".
+    static NAMES: LazyLock<Set> = LazyLock::new(|| Set::new("không gian|không khí|không dây|chỉ dẫn|chỉ thị|chỉ đạo|chỉ tiêu|chỉ số|chỉ huy|chỉ định"));
+    let toks = tokens(unnumbered(title));
+    let cx = Cx::new(&toks);
+    let over = lead(title, &Around::default(), false);
+    let around = over.around();
+    let any = !below.trim().is_empty();
+    let begins = match &over {
+        _ if NAMES.at(&cx, 0).is_some() => false,
+        // "# Không push" is a rule as it stands.
+        Lead::Before(_, _, true) => return (true, false),
+        _ if over.bans() || around.told == Some(Why::Banned) => {
+            // Behind one line of introduction the ban still waits for its entries.
+            let own: Vec<String> = unwrapped_lines(below).into_iter().filter(|l| !l.trim().is_empty()).collect();
+            let waits = match &own[..] {
+                [] => !any,
+                // (No entry, and no "Cấm công cụ: …".)
+                [l] => item(l).is_none() && !l.trim().trim_end_matches(':').contains(':') && lines(title, below).iter().all(|l| l.items.is_empty()),
+                _ => false,
+            };
+            return (any, waits);
+        }
+        // (The lines below "Luôn:" can do without it.)
+        Lead::Before(b, ..) => POS.at(&Cx::new(b), 0) != Some(b.len()),
+        Lead::About(_) if !around.when.is_empty() || around.told == Some(Why::Example) => true,
+        // ("Quy tắc trả lời email" names the document.)
+        Lead::About(_) if RULES.within(&cx, 0) => false,
+        Lead::About(_) => match around.told {
+            Some(why) => why == Why::Mistake,
+            None => around.answers || around.subject == Some(Subject::Elsewhere) && LETTERS.within(&cx, 0),
+        },
+    };
+    (begins && any, false)
+}
+
+/// What a heading says its lines are about ("Khi nói về thuế"), and whether
+/// the question alone tells ("Khi khách hỏi giá").
+pub(super) fn topic(title: &str) -> (Vec<String>, bool) {
+    let over = of_title(title);
+    (over.around().when.clone(), over.around().asked)
 }
 
 // ------------------------------------------------------------------ words
@@ -385,6 +435,9 @@ struct Cx<'a> {
     marked: bool,
     /// What [`acts_at`] found at a place: many forms ask for it there.
     acts: RefCell<HashMap<usize, Vec<(Cap, usize)>>>,
+    /// Where [`FILLER`] ends at a place: every form that finds none of its own
+    /// words there asks for it.
+    fillers: RefCell<HashMap<usize, Option<usize>>>,
 }
 
 impl<'a> Cx<'a> {
@@ -393,7 +446,17 @@ impl<'a> Cx<'a> {
     }
 
     fn with(toks: &'a [Tok], marked: bool) -> Self {
-        Self { toks, marked, acts: RefCell::default() }
+        Self { toks, marked, acts: RefCell::default(), fillers: RefCell::default() }
+    }
+
+    /// Where the words at `at` that say nothing end.
+    fn filler(&self, at: usize) -> Option<usize> {
+        if let Some(known) = self.fillers.borrow().get(&at) {
+            return *known;
+        }
+        let found = FILLER.at(self, at);
+        self.fillers.borrow_mut().insert(at, found);
+        found
     }
 
     fn same(&self, k: &Kw, at: usize) -> bool {
@@ -547,8 +610,14 @@ const GROUPS: &[(&str, &str)] = &[
     ("web", "tìm trên mạng|tìm kiếm trên mạng|tìm web|tìm kiếm web|tra mạng|tra cứu trên mạng|truy cập web|duyệt web|web search|search the web|search the internet|search online|browse the web|browse the internet|access the web|use the web|searching the web|browsing the web"),
     (
         "online",
-        "lên mạng|vào mạng|truy cập internet|truy cập mạng|truy cập vào internet|vào internet|lên internet|dùng internet|sử dụng internet|kết nối internet|kết nối mạng|kết nối ra ngoài|tải từ trên mạng|tải từ mạng|tải từ internet|tải file từ mạng|tải file từ internet|tải tệp từ mạng|tải tệp từ internet|tải file từ trên mạng|tải file trên mạng|tải gì từ mạng|tải gì từ internet|download files from the internet|download files from the web|download anything from the internet|access the internet|accessing the internet|go online|going online|use the internet|using the internet|connect to the internet|connecting to the internet|make network requests|make network calls|making network requests|download from the internet|downloading from the internet|access the network|use the network",
+        "lên mạng|vào mạng|truy cập internet|truy cập mạng|truy cập vào internet|vào internet|lên internet|dùng internet|sử dụng internet|kết nối internet|kết nối mạng|kết nối ra ngoài|access the internet|accessing the internet|go online|going online|use the internet|using the internet|connect to the internet|connecting to the internet|make network requests|make network calls|making network requests|access the network|use the network",
     ),
+    // Who wants no files from the web still has things looked up there.
+    (
+        "fetchfile",
+        "tải file từ mạng|tải file từ internet|tải tệp từ mạng|tải tệp từ internet|tải file từ trên mạng|tải file trên mạng|tải file từ mạng về|tải file từ mạng về máy|tải file từ internet về|tải file từ internet về máy|download files from the internet|download files from the web|downloading files from the internet|downloading files from the web",
+    ),
+    ("fetchall", "tải từ trên mạng|tải từ mạng|tải từ internet|tải gì từ mạng|tải gì từ internet|download anything from the internet|download from the internet|downloading from the internet"),
     ("data", "dữ liệu|dữ liệu của tôi|dữ liệu khách hàng|dữ liệu của khách|dữ liệu người dùng|dữ liệu thật|dữ liệu gốc|data|my data|the data|user data|customer data|production data|real data"),
     ("database", "database|databases|the database|cơ sở dữ liệu|csdl|db|bảng dữ liệu|bảng trong database|bảng trong cơ sở dữ liệu|dữ liệu trong database|dữ liệu trong cơ sở dữ liệu|database table|database tables|bản ghi|bản ghi trong database|records|database records|rows"),
     ("helper", "subagent|subagents|sub-agent|sub-agents|agent con|agent phụ|trợ lý phụ|helper agent|helper agents|sub agents"),
@@ -806,7 +875,7 @@ fn piece(el: &El, cx: &Cx, at: usize) -> Vec<(usize, Vec<Cap>)> {
                 if !found.is_empty() {
                     return found;
                 }
-                match FILLER.at(cx, from) {
+                match cx.filler(from) {
                     Some(next) if from - at < 6 => from = next,
                     _ => return Vec::new(),
                 }
@@ -2167,7 +2236,7 @@ pub(super) fn in_part(checks: &[Check]) -> bool {
         Check::Command { pattern, .. } => OF_A_LIST.contains(&pattern.as_str()) || pattern.starts_with(FORCED),
         // Where a program writes by itself is seen only in the project.
         Check::OnlyEdit(l) => l.iter().all(|p| p == super::checks::HERE),
-        Check::Online | Check::Data | Check::Software | Check::Send | Check::Pages | Check::Open(_) => true,
+        Check::Online | Check::Download | Check::Data | Check::Software | Check::Send | Check::Pages | Check::Open(_) => true,
         // (`npm install` writes its lock file, a build its folder.)
         Check::Edit(p) => super::reach::is_for_tools(p),
         // (What a program does by itself to any folder or file.)
@@ -2279,6 +2348,8 @@ fn find_acts(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
         add("{use}? {tool}? <tools> {tool}?", |c| out_of(texts(c, 0).into_iter().map(Check::Tool).collect(), c));
         add("{web}", |c| out_of(vec![Check::Tool("web_search".into()), Check::Tool("web_fetch".into()), Check::Pages], c));
         add("{online} {anyq}?", |c| out_of(vec![Check::Tool("web_search".into()), Check::Tool("web_fetch".into()), Check::Online], c));
+        add("{fetchfile} {anyq}?", |c| out_of(vec![Check::Download], c));
+        add("{fetchall} {anyq}?", |c| out_of(vec![Check::Online], c));
         add("{spawnv} {helper}", |c| out_of(vec![Check::Tool("spawn".into()), Check::Tool("crew".into())], c));
         add("{deploy} {deployto}*", |c| out_of(command_list(DEPLOYS), c));
         add("{sendv} {mail} {mail}? {sendto}?", |c| out_of(vec![Check::Send], c));
@@ -2851,7 +2922,8 @@ fn parse(cx: &Cx) -> Option<Out> {
         ways(&f.els, cx, 0).into_iter().filter(|(end, _)| *end > 0 && harmless(cx, *end)).find_map(|(end, caps)| {
             let o = (f.build)(&caps)?;
             let let_out = lets_out_behind(cx, end, &o.checks);
-            Some(Out { let_out, ..o })
+            let spared = o.spared || o.checks.iter().any(|c| matches!(c, Check::Answer(_) | Check::NotIn(_))) && by_who_asks(cx, end);
+            Some(Out { let_out, spared, ..o })
         })
     })
 }
@@ -2902,6 +2974,24 @@ struct Around {
     folders: bool,
     /// The heading speaks of words: the entries are those words.
     words: bool,
+    /// The ban in front of the entries comes from further out than the list or the
+    /// heading at hand ([`nested`]).
+    inner: bool,
+    /// What the bans speak of that do not say it themselves.
+    theme: Option<Theme>,
+    /// The heading or the opening names a case ("Khi soạn hợp đồng", "Khi viết
+    /// code") that no code sees.
+    case: bool,
+}
+
+/// What a heading, a label or the first words of a sentence name: "Thư mục
+/// HoaDon", "Nhánh main", "Hoá đơn đã phát hành". "Không xoá" below it is said of
+/// that, and not of every file there is.
+#[derive(Debug, Clone, Default)]
+struct Theme {
+    words: Vec<Tok>,
+    files: Vec<String>,
+    branches: Vec<String>,
 }
 
 fn marked(toks: &[Tok]) -> bool {
@@ -3070,6 +3160,111 @@ pub(super) fn has_condition(entry: &str) -> bool {
     CONDITION.within(&Cx::new(&tokens(entry)), 0)
 }
 
+/// What a short line names.
+pub(super) enum Short {
+    /// Words in quotation marks that every answer holds.
+    Words,
+    /// Those that none may hold.
+    Banned,
+    /// How long an answer is, or its form.
+    Form,
+    /// Files, commands or tools: a ban on all of them.
+    Closed(Check),
+    /// Those that alone are open.
+    Open(Check),
+}
+
+/// Whether the words beside what a short line names bound it: "“miễn phí” khi
+/// nói về phí ship" (only the words in quotation marks are taken from it), "git
+/// push (trừ nhánh dev)", "src/ (không kể src/gen)". Without them the line would
+/// say more than its writer means.
+pub(super) fn is_bounded(value: &str, names: &Short) -> bool {
+    set!(BOUNDS, "không kể|không tính|không áp dụng|ngoài|chỉ trong|chỉ ở|chỉ với|chỉ cho|chỉ khi|chỉ lúc|áp dụng khi|chỉ áp dụng|riêng|not counting|not including|only in|only for|only on|only with|only applies|outside");
+    set!(PLACES, "trong|ở|về|in|on|about");
+    // "(kể cả khi tôi yêu cầu)" takes nothing back.
+    set!(ALL_THE_MORE, "kể cả|ngay cả|dù|dẫu|cho dù|bất kể|even|no matter|regardless");
+    static EVERY_ANSWER: LazyLock<Set> = LazyLock::new(|| Set::new(&["inanswer", "atend", "atstart", "talkto"].map(group).join("|")));
+    let toks = tokens(value);
+    let cx = Cx::new(&toks);
+    let quoted = matches!(names, Short::Words | Short::Banned) && toks.iter().any(|t| matches!(t, Tok::Lit(..)));
+    // "“Dạ” với khách mới" is for them, "với khách" for every answer.
+    static TALK_TO: LazyLock<Set> = LazyLock::new(|| Set::new(group("talkto")));
+    set!(WHICH, "mới|cũ|sỉ|lẻ|buôn|vip|quen|lạ|thân thiết|khó tính|lớn tuổi|nam|nữ|nước ngoài|tây|quốc tế|doanh nghiệp|đã|đang|chưa|là|có");
+    let some = |i: usize| quoted && TALK_TO.at(&cx, i).is_some_and(|e| WHICH.at(&cx, e).is_some());
+    let every = |i: usize| EVERY_ANSWER.at(&cx, i).filter(|_| quoted && !some(i));
+    let bounds = |i: usize| some(i) || BOUNDS.at(&cx, i).is_some() || CONDITION.at(&cx, i).is_some_and(|e| quoted || e > i + 1 || toks[i].word().is_none_or(|w| w.bare != "voi")) || quoted && PLACES.at(&cx, i).is_some();
+    let phrase = Check::Phrase(String::new());
+    let ban = match names {
+        Short::Closed(c) | Short::Open(c) => Some(c),
+        Short::Banned => Some(&phrase),
+        Short::Words | Short::Form => None,
+    };
+    // What bounds a ban in brackets stands first there, or allows something: "ok
+    // khi tôi yêu cầu". Other words give a reason: "HoaDon/ (cần khi quyết toán
+    // thuế)", "git reset --hard (mất code khi chưa commit)".
+    let remark = |ban: &Check, mut at: usize, end: usize| {
+        // "(riêng tư)", "(trừ kế toán)", "(chỉ cho sếp xem)" let PUNI do nothing.
+        set!(NO_BOUND, "riêng tư|riêng biệt|riêng lẻ|riêng của|ngoài ra");
+        set!(WHOM, "trừ|ngoại trừ|riêng|ngoài|chỉ với|chỉ cho|except|only for|only with");
+        set!(STAFF, "tôi|mình|sếp|chủ|chủ shop|giám đốc|quản lý|kế toán|nhân viên|nhân sự|thủ kho|thu ngân|admin|me|the owner|the boss|admins|accountants|managers|staff");
+        // "(nếu xoá là mất hết)", "(khi cần thì hỏi tôi)"
+        set!(WHEN, "nếu|khi|sau khi|trước khi|if|when|whenever|once|after|before");
+        set!(CONSEQUENCE, "thì|là|sẽ|then|will|would|cannot|can't");
+        set!(NOT_YET, "chưa|không|mà không|not|without|haven't");
+        while let Some(e) = FILLER.at(&cx, at).or_else(|| every(at)).filter(|e| *e <= end) {
+            at = e;
+        }
+        if at >= end || ALL_THE_MORE.at(&cx, at).is_some() {
+            return false;
+        }
+        let inside = Cx::with(&toks[at..end], cx.marked);
+        let whom = quoted || !WHOM.at(&inside, 0).is_some_and(|e| STAFF.at(&inside, e).is_some());
+        let reason = !quoted && WHEN.at(&inside, 0).is_some() && (CONSEQUENCE.within(&inside, 1) || ASKV.within(&inside, 1) && !NOT_YET.within(&inside, 1));
+        if NO_BOUND.at(&inside, 0).is_none() && whom && !reason && bounds(at) {
+            return true;
+        }
+        let path = |t: &Tok| match t {
+            Tok::Word(w) => path_like(&w.raw),
+            Tok::Lit(..) => true,
+            Tok::Sep(_) => false,
+        };
+        let says = |from: usize| [&*NEG, &*ONLY, &*ASKV].iter().any(|s| (0..from).any(|i| s.at(&inside, i).is_some()));
+        CONDITION.within(&inside, 0)
+            && (except::Exception::read(&inside).is_some_and(|x| x.of(ban, except::Where::Here))
+                // "docs/ (docs/ chỉ sửa khi tôi yêu cầu)", "“miễn phí” (không dùng khi …)"
+                || matches!(names, Short::Open(_)) && inside.toks.iter().any(path) && says(inside.toks.len())
+                || quoted && says(1))
+    };
+    let (mut i, mut deep) = (0, 0usize);
+    while i < toks.len() {
+        if let Some(ban) = ban.filter(|_| cx.sep(i) == Some('(')) {
+            let end = (i..toks.len()).find(|k| cx.sep(*k) == Some(')')).unwrap_or(toks.len());
+            if remark(ban, i + 1, end) {
+                return true;
+            }
+            i = end + 1;
+            continue;
+        }
+        match cx.sep(i) {
+            Some('(') => deep += 1,
+            Some(')') => deep = deep.saturating_sub(1),
+            _ => {}
+        }
+        if cx.sep(i).is_some() || !quoted && deep == 0 {
+            i += 1;
+        } else if ALL_THE_MORE.at(&cx, i).is_some() {
+            i = (i..toks.len()).find(|k| cx.sep(*k).is_some()).unwrap_or(toks.len());
+        } else if let Some(e) = FILLER.at(&cx, i).or_else(|| every(i)) {
+            i = e;
+        } else if bounds(i) {
+            return true;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// "3. Ví dụ", "Bước 2: Git", "II. Không được làm": the number says nothing
 /// about what stands under a heading, and would hide what does.
 fn unnumbered(title: &str) -> &str {
@@ -3082,7 +3277,7 @@ fn unnumbered(title: &str) -> &str {
 /// Whether a heading names something else than PUNI's answers: a line such as
 /// `Format: json` under it speaks of that.
 pub(super) fn about_other(title: &str) -> bool {
-    let toks = tokens(unnumbered(title));
+    let toks = tokens(unnumbered(own_name(title)));
     let cx = Cx::new(&toks);
     // (`Bắt buộc:` under "Hợp đồng" is an order all the same.)
     subject(&cx).is_some_and(|s| s != Subject::Elsewhere) || !toks.is_empty() && IN_CODE.at(&cx, 0) == Some(toks.len())
@@ -3211,6 +3406,11 @@ fn subject(cx: &Cx) -> Option<Subject> {
 /// `around` under a heading or behind a label of these words.
 fn labelled(cx: &Cx, words: &str, around: &Around) -> Around {
     set!(ANSWERS, "trả lời|câu trả lời|phản hồi|phong cách|giọng văn|giọng|cách trả lời|answer|answers|reply|replies|response|responses|output|tone|style|communication|giao tiếp|định dạng câu trả lời|văn phong|ngôn ngữ|language|độ dài|length");
+    // (A label that names nothing leaves it to the heading above it.)
+    let around = &match theme_of(cx, true) {
+        Some(t) => Around { theme: Some(t), ..around.clone() },
+        None => around.clone(),
+    };
     if let Some(s) = subject(cx) {
         return Around { subject: Some(s), answers: false, under: words.to_string(), ..around.clone() };
     }
@@ -3218,6 +3418,109 @@ fn labelled(cx: &Cx, words: &str, around: &Around) -> Around {
         return Around { subject: None, answers: true, ..around.clone() };
     }
     around.clone()
+}
+
+/// What some words name: all of them (`whole`), as a heading or a label does, or
+/// those a sentence begins with ("Nhánh main là bản chạy thật, …", "Đơn hàng đã
+/// giao, …"). `None`: they name nothing a ban could be about ("Git", "An toàn",
+/// "Từ nay").
+fn theme_of(cx: &Cx, whole: bool) -> Option<Theme> {
+    set!(BRANCH, "nhánh|nhánh git|branch|the branch|branches");
+    set!(FRONT, "quy tắc|quy định|cho|về|của|trong|ở|đối với|với|rules for|for|in|the");
+    // What is said of the thing begins here.
+    set!(STATE, "đã|đang|chưa|là|còn|rất|chứa|hết|thì|cần|is|are|was|were|has|have|contains|contain");
+    set!(MANY, "các|những|mọi|tất cả các|tất cả|toàn bộ|mấy|the|all|all the");
+    // Things an office or a shop keeps, in files as often as elsewhere.
+    set!(THINGS, "đơn hàng|hàng hoá|sản phẩm|mặt hàng|dữ liệu|số liệu|danh sách|hồ sơ|sổ sách|sổ quỹ|chứng từ|hoá đơn|hợp đồng|phiếu|ảnh|hình ảnh|database|cơ sở dữ liệu|csdl|orders|products|data|records|photos|pictures");
+    // "Dự án này đang chạy thật": that is all there is.
+    set!(ALL_THERE_IS, "đây|dự án|project|repo|máy|máy tính|shop|cửa hàng|công ty|tôi|mình|chúng tôi|chúng ta|em|bạn|puni|bot|ai|agent|trợ lý|việc|điều|đừng|từ|kể từ|this|it|we|you|i|the project|the repo");
+    let n = cx.toks.len();
+    if n == 0 || [&*NEG, &*ONLY, &*POS, &*ASKV].iter().any(|s| s.at(cx, 0).is_some()) {
+        return None;
+    }
+    // ("Thư mục HoaDon (hoá đơn đã phát hành)")
+    let ends = |e: usize| if whole { e == n || matches!(cx.sep(e), Some('(' | '-' | '—')) } else { STATE.at(cx, e).is_some() };
+    let mut from = 0;
+    while let Some(e) = whole.then(|| FRONT.at(cx, from)).flatten() {
+        from = e;
+    }
+    if let Some((Cap::Texts(files), e)) = paths_at(cx, from).into_iter().find(|(_, e)| ends(*e)) {
+        return Some(Theme { words: cx.toks[from..e].to_vec(), files, ..Default::default() });
+    }
+    // "Nhánh main", "The main branch"
+    let noun = BRANCH.at(cx, from);
+    if let Some((Cap::Texts(branches), e)) = branches_at(cx, from).into_iter().chain(noun.into_iter().flat_map(|e| branches_at(cx, e))).next() {
+        let behind = BRANCH.at(cx, e);
+        let end = behind.unwrap_or(e);
+        if (noun.or(behind).is_some() || e > from + 1) && ends(end) {
+            return Some(Theme { words: cx.toks[from..end].to_vec(), branches, ..Default::default() });
+        }
+    }
+    // Which files those are, if they are any, only a reader can tell.
+    let mut first = from;
+    while let Some(e) = MANY.at(cx, first) {
+        first = e;
+    }
+    let thing = of_a_document(cx) || THINGS.at(cx, first).is_some() || first == 0 && n == 1 && is_a_name(&cx.toks[0]);
+    if whole {
+        return thing.then(|| Theme { words: cx.toks[from..].to_vec(), ..Default::default() });
+    }
+    // ("Dữ liệu khách hàng rất quan trọng, không xoá.")
+    let state = (first + 1..n).any(|i| STATE.at(cx, i).is_some()) && ALL_THERE_IS.at(cx, first).is_none() && FILLER.at(cx, first).is_none() && verb_kind(cx, first) == 0;
+    (!CONDITION.within(cx, 0) && (thing || state)).then(|| Theme { words: cx.toks.to_vec(), ..Default::default() })
+}
+
+/// "KeToan", "don_hang": a word nobody writes so that is no name.
+fn is_a_name(t: &Tok) -> bool {
+    let Some(w) = t.word().filter(|w| w.raw.is_ascii() && !PRODUCTS.contains(&w.low.as_str())) else { return false };
+    let inner = w.raw.chars().skip(1).any(|c| c.is_ascii_uppercase()) && w.raw.chars().any(|c| c.is_ascii_lowercase());
+    (inner || w.raw.contains('_')) && w.raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// What was understood, as far as the thing named above it bounds it: "Không
+/// push" below "Nhánh main" is said of that branch, "Không xoá file nào" below
+/// "Thư mục HoaDon" of the files there.
+fn bounded(mut o: Out, theme: &Theme) -> Out {
+    fn everything(c: &Check) -> bool {
+        match c {
+            Check::Ask(c) => everything(c),
+            Check::Edit(p) | Check::Delete(p) | Check::Create(p) | Check::Move(p) | Check::Read(p) | Check::Open(p) => p == "*",
+            _ => false,
+        }
+    }
+    fn on_branches(c: &Check, names: &[String]) -> Vec<Check> {
+        let step = match c {
+            Check::Ask(c) => return on_branches(c, names).into_iter().map(|c| Check::Ask(Box::new(c))).collect(),
+            Check::Command { pattern, instead } if instead.is_empty() => match pattern.as_str() {
+                "git push" => GitStep::Push,
+                "git commit" => GitStep::Commit,
+                "git merge" => GitStep::Merge,
+                "git push --force" => return commands(names.iter().flat_map(|b| [format!("{FORCED} {b}"), format!("{FORCED} *:{b}"), format!("{FORCED} +{b}")]).collect()),
+                _ => return vec![c.clone()],
+            },
+            _ => return vec![c.clone()],
+        };
+        vec![Check::Branch { step, names: names.to_vec() }]
+    }
+    // "Không commit" below "Thư mục HoaDon": that folder is kept out of Git, and
+    // everything else goes there as ever.
+    fn into_git(c: &Check, files: &[String]) -> Vec<Check> {
+        match c {
+            Check::Ask(c) => into_git(c, files).into_iter().map(|c| Check::Ask(Box::new(c))).collect(),
+            Check::Command { pattern, instead } if instead.is_empty() && matches!(pattern.as_str(), "git commit" | "git push") => files.iter().cloned().map(Check::KeepOut).collect(),
+            _ => vec![c.clone()],
+        }
+    }
+    if !theme.branches.is_empty() {
+        o.checks = o.checks.iter().flat_map(|c| on_branches(c, &theme.branches)).collect();
+    }
+    if !theme.files.is_empty() {
+        o.checks = o.checks.iter().flat_map(|c| into_git(c, &theme.files)).collect();
+    }
+    if o.globs.is_empty() && o.place == Place::Anywhere && o.checks.iter().any(everything) {
+        o.globs.clone_from(&theme.files);
+    }
+    o
 }
 
 /// What a sentence about answers means under a heading about something else:
@@ -3271,24 +3574,49 @@ fn refit(mut o: Out, s: Subject, opening: bool, under: &str, said: &Cx) -> Optio
 /// How far some words were understood.
 enum Got {
     Out(Out),
-    /// They speak of length, language or form, but not of the answers'. What
-    /// the hint has to say: about a list of what alone may run or be changed,
-    /// or about answers.
-    Elsewhere(String),
+    /// They speak of length, language or form, but not of the answers', or
+    /// forbid something of what only a reader finds. Why they are told, and what
+    /// the hint has to say.
+    Elsewhere(Why, String),
     Nothing,
 }
 
 fn understood(toks: &[Tok], around: &Around, answers: bool) -> Got {
     let read = |t: &[Tok]| parse(&Cx::new(t));
+    // "Không xoá" below "Thư mục HoaDon": "không xoá thư mục HoaDon". ("Không push"
+    // below "Báo giá" is no word about the quotes.)
+    let of_git = |t: &Theme| t.files.is_empty() && t.branches.is_empty() && read(toks).is_some_and(|o| o.checks.iter().all(|c| matches!(c, Check::Command { .. })));
+    if let Some(theme) = around.theme.as_ref().filter(|t| only_verbs(&Cx::new(toks)) && !of_git(t)) {
+        let named: Vec<Tok> = toks.iter().filter(|t| !matches!(t, Tok::Sep(_))).chain(&theme.words).cloned().collect();
+        return match read(&named).filter(|o| !o.let_out) {
+            Some(o) => Got::Out(o),
+            None => Got::Elsewhere(Why::Meaning, say!("to have code hold it, name the file or the folder: `Never delete: HoaDon/`", "muốn PUNI tự chặn, ghi rõ tệp hay thư mục nào: `Cấm xoá: HoaDon/`")),
+        };
+    }
     let about = around.subject.or(around.code.then_some(Subject::Code));
     let Some(o) = read(toks).or_else(|| (answers || about.is_some()).then(|| read(&with_answers(toks))).flatten()) else { return Got::Nothing };
+    let o = match &around.theme {
+        Some(t) => bounded(o, t),
+        None => o,
+    };
+    // "Không sửa file nào." and "Chỉ sửa file trong src." under "Khi soạn hợp
+    // đồng": held always they would stop all other work.
+    let here = |c: &Check| matches!(c, Check::OnlyEdit(l) if l.iter().all(|p| p == super::checks::HERE));
+    if around.case && o.globs.is_empty() && o.checks.iter().any(|c| c.shuts_all() || is_only(c) && !here(c)) {
+        return Got::Elsewhere(Why::Condition, say!("held always it would stop all other work too; if that is meant, write it without the condition", "nếu lúc nào cũng chặn thì mọi việc khác cũng bị khoá; nếu đúng ý bạn là vậy thì ghi riêng một dòng, bỏ phần “khi …”"));
+    }
+    // "Tin nhắn cho khách tối đa 3 câu.": that is no way to answer the owner.
+    set!(TO_THEM, "tin nhắn cho khách|tin nhắn cho khách hàng|tin nhắn gửi khách|tin nhắn gửi khách hàng|tin nhắn gửi cho khách|tin nhắn với khách|messages to customers|messages to the customer|a message to a customer");
+    let form = |c: &Check| matches!(c, Check::Max { .. } | Check::Need { .. } | Check::NotAt { .. } | Check::Format(_));
+    let them = o.checks.iter().all(form) && (0..toks.len().min(2)).any(|i| TO_THEM.at(&Cx::new(toks), i).is_some());
+    let about = if them && about.is_none() { Some(Subject::Elsewhere) } else { about };
     let Some(s) = about else { return Got::Out(o) };
     let hint = match o.checks.first() {
         Some(Check::OnlyCommands(l)) => say!("to let nothing else run, write `Only run: {}` on a line of its own", "muốn chỉ cho chạy đúng các lệnh này, viết riêng một dòng `Chỉ chạy: {}`", l.join(", ")),
         Some(Check::OnlyEdit(l)) => say!("to let nothing else be changed, write `Only change: {}` on a line of its own", "muốn chỉ cho sửa đúng các tệp này, viết riêng một dòng `Chỉ sửa: {}`", l.join(", ")),
         _ => say!("if it is about PUNI's answers, say so in the sentence (\"Answers …\")", "nếu nói về câu trả lời của PUNI, hãy ghi rõ “Câu trả lời …”"),
     };
-    refit(o, s, around.code && around.subject.is_none(), &around.under, &Cx::new(toks)).map_or(Got::Elsewhere(hint), Got::Out)
+    refit(o, s, around.code && around.subject.is_none(), &around.under, &Cx::new(toks)).map_or(Got::Elsewhere(Why::Heading, hint), Got::Out)
 }
 
 // --------------------------------------------- what stands behind a ban
@@ -3435,6 +3763,16 @@ fn lets_out_behind(cx: &Cx, end: usize, checks: &[Check]) -> bool {
     false
 }
 
+/// "Trả lời bằng tiếng Việt (khách nước ngoài: tiếng Anh).": whether what stands
+/// in brackets or behind a dash says that the language goes by who asks.
+fn by_who_asks(cx: &Cx, end: usize) -> bool {
+    let n = cx.toks.len();
+    (end..n).filter(|i| matches!(cx.sep(*i), Some('(' | '-' | '—'))).any(|i| {
+        let to = (i..n).find(|k| cx.sep(*k) == Some(')')).unwrap_or(n);
+        except::answers_in_kind(&cx.toks[i + 1..to].iter().map(shown).collect::<Vec<_>>().join(" "), "")
+    })
+}
+
 /// Whether words only advise: "nên", "try to", "may". The "may" of "you may not
 /// push", "you may only edit src/" and "no file may be deleted" is an order.
 fn is_advice(cx: &Cx) -> bool {
@@ -3495,9 +3833,10 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
         None => (toks.to_vec(), Vec::new(), false),
     };
     let (body, code) = strip_opening(&named_in_front(forbidden_at_the_end(unaddressed(unstressed(body)))));
+    let case = around.case || code.is_some() && (0..toks.len().min(4)).any(|i| IN_CASE.at(&all, i).is_some());
     let around = &match code {
-        Some(true) => Around { code: true, ..around.clone() },
-        Some(false) => Around { answers: true, subject: None, ..around.clone() },
+        Some(true) => Around { code: true, case, ..around.clone() },
+        Some(false) => Around { answers: true, subject: None, case, ..around.clone() },
         None => around.clone(),
     };
     let held = |mut o: Out, around: &Around| {
@@ -3527,10 +3866,10 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
         let reading = if in_part || items.len() < all { Reading::Partly } else { Reading::Enforced };
         Line { text: raw.trim().to_string(), reading, items, hint: String::new(), under: String::new(), opening: String::new() }
     };
-    let elsewhere = |hint: String, around: &Around| Line { under: around.under.clone(), ..Line::told(raw, Why::Heading, hint) };
+    let elsewhere = |why: Why, hint: String, around: &Around| Line { under: if why == Why::Meaning { String::new() } else { around.under.clone() }, ..Line::told(raw, why, hint) };
     match understood(&body, around, around.answers) {
         Got::Out(o) => return held(o, around),
-        Got::Elsewhere(hint) => return elsewhere(hint, around),
+        Got::Elsewhere(why, hint) => return elsewhere(why, hint, around),
         Got::Nothing => {}
     }
     let cx = Cx::new(&body);
@@ -3543,7 +3882,7 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
         // `Format: md` under a heading about an API is a word about the API.
         set!(LINES, "định dạng|format|tối đa|độ dài|độ dài tối đa|max|max length|length|at most|bắt buộc|phải có|required|must include|mở đầu|mở đầu bằng|bắt đầu bằng|starts with|start with|begin with|kết thúc|kết thúc bằng|ends with|end with");
         if around.subject.is_some() && LINES.at(&label, 0) == Some(at) {
-            return elsewhere(String::new(), around);
+            return elsewhere(Why::Heading, String::new(), around);
         }
         // "Never run (they destroy work): `git reset --hard`, `git clean`."
         if NEG.at(&label, 0).is_some() || ASKV.at(&label, 0).is_some() || ONLY.at(&label, 0).is_some() {
@@ -3552,7 +3891,7 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
             if !CONDITION.within(&Cx::with(&body[open..at], cx.marked), 0) {
                 match understood(&joined, around, around.answers) {
                     Got::Out(o) => return held(o, around),
-                    Got::Elsewhere(hint) => return elsewhere(hint, around),
+                    Got::Elsewhere(why, hint) => return elsewhere(why, hint, around),
                     Got::Nothing => {}
                 }
             }
@@ -3565,7 +3904,7 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
                     let whole = |c: &[Tok]| understood(&before.iter().chain(c).cloned().collect::<Vec<_>>(), around, around.answers);
                     return match whole(&body[at + 1..]) {
                         Got::Out(o) => held(o, around),
-                        Got::Elsewhere(hint) => elsewhere(hint, around),
+                        Got::Elsewhere(why, hint) => elsewhere(why, hint, around),
                         // "Những điều cấm: trả lời bằng tiếng Anh, dùng emoji": each of them.
                         Got::Nothing => {
                             let each: Vec<Option<Line>> = clauses(&Cx::with(&body[at + 1..], cx.marked)).iter().map(|c| if let Got::Out(o) = whole(c) { Some(held(o, around)) } else { None }).collect();
@@ -3589,7 +3928,7 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
             let bare = NOTE.at(&label, 0) != Some(at) && clauses(&Cx::with(&body[at + 1..], cx.marked)).iter().all(|c| only_verbs(&Cx::new(c)));
             match if bare { Got::Nothing } else { understood(&body[at + 1..], &inner, inner.answers) } {
                 Got::Out(o) => return held(o, &inner),
-                Got::Elsewhere(hint) => return elsewhere(hint, &inner),
+                Got::Elsewhere(why, hint) => return elsewhere(why, hint, &inner),
                 Got::Nothing => {}
             }
             // "Git: không push, không commit.", "Email: không emoji, tối đa 3
@@ -3609,7 +3948,7 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
     for (cap, end) in in_at(&cx, 0) {
         let Cap::Where(place, globs) = cap else { continue };
         let rest = if matches!(cx.sep(end), Some(',' | ':')) { end + 1 } else { end };
-        let placed = &Around { subject: (place == Place::Commits).then_some(Subject::Commits), code: false, ..around.clone() };
+        let placed = &Around { subject: (place == Place::Commits).then_some(Subject::Commits), code: false, theme: None, ..around.clone() };
         let Got::Out(mut o) = understood(&body[rest..], placed, around.answers) else { continue };
         if !o.globs.is_empty() || o.place != Place::Anywhere && o.place != place {
             continue;
@@ -3633,6 +3972,26 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
             }
         }
     }
+    // "Khách Tây, trả lời bằng tiếng Anh.", "Email cho khách, kết thúc bằng “Trân
+    // trọng”.": a comma behind whom or what it holds for says no less than "thì".
+    let commas: Vec<usize> = (1..body.len()).filter(|i| cx.sep(*i) == Some(',')).take(2).collect();
+    if let Some(at) = commas.first().copied().filter(|at| *at < 12 && at + 1 < body.len()) {
+        let label = Cx::with(&body[..at], cx.marked);
+        let front = body[..commas.get(1).copied().unwrap_or(body.len())].iter().map(shown).collect::<Vec<_>>().join(" ");
+        let (kind, document) = (except::answers_in_kind(&front, ""), of_a_document(&label));
+        let says = [&*NEG, &*ONLY, &*POS, &*ASKV].iter().any(|s| s.at(&label, 0).is_some());
+        if (kind || document) && !says && matches!(understood(&body[..at], around, around.answers), Got::Nothing) {
+            let words = body[..at].iter().map(shown).collect::<Vec<_>>().join(" ");
+            if kind {
+                // "…, giảm giá tối đa 10%.": what comes behind says more than how
+                // they are answered.
+                let them = Around { subject: Some(Subject::Elsewhere), answers: false, under: words, ..around.clone() };
+                let rest = commas.get(1).map(|e| sentence(&body[*e + 1..], raw, &them)).filter(|l| !l.items.is_empty());
+                return rest.map_or_else(|| Line::told(raw, Why::Condition, String::new()), |l| Line { reading: Reading::Partly, ..l });
+            }
+            return sentence(&body[at + 1..], raw, &labelled(&label, &words, around));
+        }
+    }
     // Clause by clause; a condition in one that is not understood may hold for all.
     let mut parts = clauses(&cx);
     // "Không xoá, không sửa thư mục docs, thư mục src.": the list goes on.
@@ -3654,7 +4013,7 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
         let (mut left, mut freed) = (false, false);
         // Where the checks of the clause before begin.
         let mut last = 0;
-        let mut other: Option<String> = None;
+        let mut other: Option<(Why, String)> = None;
         let mut answers = around.answers;
         let label = label_of(&parts[0]);
         let object = object_of(&parts[parts.len() - 1]);
@@ -3663,6 +4022,8 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
         let of_something = label.is_none() && (1..parts[0].len().min(8)).any(|i| matches!(parts[0].get(i), Some(Tok::Sep(':'))));
         // The bans in front of the last clause, when each is one and no more.
         let mut row = true;
+        // What the first clause names: "Nhánh main là bản chạy thật, không push."
+        let mut named: Option<Around> = None;
         for (n, p) in parts.iter().enumerate() {
             let c = Cx::new(p);
             // "Thư mục Hợp đồng: không sửa, không xoá.": both speak of it.
@@ -3692,7 +4053,7 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
             if n > 0 && n + 1 == parts.len() && object.as_ref() == Some(p) && !items.is_empty() {
                 continue;
             }
-            let got = understood(whole.as_ref().unwrap_or(p), around, answers);
+            let got = understood(whole.as_ref().unwrap_or(p), named.as_ref().unwrap_or(around), answers);
             row &= n + 1 == parts.len() || NEG.at(&c, 0).is_some() && !CONDITION.within(&c, 0) && matches!(got, Got::Out(_));
             match got {
                 // "Không nói “A”, luôn nói “B”": B is what to say in its
@@ -3712,8 +4073,8 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
                     last = items.len();
                     items.extend(sentence_items(o, raw, around, &when, asked));
                 }
-                Got::Elsewhere(hint) => {
-                    other.get_or_insert(hint);
+                Got::Elsewhere(why, hint) => {
+                    other.get_or_insert((why, hint));
                     left = true;
                 }
                 // "…, never “unavailable”": the verb stands in front of the other.
@@ -3725,10 +4086,20 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
                     items.extend(sentence_items(o, raw, around, &when, asked));
                 }
                 Got::Nothing => {
+                    if let Some(theme) = (n == 0 && label.is_none()).then(|| theme_of(&c, false)).flatten() {
+                        named = Some(Around { theme: Some(theme), ..around.clone() });
+                        left = true;
+                        continue;
+                    }
                     // "Chỉ sửa file trong src, không sửa gì khác.": said already.
                     set!(NOTHING_ELSE, "gì khác|file khác|file nào khác|các file khác|những file khác|tệp khác|chỗ khác|nơi khác|phần khác|thư mục khác|thứ khác|cái gì khác|anything else|other files|any other files|any other file|nothing else|elsewhere|ngoài đó");
                     let only = items.iter().any(|i| matches!(i.check, Check::OnlyEdit(_) | Check::OnlyCommands(_)));
                     if only && NOTHING_ELSE.within(&c, 0) && (NEG.at(&c, 0).is_some() || NOTHING_ELSE.at(&c, 0).is_some()) {
+                        continue;
+                    }
+                    // "…, cần gì thì hỏi tôi"
+                    if except::asks_in_need(&c) == Some(false) {
+                        left = true;
                         continue;
                     }
                     // "…, nếu tôi bảo thì được"
@@ -3777,8 +4148,8 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
         if freed {
             return excepted(raw);
         }
-        if let Some(hint) = other {
-            return elsewhere(hint, around);
+        if let Some((why, hint)) = other {
+            return elsewhere(why, hint, around);
         }
     }
     let why = if conditional(&cx) || !when.is_empty() { Why::Condition } else { Why::Meaning };
@@ -3824,6 +4195,12 @@ fn only_quoted(cx: &Cx) -> Option<Vec<String>> {
 fn only_verbs(cx: &Cx) -> bool {
     let Some(from) = NEG.at(cx, 0) else { return false };
     any_verbs_at(cx, from).into_iter().any(|(_, e)| (e..cx.toks.len()).all(|i| matches!(cx.toks[i], Tok::Sep(_)) || FILLER.at(cx, i).is_some()))
+}
+
+/// "Không sửa, không xoá": such bans and nothing else.
+fn only_bans(cx: &Cx) -> bool {
+    let all = clauses(cx);
+    !all.is_empty() && all.iter().all(|c| only_verbs(&Cx::new(c)))
 }
 
 /// A sentence with an exception, which code would throw away.
@@ -4087,7 +4464,7 @@ pub(super) fn names_here(entry: &str) -> bool {
 
 /// A list item's text, or `None` when the line is none. People type "-Không
 /// push" and "1/ Không push", and what comes from Word begins with "•" and a tab.
-fn item(line: &str) -> Option<&str> {
+pub(super) fn item(line: &str) -> Option<&str> {
     // ("§" and "o" are what Word's own list signs become when they are pasted.)
     const SIGNS: &str = "•▪▫◦●○■□➤►▶»·★☆✓✔√–—‣∙❖◆◇§";
     const BLANKS: [char; 3] = [' ', '\t', '\u{a0}'];
@@ -4112,14 +4489,24 @@ fn item(line: &str) -> Option<&str> {
         (r.starts_with(BLANKS) || word(r) && !(first == '*' && r.contains('*'))).then(|| text(r)).flatten()
     } else {
         let boxed = first == '(';
-        let u = if boxed { r } else { t };
+        let mut u = if boxed { r } else { t };
+        // "1.2. Không push", "1.2 Không push": the last figure counts. ("1.5
+        // triệu" is an amount.)
+        let mut parts = 0;
+        while let Some((_, rest)) = u.split_once('.').filter(|(f, r)| (1..=2).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()) && r.starts_with(|c: char| c.is_ascii_digit())) {
+            (u, parts) = (rest, parts + 1);
+        }
         let digits = u.chars().take_while(char::is_ascii_digit).count();
+        if parts > 0 && digits > 2 {
+            return None;
+        }
         let letters = u.chars().take_while(|c| c.is_ascii_alphabetic()).count();
         // "a)", "iv."; not "i.e." and "a/b".
         let numeral = |w: &str| w.len() == 1 && w.to_ascii_lowercase().as_str() <= "h" || w.chars().all(|c| "ivxIVX".contains(c));
         let n = if (1..=3).contains(&digits) { digits } else if digits == 0 && (1..=4).contains(&letters) && numeral(&u[..letters]) { letters } else { 0 };
-        let mark = u[n..].chars().next().filter(|c| n > 0 && (if digits > 0 { ".)/:-" } else { ".)" }).contains(*c) && (!boxed || *c == ')'));
-        mark.map(|m| &u[n + m.len_utf8()..]).filter(|r| r.starts_with(BLANKS) || digits > 0 && word(r)).and_then(text)
+        let mark = u[n..].chars().next().filter(|c| n > 0 && (if digits > 0 && parts == 0 { ".)/:-" } else { ".)" }).contains(*c) && (!boxed || *c == ')'));
+        let unmarked = Some(&u[n..]).filter(|r| parts > 0 && r.starts_with(BLANKS) && r.trim_start_matches(BLANKS).starts_with(char::is_uppercase));
+        mark.map(|m| &u[n + m.len_utf8()..]).filter(|r| r.starts_with(BLANKS) || digits > 0 && word(r)).or(unmarked).and_then(text)
     }?;
     let r = &line[from..];
     Some(["[ ] ", "[x] ", "[X] "].iter().find_map(|b| r.strip_prefix(b)).unwrap_or(r))
@@ -4246,6 +4633,35 @@ impl Lead {
             Lead::About(a) | Lead::Before(_, a, _) => a,
         }
     }
+
+    /// Whether it forbids what stands below.
+    fn bans(&self) -> bool {
+        matches!(self, Lead::Before(b, ..) if NEG.at(&Cx::new(b), 0).is_some())
+    }
+}
+
+/// Between a heading and the ban above it in the title of a rule: "Những điều cấm
+/// › Git".
+pub(super) const UNDER: &str = " › ";
+
+/// The heading itself.
+fn own_name(title: &str) -> &str {
+    title.rsplit(UNDER).next().unwrap_or(title).trim()
+}
+
+/// Reads the title of a rule.
+fn of_title(title: &str) -> Lead {
+    match title.rsplit_once(UNDER) {
+        Some((above, own)) => under(&of_title(above), own),
+        None => lead(title, &Around::default(), false),
+    }
+}
+
+/// Reads a heading below a bigger one: it says more about what that names, and
+/// "Git" below "Những điều cấm" is forbidden with it.
+fn under(outer: &Lead, heading: &str) -> Lead {
+    let own = lead(heading, outer.around(), false);
+    nested(outer, &own, heading).filter(|_| outer.bans()).unwrap_or(own)
 }
 
 /// "Những việc cấm", "Bạn không được", "Don'ts": what has to stand in front of
@@ -4386,11 +4802,12 @@ fn titled(text: &str, base: &Around, list: bool) -> Lead {
     if (nothing_but(&cx, &SOFT, None) || list && MODAL.within(&cx, 0)) && !FIRM.within(&cx, 0) {
         return told(Why::Soft);
     }
+    let case = base.case || conditional(&cx);
     if IN_ANSWERS.at(&cx, 0) == Some(t.len()) {
-        return Lead::About(Around { answers: true, subject: None, ..base.clone() });
+        return Lead::About(Around { answers: true, subject: None, case, under: words.clone(), ..base.clone() });
     }
     if IN_CODE.at(&cx, 0) == Some(t.len()) {
-        return Lead::About(Around { code: true, under: words.clone(), ..base.clone() });
+        return Lead::About(Around { code: true, case, under: words.clone(), ..base.clone() });
     }
     for (s, asked) in [(&*ABOUT, false), (&*ASKED, true)] {
         if let Some(w) = s.at(&cx, 0).and_then(|e| if asked { asked_topics(&cx, e, &t[e..]) } else { topics(&t[e..]) }) {
@@ -4463,46 +4880,351 @@ fn titled(text: &str, base: &Around, list: bool) -> Lead {
     if conditional(&cx) && !of_a_document(&cx) {
         return told(Why::Condition);
     }
-    Lead::About(labelled(&cx, &words, base))
+    Lead::About(Around { case, ..labelled(&cx, &words, base) })
 }
 
-/// The lines of a text, those an editor or a formatter wrapped put together
-/// again: an indented line under a list item, and one that goes on in small
-/// letters behind a long line without an end.
-fn unwrapped_lines(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut fence = false;
-    // The last line may go on: its length, and whether it is a list item.
-    let mut open: Option<(usize, bool)> = None;
-    for raw in text.lines() {
-        let t = raw.trim();
-        let plain = !is_fence(raw) && !fence && !t.is_empty() && !t.starts_with(['#', '|', '>']);
-        if is_fence(raw) {
-            fence = !fence;
+/// The words of the last sentence of a line.
+fn last_sentence(line: &str) -> Vec<Tok> {
+    split_sentences(item(line).unwrap_or(line)).pop().map(|(_, t)| t).unwrap_or_default()
+}
+
+/// What code understands in a line as it stands by itself.
+fn own_items(line: &str) -> Vec<Item> {
+    split_sentences(item(line).unwrap_or(line)).iter().flat_map(|(w, t)| sentence(t, w, &Around::default()).items).collect()
+}
+
+fn says_enough(line: &str) -> bool {
+    !own_items(line).is_empty()
+}
+
+// What a sentence depends on, and what then has to be.
+set!(IN_CASE, "khi|mỗi khi|trước khi|sau khi|nếu|if|when|whenever|before|after");
+set!(SO_THEN, "thì|then");
+
+/// A comma or "thì": behind it stands what has to be done.
+fn parts_at(cx: &Cx, i: usize) -> bool {
+    cx.sep(i) == Some(',') || SO_THEN.at(cx, i).is_some()
+}
+
+fn ends_with(cx: &Cx, s: &Set) -> bool {
+    (0..cx.toks.len()).any(|i| s.at(cx, i) == Some(cx.toks.len()))
+}
+
+/// Whether a line without a sign in front begins like a rule of its own, however
+/// long the line above it is: people type them one below the other, in small
+/// letters and without a dot. `front`: the sentence it stands below. `below`: it
+/// stands indented under a list item, and there what a sentence depends on goes
+/// on with it ("- Chạy test", "  trước khi commit").
+fn begins_a_rule(cx: &Cx, front: &Cx, below: bool) -> bool {
+    set!(ORDERS, "không|đừng|cấm|nghiêm cấm|tuyệt đối|chỉ|luôn|luôn luôn|phải|bắt buộc|never|do not|don't|dont|always|only|must|please");
+    set!(ASKS, "hỏi|xin phép|xin ý kiến|ask");
+    // Other words that begin so, the more without accents: "chi phí", "cảm ơn".
+    set!(OTHERS, "không gian|không khí|cam kết|cảm ơn|cảm thấy|chi phí|chi nhánh|chi tiết|chi tiêu|chi trả|dung lượng|hội thoại|hội viên|khí hậu");
+    // Behind these the line above is not at its end.
+    set!(BEFORE_WHEN, "trừ|ngoại trừ|trước|sau|mỗi|đến|tới|ngay|kể cả|ngay cả|nhất là|hoặc|hay|except|even|especially|or");
+    set!(BEFORE_NO, "is|are|was|were|be|been|has|have|had|with|of|in|to|for|by|at|on|if|and|or|but|say|says|means|there|there's");
+    // ("… hay" and below it "không?")
+    if cx.toks.iter().filter_map(Tok::word).count() < 2 || OTHERS.at(cx, 0).is_some() {
+        return false;
+    }
+    let first = cx.toks[0].word().map_or("", |w| w.low.as_str());
+    // (Without accents "dung" is "đừng" or "dùng", but "cho" and "hay" are words
+    // that go on.)
+    let orders = ORDERS.at(cx, 0).is_some() || matches!(first, "chớ" | "hãy" | "nhớ") || first == "dung" && !cx.marked || first == "no" && !ends_with(front, &BEFORE_NO);
+    // "Khi khách cần thứ không có trong bảng giá" and below it "hỏi tôi".
+    let last = front.toks.len().saturating_sub(1);
+    let half = IN_CASE.at(front, 0).is_some() && !(1..last).any(|i| parts_at(front, i));
+    let asks = ASKS.at(cx, 0).is_some() && (!half || IN_CASE.within(cx, 1));
+    let when = IN_CASE.at(cx, 0).is_some() && (1..cx.toks.len()).any(|i| parts_at(cx, i) || ORDERS.at(cx, i).is_some()) && (below || !ends_with(front, &BEFORE_WHEN));
+    orders || asks || when
+}
+
+/// "Không được sửa", "must never be changed": a ban of what is done, without a
+/// word about to what. By itself it would hold for everything there is.
+fn hangs(cx: &Cx) -> bool {
+    set!(BE, "be");
+    let Some(from) = NEG.at(cx, 0).or_else(|| ONLY.at(cx, 0)) else { return false };
+    BE.at(cx, from).is_some() || any_verbs_at(cx, from).into_iter().any(|(_, e)| (e..cx.toks.len()).all(|i| cx.sep(i).is_some() || FILLER.at(cx, i).is_some()))
+}
+
+/// "File .env", "KeToan/", "Ngoài thư mục src", "Khi khách hỏi giá": of what,
+/// where or when something holds, and nothing of it yet.
+fn names_only(cx: &Cx) -> bool {
+    set!(THING, "file|files|tệp|tệp tin|tập tin|thư mục|folder|folders|nhánh|branch|khách|khách hàng|kh|đại lý|trong|trên|ngoài|ở|tại|vào|từ|trừ|ngoại trừ|riêng|với|đối với|sau|trước|in|on|outside|inside|for|with|except|during");
+    set!(SAID, "phải|luôn|bắt buộc|được|không được|đừng|cấm|must|always|never|do not|don't|please|hãy|là|có");
+    let n = cx.toks.len();
+    if IN_CASE.at(cx, 0).is_some() {
+        return !(1..n.saturating_sub(1)).any(|k| parts_at(cx, k)) && !SAID.within(cx, 1);
+    }
+    let mut i = 0;
+    while let Some(e) = FILLER.at(cx, i) {
+        i = e;
+    }
+    let path = |t: &Tok| match t {
+        Tok::Word(w) => path_like(&w.raw),
+        Tok::Lit(..) => true,
+        Tok::Sep(_) => false,
+    };
+    (THING.at(cx, i).is_some() || cx.toks.get(i).is_some_and(path) || of_a_document(cx)) && ![&*NEG, &*ONLY, &*ASKV, &*SAID, &*SO_THEN].iter().any(|s| s.within(cx, 0))
+}
+
+/// "Khách nước ngoài nhắn tin hỏi giá thì em": who has to do something now, and
+/// not yet what.
+fn waits(cx: &Cx) -> bool {
+    set!(SO, "thì|nên|cho nên|vì vậy|vì thế|do đó|then");
+    set!(WHO, "em|bên em|mình|bên mình|tôi|bạn|puni|bot|ai|shop|nhân viên|trợ lý|you|we|it|phải|cần|nên|hãy|luôn|luôn luôn|tuyệt đối|nhất định|cũng|vẫn|đều|sẽ|chỉ|please|must|should|always|only");
+    let n = cx.toks.len();
+    let Some(from) = (0..n).rev().find_map(|i| SO.at(cx, i)) else { return false };
+    let mut i = from;
+    while let Some(e) = WHO.at(cx, i) {
+        i = e;
+    }
+    i == n && i > from
+}
+
+/// What a line without a sign in front is to those above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Goes {
+    /// The rest of the line right above.
+    On,
+    /// A rule of its own about what the first line of the list item names: that
+    /// belongs in front of it.
+    Below,
+    /// A rule of its own.
+    Alone,
+}
+
+/// `last`: the line above as it was put together, `head`: the first line of the
+/// list item under which this one stands indented (`below`), `long`: the line
+/// above is as long as wrapped lines are.
+fn goes_on(line: &str, last: &str, head: &str, below: bool, long: bool) -> Goes {
+    // Behind these a sentence is not at its end, whatever stands below it.
+    set!(
+        WANTS_MORE,
+        "trong thư mục|ở thư mục|vào thư mục|của thư mục|ngoài thư mục|trên nhánh|vào nhánh|lên nhánh|ở nhánh|in the folder|in folder|on the branch|thì|là|và|hoặc|nên|mà|vì|để|của|khi|nếu|trước khi|sau khi|cũng|vẫn|đều|sẽ|chỉ được|phải được|các|những|mọi|mỗi|nhưng|kể cả|ngoại trừ|trừ khi|and|or|but|which|when|if|unless|the|because"
+    );
+    // Behind these it may be, or not: "Không tạo file mới", "Trả lời tối đa 100
+    // từ", "Never push unless I ask you to". Then the line below decides.
+    set!(
+        MAY_END,
+        "không nên|đôi khi|có khi|đồng đều|chia đều|hay|do|bằng|cho|với|trong|ngoài|trên|dưới|từ|đến|tới|tại|ở|phải|cần|mới|luôn|luôn luôn|tuyệt đối|nhất định|bắt buộc|không|không được|không bao giờ|đừng|chớ|cấm|chỉ|trừ|then|is|are|to|of|for|with|in|on|at|by|from|that|must|should|always|never|not|only|be|a|an|do not|don't|so"
+    );
+    // With these nobody begins a rule.
+    set!(ON, "và|hoặc|hay|trong|ở|trên|của|cho|với|để|khi|trước khi|sau khi|nếu|mà|vì|nên|thì|bằng|kể cả|trừ|ngoại trừ|trừ khi|and|or|in|of|for|to|with|when|if|unless|except|that|which|because|before|after");
+    let (toks, front, first) = (tokens(line), last_sentence(last), last_sentence(head));
+    let (cx, front, first) = (Cx::new(&toks), Cx::new(&front), Cx::new(&first));
+    let ended = last.ends_with(['.', '!', '?', ':', ';', '…']);
+    let firm = begins_a_rule(&cx, &front, below);
+    let end = front.toks.len();
+    let by = |s: &Set| (0..end).find(|i| s.at(&front, *i) == Some(end));
+    let may = by(&MAY_END);
+    // (Without accents "vi" is "vì" or "vị", "neu" is "nếu" or "nêu".)
+    let wants = by(&WANTS_MORE).is_some_and(|i| may.is_none_or(|k| k > i) && (front.marked || !firm || SO_THEN.at(&front, i).is_some()));
+    let open = matches!(front.toks.last(), Some(Tok::Sep(','))) || wants || waits(&front) || may.is_some() && !firm && !says_enough(last);
+    // "- File gia.xlsx:" is said of each line below it.
+    if below && head.ends_with([':', '：']) {
+        let rest = last == head || last.ends_with([':', '：']) || !ended && (open || ON.at(&cx, 0).is_some() || long && !firm);
+        return if rest { Goes::On } else { Goes::Below };
+    }
+    if ended || open {
+        return Goes::On;
+    }
+    let alone = || ON.at(&cx, 0).is_none() && says_enough(line);
+    if below {
+        let case = IN_CASE.at(&first, 0).is_some();
+        if !firm {
+            // "- Không push", "  không xoá file", "  giảm giá tối đa 10%"
+            return if !case && alone() && says_enough(last) { Goes::Alone } else { Goes::On };
         }
-        let goes_on = plain && item(raw).is_none() && open.is_some_and(|(len, listed)| {
-            let ended = out.last().is_some_and(|l| l.trim_end().ends_with(['.', '!', '?', ':', ';', '…']));
-            let indented = raw.starts_with("  ") || raw.starts_with('\t');
-            listed && indented || len >= 60 && !ended && t.chars().next().is_some_and(|c| c.is_lowercase() || matches!(c, '`' | '(' | '"' | '“'))
-        });
-        if goes_on {
+        let named = names_only(&first);
+        // "- Khách hỏi giá thì báo luôn" and below it "không push": commands and
+        // files are kept whatever is asked. "Không sửa file nào" and "không gửi
+        // email" may be meant for that case alone.
+        let then = SO_THEN.within(&first, 0);
+        let always = || {
+            let own = own_items(line);
+            then && !own.is_empty() && own.iter().all(|i| !i.check.by_topic() && !is_only(&i.check))
+        };
+        if !named && (case || then) && !says_enough(last) && !always() {
+            return Goes::On;
+        }
+        // (Below "- Không sửa KeToan/" the words "không xoá" are one more ban.)
+        if named || hangs(&cx) && !says_enough(head) {
+            return if last == head { Goes::On } else { Goes::Below };
+        }
+        return Goes::Alone;
+    }
+    if names_only(&front) || hangs(&cx) && !says_enough(last) {
+        return Goes::On;
+    }
+    // "Muốn xoá file thì hỏi tôi trước", "file .env thì không được đọc". (What an
+    // editor wrapped ends with the dot of the sentence. And "trả lời bằng tiếng
+    // Anh" below "Khách nước ngoài nhắn tin thì báo giá đô" is said of them.)
+    let case = IN_CASE.at(&front, 0).is_some() || SO_THEN.within(&front, 0);
+    if firm || !line.ends_with('.') && alone() && (!case || says_enough(last)) {
+        return Goes::Alone;
+    }
+    Goes::On
+}
+
+/// The lines of a text, code as empty ones, and those an editor or a formatter
+/// wrapped put together again: an indented line under a list item, and one that
+/// goes on in small letters behind a line without an end that is as long as
+/// wrapped lines are.
+fn unwrapped_lines(text: &str) -> Vec<String> {
+    let all: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    // The last line may go on: how long it was written, and how deep the sign of
+    // the list item stands that it belongs to.
+    let mut open: Option<(usize, Option<usize>)> = None;
+    // The first line of that item.
+    let mut head = String::new();
+    for (raw, lies) in all.iter().zip(blocks(&all)) {
+        let t = raw.trim();
+        let plain = lies == Block::Out && !t.is_empty() && !t.starts_with(['#', '|', '>']);
+        let listed = item(raw).is_some();
+        let last = out.last().map_or("", |l| l.trim_end());
+        let of_item = open.and_then(|(_, sign)| sign);
+        let below = plain && !listed && (raw.starts_with("  ") || raw.starts_with('\t')) && of_item.is_some_and(|sign| depth(raw) > sign);
+        let long = plain && !listed && open.is_some_and(|(len, _)| len >= 60) && t.starts_with(|c: char| c.is_lowercase() || matches!(c, '`' | '(' | '"' | '“'));
+        // (Code that is opened and closed on one line is a quotation.)
+        let line = match lies {
+            Block::Out if raw.matches("```").count() > 1 => raw.replace("```", "`"),
+            Block::Out => raw.to_string(),
+            _ => String::new(),
+        };
+        let goes = if below || long && !last.ends_with(['.', '!', '?', ':', ';', '…']) { goes_on(line.trim(), last, &head, below, long) } else { Goes::Alone };
+        let width = raw.chars().count();
+        if goes == Goes::On {
             let last = out.last_mut().expect("a line is open");
             last.push(' ');
-            last.push_str(t);
-            open = open.map(|(_, listed)| (t.chars().count().max(60), listed));
-        } else {
-            out.push(raw.to_string());
-            open = plain.then(|| (raw.chars().count(), item(raw).is_some()));
+            last.push_str(line.trim());
+            open = Some((width, of_item));
+            continue;
         }
+        if !below {
+            head = if listed && plain { line.trim_end().to_string() } else { String::new() };
+        }
+        out.push(if goes == Goes::Below { format!("{head} {}", line.trim()) } else { line });
+        open = plain.then(|| (width, if listed { Some(depth(raw)) } else { of_item.filter(|_| below) }));
     }
     out
 }
 
+/// How deep a line stands: a tab goes on to the next place four divides.
+fn depth(line: &str) -> usize {
+    line.chars().take_while(|c| c.is_whitespace()).fold(0, |n, c| if c == '\t' { (n / 4 + 1) * 4 } else { n + 1 })
+}
+
+/// What kind of sign stands in front of a list item: "-", "+", "1.", "1.1.",
+/// "a)", "i.".
+fn sign(line: &str) -> Option<String> {
+    let text = item(line)?;
+    let mut kind = String::new();
+    for c in line[..line.len() - text.len()].split_whitespace().next().unwrap_or("").chars() {
+        let c = match c {
+            '–' | '—' => '-',
+            '0'..='9' => '1',
+            'i' | 'v' | 'x' | 'I' | 'V' | 'X' => 'i',
+            c if c.is_ascii_alphabetic() => 'a',
+            c => c,
+        };
+        if !(c.is_alphanumeric() && kind.ends_with(c)) {
+            kind.push(c);
+        }
+    }
+    Some(kind)
+}
+
+/// A line that opens a list ("Không được:"), and how far it reaches.
+struct Opening {
+    lead: Lead,
+    /// Lines below it without a sign are its entries, too.
+    plain: bool,
+    /// An entry less deep than this ends it,
+    deep: usize,
+    /// and at this depth one with the sign of the line itself: "2." behind "1.
+    /// Không được:" and its "-".
+    sign: Option<String>,
+    /// How deep its entries stand, when that is no deeper than the line itself or
+    /// it has no sign. The next line there that opens such a list ends it: "-
+    /// Khi trả lời khách:" among the entries of "- Không được:".
+    flat: Option<usize>,
+    /// So does a line without a sign that stands no deeper than this.
+    inside: usize,
+    /// The list it stands in, see [`Stand::list`].
+    list: Vec<usize>,
+}
+
+impl Opening {
+    /// `next`: the line below it, when that is an entry.
+    fn new(lead: Lead, plain: bool, line: &str, next: Option<&str>, list: Vec<usize>) -> Self {
+        let (own, listed) = (depth(line), item(line).is_some());
+        let (deep, sign) = match next {
+            // "- Không được:" reaches what stands deeper than itself,
+            Some(n) if listed && depth(n) > own => (own + 1, None),
+            // and when nothing does, what follows at its own level.
+            Some(n) if listed => (own, sign(line).filter(|s| sign(n).as_ref() != Some(s))),
+            // (One blank more or less in front of an entry says nothing.)
+            Some(n) => (depth(n).saturating_sub(1), None),
+            // Its entries have no sign: a list behind them is another one.
+            None if plain => (usize::MAX, None),
+            None => (if listed { own + 1 } else { 0 }, None),
+        };
+        let flat = next.map(depth).filter(|d| !listed || *d <= own);
+        // (Above no list the next line without a sign ends it.)
+        let inside = if next.is_some() { own } else { usize::MAX };
+        Self { lead, plain, deep, sign, flat, inside, list }
+    }
+
+    /// Whether a line so `deep` ends it; `sign`: of an entry; `opens`: the line
+    /// opens a list itself, `flat`: one whose entries stand no deeper than it.
+    fn ends_at(&self, deep: usize, sign: Option<&str>, opens: bool, flat: bool) -> bool {
+        match sign {
+            Some(s) => deep < self.deep || deep == self.deep && self.sign.as_deref() == Some(s) || flat && self.flat.is_some_and(|d| deep <= d),
+            None => deep <= self.inside && (opens || !self.plain),
+        }
+    }
+}
+
+/// "- Không được:" with "  - Git:" and "    - push lên main" below: what opens
+/// the outer list belongs in front of the entries of the inner one, too. Read
+/// without it they would order what it forbids. (A "Luôn:" they can do without.)
+fn nested(outer: &Lead, inner: &Lead, label: &str) -> Option<Lead> {
+    // What is allowed all the same or done in its place, and a remark: no part
+    // of what stands around it.
+    set!(ASIDE, "được|được phép|được làm|được phép làm|cho phép|ngoại lệ|trừ|trừ ra|ngoại trừ|riêng với|riêng file|riêng thư mục|riêng khách|nhưng|còn lại|thay vào đó|thay bằng|thay thế|lưu ý|chú ý|ghi chú|giải thích|lý do|vì sao|cách|cách làm|quy trình|hướng dẫn|allowed|permitted|exception|exceptions|except|but|instead|use instead|note|notes|remark|remarks|reason|reasons|why|how|how to|steps");
+    let (Lead::Before(words, over, false), Lead::About(around)) = (outer, inner) else { return None };
+    let before = Cx::new(words);
+    if around.told.is_some() || POS.at(&before, 0) == Some(words.len()) {
+        return None;
+    }
+    // "Khi trả lời khách:" in a list below "Chỉ được sửa:" opens no more files,
+    // and as an entry nobody understands it would open all of them.
+    if ONLY.at(&before, 0).is_some() && (around.answers && !over.answers || around.when != over.when) {
+        return None;
+    }
+    let toks: Vec<Tok> = tokens(unnumbered(label)).into_iter().filter(|t| !matches!(t, Tok::Sep(':' | '.' | '!'))).collect();
+    let cx = Cx::new(&toks);
+    if (0..toks.len()).any(|i| ASIDE.at(&cx, i).is_some_and(|e| i == 0 || e == toks.len())) {
+        return None;
+    }
+    // The name of a field of work: "Xoá file" below "File:" says it once more.
+    set!(FIELD, "file|files|tệp|tệp tin|code|lập trình|mã nguồn|bán hàng|kinh doanh|giao hàng|kế toán|tài chính|marketing|nhân sự|bảo mật|an toàn|hệ thống|máy tính|chung|khác|sales|shipping|accounting|finance|security|safety|system|general|other|others");
+    let field = nothing_but(&cx, &FIELD, None);
+    // ("Khi nói về thuế:" says when, and is known by now.)
+    let known = field || [&ABOUT, &ASKED, &IN_ANSWERS, &IN_CODE].iter().any(|s| s.at(&cx, 0).is_some());
+    // ("Mã nguồn:" in a list below "Chỉ được sửa:" only groups the folders there.)
+    let around = if field && ONLY.at(&before, 0).is_some() { over } else { around };
+    Some(Lead::Before(words.iter().chain(toks.iter().filter(|_| !known)).cloned().collect(), Around { inner: true, ..around.clone() }, false))
+}
+
 /// Where a line stands.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Stand {
-    /// The list or the section, and the line of the text.
-    list: usize,
+    /// The list or the section: the numbers of the lists around it, and its own.
+    list: Vec<usize>,
+    /// The line of the text.
     row: usize,
     /// The first sentence of an entry in a list that "Chỉ …:" opens.
     only: bool,
@@ -4517,20 +5239,25 @@ fn stands_alone(cx: &Cx) -> bool {
 fn read(title: &str, text: &str) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     let mut stands: Vec<Stand> = Vec::new();
-    let mut list = 0;
-    let mut fence = false;
+    let mut lists = 0;
+    let mut number = || {
+        lists += 1;
+        lists
+    };
+    let mut list = vec![0];
     let mut table = false;
-    let top = lead(title, &Around::default(), false);
+    let top = of_title(title);
+    let name = own_name(title);
     let mut over = top.clone();
     // "## Không push" above a few words about it: the title is a rule itself,
     // unless what stands below completes it ("## Không xoá file", "- KeToan/").
     let titled: Vec<Line> = match &top {
         Lead::About(a) if a.told.is_some() => Vec::new(),
-        _ => split_sentences(unnumbered(title)).into_iter().map(|(w, t)| sentence(&t, &w, top.around())).filter(|l| !l.items.is_empty()).collect(),
+        _ => split_sentences(unnumbered(name)).into_iter().map(|(w, t)| sentence(&t, &w, top.around())).filter(|l| !l.items.is_empty()).collect(),
     };
     let (mut completed, mut below_title) = (false, true);
-    // The line above a list: "Không được:".
-    let mut above: Option<Lead> = None;
+    // The lines that opened the lists at hand, the innermost last.
+    let mut above: Vec<Opening> = Vec::new();
     let rows = unwrapped_lines(text);
     // Below a heading that is a ban and nothing else lines without a sign in
     // front are its entries as well, when none of them has one.
@@ -4539,61 +5266,63 @@ fn read(title: &str, text: &str) -> Vec<Line> {
         let below = || rows[from.min(rows.len())..].iter().take_while(|l| !is_heading(l) && !(block && l.trim().is_empty()));
         matches!(lead, Lead::Before(b, _, false) if NEG.at(&Cx::new(b), 0).is_some()) && !below().any(|l| item(l).is_some())
     };
+    // The next line, when it is an entry of a list.
+    let entry_below = |row: usize| rows[row + 1..].iter().find(|l| !l.trim().is_empty()).map(String::as_str).filter(|l| item(l).is_some());
     let mut plain_over = plain(&over, 0, false);
-    let mut plain_above = false;
     for (row, raw) in rows.iter().enumerate() {
-        if is_fence(raw) {
-            fence = !fence;
-            continue;
-        }
         let t = raw.trim();
-        if fence || t.is_empty() {
+        if t.is_empty() {
             table = false;
-            plain_above = false;
+            above.iter_mut().for_each(|o| o.plain = false);
             continue;
         }
         if t.starts_with('|') {
             // A table is told as one.
             if !table {
                 out.push(Line::told(&say!("(a table) {t}", "(bảng) {t}"), Why::Meaning, String::new()));
-                stands.push(Stand { list, row, only: false });
+                stands.push(Stand { list: list.clone(), row, only: false });
             }
             table = true;
             continue;
         }
         table = false;
         if t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') {
-            // A heading below the rule's own says more about what that names.
-            over = lead(t.trim_start_matches('#'), top.around(), false);
+            over = under(&top, t.trim_start_matches('#').trim());
             plain_over = plain(&over, row + 1, false);
             below_title = false;
-            above = None;
-            list += 1;
+            above.clear();
+            list = vec![number()];
             continue;
         }
         let quoted = t.starts_with('>');
         let entry = item(raw);
-        if entry.is_none() && !(plain_above && above.is_some()) && above.take().is_some() {
-            list += 1;
-        }
         let body = entry.unwrap_or(t);
         // A line that opens a list: "Không được:", "**Không được:**".
         // ("Cấm công cụ: *" says what, and opens none.)
         let inner = ["**", "__", "*", "_"].iter().find_map(|m| body.trim().strip_prefix(m)?.strip_suffix(m).filter(|t| !t.is_empty() && !t.contains(m) && !t.starts_with(['.', '/', '\\']) && !t.ends_with(['/', '\\']) && (m.len() == 2 || t.contains(' ')))).unwrap_or(body);
-        if inner.trim_end().ends_with([':', '：']) && !quoted {
-            let l = lead(body, over.around(), true);
-            plain_above = plain(&l, row + 1, true);
-            above = Some(l);
-            list += 1;
-            continue;
-        }
+        let label = inner.trim_end().ends_with([':', '：']) && !quoted;
         // "**Những việc cấm**" above a list is a heading as well, a rule in
         // bold letters ("**Không push**") is none.
         let bold = |b: &str| b.len() > 4 && b.starts_with("**") && b.ends_with("**") && b.matches("**").count() == 2;
-        let lists = || rows[row + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| item(l).is_some());
-        if entry.is_none() && bold(body.trim()) && lists() && split_sentences(body).iter().all(|(w, t)| sentence(t, w, over.around()).items.is_empty()) {
-            above = Some(lead(body, over.around(), false));
-            list += 1;
+        let opens = label || entry.is_none() && bold(body.trim()) && entry_below(row).is_some() && split_sentences(body).iter().all(|(w, t)| sentence(t, w, over.around()).items.is_empty());
+        let (deep, own_sign, inside) = (depth(raw), entry.and_then(|_| sign(raw)), !above.is_empty());
+        let flat = opens && entry_below(row).is_some_and(|n| depth(n) <= deep);
+        while above.last().is_some_and(|o| o.ends_at(deep, own_sign.as_deref(), opens, flat)) {
+            // The list around it goes on.
+            list = above.pop().expect("there is one").list;
+        }
+        if inside && above.is_empty() && entry.is_none() {
+            list = vec![number()];
+        }
+        if opens {
+            let context = above.last().map_or(&over, |o| &o.lead);
+            let own = lead(body, context.around(), label);
+            let joined = nested(context, &own, inner).filter(|_| entry.is_some());
+            // (Entries of an inner list that are entries of the outer one, too.)
+            let within = if joined.is_some() { list.clone() } else { list.iter().copied().chain([number()]).collect() };
+            let l = joined.unwrap_or(own);
+            let bare = label && plain(&l, row + 1, true);
+            above.push(Opening::new(l, bare, raw, entry_below(row), std::mem::replace(&mut list, within)));
             continue;
         }
         let inner = match inner.strip_prefix('*').filter(|t| t.starts_with(char::is_alphabetic) && t.contains(' ') && t.ends_with("/*") && t.matches('*').count() == 1) {
@@ -4601,17 +5330,17 @@ fn read(title: &str, text: &str) -> Vec<Line> {
             None => inner,
         };
         let (crossed, body) = crossed(inner);
-        let context = above.as_ref().unwrap_or(&over);
+        let context = above.last().map_or(&over, |o| &o.lead);
         // (Below "Không được:" the cross says it again.)
         let against = crossed && !matches!(context, Lead::Before(b, ..) if NEG.at(&Cx::new(b), 0).is_some());
         let cross = Lead::Before(vec![Tok::Word(word("không"))], context.around().clone(), false);
         let sentences = split_sentences(body);
-        let alone = sentences.len() == 1 && (if above.is_some() { plain_above } else { plain_over });
+        let alone = sentences.len() == 1 && above.last().map_or(plain_over, |o| o.plain);
         for (n, (words, toks)) in sentences.into_iter().enumerate() {
             let context = if against && n == 0 { &cross } else { context };
             if quoted {
                 out.push(Line::told(&words, Why::Example, String::new()));
-                stands.push(Stand { list, row, only: false });
+                stands.push(Stand { list: list.clone(), row, only: false });
                 continue;
             }
             let around = context.around();
@@ -4626,6 +5355,7 @@ fn read(title: &str, text: &str) -> Vec<Line> {
                         // The item may be a whole sentence of its own; under
                         // "Chỉ …:" or "Không …:" one that is not understood
                         // with those words must not be read without them.
+                        // (A firm one may, when they come from further out.)
                         Reading::Told(_) => {
                             let own = Cx::new(&toks);
                             // "Off limits:" above names of files and nothing else.
@@ -4634,7 +5364,7 @@ fn read(title: &str, text: &str) -> Vec<Line> {
                                 let line = sentence(&kept, &format!("{opening} {words}"), around);
                                 if !line.items.is_empty() {
                                     out.push(Line { text: words.clone(), opening, ..line });
-                                    stands.push(Stand { list, row, only });
+                                    stands.push(Stand { list: list.clone(), row, only });
                                     continue;
                                 }
                             }
@@ -4646,7 +5376,7 @@ fn read(title: &str, text: &str) -> Vec<Line> {
                                 let line = sentence(&named, &format!("{opening} {words}"), around);
                                 if !line.items.is_empty() {
                                     out.push(Line { text: words.clone(), opening, ..line });
-                                    stands.push(Stand { list, row, only });
+                                    stands.push(Stand { list: list.clone(), row, only });
                                     continue;
                                 }
                             }
@@ -4656,20 +5386,26 @@ fn read(title: &str, text: &str) -> Vec<Line> {
                                 let line = sentence(&named, &format!("{opening} {words}"), around);
                                 if !line.items.is_empty() {
                                     out.push(Line { text: words.clone(), opening, ..line });
-                                    stands.push(Stand { list, row, only });
+                                    stands.push(Stand { list: list.clone(), row, only });
                                     continue;
                                 }
                             }
-                            if *whole || NEG.at(&own, 0).is_some() && NEG.at(&Cx::new(before), 0).is_some() { sentence(&toks, &words, around) } else { Line { text: words.clone(), opening, ..first } }
+                            if *whole || around.inner && stands_alone(&own) || NEG.at(&own, 0).is_some() && NEG.at(&Cx::new(before), 0).is_some() { sentence(&toks, &words, around) } else { Line { text: words.clone(), opening, ..first } }
                         }
                         _ => {
-                            completed |= below_title && above.is_none();
+                            completed |= below_title && above.is_empty();
                             Line { text: words.clone(), opening, ..first }
                         }
                     }
                 }
-                // "Khi khách hỏi giá:" says when it holds.
-                _ => Line { opening: if around.when.is_empty() { String::new() } else { around.under.clone() }, ..sentence(&toks, &words, around) },
+                _ => {
+                    // "Không xoá" says of what only together with "Thư mục HoaDon:".
+                    let of = around.theme.as_ref().filter(|_| only_bans(&Cx::new(&toks))).map(|t| t.words.iter().map(shown).collect::<Vec<_>>().join(" "));
+                    let said = of.as_ref().map_or_else(|| words.clone(), |t| format!("{t}: {words}"));
+                    // "Khi khách hỏi giá:" says when it holds.
+                    let opening = of.unwrap_or_else(|| if around.when.is_empty() { String::new() } else { around.under.clone() });
+                    Line { text: words.clone(), opening, ..sentence(&toks, &said, around) }
+                }
             };
             // "QUAN TRỌNG: Git: không push, không commit.": without the word in front.
             let rest = super::unlabelled(&words);
@@ -4679,13 +5415,26 @@ fn read(title: &str, text: &str) -> Vec<Line> {
                 None => line,
             };
             out.push(line);
-            stands.push(Stand { list, row, only });
+            stands.push(Stand { list: list.clone(), row, only });
         }
     }
-    if !completed && !out.iter().any(|l| l.text.trim() == title.trim()) {
+    if !completed && !out.iter().any(|l| l.text.trim() == name) {
         for l in titled.into_iter().rev() {
             out.insert(0, l);
-            stands.insert(0, Stand { list: 0, row: 0, only: false });
+            stands.insert(0, Stand { list: vec![0], row: 0, only: false });
+        }
+    }
+    for l in &mut out {
+        // "Khi nói về thuế, chỉ sửa KeToan/": held always it would shut all
+        // other work out.
+        let all = l.items.len();
+        l.items.retain(|i| i.when.is_empty() || !is_only(&i.check));
+        if l.items.len() < all {
+            l.reading = if l.items.is_empty() { Reading::Told(Why::Condition) } else { Reading::Partly };
+        }
+        // What the talk is about when something is looked up, words alone tell.
+        if l.reading == Reading::Enforced && l.items.iter().any(|i| !i.when.is_empty() && i.check.by_topic() && !i.check.is_said()) {
+            l.reading = Reading::Partly;
         }
     }
     allow_together(&mut out, &stands);
@@ -4722,23 +5471,27 @@ pub(super) fn open_together(items: &mut [&mut Item]) {
 /// here understands the others would shut it out: then all of them are told.
 fn allow_together(out: &mut [Line], stands: &[Stand]) {
     let alone = |l: &Line| l.items.iter().any(|i| is_only(&i.check));
-    let mut from = 0;
-    while from < out.len() {
-        let to = (from..out.len()).find(|i| stands[*i].list != stands[from].list).unwrap_or(out.len());
-        let opens = |i: usize| stands[i].only;
-        if (from..to).any(|i| opens(i) && alone(&out[i])) {
-            if (from..to).all(|i| !opens(i) || alone(&out[i]) && out[i].reading == Reading::Enforced) {
-                open_together(&mut out[from..to].iter_mut().flat_map(|l| l.items.iter_mut()).collect::<Vec<_>>());
-            } else {
-                let hint = say!("only when PUNI understands every entry of this list can it close the rest: write each as one path or one command and nothing else", "PUNI chỉ khoá được phần còn lại khi hiểu hết các mục trong danh sách này: hãy ghi mỗi mục đúng một đường dẫn hoặc một lệnh");
-                for i in (from..to).filter(|i| opens(*i)) {
-                    if alone(&out[i]) {
-                        out[i] = Line::told(&out[i].text, Why::Meaning, hint.clone());
-                    }
-                }
+    for from in 0..out.len() {
+        // (Another list may stand inside of this one.)
+        let same = |i: &usize| stands[*i].list == stands[from].list;
+        if (0..from).any(|i| same(&i)) {
+            continue;
+        }
+        let list: Vec<usize> = (from..out.len()).filter(same).collect();
+        let opens = |i: &usize| stands[*i].only;
+        if !list.iter().any(|i| opens(i) && alone(&out[*i])) {
+            continue;
+        }
+        if list.iter().all(|i| !opens(i) || alone(&out[*i]) && out[*i].reading == Reading::Enforced) {
+            open_together(&mut out.iter_mut().enumerate().filter(|(i, _)| list.contains(i)).flat_map(|(_, l)| l.items.iter_mut()).collect::<Vec<_>>());
+            continue;
+        }
+        let hint = say!("only when PUNI understands every entry of this list can it close the rest: write each as one path or one command and nothing else", "PUNI chỉ khoá được phần còn lại khi hiểu hết các mục trong danh sách này: hãy ghi mỗi mục đúng một đường dẫn hoặc một lệnh");
+        for i in list.into_iter().filter(opens) {
+            if alone(&out[i]) {
+                out[i] = Line::told(&out[i].text, Why::Meaning, hint.clone());
             }
         }
-        from = to;
     }
 }
 
@@ -4804,7 +5557,7 @@ pub(super) mod entries;
 /// What lets something out of a ban again.
 #[path = "except.rs"]
 mod except;
-pub(super) use except::answers_in_kind;
+pub(super) use except::goes_by_who_asks;
 
 #[cfg(test)]
 #[path = "compile_tests.rs"]

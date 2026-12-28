@@ -28,7 +28,7 @@ finally { $xl.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject(
 - 1.234,5 or 1,234.5? `[double]'1,5'` is 15 in PowerShell. Use `[double]::Parse($t, [Globalization.CultureInfo]'vi-VN')`; in pandas `thousands='.', decimal=','`.
 - 03/04 is 3 April in Vietnam and 4 March in the USA. Look for a day above 12 to be sure.
 - Phone numbers, tax codes and other ids lose their leading zeros as numbers: keep them as text.
-- Broken accents: the CSV is not UTF-8. Try `-Encoding Default` or cp1258. Write CSV for Excel with a byte order mark (`Export-Csv -NoTypeInformation -Encoding UTF8`, pandas `utf-8-sig`).
+- Broken accents: the CSV is not UTF-8. Try `-Encoding Default` or cp1258. Write CSV for Excel with a byte order mark (`Export-Csv -NoTypeInformation -Encoding UTF8`, in PowerShell 7 `utf8BOM`; pandas `utf-8-sig`).
 - The same name with another space, capital or accent form is two names: trim, join blanks, bring to NFC.
 - Total rows counted along, rows that are there twice, merged cells that are empty from the second row on, hidden rows and sheets.
 - After joining two tables count the rows: more than before means a key that occurs twice.

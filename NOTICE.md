@@ -187,6 +187,22 @@ and none of their services is called.
 - **`talmetis-labs/aizen`** (https://github.com/talmetis-labs/aizen) — Licence: Apache License 2.0.
   First-class Aizen CLI integration inside PUNI Crew (Radar CLI detection, quick installer, and automatic registration). "Aizen" is a trademark of the Aizen authors; PUNI is not Aizen.
 
+## PUNI Remote (December 27, 2026)
+
+The server (`crates/punibot-core/src/remote/`) and the Android app
+(`PUNI-Remote-<version>.apk` on the release page) are PUNI's own work. The app is
+linked with AndroidX, Jetpack Compose and CameraX (The Android Open Source
+Project), Kotlin, kotlinx.coroutines and kotlinx.serialization (JetBrains),
+OkHttp and Okio (Square) and ZXing core, under the Apache License 2.0
+(text: `THIRD_PARTY_LICENSES/aizen-Apache-2.0.txt`). CameraX contains libyuv
+(The LibYuv Project Authors, BSD 3-Clause,
+`THIRD_PARTY_LICENSES/libyuv-BSD-3-Clause.txt`), OkHttp contains data of the
+Public Suffix List (https://publicsuffix.org/list/, MPL 2.0). The app carries the
+Phosphor icon font (MIT, `THIRD_PARTY_LICENSES/phosphor-icons-MIT.txt`). The same
+texts are inside the APK, in `assets/licenses/`.
+
+The server uses the crates `rcgen` and `rustls-pki-types` (MIT OR Apache-2.0).
+
 ## nanobot
 
 - Source: https://github.com/HKUDS/nanobot (MIT). The provider registry, tool

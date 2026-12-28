@@ -5,6 +5,7 @@ use punibot_core::events::{AgentEvent, AnswerInfo, ToolEventInfo};
 use punibot_core::plan_mode::Proposed;
 use punibot_core::session_search::Passage;
 use serde_json::Value;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolStatus {
@@ -19,8 +20,9 @@ pub enum ToolStatus {
 pub enum Item {
     User {
         text: String,
+        /// Its files: the whole path, only a name in events of old versions.
         attachments: Vec<String>,
-        /// When the message was sent (0 for local echoes of commands).
+        /// When the message was sent (0 for local echoes).
         created_at_ms: i64,
     },
     Assistant { stream_id: String, text: String, streaming: bool },
@@ -66,6 +68,14 @@ impl Item {
             Item::TurnDone { .. } => "",
         }
     }
+
+    /// The stream of the model's reply it is written from.
+    fn stream(&self) -> Option<&str> {
+        match self {
+            Item::Assistant { stream_id, .. } | Item::Reasoning { stream_id, .. } => Some(stream_id.as_str()).filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    }
 }
 
 /// Calls that are drawn as what they ask, not as a step of the work.
@@ -109,6 +119,54 @@ pub struct Thread {
     /// The turn the last event belonged to, and the item where it began
     /// (what a turn did is counted from there).
     turn: (String, usize),
+    /// An answer of that turn breaks off in the middle.
+    cut: bool,
+    /// The events the stored history had when it was read ([`stamp`]): one
+    /// that is on its way still, and comes in again, is not shown twice.
+    known: HashSet<String>,
+    /// The id of the first event it was read from: what came before it is older.
+    first: Value,
+}
+
+/// What a chat at work shows that is not in its stored history: the words and
+/// thoughts being written, and the steps that run. Kept for every chat, so that
+/// one that is opened in the middle of its work shows all of it.
+#[derive(Debug, Default)]
+pub struct Live(Thread);
+
+impl Live {
+    /// Every event of the chat, in the order they come.
+    pub fn note(&mut self, ev: &AgentEvent, raw: &Value) {
+        let open = &mut self.0;
+        match ev {
+            AgentEvent::Delta { .. } | AgentEvent::ReasoningDelta { .. } => {}
+            AgentEvent::Message { kind: Some(k), .. } if k == "tool_hint" || k == "tool_progress" => {}
+            // From here on it stands in the history, or nowhere.
+            AgentEvent::StreamEnd { stream_id, .. } | AgentEvent::ReasoningEnd { stream_id, .. } => return open.items.retain(|i| i.stream() != Some(stream_id.as_str())),
+            AgentEvent::StreamReset { stream_ids } => return open.items.retain(|i| !i.stream().is_some_and(|s| stream_ids.iter().any(|r| r == s))),
+            AgentEvent::TurnEnd { .. } | AgentEvent::HistoryInvalidated => {
+                *open = Thread::default();
+                return;
+            }
+            _ => return,
+        }
+        if raw.get("turn_id").and_then(Value::as_str).is_some_and(|t| t != open.turn.0) {
+            // What an earlier turn left open ended with it.
+            *open = Thread::default();
+        }
+        open.apply_raw(ev, raw);
+        open.items.retain(|i| !matches!(i, Item::Tool { status, .. } if *status != ToolStatus::Running));
+    }
+}
+
+/// Tells an event apart from every other one of its chat, by the turn and its
+/// number there; questions and plans have an id of their own.
+fn stamp(raw: &Value) -> Option<String> {
+    let text = |k: &str| raw.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    match (text("turn_id"), raw.get("turn_seq").and_then(Value::as_i64)) {
+        (Some(turn), Some(seq)) => Some(format!("{turn}/{seq}")),
+        _ => Some(format!("{}/{}", text("event")?, text("id")?)),
+    }
 }
 
 /// One item of the agent's task list.
@@ -144,18 +202,23 @@ fn file_edit_summary(edit: &Value) -> String {
 
 impl Thread {
     pub fn from_events(events: &[Value]) -> Self {
-        let mut t = Thread::default();
-        let mut open_turn = false;
+        let mut t = Thread { first: events.first().map(|e| e["projection_id"].clone()).unwrap_or_default(), ..Default::default() };
+        let mut open_turn = None;
         for e in events {
             let ev = AgentEvent::from_value(e);
             match &ev {
-                AgentEvent::UserMessage { .. } => open_turn = true,
-                AgentEvent::TurnEnd { .. } => open_turn = false,
+                AgentEvent::UserMessage { .. } => open_turn = Some(true),
+                AgentEvent::TurnEnd { .. } => open_turn = Some(false),
+                // Of a long turn only the later part is read: its work says that
+                // it had begun.
+                AgentEvent::StreamEnd { .. } | AgentEvent::ReasoningEnd { .. } | AgentEvent::FileEdit { .. } => open_turn = open_turn.or(Some(true)),
+                AgentEvent::Message { kind: Some(k), .. } if k == "tool_hint" => open_turn = open_turn.or(Some(true)),
                 _ => {}
             }
             t.apply_stored(&ev, e);
+            t.known.extend(stamp(e));
         }
-        t.interrupted = open_turn;
+        t.interrupted = open_turn == Some(true);
         // Anything still marked live in stored history was interrupted.
         for item in &mut t.items {
             match item {
@@ -166,6 +229,51 @@ impl Thread {
         }
         t.revision = t.revision.wrapping_add(1);
         t
+    }
+
+    /// The history of a chat that may be at work (`events`), with what it does
+    /// not have yet: what is being written and running (`live`), and the
+    /// messages that wait to be read.
+    pub fn at_work(events: &[Value], live: Option<&Live>, queued: Vec<(String, String)>) -> Self {
+        let mut t = Self::from_events(events);
+        t.queued = queued;
+        let over = |turn: &str| events.iter().rev().any(|e| e["event"] == "turn_end" && e["turn_id"] == turn);
+        if let Some(Live(open)) = live.filter(|l| !l.0.items.is_empty() && !over(&l.0.turn.0)) {
+            if t.turn.0 != open.turn.0 {
+                t.turn = (open.turn.0.clone(), t.items.len());
+            }
+            for item in &open.items {
+                // (An answer can be stored while the event that says so is on its way.)
+                if item.stream().is_none_or(|s| !t.items.iter().any(|i| i.stream() == Some(s))) {
+                    t.items.push(item.clone());
+                }
+            }
+        }
+        t
+    }
+
+    /// Puts up to `most` events in front that came before those it was read from
+    /// (`history` is all there is). What is only on the screen, the replies of
+    /// commands, stays. How many items that adds, and whether there are still
+    /// older ones; `None`: the history is not the one it was read from.
+    pub fn put_before(&mut self, history: &[Value], most: usize) -> Option<(usize, bool)> {
+        let end = history.iter().position(|e| e["projection_id"].is_string() && e["projection_id"] == self.first)?;
+        if end == 0 {
+            return Some((0, false));
+        }
+        let start = end.saturating_sub(most);
+        let older = Self::from_events(&history[start..end]);
+        // Read together with what followed: a plan among them was decided on later.
+        let mut items = Self::from_events(&history[start..]).items;
+        items.truncate(older.items.len());
+        let added = items.len();
+        items.append(&mut self.items);
+        self.items = items;
+        self.turn.1 += added;
+        self.known.extend(older.known);
+        self.first = older.first;
+        self.revision = self.revision.wrapping_add(1);
+        Some((added, start > 0))
     }
 
     /// History of a chat that came in from an external channel (only plain messages are stored).
@@ -188,8 +296,9 @@ impl Thread {
         t
     }
 
-    pub fn push_user_echo(&mut self, text: String) {
-        self.items.push(Item::User { text, attachments: vec![], created_at_ms: 0 });
+    /// What the user has just sent, until its event comes (a command has none).
+    pub fn push_user_echo(&mut self, text: String, attachments: Vec<String>) {
+        self.items.push(Item::User { text, attachments, created_at_ms: 0 });
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -230,11 +339,15 @@ impl Thread {
     /// The running row a tool event is about: the call with its id, else the
     /// latest one of that name where either side has no id. A call that only
     /// starts (`starts`) is never taken for another one.
-    fn tool_row(&mut self, te: &ToolEventInfo, starts: bool) -> Option<&mut Item> {
+    fn tool_at(&self, te: &ToolEventInfo, starts: bool) -> Option<usize> {
         let running = |i: &Item, hit: &dyn Fn(&str, &str) -> bool| matches!(i, Item::Tool { id, name, status: ToolStatus::Running, .. } if hit(id, name));
         let by_id = |id: &str, _: &str| !te.id.is_empty() && id == te.id;
         let by_name = |id: &str, name: &str| !starts && name == te.name && (te.id.is_empty() || id.is_empty());
-        let at = self.items.iter().rposition(|i| running(i, &by_id)).or_else(|| self.items.iter().rposition(|i| running(i, &by_name)))?;
+        self.items.iter().rposition(|i| running(i, &by_id)).or_else(|| self.items.iter().rposition(|i| running(i, &by_name)))
+    }
+
+    fn tool_row(&mut self, te: &ToolEventInfo, starts: bool) -> Option<&mut Item> {
+        let at = self.tool_at(te, starts)?;
         self.items.get_mut(at)
     }
 
@@ -273,6 +386,7 @@ impl Thread {
         if let Some(id) = raw.get("turn_id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
             if self.turn.0 != id {
                 self.turn = (id.to_string(), self.items.len());
+                self.cut = false;
             }
         }
     }
@@ -287,9 +401,46 @@ impl Thread {
     /// without a time happened now.
     pub fn apply_raw(&mut self, ev: &AgentEvent, raw: &Value) {
         let at = raw.get("created_at_ms").and_then(Value::as_i64).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        if !self.known.is_empty() && stamp(raw).is_some_and(|s| self.known.contains(&s)) {
+            return self.apply_again(ev, at);
+        }
         self.note_turn(raw);
         self.apply_with_time(ev, at);
         self.forget_quiet_end(raw);
+    }
+
+    /// An event the history had already when it was read. What came in between
+    /// without being stored ends with it, and nothing is added.
+    fn apply_again(&mut self, ev: &AgentEvent, at: i64) {
+        self.revision = self.revision.wrapping_add(1);
+        match ev {
+            // The whole text takes the place of what was added to it.
+            AgentEvent::StreamEnd { .. } | AgentEvent::ReasoningEnd { .. } => self.apply_with_time(ev, at),
+            AgentEvent::UserMessage { input_id, .. } => self.queued.retain(|(id, _)| id != input_id),
+            AgentEvent::Message { tool_events, .. } => {
+                for te in tool_events.iter().filter(|te| te.status != "running") {
+                    if let Some(i) = self.tool_at(te, false) {
+                        self.items.remove(i);
+                    }
+                }
+            }
+            AgentEvent::TurnEnd { .. } => self.close_open(at),
+            _ => {}
+        }
+    }
+
+    /// Nothing is written and nothing runs any more (`at`: now).
+    fn close_open(&mut self, at: i64) {
+        for item in &mut self.items {
+            match item {
+                Item::Assistant { streaming, .. } | Item::Reasoning { streaming, .. } => *streaming = false,
+                Item::Tool { status, ended_ms, .. } if *status == ToolStatus::Running => {
+                    *status = ToolStatus::Error;
+                    *ended_ms = at;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// A scheduled run that had nothing to tell ends without a "worked for" line.
@@ -311,11 +462,12 @@ impl Thread {
             AgentEvent::UserMessage { text, media_urls, input_id, .. } => {
                 let attachments = media_urls
                     .iter()
-                    .filter_map(|m| m.get("name").or_else(|| m.get("path")).and_then(Value::as_str).map(ToString::to_string))
+                    .filter_map(|m| m.get("path").or_else(|| m.get("name")).and_then(Value::as_str).map(ToString::to_string))
                     .collect();
                 self.queued.retain(|(id, _)| id != input_id);
                 self.interrupted = false;
-                // A typed command that became a message was shown already.
+                // A typed command that became a message was shown already, and so
+                // was one that took the place of an older message.
                 if let Some(i) = self.items.iter().rposition(|x| matches!(x, Item::User { text: t, created_at_ms: 0, .. } if t.trim() == text.trim())) {
                     self.items.remove(i);
                 }
@@ -382,7 +534,8 @@ impl Thread {
                     self.items.push(Item::Reasoning { stream_id: stream_id.clone(), text: text.clone(), streaming: false, started_ms: 0, ms: *ms });
                 }
             }
-            AgentEvent::StreamEnd { stream_id, text, .. } => {
+            AgentEvent::StreamEnd { stream_id, text, cut, .. } => {
+                self.cut |= *cut;
                 if let Some(Item::Assistant { text: t, streaming, .. }) = self.find_stream(stream_id, false) {
                     if !text.is_empty() {
                         *t = text.clone();
@@ -506,18 +659,12 @@ impl Thread {
                 }
             }
             AgentEvent::TurnEnd { outcome, failure_message, latency_ms, worked_ms, .. } => {
-                for item in &mut self.items {
-                    match item {
-                        Item::Assistant { streaming, .. } | Item::Reasoning { streaming, .. } => *streaming = false,
-                        Item::Tool { status, ended_ms, .. } if *status == ToolStatus::Running => {
-                            *status = ToolStatus::Error;
-                            *ended_ms = created_at_ms;
-                        }
-                        _ => {}
-                    }
-                }
+                // A chat that was opened in the middle of it had no end by then.
+                self.interrupted = false;
+                self.close_open(created_at_ms);
                 // A turn that worked (tools, or a long think) ends with a
-                // quiet line saying how long it took; a quick answer needs none.
+                // quiet line saying how long it took; a quick answer needs none,
+                // but one that the user stopped in the middle says so.
                 // Only this turn: from the item where its first event came
                 // (events of old versions have no turn id: back to the last
                 // message of the user or the last end).
@@ -529,8 +676,11 @@ impl Thread {
                 };
                 // The time it waited for the user is not work (older events lack it).
                 let worked = if *worked_ms > 0 { *worked_ms } else { *latency_ms };
-                if worked > 0 && (did_work || worked >= 15_000) && matches!(outcome.as_str(), "completed" | "cancelled") {
-                    self.items.push(Item::TurnDone { worked_ms: worked, at_ms: created_at_ms, stopped: outcome == "cancelled" });
+                let stopped = outcome == "cancelled";
+                let cut = std::mem::take(&mut self.cut) && stopped;
+                if worked > 0 && (did_work || worked >= 15_000 || cut) && (stopped || outcome == "completed") {
+                    // (Nothing takes "0 seconds".)
+                    self.items.push(Item::TurnDone { worked_ms: worked.max(1_000), at_ms: created_at_ms, stopped });
                 }
                 // A retried stream may leave an empty bubble or thought behind.
                 self.items.retain(|i| !matches!(i, Item::Assistant { text, .. } | Item::Reasoning { text, .. } if text.trim().is_empty()));
@@ -580,6 +730,48 @@ mod tests {
         assert!(!quick.items.iter().any(|i| matches!(i, Item::TurnDone { .. })));
         let quiet = Thread::from_events(&[json!({"event": "user_message", "text": "x"}), hint("done", 2_000), json!({"event": "turn_end", "outcome": "completed", "latency_ms": 30_000, "quiet": true})]);
         assert!(!quiet.items.iter().any(|i| matches!(i, Item::TurnDone { .. })));
+    }
+
+    /// Stopped in the middle: the words stay, with the mark below them, as the
+    /// events come in and as they are read again later.
+    #[test]
+    fn a_stopped_answer_keeps_its_words_and_its_mark() {
+        let events = [
+            json!({"event": "user_message", "text": "kể chuyện", "turn_id": "t", "created_at_ms": 1_000}),
+            json!({"event": "delta", "stream_id": "s", "text": "Mưa rơi ", "turn_id": "t", "created_at_ms": 2_000}),
+            json!({"event": "stream_end", "stream_id": "s", "text": "Mưa rơi", "resuming": true, "cut": true, "turn_id": "t", "created_at_ms": 3_000}),
+            json!({"event": "turn_end", "outcome": "cancelled", "latency_ms": 400, "worked_ms": 400, "turn_id": "t", "created_at_ms": 3_000}),
+        ];
+        let mut live = Thread::default();
+        for e in &events {
+            live.apply_raw(&ev(e.clone()), e);
+        }
+        let stored: Vec<Value> = events.iter().filter(|e| e["event"] != "delta").cloned().collect();
+        for t in [live, Thread::from_events(&stored)] {
+            assert!(matches!(&t.items[1], Item::Assistant { text, streaming: false, .. } if text == "Mưa rơi"), "{:?}", t.items);
+            assert!(matches!(&t.items[2..], [Item::TurnDone { worked_ms: 1_000, at_ms: 3_000, stopped: true }]), "{:?}", t.items);
+        }
+        // One that broke off by an error has the error below it, and one that
+        // was stopped before its first word has nothing to mark.
+        let mut failed = events.clone();
+        failed[3]["outcome"] = json!("failed");
+        let mut silent = events.to_vec();
+        silent.drain(1..3);
+        for events in [failed.to_vec(), silent] {
+            assert!(!Thread::from_events(&events).items.iter().any(|i| matches!(i, Item::TurnDone { .. })));
+        }
+    }
+
+    /// A message that takes the place of an older one is on the screen at once,
+    /// and still only once when its event has come.
+    #[test]
+    fn what_was_just_sent_is_shown_once() {
+        let mut t = Thread::default();
+        t.push_user_echo("dịch cả đoạn".into(), vec!["C:/a.png".into()]);
+        assert!(matches!(&t.items[..], [Item::User { created_at_ms: 0, .. }]), "{:?}", t.items);
+        let sent = json!({"event": "user_message", "text": "dịch cả đoạn", "media_urls": [{"kind": "image", "name": "a.png", "path": "C:/a.png"}], "created_at_ms": 7});
+        t.apply_raw(&ev(sent.clone()), &sent);
+        assert!(matches!(&t.items[..], [Item::User { attachments, created_at_ms: 7, .. }] if attachments == &vec!["C:/a.png".to_string()]), "{:?}", t.items);
     }
 
     #[test]
@@ -792,12 +984,152 @@ mod tests {
             json!({"event": "turn_end", "outcome": "failed", "failure_message": "HTTP 500"}),
         ];
         let t = Thread::from_events(&events);
-        assert!(matches!(&t.items[0], Item::User { attachments, created_at_ms: 5, .. } if attachments == &vec!["a.png".to_string()]));
+        // The whole path: the file goes along when the message is sent again.
+        assert!(matches!(&t.items[0], Item::User { attachments, created_at_ms: 5, .. } if attachments == &vec!["C:/a.png".to_string()]));
         assert!(matches!(&t.items[1], Item::Reasoning { .. }));
         assert!(matches!(&t.items[2], Item::Tool { status: ToolStatus::Error, .. }));
         assert!(matches!(&t.items[3], Item::Assistant { text, .. } if text == "answer"));
         assert!(matches!(&t.items[4], Item::Error { text } if text == "HTTP 500"));
         assert!(!t.interrupted);
+    }
+
+    /// "Show older messages": they go in front, and what was on the screen stays,
+    /// also the reply of a command, which stands in no history.
+    #[test]
+    fn older_messages_go_in_front_of_what_is_shown() {
+        let step = |seq: i64| json!({"event": "message", "kind": "tool_hint", "text": format!("bước {seq}"), "tool_events": [{"id": format!("c{seq}"), "name": "exec", "status": "done"}], "turn_id": "t2", "turn_seq": seq});
+        let mut history = vec![
+            json!({"event": "user_message", "text": "chào", "turn_id": "t1", "turn_seq": 1}),
+            json!({"event": "stream_end", "stream_id": "s1", "text": "Chào bạn.", "turn_id": "t1", "turn_seq": 2}),
+            json!({"event": "plan", "id": "p1", "title": "T", "plan": "- một", "turn_id": "t2", "turn_seq": 1}),
+            step(2),
+            json!({"event": "plan_resolved", "id": "p1", "outcome": "start", "remarks": "", "turn_id": "t2", "turn_seq": 3}),
+            step(4),
+        ];
+        for (i, e) in history.iter_mut().enumerate() {
+            e["projection_id"] = json!(format!("ev:{i}"));
+        }
+        let mut t = Thread::from_events(&history[4..]);
+        t.push_user_echo("/status".into(), vec![]);
+        let reply = json!({"event": "message", "text": "Model: x", "side_channel": true, "turn_id": "cmd-1"});
+        t.apply_raw(&ev(reply.clone()), &reply);
+        // Stored already, but still on its way to the window: it must not be lost.
+        let mut next = step(5);
+        next["projection_id"] = json!("ev:6");
+        history.push(next.clone());
+        assert_eq!(t.put_before(&history, 3), Some((3, true)));
+        t.apply_raw(&ev(next.clone()), &next);
+        let text = |t: &Thread| t.items.iter().map(|i| i.text().to_string()).collect::<Vec<_>>();
+        assert_eq!(text(&t), ["Chào bạn.", "- một", "bước 2", "bước 4", "/status", "Model: x", "bước 5"]);
+        assert!(matches!(&t.items[1], Item::Plan { outcome, .. } if outcome == "start"), "{:?}", t.items[1]);
+        assert_eq!((t.put_before(&history, 3), t.items.len()), (Some((1, false)), 8));
+        assert_eq!((t.put_before(&history, 3), text(&t)[0].as_str()), (Some((0, false)), "chào"));
+        // Another history: nothing of it fits in front.
+        assert_eq!(t.put_before(&history[2..], 3), None);
+        assert_eq!(Thread::default().put_before(&[json!({"event": "user_message", "text": "x"})], 3), None);
+    }
+
+    /// Another chat was open while it worked: coming back shows all there is,
+    /// and what comes after goes on behind it.
+    #[test]
+    fn a_chat_opened_in_the_middle_of_its_work_shows_all_of_it() {
+        let hint = |id: &str, status: &str, seq: i64| json!({"event": "message", "kind": "tool_hint", "text": format!("đọc {id}"), "tool_events": [{"id": id, "name": "read_file", "status": status}], "turn_id": "t", "turn_seq": seq});
+        let all = [
+            json!({"event": "user_message", "text": "kể chuyện mưa", "input_id": "a", "turn_id": "t", "turn_seq": 1}),
+            hint("c1", "running", 2),
+            hint("c1", "done", 3),
+            hint("c2", "running", 4),
+            json!({"event": "reasoning_delta", "stream_id": "r1", "text": "nghĩ", "turn_id": "t", "turn_seq": 5}),
+            json!({"event": "delta", "stream_id": "s1", "text": "Mưa rơi ", "turn_id": "t", "turn_seq": 6}),
+        ];
+        let not_stored = |e: &Value| matches!(e["event"].as_str(), Some("delta" | "reasoning_delta")) || e["tool_events"][0]["status"] == "running";
+        let mut live = Live::default();
+        for e in &all {
+            live.note(&ev(e.clone()), e);
+        }
+        let stored: Vec<Value> = all.iter().filter(|e| !not_stored(e)).cloned().collect();
+        let mut t = Thread::at_work(&stored, Some(&live), vec![("b".into(), "kể thêm nhé".into())]);
+        assert_eq!(rows(&t), [("đọc c1".to_string(), ToolStatus::Done), ("đọc c2".to_string(), ToolStatus::Running)]);
+        assert_eq!(t.queued, [("b".to_string(), "kể thêm nhé".to_string())]);
+        let more = [
+            // Stored before the chat was read, and told after it.
+            all[0].clone(),
+            all[2].clone(),
+            hint("c2", "done", 7),
+            json!({"event": "delta", "stream_id": "s1", "text": "trên phố", "turn_id": "t", "turn_seq": 8}),
+            json!({"event": "reasoning_end", "stream_id": "r1", "text": "nghĩ xong", "ms": 5, "turn_id": "t", "turn_seq": 9}),
+        ];
+        for e in &more {
+            t.apply_raw(&ev(e.clone()), e);
+        }
+        assert!(matches!(&t.items[..], [Item::User { .. }, Item::Tool { .. }, Item::Tool { .. }, Item::Reasoning { streaming: false, .. }, Item::Assistant { text, streaming: true, .. }] if text == "Mưa rơi trên phố"), "{:?}", t.items);
+        assert!(rows(&t).iter().all(|r| r.1 == ToolStatus::Done));
+        for e in [
+            json!({"event": "stream_end", "stream_id": "s1", "text": "Mưa rơi trên phố.", "turn_id": "t", "turn_seq": 10}),
+            json!({"event": "user_message", "text": "kể thêm nhé", "input_id": "b", "turn_id": "t", "turn_seq": 11}),
+            json!({"event": "turn_end", "outcome": "completed", "worked_ms": 9_000, "turn_id": "t", "turn_seq": 12}),
+        ] {
+            t.apply_raw(&ev(e.clone()), &e);
+            live.note(&ev(e.clone()), &e);
+        }
+        let answers: Vec<&str> = t.items.iter().filter_map(|i| match i { Item::Assistant { text, .. } => Some(text.as_str()), _ => None }).collect();
+        assert_eq!(answers, ["Mưa rơi trên phố."]);
+        assert!(t.queued.is_empty() && !t.interrupted && matches!(t.items.last(), Some(Item::TurnDone { .. })), "{:?}", t.items);
+        assert!(live.0.items.is_empty());
+    }
+
+    /// The chat is read while the end of its turn is stored, but not told yet.
+    #[test]
+    fn what_is_told_again_after_the_chat_was_read_adds_nothing() {
+        let turn = |seq: i64, mut e: Value| {
+            (e["turn_id"], e["turn_seq"]) = (json!("t"), json!(seq));
+            e
+        };
+        let all = [
+            turn(1, json!({"event": "user_message", "text": "chạy thử", "input_id": "a"})),
+            turn(2, json!({"event": "message", "kind": "tool_hint", "text": "cargo test", "tool_events": [{"id": "c1", "name": "exec", "status": "running"}]})),
+            turn(3, json!({"event": "message", "kind": "tool_hint", "text": "cargo test", "tool_events": [{"id": "c1", "name": "exec", "status": "done"}]})),
+            turn(4, json!({"event": "file_edit", "edits": [{"path": "a.rs", "added": 1, "deleted": 0}]})),
+            turn(5, json!({"event": "delta", "stream_id": "s1", "text": "Xong"})),
+            turn(6, json!({"event": "delta", "stream_id": "s1", "text": " rồi."})),
+            turn(7, json!({"event": "stream_end", "stream_id": "s1", "text": "Xong rồi."})),
+            turn(8, json!({"event": "turn_end", "outcome": "completed", "worked_ms": 9_000})),
+        ];
+        let stored: Vec<Value> = [0, 2, 3, 6, 7].map(|i: usize| all[i].clone()).to_vec();
+        let whole = format!("{:?}", Thread::from_events(&stored).items);
+        // However much of it had been told by then.
+        for told in 0..=all.len() {
+            let mut live = Live::default();
+            for e in &all[..told] {
+                live.note(&ev(e.clone()), e);
+            }
+            let mut t = Thread::at_work(&stored, Some(&live), Vec::new());
+            t.apply(&ev(json!({"event": "input_queued", "input_id": "a", "text": "chạy thử"})));
+            t.queued.retain(|_| told == 0);
+            for e in &all[told..] {
+                t.apply_raw(&ev(e.clone()), e);
+            }
+            assert_eq!(format!("{:?}", t.items), whole, "{told}");
+            assert!(t.queued.is_empty() && !t.interrupted);
+        }
+    }
+
+    /// "Tiếp tục" has the model do work again: it is offered only where a turn
+    /// really broke off.
+    #[test]
+    fn a_turn_that_ends_after_the_chat_was_opened_is_not_interrupted() {
+        let asked = json!({"event": "user_message", "text": "sửa lỗi", "turn_id": "t", "turn_seq": 1});
+        let done = json!({"event": "message", "kind": "tool_hint", "text": "x", "tool_events": [{"id": "1", "name": "exec", "status": "done"}], "turn_id": "t", "turn_seq": 3});
+        let end = json!({"event": "turn_end", "outcome": "completed", "turn_id": "t", "turn_seq": 9});
+        let mut t = Thread::at_work(&[asked, done.clone()], None, Vec::new());
+        t.apply_raw(&ev(end.clone()), &end);
+        assert!(!t.interrupted);
+        // A long turn whose message is further up than what is read.
+        assert!(Thread::from_events(&[done.clone()]).interrupted);
+        assert!(!Thread::from_events(&[done, end.clone()]).interrupted);
+        // A report or a note that stands behind a finished turn is no turn.
+        let note = json!({"event": "message", "role": "assistant", "text": "Nhắc bạn uống nước", "turn_id": "cron-1", "turn_seq": 1});
+        assert!(!Thread::from_events(&[note.clone()]).interrupted && !Thread::from_events(&[end, note]).interrupted);
     }
 
     #[test]
@@ -870,5 +1202,8 @@ pub fn demo() -> Thread {
             Todo { content: "Tóm tắt 5 tin nổi bật".into(), status: "pending".into(), active_form: String::new() },
         ],
         turn: Default::default(),
+        cut: false,
+        known: Default::default(),
+        first: Default::default(),
     }
 }

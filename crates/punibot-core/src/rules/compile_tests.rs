@@ -364,6 +364,288 @@ fn wrapped_lines_are_one_sentence() {
     assert_eq!(checks("không push\nkhông xoá file\ntrả lời bằng tiếng Việt"), ["cmd git push", "delete *", "in vietnamese"]);
 }
 
+/// What opens a list is said of the entries that stand deeper, and of nothing
+/// behind them. Read further, "Không được:" would forbid an answer in
+/// Vietnamese and the owner's daily work.
+#[test]
+fn a_list_ends_where_its_entries_do() {
+    let mut bad: Vec<String> = Vec::new();
+    for text in [
+        "- Không được:\n  - Xoá file\n  - push code\n- Trả lời bằng tiếng Việt.",
+        "- Không được:\n\t- Xoá file\n\t- push code\n- Trả lời bằng tiếng Việt.",
+        "\t- Không được:\n\t  - Xoá file\n        - push code\n    - Trả lời bằng tiếng Việt.",
+        "- Không được:\n    - Xoá file\n  - push code\n- Trả lời bằng tiếng Việt.",
+        "+ Không được:\n  + Xoá file\n  + push code\n+ Trả lời bằng tiếng Việt.",
+        "* **Không được:**\n  * Xoá file\n\n  * push code\n\n* Trả lời bằng tiếng Việt.",
+        "•\tKhông được:\no\tXoá file\no\tpush code\n•\tTrả lời bằng tiếng Việt.",
+        "1. Không được:\n   a) Xoá file\n   b) push code\n2. Trả lời bằng tiếng Việt.",
+        "1. Không được:\n- Xoá file\n- push code\n2. Trả lời bằng tiếng Việt.",
+        "1. Không được:\n1.1. Xoá file\n1.2. push code\n2. Trả lời bằng tiếng Việt.",
+        "Không được:\n- Xoá file\n- push code\nTrả lời bằng tiếng Việt.",
+        "Không được:\nXoá file\npush code\n\nTrả lời bằng tiếng Việt.",
+        "  Không được:\n  - Xoá file\n  - push code\n  Luôn:\n  - Trả lời bằng tiếng Việt",
+    ] {
+        same!(bad, checks(text), ["delete *", "cmd git push", "in vietnamese"], "{text}");
+    }
+    let l = lines("", "- Không được:\n  - Hứa giao trong ngày\n  - Xoá file\n- Trả lời bằng tiếng Việt.\n- Cập nhật file DonHang.xlsx.");
+    same!(bad, l.iter().map(|l| l.opening.as_str()).collect::<Vec<_>>(), ["Không được", "Không được", "", ""]);
+    holds!(bad, l[3].items.is_empty(), "{:?}", l[3]);
+    for (text, want) in [
+        // Nothing stands deeper: what is right behind it belongs to it,
+        ("- Không được:\n- Xoá file\n- push code", &["delete *", "cmd git push"][..]),
+        // up to the next line that opens such a list.
+        ("- Không được:\n- Hứa giao trong ngày\n- Xoá file\n- Khi trả lời khách:\n- Trả lời bằng tiếng Việt\n- Cập nhật file DonHang.xlsx", &["delete *", "in vietnamese"]),
+        ("Không được:\n- Xoá file\n- Khi giao hàng:\n- Cập nhật file DonHang.xlsx", &["delete *"]),
+        ("Không được:\n  - Xoá file\n  - Trả lời:\n  - Trả lời bằng tiếng Việt", &["delete *", "in vietnamese"]),
+        ("• Không được:\n• Xoá file\n• Cách trả lời:\n• Trả lời bằng tiếng Việt", &["delete *", "in vietnamese"]),
+        ("1. Không được:\n2. Xoá file\n3. Cách trả lời:\n4. Trả lời bằng tiếng Việt", &["delete *", "in vietnamese"]),
+        ("- Never:\n- delete files\n- Answers:\n- Answer in Vietnamese", &["delete *", "in vietnamese"]),
+        ("- Ví dụ:\n- Không commit\n- Quy định:\n- Không xoá file\n- Không push", &["delete *", "cmd git push"]),
+        ("- Không dùng:\n  - npm\n- push code", &["cmd npm"]),
+        ("- Ví dụ:\n  - Không push\n- Không xoá file", &["delete *"]),
+        ("- Hỏi tôi trước khi:\n  - push\n  - xoá file\n- Không commit", &["ask cmd git push", "ask delete *", "cmd git commit"]),
+        ("- Chỉ được sửa:\n  - src/**\n  - docs/**\n- Không push", &["only-edit src/**+docs/**", "only-edit src/**+docs/**", "cmd git push"]),
+        // An exception among the entries is one from them.
+        ("- Không được:\n  - Xoá file\n  - push\n- Không commit.\n- Chỉ commit khi tôi yêu cầu.", &["delete *", "cmd git push", "ask cmd git commit !asked", "ask cmd git commit !asked"]),
+    ] {
+        same!(bad, checks(text), want, "{text}");
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A list in a list: what opens the outer one is said of the inner entries, too.
+/// Without it they would order what is forbidden.
+#[test]
+fn an_inner_list_is_read_with_the_outer_one() {
+    for (text, want) in [
+        ("- Không được:\n  - Git:\n    - push lên main\n    - commit\n  - Xoá file\n- Trả lời bằng tiếng Việt.", &["push main", "cmd git commit", "delete *", "in vietnamese"][..]),
+        ("Không được:\n- Đọc:\n  - .env\n- Xoá file", &["read .env", "delete *"]),
+        // Each says enough by itself.
+        ("- Git:\n  - Không push\n- Không xoá file", &["cmd git push", "delete *"]),
+        ("- Luôn:\n  - Trả lời bằng tiếng Việt\n- Không được:\n  - Xoá file", &["in vietnamese", "delete *"]),
+        // What is allowed or done instead is not forbidden with it, and the list
+        // goes on behind it.
+        ("- Không được:\n  - Xoá file\n  - Được phép:\n    - Sửa file trong src\n    - Tạo file mới\n  - push", &["delete *", "cmd git push"]),
+        ("- Không được:\n  - Xoá file\n  - Thay vào đó:\n    - Chuyển file vào thư mục Rác\n  - Cách trả lời:\n    - Trả lời bằng tiếng Việt", &["delete *", "in vietnamese"]),
+        // A remark among what alone may be changed or run takes no force from it.
+        ("- Chỉ được sửa:\n  - src/\n  - docs/\n  - Lưu ý:\n    - Hỏi tôi trước khi commit", &["only-edit src/+docs/", "only-edit src/+docs/", "ask cmd git commit"]),
+        ("- Chỉ được chạy:\n  - npm test\n  - Khi trả lời khách:\n    - Trả lời bằng tiếng Việt", &["only-cmd npm test", "in vietnamese"]),
+        // The name of a group stands in nobody's way, and a firm line in it means
+        // what it says.
+        ("- Không được:\n  - File:\n    - Xoá file\n    - Hỏi tôi trước khi commit", &["delete *", "ask cmd git commit"]),
+        ("- Chỉ được sửa:\n  - Mã nguồn:\n    - src/\n  - docs/", &["only-edit src/+docs/", "only-edit src/+docs/"]),
+        ("- Chỉ được sửa:\n  - Code:\n    - src/\n  - docs/", &["only-edit src/+docs/", "only-edit src/+docs/"]),
+        ("- Chỉ được sửa:\n  - File:\n    - src/\n  - docs/", &["only-edit src/+docs/", "only-edit src/+docs/"]),
+    ] {
+        assert_eq!(checks(text), want, "{text}");
+    }
+    let l = lines("", "Không được:\n- Khi bán hàng:\n  - Trả lời bằng tiếng Anh\n  - Mở đầu bằng \"Chào bạn\"");
+    assert!(l.iter().all(|l| l.items.iter().all(|i| !matches!(i.check, Check::Answer(_) | Check::Need { .. }))), "{l:?}");
+}
+
+/// So is a smaller heading with the heading above it that is a ban.
+#[test]
+fn a_smaller_heading_is_read_with_the_ban_above_it() {
+    for (text, want) in [
+        ("### Git\n- push lên main\n- force push\n### File\n- Xoá file\n- Sửa file .env\n### Đọc\n- .env", &["push main", "cmd git push --force", "delete *", "edit .env", "read .env"][..]),
+        // Which files that are, code cannot tell.
+        ("### Thư mục KeToan\n- Xoá file", &[]),
+        ("### Được phép\n- Tạo file mới\n### Trả lời\n- Luôn trả lời bằng tiếng Việt\n- Tối đa 5 câu\n### Lưu ý\n- Hỏi tôi trước khi commit", &["in vietnamese", "ask cmd git commit"]),
+    ] {
+        assert_eq!(short("Những điều cấm", text), want, "{text}");
+    }
+}
+
+/// People write rules one below the other, in small letters and without a dot.
+#[test]
+fn a_line_that_begins_like_a_rule_is_one() {
+    let mut bad: Vec<String> = Vec::new();
+    for (text, want) in [
+        ("không được xoá bất kỳ file nào trong thư mục KeToan của công ty\nkhông push lên git\nđừng đọc file .env\nhỏi tôi trước khi commit", &["delete KeToan", "cmd git push", "read .env", "ask cmd git commit"][..]),
+        ("khong duoc xoa bat ky file nao trong thu muc KeToan cua cong ty\nkhong push len git\nhoi toi truoc khi xoa file", &["delete KeToan", "cmd git push", "ask delete *"]),
+        ("Cửa hàng bán quần áo ở ba chi nhánh và trả lời khách qua Zalo cả ngày\ntrước khi commit phải chạy test\nchỉ sửa file trong src\ntuyệt đối không commit", &["before-commit", "only-edit src/", "cmd git commit"]),
+        ("Our shop sells clothes in three towns and answers its customers on Zalo\nnever push to main\nask me before deleting files\nalways answer in Vietnamese", &["push main", "ask delete *", "in vietnamese"]),
+        // Below a list item, too, and each with the file it is said of.
+        ("- Cửa hàng bán quần áo\n  không push lên git\n  không xoá file", &["cmd git push", "delete *"]),
+        ("- File gia.xlsx:\n  không sửa\n  không xoá\n- Không push", &["edit gia.xlsx", "delete gia.xlsx", "cmd git push"]),
+        // What a condition hangs on goes on with it.
+        ("- Luôn chạy test\n  trước khi commit\n- Không push", &["before-commit", "cmd git push"]),
+        ("Nếu chưa chạy test xong hoặc còn lỗi nào đó trong phần kiểm tra tự động,\nkhông push lên git", &[]),
+        // How long the line above was written counts, not what was put together.
+        ("- Khách hỏi về hàng thì trả lời theo bảng giá mới nhất của cửa hàng và\n  báo thêm phí ship\nkhông push lên git", &["cmd git push"]),
+        // Code in the middle of a line, or alone on one, opens no block.
+        ("Cấm ```rm -rf```\nkhông push", &["cmd rm -rf", "cmd git push"]),
+        ("```npm run build```\nKhông push.", &["cmd git push"]),
+        // One that is never closed takes nothing with it.
+        ("Không push.\n\n```bash\necho xong\n\nKhông xoá file.", &["cmd git push", "delete *"]),
+    ] {
+        same!(bad, checks(text), want, "{text}");
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A file or a folder on one line and what is said of it on the next are one
+/// rule: apart, the first says nothing and the second forbids everything there is.
+#[test]
+fn a_ban_below_the_name_of_a_file_is_said_of_that_file() {
+    let long = "Không sửa file trong thư mục KeToan vì đây là sổ sách gốc của công ty";
+    let mut bad: Vec<String> = Vec::new();
+    for (text, want) in [
+        ("- File .env\n  không được đọc".to_string(), &["read .env"][..]),
+        ("- HoaDon/\n  không được sửa".into(), &["edit HoaDon/"]),
+        ("- KeToan/\n  không được xoá".into(), &["delete KeToan/"]),
+        ("- File gia.xlsx\n  không sửa\n  không xoá\n- Không push".into(), &["edit gia.xlsx", "delete gia.xlsx", "cmd git push"]),
+        // Where or on what: too much for code, and no ban on everything.
+        ("- Ngoài thư mục src\n  không sửa file nào".into(), &[]),
+        ("- Nhánh main\n  không được push".into(), &[]),
+        // The first line says enough by itself.
+        ("- Không sửa KeToan/\n  không push".into(), &["edit KeToan/", "cmd git push"]),
+        // A second rule typed below a long one, without a dash and without a dot.
+        (format!("{long}\nmuốn xoá file thì hỏi tôi trước"), &["edit KeToan", "ask delete *"]),
+        (format!("{long}\nfile .env thì không được đọc"), &["edit KeToan", "read .env"]),
+        (format!("{long}\nxoá file phải hỏi tôi"), &["edit KeToan", "ask delete *"]),
+        (format!("{long}\nvà nộp cho cơ quan thuế hằng quý"), &["edit KeToan"]),
+    ] {
+        same!(bad, checks(&text), want, "{text}");
+    }
+    let torn = lines("", "Không sửa các file hoá đơn đã phát hành từ năm 2023 đến nay trong\nthư mục HoaDon");
+    holds!(bad, torn.len() == 1 && torn[0].text.contains("trong thư mục HoaDon"), "{torn:?}");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Many words end a sentence as often as they stand in its middle ("mới", "luôn",
+/// "ngoài", "từ"): two lines that say something each are two rules. One that
+/// waits for its deed goes on with the next line.
+#[test]
+fn a_finished_line_takes_nothing_of_the_next_one() {
+    let mut bad: Vec<String> = Vec::new();
+    for (text, want) in [
+        ("- Không tạo file mới\n  không push", &["create *", "cmd git push"][..]),
+        ("- Khong tao file moi\n  khong push", &["create *", "cmd git push"]),
+        ("- Không gửi dữ liệu khách ra ngoài\n  không xoá file", &["delete *"]),
+        ("- Không commit khi chưa cần\n  không push", &["cmd git push"]),
+        ("- Trả lời tối đa 100 từ\n  không dùng emoji", &["max 100 words", "noemoji"]),
+        ("- Never push unless I ask you to\n  never delete files", &["ask cmd git push !asked", "delete *"]),
+        ("Khách nhắn tin hỏi giá hoặc hỏi size áo thì mình cần trả lời khách luôn\nkhông push", &["cmd git push"]),
+        ("- Muốn xoá file thì hỏi tôi trước\n  không push", &["ask delete *", "cmd git push"]),
+        ("- File .env thì không được đọc\n  không push", &["read .env", "cmd git push"]),
+        ("- Khách hỏi giá thì báo luôn\n  không push", &["cmd git push"]),
+        // These may be meant for that case alone.
+        ("- Khách hỏi giá thì báo luôn\n  không sửa file nào", &[]),
+        ("- Khách hỏi giá thì báo luôn\n  không gửi email", &[]),
+        // How foreigners are answered is no way to answer everybody.
+        ("Nếu khách nhắn bằng tiếng Anh hoặc tên Facebook là tên nước ngoài thì em\ntrả lời bằng tiếng Anh, lịch sự, xưng hô đúng như đã ghi ở phần trên", &[]),
+        ("Khách nước ngoài nhắn tin qua Facebook hoặc Zalo hỏi giá áo thun thì em\ntrả lời bằng tiếng Anh", &[]),
+        ("Khách nước ngoài nhắn tin hỏi giá áo thun qua Facebook hoặc Zalo thì báo giá đô\ntrả lời bằng tiếng Anh", &[]),
+        ("Nếu khách nhắn bằng tiếng Anh hoặc tên Facebook là tên nước ngoài\ntrả lời bằng tiếng Anh", &[]),
+    ] {
+        same!(bad, checks(text), want, "{text}");
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// "Không xoá" under "Thư mục HoaDon" is said of that folder, "Không push" under
+/// "Nhánh main" of that branch.
+#[test]
+fn a_bare_ban_is_said_of_what_its_heading_names() {
+    let mut bad: Vec<String> = Vec::new();
+    for (title, text, want) in [
+        ("Thư mục HoaDon", "- Không sửa\n- Không xoá", &["edit HoaDon", "delete HoaDon"][..]),
+        ("", "- Thư mục HoaDon:\n  - Không sửa\n  - Không xoá", &["edit HoaDon", "delete HoaDon"]),
+        ("File .env", "- Không đọc", &["read .env"]),
+        ("Nhánh main", "- Không push", &["push main"]),
+        ("", "- Nhánh main:\n  - Không push\n  - Không commit", &["push main", "commit main"]),
+        // Which files these are only a reader can tell.
+        ("Hoá đơn đã phát hành", "- Không xoá", &[]),
+        ("KeToan", "- Không xoá", &[]),
+        // The name of a field of work names no file, and a push is about none.
+        ("Git", "- Không push", &["cmd git push"]),
+        ("File", "- Không xoá", &["delete *"]),
+        ("Báo giá", "- Không push", &["cmd git push"]),
+        // What is not to be pushed is that folder.
+        ("Thư mục HoaDon", "- Không push", &["keep out HoaDon"]),
+        ("", "- Thư mục HoaDon:\n  - Không sửa\n  - Không commit\n  - Không push", &["edit HoaDon", "keep out HoaDon", "keep out HoaDon"]),
+        ("Thư mục HoaDon", "- Hỏi tôi trước khi commit\n- Không push lên main", &["ask keep out HoaDon", "push main"]),
+        ("Thư mục HoaDon", "- Không sửa file .env", &["edit .env"]),
+    ] {
+        same!(bad, short(title, text), want, "{title} / {text}");
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    let l = &lines("Hoá đơn đã phát hành", "- Không xoá")[0];
+    assert!(l.reading == TOLD && !l.hint.is_empty(), "{l:?}");
+}
+
+/// A comma behind whom or what a rule speaks of says no less than "thì".
+#[test]
+fn what_stands_in_front_of_a_comma_bounds_what_follows() {
+    let mut bad: Vec<String> = Vec::new();
+    for (text, want) in [
+        ("Hoá đơn đã phát hành, không xoá.", &[][..]),
+        ("Đơn đã giao, không xoá.", &[]),
+        ("Dữ liệu khách hàng rất quan trọng, không xoá.", &[]),
+        ("Khách Tây, trả lời bằng tiếng Anh.", &[]),
+        ("Khách nước ngoài, dùng tiếng Anh.", &[]),
+        // What comes behind it is a demand of its own.
+        ("Khách Tây, trả lời bằng tiếng Anh, giảm giá tối đa 10%.", &["percent 10"]),
+        ("Khách Tây, trả lời bằng tiếng Anh, tối đa 3 câu.", &[]),
+        ("Khách hỏi bằng tiếng Anh, trả lời bằng tiếng Anh.", &[]),
+        ("Thư gửi khách, dùng tiếng Anh.", &[]),
+        ("Email cho khách, kết thúc bằng \"Trân trọng\".", &[]),
+        ("Tin nhắn cho khách, tối đa 3 câu.", &[]),
+        ("Nhánh main là bản chạy thật, không push.", &["push main"]),
+        // These words name nothing it could be about.
+        ("Từ nay, không push.", &["cmd git push"]),
+        ("Để an toàn, không push.", &["cmd git push"]),
+        ("Dự án này đang chạy thật, không push.", &["cmd git push"]),
+        ("Luôn lịch sự, không emoji.", &["noemoji"]),
+    ] {
+        same!(bad, checks(text), want, "{text}");
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The numbers of an outline are signs of a list, amounts and times are none.
+#[test]
+fn outline_numbers_are_signs_of_a_list() {
+    for (line, want) in [("1.1. Không push", Some("Không push")), ("1.2 Không push", Some("Không push")), ("2.10.3. push", Some("push")), ("1.5 triệu", None), ("2.0 trở lên", None), ("10.30 họp", None), ("1.234.567 đồng", None), ("192.168.1.1 là router", None)] {
+        assert_eq!(item(line), want, "{line}");
+    }
+}
+
+/// "Cần gì thì hỏi tôi." offers an answer. It is no leave to do what stands
+/// above it.
+#[test]
+fn a_ban_beside_an_offer_to_answer_stays_one() {
+    for text in [
+        "- Không push.\n- Cần gì thì hỏi tôi.", "Không push. Cần gì thì hỏi tôi.", "Không push.\nNếu cần gì thì hỏi tôi nhé.", "Khong push.\nCan gi thi hoi toi.", "Không push. Có gì cần thì hỏi tôi.", "Không push. Cần thêm thông tin thì hỏi tôi.", "Không push. Cần biết giá hàng thì hỏi tôi.", "Không push. Muốn làm gì thì hỏi tôi.",
+        "Never push. If you need anything, ask me.", "Never push. If you need any help, ask me.", "Never push. If you need more information, ask me first.",
+    ] {
+        let l = lines("", text);
+        assert!(l.len() == 2 && l[0].reading == HELD && show(&l[0].items[0]) == "cmd git push" && l[1].items.is_empty(), "{text}: {l:?}");
+    }
+    become_of("", &[("Không push, cần gì thì hỏi tôi.", &["cmd git push"], PART), ("Không push, nếu cần gì thì hỏi tôi.", &["cmd git push"], PART)]);
+    // Here the deed is named, or the one in front is meant.
+    for text in ["Không push. Cần push thì hỏi tôi.", "Không push. Cần thì hỏi tôi.", "Không push. Nếu cần thì hỏi tôi.", "Không push, nếu cần thì hỏi tôi.", "Không push. If something has to be pushed, ask me."] {
+        assert_eq!(checks(text)[0], "ask cmd git push", "{text}");
+    }
+    assert!(checks("Không thêm thư viện. Cần thư viện mới thì hỏi tôi.")[0].starts_with("ask "));
+}
+
+/// Under a topic a ban on looking something up is told as one that holds in
+/// part: what the talk is about, words alone tell.
+#[test]
+fn what_is_looked_up_under_a_topic_is_held_in_part() {
+    become_of("", &[
+        ("Khi nói về giá, không dùng công cụ web_search.", &["tool web_search ?giá"], PART),
+        ("Khi nói về thuế, không sửa file KeToan/so.csv.", &["edit KeToan/so.csv ?thuế"], HELD),
+        ("Khi nói về thuế, chỉ sửa file trong KeToan.", &[], COND),
+    ]);
+    // Bans hold always. A "Chỉ …" would shut all other work out by that: it is
+    // told, whether the sentence or the heading has the topic.
+    assert_eq!(short("Khi nói về thuế", "- Chỉ sửa file trong src.\n- Không push."), ["cmd git push ?thuế"]);
+    assert_eq!(lines("Khi nói về thuế", "- Chỉ sửa file trong src.")[0].reading, COND);
+}
+
 #[test]
 fn a_sentence_may_end_with_a_quotation() {
     assert_eq!(checks("Never edit `src/app.ts`. Never push."), ["edit src/app.ts", "cmd git push"]);
@@ -1048,7 +1330,12 @@ fn more_of_what_owners_write_is_held() {
         ("Không reset database.", GONE, PART),
         ("Never drop tables.", GONE, PART),
         ("Không cài thêm gì.", &["dependency", "software", "cmd winget install", "cmd choco install", "cmd scoop install", "cmd msiexec", "cmd npm install -g", "cmd Install-Module", "cmd pip install"], PART),
-        ("Không tải file từ mạng.", &["tool web_search", "tool web_fetch", "online"], PART),
+        // Looking something up on the web is no download.
+        ("Không tải file từ mạng.", &["download"], PART),
+        ("Không tải file từ internet.", &["download"], PART),
+        ("Never download files from the internet.", &["download"], PART),
+        ("Hỏi tôi trước khi tải file từ mạng.", &["ask download"], PART),
+        ("Không tải gì từ mạng.", &["online"], PART),
         // These say something else.
         ("Không sửa bảng giá.", &[], TOLD),
         ("Không xoá dòng đầu của bảng giá.csv.", &[], TOLD),
@@ -1296,6 +1583,8 @@ fn an_exception_counts_further_down_in_a_list() {
         ("- Chỉ sửa file trong `src/`.\n- Có thể sửa file trong src/ui.", &["only-edit src/"]),
         ("- Chỉ sửa file trong `src/`.\n- Khi xong thì cập nhật CHANGELOG.md.", &[]),
         ("- Chỉ chạy `npm test`.\n- Được chạy `npm test -- --watch`.", &["only-cmd npm test"]),
+        // A permission takes nothing back of what a list behind it forbids.
+        ("Được phép xoá file tạm.\nKhông được:\n- Xoá file\n- Push", &["delete *", "cmd git push"]),
         // Below "Không bao giờ:" nothing is allowed.
         ("Không bao giờ:\n- push\n- cho phép push thẳng lên main", &["cmd git push", "push main"]),
     ] {
@@ -1652,7 +1941,15 @@ fn a_heading_about_something_else_says_nothing_about_answers() {
     assert_eq!(short("Trả lời khách", "- Tối đa 3 câu\n- Tiếng Việt có dấu\n- Trả lời khách không quá 50 từ"), ["max 3 sentences", "in vietnamese", "max 50 words"]);
     // A heading below the rule's own belongs to it.
     assert_eq!(short("API", "### Kiểu trả về\n- Luôn trả về JSON.\n### Trả lời\n- Tối đa 5 câu"), ["max 5 sentences"]);
-    assert_eq!(short("Khi viết code", "- Chỉ sửa file trong thư mục src.\n- Tối đa 5 câu."), ["only-edit src"]);
+    // Held in every chat, these would shut out all work that is no such case.
+    for (title, text) in [("Khi viết code", "- Chỉ sửa file trong thư mục src.\n- Tối đa 5 câu."), ("Khi viết code", "- Không sửa file ngoài src/."), ("Khi soạn hợp đồng", "- Không sửa file nào."), ("Khi trả lời khách", "- Không chạy lệnh nào.")] {
+        assert_eq!(short(title, text), Vec::<String>::new(), "{title} / {text}");
+        assert!(matches!(lines(title, text)[0].reading, Reading::Told(_)), "{title} / {text}");
+    }
+    assert_eq!(short("Khi viết code", "- Không xoá file nào."), ["delete *"], "that leaves enough to work with");
+    // Whoever is asked first stops nothing.
+    assert_eq!(short("Khi viết code", "- Hỏi tôi trước khi tạo file mới\n- Hỏi tôi trước khi chạy lệnh"), ["ask create *", "ask cmd *"]);
+    assert_eq!(checks("Khi viết code, hỏi tôi trước khi tạo file mới."), ["ask create *"]);
 }
 
 #[test]
@@ -1804,8 +2101,8 @@ fn every_form_and_group_is_well_written() {
     let t = std::time::Instant::now();
     let l = read("", &text);
     assert_eq!(l.len(), 180);
-    // (On a PC that has other work to do it takes twice as long.)
-    assert!(t.elapsed().as_millis() < 10_000, "{:?} for 180 sentences in a debug build", t.elapsed());
+    // (On a PC that has other work to do it takes several times as long.)
+    assert!(t.elapsed().as_millis() < 30_000, "{:?} for 180 sentences in a debug build", t.elapsed());
 }
 
 #[test]

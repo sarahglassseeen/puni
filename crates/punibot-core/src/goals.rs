@@ -84,6 +84,24 @@ pub fn write_goal(state: &AppState, session_key: &str, goal: Option<&Goal>) {
     });
 }
 
+/// The user pressed Stop while his goal was worked on: it waits until he takes
+/// it up again. In one step with the look at it, so that one that is cancelled
+/// or cleared at the same moment does not come back.
+pub async fn pause(state: &AppState, chat_id: &str, session_key: &str) {
+    let mut paused: Option<Goal> = None;
+    let _ = state.db.lock().unwrap().update_metadata(session_key, |m| {
+        let Some(mut g) = m.get("goal").and_then(|g| serde_json::from_value::<Goal>(g.clone()).ok()).filter(Goal::is_active) else { return };
+        g.status = "blocked".into();
+        g.recap = "The user pressed Stop while this was being worked on.".into();
+        g.updated_at_ms = Utc::now().timestamp_millis();
+        m.insert("goal".into(), serde_json::to_value(&g).unwrap_or(Value::Null));
+        paused = Some(g);
+    });
+    if paused.is_some() {
+        publish(state, chat_id, paused.as_ref()).await;
+    }
+}
+
 /// Tells the GUI the goal of a chat changed (`goal` is null when there is none).
 pub async fn publish(state: &AppState, chat_id: &str, goal: Option<&Goal>) {
     let payload = goal.map(|g| serde_json::to_value(g).unwrap_or(Value::Null)).unwrap_or(Value::Null);
@@ -248,6 +266,22 @@ pub fn runtime_guidance(goal: Option<&Goal>, start_requested: bool) -> Option<St
 /// What a scheduled run is told in a chat with a goal: the goal stands in the
 /// system prompt, which stays the same for the provider's cache.
 pub const NOT_HERE: &str = "This scheduled run is not about the sustained goal: do only what the message above asks, and leave the goal as it is. It waits for the user.";
+
+/// Told behind a message that was given with `/goal` while a turn ran: the
+/// prompt of that turn, where it would stand, is written already. `active`:
+/// the chat has a goal that is worked on.
+pub fn start_note(active: bool) -> String {
+    let how = if active {
+        "The chat has an active goal already: replace it, if this one asks for another outcome, with update_goal, action='replace'"
+    } else {
+        "Record it now with create_goal"
+    };
+    format!(
+        "The user gave the message above with /goal: it is a sustained goal, to be worked on until it is reached. {how}, before you plan or do anything else for it. \
+         The objective has to stand on its own: the end state, the paths and limits the user named, and what shows that it is reached. A goal tool you do not see among your tools is called through call_tool. \
+         You are then kept at work on it; call update_goal with action='complete' once it is done and checked, or 'block' when only the user can help."
+    )
+}
 
 fn bullets(items: &[String]) -> String {
     items.iter().map(|m| format!("- {m}")).collect::<Vec<_>>().join("\n")
@@ -631,7 +665,7 @@ fn read_judgement(text: &str) -> Option<Judgement> {
             at += i + strict.byte_offset().max(1);
             continue;
         }
-        if let crate::tools::repair::Parsed::Mended(v) = crate::tools::repair::parse_args(rest) {
+        if let crate::tools::repair::Parsed::Mended(v) = crate::tools::repair::parse_loosely(rest) {
             if let Some(j) = verdict(&v) {
                 return Some(j);
             }

@@ -4,8 +4,12 @@
 //! [`Warden`] has looked at it.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// `CREATE_NO_WINDOW`: a GUI app's children would otherwise flash a console.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -54,6 +58,8 @@ pub trait Warden: Send + Sync {
     fn born(&self, p: &Born, last: bool) -> Fate;
     /// It has ended.
     fn ended(&self, _pid: u32) {}
+    /// What the whole job does, noted as long as it runs (see [`Diary`]).
+    fn diary(&self, _its: Arc<Mutex<Diary>>) {}
 }
 
 /// Runs `f`, which may take its time, without holding up the other tasks of the
@@ -137,11 +143,38 @@ pub fn folder(pid: u32) -> Option<PathBuf> {
 pub struct Job {
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
+    diary: Arc<Mutex<Diary>>,
 }
 
 // The handle is only used through thread-safe Win32 calls.
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
+
+/// The programs that have a TCP port open for others to connect to.
+#[cfg(windows)]
+fn listening() -> Vec<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    // The number of rows, then the rows; every field of theirs is a multiple of
+    // four bytes long, so they begin right behind it.
+    let owners = |family: u16, row: usize, owner: usize| -> Vec<u32> {
+        let mut size = 16 * 1024u32;
+        for _ in 0..4 {
+            let mut table = vec![0u32; size as usize / 4 + 1];
+            let mut room = (table.len() * 4) as u32;
+            match unsafe { GetExtendedTcpTable(table.as_mut_ptr().cast(), &mut room, 0, family as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) } {
+                0 => return table[1..].chunks_exact(row / 4).take(table[0] as usize).map(|r| r[owner / 4]).collect(),
+                // Too small: there may be more by the next call.
+                122 => size = room.saturating_add(4 * 1024),
+                _ => break,
+            }
+        }
+        Vec::new()
+    };
+    let mut ids = owners(AF_INET, std::mem::size_of::<MIB_TCPROW_OWNER_PID>(), std::mem::offset_of!(MIB_TCPROW_OWNER_PID, dwOwningPid));
+    ids.extend(owners(AF_INET6, std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>(), std::mem::offset_of!(MIB_TCP6ROW_OWNER_PID, dwOwningPid)));
+    ids
+}
 
 /// What the programs of a job have done, as Windows counts it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -160,12 +193,18 @@ pub struct Done {
 pub struct Diary {
     /// First and last time this was the count.
     seen: Vec<(SystemTime, SystemTime, Done)>,
+    /// It had work done by a program outside of the job (a container, a daemon,
+    /// Excel), and that is not in the count.
+    pub elsewhere: bool,
 }
+
+/// File systems keep their own time, a tick behind.
+const TICK: Duration = Duration::from_millis(30);
 
 impl Diary {
     pub fn note(&mut self, job: &Job) {
-        if let Some(done) = job.done() {
-            self.add(SystemTime::now(), done);
+        if let Some((at, done)) = job.note() {
+            self.add(at, done);
         }
     }
 
@@ -191,6 +230,12 @@ impl Diary {
         (!self.seen.is_empty()).then_some(self)
     }
 
+    /// Whether it tells what was done at this time: of the moment since the last
+    /// note nobody knows anything.
+    pub fn knows(&self, at: SystemTime) -> bool {
+        self.seen.last().is_some_and(|s| s.1 >= at + TICK)
+    }
+
     /// Everything it has done.
     pub fn total(&self) -> Done {
         self.seen.last().map_or(Done::default(), |s| s.2)
@@ -198,10 +243,8 @@ impl Diary {
 
     /// What it did between two times, and half a second around them at most.
     pub fn during(&self, from: SystemTime, to: SystemTime) -> Done {
-        // (File systems keep their own time, a tick behind.)
-        let room = Duration::from_millis(30);
-        let first = self.seen.iter().rev().find(|s| s.0 + room <= from).map_or(Done::default(), |s| s.2);
-        let last = self.seen.iter().find(|s| s.1 >= to + room).map_or(self.total(), |s| s.2);
+        let first = self.seen.iter().rev().find(|s| s.0 + TICK <= from).map_or(Done::default(), |s| s.2);
+        let last = self.seen.iter().find(|s| s.1 >= to + TICK).map_or(self.total(), |s| s.2);
         Done { bytes: last.bytes.saturating_sub(first.bytes), writes: last.writes.saturating_sub(first.writes), acts: last.acts.saturating_sub(first.acts) }
     }
 }
@@ -250,7 +293,7 @@ impl Job {
             if handle.is_null() {
                 return None;
             }
-            let job = Job { handle };
+            let job = Job { handle, diary: Arc::default() };
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             let set = SetInformationJobObject(
@@ -273,6 +316,7 @@ impl Job {
     #[cfg(windows)]
     fn watched(raw: std::os::windows::io::RawHandle, warden: Arc<dyn Warden>) -> Option<Job> {
         let job = Self::empty()?;
+        warden.diary(job.diary.clone());
         // Before anything is in it: what happens until the thread runs waits
         // in the port.
         let port = watch::Port::of(job.handle)?;
@@ -287,6 +331,7 @@ impl Job {
     /// Has every process that starts in the job from now on looked at, aside
     /// from those that `run` already.
     pub fn watch(&self, warden: Arc<dyn Warden>, run: &[u32]) -> bool {
+        warden.diary(self.diary.clone());
         #[cfg(windows)]
         {
             watch::Port::of(self.handle).is_some_and(|p| p.keep(warden, run))
@@ -317,6 +362,18 @@ impl Job {
         }
         #[cfg(not(windows))]
         Vec::new()
+    }
+
+    /// Whether one of its programs waits for connections: what a server does, and
+    /// a build or a `curl` that only names an address does not.
+    pub fn listens(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let ids = self.ids();
+            !ids.is_empty() && listening().iter().any(|id| ids.contains(id))
+        }
+        #[cfg(not(windows))]
+        true
     }
 
     /// Lets go of the processes in the job: what is still running goes on
@@ -375,6 +432,34 @@ impl Job {
         }
         #[cfg(not(windows))]
         None
+    }
+
+    /// The processor time all its processes have used so far, in milliseconds.
+    /// Who only computes reads and writes nothing, and [`Job::done`] stands still.
+    pub fn computed_ms(&self) -> u64 {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::JobObjects::*;
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+            let size = std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
+            let ok = QueryInformationJobObject(self.handle, JobObjectBasicAccountingInformation, &mut info as *mut _ as *mut core::ffi::c_void, size, std::ptr::null_mut());
+            // (Windows counts in steps of 100 ns.)
+            if ok == 0 { 0 } else { info.TotalUserTime.saturating_add(info.TotalKernelTime).max(0) as u64 / 10_000 }
+        }
+        #[cfg(not(windows))]
+        0
+    }
+
+    /// Notes that in its diary.
+    pub fn note(&self) -> Option<(SystemTime, Done)> {
+        let (done, at) = (self.done()?, SystemTime::now());
+        lock(&self.diary).add(at, done);
+        Some((at, done))
+    }
+
+    /// What was noted of it so far, and will be.
+    pub fn diary(&self) -> Arc<Mutex<Diary>> {
+        self.diary.clone()
     }
 
     /// The process ids and program files of the processes in the job.
@@ -820,6 +905,43 @@ mod tests {
         assert!(!out.contains("second") && out.contains("third"), "{out}\n{seen:?}");
         // The shell itself was there before: nobody held it.
         assert!(!seen.iter().any(|l| l.contains("/q /k")), "{seen:?}");
+    }
+
+    /// Whoever looks at the processes of a job knows what they did as well.
+    #[tokio::test]
+    async fn a_job_shares_what_it_notes() {
+        #[derive(Default)]
+        struct Reader(Mutex<Vec<Arc<Mutex<Diary>>>>);
+        impl Warden for Reader {
+            fn born(&self, _p: &Born, _last: bool) -> Fate {
+                Fate::Go
+            }
+            fn diary(&self, its: Arc<Mutex<Diary>>) {
+                lock(&self.0).push(its);
+            }
+        }
+        let reader = Arc::new(Reader::default());
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.raw_arg("/d /c echo x").stdout(std::process::Stdio::null());
+        let (mut child, job) = start(&mut cmd, Some(reader.clone())).unwrap();
+        child.wait().await.unwrap();
+        let mut own = Diary::default();
+        own.note(job.as_ref().unwrap());
+        let its = lock(&reader.0).first().cloned().unwrap();
+        let told = lock(&its).clone().told().unwrap();
+        assert!(told.total().acts > 0 && told.total() == own.total(), "{told:?}\n{own:?}");
+    }
+
+    #[test]
+    fn a_diary_tells_until_its_last_note() {
+        let at = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let mut d = Diary::default();
+        assert!(!d.knows(at(0)) && d.clone().told().is_none());
+        for (i, bytes) in (0u64..).zip([0, 5_000, 5_000, 5_100, 90_000]) {
+            d.add(at(500 * i), Done { bytes, writes: i, acts: i });
+        }
+        assert!(d.knows(at(1_900)) && !d.knows(at(1_990)) && !d.knows(at(2_500)));
+        assert_eq!((d.during(at(700), at(1_700)).bytes, d.total().bytes), (85_000, 90_000));
     }
 
     #[test]

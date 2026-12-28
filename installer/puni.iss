@@ -85,9 +85,12 @@ const
 function PuniCommand(const Dir, Action: String): Integer;
 var
   Code: Integer;
-  Ps: String;
+  D, Ps: String;
 begin
-  Ps := '$p = Get-Process PUNI -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(''' + Dir + '\'', [StringComparison]::OrdinalIgnoreCase) }; ' + Action;
+  { A user name may hold an apostrophe (O'Brien), and so its folder. }
+  D := Dir;
+  StringChangeEx(D, '''', '''''', True);
+  Ps := '$p = Get-Process PUNI -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(''' + D + '\'', [StringComparison]::OrdinalIgnoreCase) }; ' + Action;
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Ps + '"', '', SW_HIDE, ewWaitUntilTerminated, Code) then
     Code := 0;
   Result := Code;
@@ -95,7 +98,8 @@ end;
 
 function PuniRunning(const Dir: String): Boolean;
 begin
-  Result := PuniCommand(Dir, 'if ($p) { exit 1 } else { exit 0 }') = 1;
+  { Not 1: that is also what PowerShell says when it could not run the line. }
+  Result := PuniCommand(Dir, 'if ($p) { exit 3 } else { exit 0 }') = 3;
 end;
 
 procedure StopPuni(const Dir: String);

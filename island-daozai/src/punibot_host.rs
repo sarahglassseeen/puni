@@ -4,6 +4,8 @@
 //! Daozai exits too.
 //!
 //! punibot → island:
+//! - `{"type":"page_key","key":"…"}`: comes first; the address of PUNI's page
+//!   answers only with it
 //! - `{"type":"alert","title":"…","body":"…"}`: an island notice
 //! - `{"type":"todo","text":"…"}`: add a to-do
 //! - `{"type":"focus","minutes":n}`: start a focus session of n minutes
@@ -19,7 +21,7 @@
 //! other links: PUNI shows the section), `{"type":"settings_tabs","tabs":[…]}`.
 //!
 //! The punibot status page is a local JS plugin (`PLUGIN_ID`) that reads
-//! `http://127.0.0.1:<port>/island/status`, served by punibot.
+//! `http://127.0.0.1:<port>/island/status?key=…`, served by punibot.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -33,6 +35,7 @@ static PORT: AtomicU16 = AtomicU16::new(0);
 static CLOSED: AtomicBool = AtomicBool::new(false);
 static INBOX: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static OUT: Mutex<()> = Mutex::new(());
+static PAGE_KEY: Mutex<String> = Mutex::new(String::new());
 static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 
 /// `--punibot <port>` on the command line.
@@ -162,11 +165,16 @@ const PLUGIN_JS: &str = include_str!("../assets/punibot-plugin/main.js");
 const PLUGIN_COVER: &[u8] = include_bytes!("../assets/punibot-plugin/cover.png");
 
 impl crate::app::App {
-    /// Install and authorize the punibot plugin (once, after start).
+    /// Install and authorize the punibot plugin (once, as soon as PUNI has sent
+    /// the key of its page).
     #[cfg(feature = "sdk-js")]
     pub fn punibot_bootstrap(&mut self) {
+        let key = PAGE_KEY.lock().map(|k| k.clone()).unwrap_or_default();
+        if key.is_empty() {
+            return;
+        }
         let dir = crate::model::config_dir().join("punibot-plugin");
-        let url = format!("http://127.0.0.1:{}/island/status", port());
+        let url = format!("http://127.0.0.1:{}/island/status?key={key}", port());
         match write_plugin(&dir) {
             Ok(manifest) => {
                 if let Err(e) = self.plugins.punibot_bootstrap(&manifest, &url) {
@@ -182,6 +190,13 @@ impl crate::app::App {
         for m in take() {
             let s = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             match m.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                "page_key" => {
+                    if let Ok(mut k) = PAGE_KEY.lock() {
+                        *k = s("key");
+                    }
+                    #[cfg(feature = "sdk-js")]
+                    self.punibot_bootstrap();
+                }
                 "alert" => {
                     let title = if s("title").is_empty() { "punibot".to_string() } else { s("title") };
                     let page = self.page();

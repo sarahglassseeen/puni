@@ -333,6 +333,40 @@ async fn no_signal_no_call_and_no_call_where_learning_is_off() {
     assert!(!memory::review_due(&b.state, "telegram:5") && !memory::review_due(&b.state, "system:heartbeat"));
 }
 
+/// "Nhớ giúp mình …" went into the vault: that is settled, and what is learned
+/// from the chat later knows that it is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_went_into_the_vault_is_not_saved_a_second_time() {
+    let b = Bench::new(|_, req| {
+        let last = req["messages"].as_array().unwrap().last().unwrap();
+        let words = last["content"].as_str().unwrap_or("");
+        match last["role"].as_str() {
+            Some("user") if req.get("tools").is_none() => operations(json!([])),
+            Some("user") if words.contains("Nhớ giúp mình") => tool_call("memory", json!({ "target": "vault", "action": "archive", "topic": "hợp đồng", "content": "Hợp đồng ABC giá 12 triệu" })),
+            Some("user") if words.contains("nhớ là") => tool_call("memory", json!({ "target": "vault", "action": "search", "query": "hợp đồng ABC" })),
+            _ => text("Vâng."),
+        }
+    })
+    .await;
+    let mut bus = b.state.subscribe();
+    let chat = sessions::new_chat(&b.state, None).await;
+    let key = local_session_key(&chat);
+    send(&b.state, &chat, "Nhớ giúp mình: hợp đồng ABC giá 12 triệu").await;
+    assert_eq!(until_turn_end(&mut bus, &chat).await, "completed");
+    assert!(!memory::review_due(&b.state, &key));
+    // Something else to learn from: the helper sees what is kept already.
+    send(&b.state, &chat, "từ giờ trả lời ngắn thôi").await;
+    assert_eq!(until_turn_end(&mut bus, &chat).await, "completed");
+    memory::review(b.state.clone(), key.clone()).await;
+    let asked = b.requests().iter().filter(|r| r.get("tools").is_none()).map(user_text).find(|t| t.contains("The chat, oldest message first")).expect("it was looked through");
+    assert!(asked.contains("## VAULT") && asked.contains("- Hợp đồng ABC giá 12 triệu"), "{asked}");
+    // Only looked up: nothing is saved yet.
+    let other = sessions::new_chat(&b.state, None).await;
+    send(&b.state, &other, "nhớ là hợp đồng ABC giá 15 triệu nhé").await;
+    assert_eq!(until_turn_end(&mut bus, &other).await, "completed");
+    assert!(memory::review_due(&b.state, &local_session_key(&other)));
+}
+
 /// What a command puts in front of the model was written by PUNI or by a
 /// repository: nothing to learn about the user, nor what the chat shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -705,6 +739,38 @@ async fn a_refused_none_does_not_turn_thinking_on() {
     assert_eq!(sent(&b)[2..], [(Value::Null, json!("disabled"))]);
 }
 
+// --------------------------------------------------------------- heartbeat
+
+/// The heartbeat has found something and says so. When the small call that
+/// looks at it once more fails, the user hears of it all the same. A no is a
+/// no, also as text or in words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_is_not_lost_with_the_call_that_looks_at_it() {
+    use punibot_core::automation::{heartbeat_tick, HEARTBEAT_SESSION_KEY};
+    for (gate, heard) in [("yes", 1), ("error", 1), ("no", 0), ("no as text", 0), ("no in words", 0)] {
+        let b = Bench::new(move |_, req| {
+            let asks = req["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "evaluate_notification"));
+            match gate {
+                _ if !asks => text("Hoá đơn tiền điện đến hạn ngày mai."),
+                "yes" => tool_call("evaluate_notification", json!({ "should_notify": true })),
+                "no" => tool_call("evaluate_notification", json!({ "should_notify": false })),
+                "no as text" => tool_call("evaluate_notification", json!({ "should_notify": "false" })),
+                "no in words" => text("No, nothing new here."),
+                _ => (402, r#"{"error":{"message":"Insufficient Balance"}}"#.into()),
+            }
+        })
+        .await;
+        std::fs::write(b.root.join("workspace").join("HEARTBEAT.md"), "## Active Tasks\n- xem thư\n").unwrap();
+        let key = b.chat("latest", &[(true, "chào bạn"), (false, "Chào bạn!")]);
+        heartbeat_tick(&b.state).await;
+        let reports = |of: Vec<punibot_core::db::StoredMessage>| of.iter().filter(|m| m.role == "assistant" && m.content.contains("Hoá đơn tiền điện")).count();
+        assert_eq!(reports(sessions::messages(&b.state, &key).await), heard, "{gate:?}");
+        // What was held back is not taken for told by the next run.
+        assert_eq!(reports(sessions::messages(&b.state, HEARTBEAT_SESSION_KEY).await), heard, "{gate:?}");
+        assert_eq!(b.requests().len(), 2);
+    }
+}
+
 // ------------------------------------------------------------------- vault
 
 #[test]
@@ -714,14 +780,16 @@ fn vault_save_dedup_supersede_remove_redact_and_guard() {
     std::fs::create_dir_all(&ws).unwrap();
     let store = VaultStore::open(&ws).unwrap();
 
-    // Save + kind normalization + importance clamping + content clipping (<= 800 UTF-8 chars).
+    // Save + kind normalization + importance clamping; a long text is kept whole, one that is too long is refused.
     let long_vi = "đự ".repeat(400);
     let first = match store.save("UNKNOWN_KIND", "atlas", "postgres, db", &long_vi, 9, "session:1").unwrap() {
         SaveResult::Added(e) => e,
         SaveResult::Merged(_) => panic!("expected Added"),
     };
     assert_eq!((first.kind.as_str(), first.importance), ("fact", 5));
-    assert!(first.content.chars().count() <= 800);
+    assert_eq!(first.content, long_vi.trim_end());
+    let refused = store.save("fact", "atlas", "", &"đự ".repeat(1_400), 3, "session:1").unwrap_err();
+    assert!(refused.contains("4,000 at most"), "{refused}");
 
     let clamped_low = match store.save("decision", "atlas", "db", "Use PostgreSQL 16 for Atlas primary storage", 0, "s1").unwrap() {
         SaveResult::Added(e) => e,
@@ -729,13 +797,13 @@ fn vault_save_dedup_supersede_remove_redact_and_guard() {
     };
     assert_eq!(clamped_low.importance, 1);
 
-    // Near-duplicate (same topic + kind, Jaccard >= 0.80) merges, keeps higher importance, merges tags, keeps longer text.
+    // The same words (same topic + kind) are joined: the higher importance and the tags of both; the text stays.
     let merged = match store
         .save(
             "decision",
             "atlas",
             "hanoi, db",
-            "Use PostgreSQL 16 for Atlas primary storage cluster",
+            "use PostgreSQL 16 for Atlas: primary storage.",
             4,
             "s2",
         )
@@ -747,7 +815,7 @@ fn vault_save_dedup_supersede_remove_redact_and_guard() {
     assert_eq!(merged.id, clamped_low.id);
     assert_eq!(merged.importance, 4);
     assert!(merged.tags.contains("hanoi") && merged.tags.contains("db"), "{}", merged.tags);
-    assert!(merged.content.contains("cluster"), "{}", merged.content);
+    assert_eq!(merged.content, clamped_low.content);
 
     // Distinct content with same topic+kind adds a new row.
     let distinct = match store.save("decision", "atlas", "cache", "Deploy Redis sentinel on two availability zones", 3, "s2").unwrap() {

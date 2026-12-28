@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use crate::config::ResolvedModelRuntime;
 pub use crate::model_errors::{ErrorKind, ProviderError};
 use crate::registry::{find_provider_spec, model_slug, ProviderSpec};
+use crate::stream_text::LoopWatch;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -61,8 +62,8 @@ pub struct LlmResponse {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: LlmUsage,
-    /// Normalized stop reason: "stop", "length", "tool_calls", "refusal" or ""
-    /// when unknown.
+    /// Normalized stop reason: "stop", "length", "tool_calls", "refusal", "loop"
+    /// (we ended it, since it only repeated itself) or "" when unknown.
     pub finish_reason: String,
     /// Data the next call of this turn must send back with the assistant
     /// message: `{"thinking_blocks": [...]}` (Anthropic),
@@ -71,6 +72,10 @@ pub struct LlmResponse {
     pub replay: Option<Value>,
     /// The stream ended without saying that the reply is complete.
     pub cut: bool,
+    /// The stream ended in order, but nobody said why the reply did. Relays
+    /// close it like that also when their own server broke off: from a server
+    /// that else gives a reason it is `cut` (`runner` knows which one does).
+    pub no_reason: bool,
     /// The server said itself that it broke the reply off (`cut` is set too).
     pub broken: bool,
     /// The model made a call, but it arrived as markup nobody can read: nothing
@@ -83,6 +88,8 @@ pub struct LlmResponse {
     pub spent: LlmUsage,
     /// Used up by models before this one in the chain, by their place in it.
     pub others: Vec<(usize, LlmUsage)>,
+    /// It breaks off in the middle: why the rest could not be fetched.
+    pub broke_off: Option<ProviderError>,
 }
 
 /// A reply with markup of a call that may be meant or only shown. Nothing of it
@@ -132,15 +139,28 @@ impl LlmResponse {
 /// may swallow them, or collect a whole call before it passes it on.
 pub(crate) fn stream_idle_timeout(rt: &ResolvedModelRuntime) -> Duration {
     let behind_relay = model_slug(&rt.model).contains("deepseek") && !rt.api_base.contains("://api.deepseek.com");
-    let usual = if behind_relay || crate::model_limits::is_local(rt) { 900 } else { 300 };
-    let secs = std::env::var("PUNIBOT_STREAM_IDLE_TIMEOUT_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(usual).clamp(1, 3600);
-    Duration::from_secs(secs)
+    patience(if behind_relay || crate::model_limits::is_local(rt) { 900 } else { 300 })
+}
+
+/// How long the headers of a reply are waited for. A relay that does not stream
+/// sends them only when the whole answer is ready, and a local server only when
+/// it has read the prompt: without a graphics card that can take most of an hour.
+pub(crate) fn headers_timeout(rt: &ResolvedModelRuntime) -> Duration {
+    patience(if crate::model_limits::is_local(rt) { 3600 } else { 900 })
+}
+
+/// `usual` seconds, unless the user has set how long to wait.
+fn patience(usual: u64) -> Duration {
+    Duration::from_secs(std::env::var("PUNIBOT_STREAM_IDLE_TIMEOUT_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(usual).clamp(1, 3600))
 }
 
 /// After this much silence the user hears that the model is still waited for.
 const SILENCE: Duration = Duration::from_secs(120);
 /// What may still come after the last word of a reply: how much was used.
 const AFTER_END: Duration = Duration::from_secs(60);
+/// How long a stream may hold nothing but comments: a gateway sends them for as
+/// long as a model thinks that does not show its thoughts.
+const ONLY_COMMENTS: Duration = Duration::from_secs(3600);
 
 /// Waits for `next`; when that takes longer than `silence`, tells the user once.
 async fn with_word<T>(next: impl std::future::Future<Output = T>, silence: Duration, told: &mut bool, tell: &mpsc::UnboundedSender<StreamChunk>) -> T {
@@ -367,22 +387,40 @@ pub(crate) async fn stopped(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) 
     }
 }
 
-/// Sends the request, honouring cancellation, and turns HTTP errors into [`ProviderError`].
-async fn send(req: reqwest::RequestBuilder, chunk_tx: &mpsc::UnboundedSender<StreamChunk>, cancel_rx: &mut tokio::sync::watch::Receiver<bool>) -> Result<reqwest::Response, ProviderError> {
-    // Replies can stream for a long time; stalls are caught by the idle timeout.
-    let req = req.timeout(Duration::from_secs(3600));
+/// The longest a reply may take in all. Stalls are caught by the idle timeout:
+/// this is only the end of what goes on for ever, and a slow server needs more
+/// than an hour for the longest honest reply.
+const LONGEST_REPLY: Duration = Duration::from_secs(6 * 3600);
+/// How long the text of an error is waited for: its status says the most.
+const ERROR_TEXT: Duration = Duration::from_secs(20);
+
+pub(crate) fn silent_for(idle: Duration) -> ProviderError {
+    ProviderError::new(ErrorKind::Timeout, format!("The model sent nothing for {} seconds.", idle.as_secs()))
+}
+
+/// Sends the request, honouring cancellation, and turns HTTP errors into
+/// [`ProviderError`]. A server that takes the request and then stays silent for
+/// `idle` is given up like one that falls silent in the middle of a reply.
+pub(crate) async fn send(req: reqwest::RequestBuilder, idle: Duration, chunk_tx: &mpsc::UnboundedSender<StreamChunk>, cancel_rx: &mut tokio::sync::watch::Receiver<bool>) -> Result<reqwest::Response, ProviderError> {
+    let req = req.timeout(LONGEST_REPLY);
     let mut told = false;
     let resp = tokio::select! {
-        r = with_word(req.send(), SILENCE, &mut told, chunk_tx) => r.map_err(net_error)?,
+        r = with_word(tokio::time::timeout(idle, req.send()), SILENCE, &mut told, chunk_tx) => r.map_err(|_| silent_for(idle))?.map_err(net_error)?,
         _ = stopped(cancel_rx) => return Err(ProviderError::cancelled()),
     };
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let after = crate::model_errors::wait_in_headers(resp.headers(), status);
-        let text = resp.text().await.unwrap_or_default();
-        return Err(ProviderError::from_status(status, after, &text));
-    }
-    Ok(resp)
+    if resp.status().is_success() { Ok(resp) } else { Err(error_answer(resp, ERROR_TEXT, cancel_rx).await) }
+}
+
+/// The error in an answer that is none, with its text when that comes `within`
+/// this time.
+async fn error_answer(resp: reqwest::Response, within: Duration, cancel_rx: &mut tokio::sync::watch::Receiver<bool>) -> ProviderError {
+    let status = resp.status().as_u16();
+    let after = crate::model_errors::wait_in_headers(resp.headers(), status);
+    let text = tokio::select! {
+        t = tokio::time::timeout(within, resp.text()) => t.ok().and_then(Result::ok).unwrap_or_default(),
+        _ = stopped(cancel_rx) => return ProviderError::cancelled(),
+    };
+    ProviderError::from_status(status, after, &text)
 }
 
 /// Reads a server-sent-events body and calls `on_data(event, data)` for each
@@ -390,10 +428,12 @@ async fn send(req: reqwest::RequestBuilder, chunk_tx: &mpsc::UnboundedSender<Str
 /// answers with plain JSON although a stream was asked for gets its whole
 /// answer passed on as one piece. Returns whether the end was announced; when
 /// `finished` was set by then, what goes wrong afterwards is no error: some
-/// servers keep the connection open or break it after the last word.
+/// servers keep the connection open or break it after the last word. `idle`: how
+/// long it may be silent, `comments`: how long it may send nothing else.
 async fn read_sse(
     resp: reqwest::Response,
     idle: Duration,
+    comments: Duration,
     finished: &AtomicBool,
     chunk_tx: &mpsc::UnboundedSender<StreamChunk>,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
@@ -421,17 +461,18 @@ async fn read_sse(
         Ok(false)
     };
     let mut told = false;
+    // When the last piece of the reply came. Comments only keep the line open:
+    // a busy DeepSeek sends them for minutes, a relay whose server hangs may do
+    // so for ever.
+    let mut fed = tokio::time::Instant::now();
     loop {
         let over = finished.load(Ordering::Relaxed);
-        let idle = if over { idle.min(AFTER_END) } else { idle };
+        let (idle, comments) = if over { (idle.min(AFTER_END), AFTER_END) } else { (idle, comments) };
         let next = tokio::select! {
             chunk = with_word(tokio::time::timeout(idle, stream.next()), SILENCE, &mut told, chunk_tx) => match chunk {
                 Ok(c) => c,
                 Err(_) if over => return Ok(true),
-                Err(_) => return Err(ProviderError::new(
-                    ErrorKind::Timeout,
-                    format!("The model sent nothing for {} seconds.", idle.as_secs()),
-                )),
+                Err(_) => return Err(silent_for(idle)),
             },
             _ = stopped(cancel_rx) => return Err(ProviderError::cancelled()),
         };
@@ -459,9 +500,15 @@ async fn read_sse(
         while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
             let rest = buf.split_off(pos + 1);
             let head = std::mem::replace(&mut buf, rest);
+            if !head.starts_with(b":") && !head.trim_ascii().is_empty() {
+                fed = tokio::time::Instant::now();
+            }
             if line(&head, &mut event)? {
                 return Ok(true);
             }
+        }
+        if fed.elapsed() > comments {
+            return if over { Ok(true) } else { Err(silent_for(fed.elapsed())) };
         }
     }
 }
@@ -548,6 +595,8 @@ pub(crate) fn wire_effort(rt: &ResolvedModelRuntime) -> Option<String> {
 /// What is remembered (`model_limits::learn_refused`) of a server that refuses
 /// a request without the reasoning of earlier replies.
 pub(crate) const WANTS_REASONING: &str = "wants_reasoning_content";
+/// Of one that wants a text there, also for replies that had no reasoning.
+pub(crate) const NO_EMPTY_REASONING: &str = "reasoning_content.empty";
 /// And of one that has a thinking level, but not "none".
 pub(crate) const NO_EFFORT_NONE: &str = "reasoning_effort.none";
 
@@ -979,6 +1028,14 @@ pub(crate) fn build_chat_body(runtime: &ResolvedModelRuntime, spec: Option<&Prov
     let mut body = json!({ "model": model, "stream": true, "stream_options": { "include_usage": true } });
     let thinking = apply_chat_reasoning(&mut body, runtime, spec);
     let mut wire = chat_messages(system_prompt, messages, spec, thinking);
+    let refused = crate::model_limits::refused(runtime);
+    if thinking && refused.contains(NO_EMPTY_REASONING) {
+        for m in &mut wire {
+            if m["role"] == "assistant" && m.get("reasoning_content").and_then(Value::as_str).is_none_or(str::is_empty) {
+                m["reasoning_content"] = json!(" ");
+            }
+        }
+    }
     let mut tools = tools.to_vec();
     let lc = model.to_lowercase();
     if spec.is_some_and(|s| s.prompt_caching) && (lc.starts_with("anthropic/") || lc.starts_with("claude")) {
@@ -1021,7 +1078,7 @@ pub(crate) fn build_chat_body(runtime: &ResolvedModelRuntime, spec: Option<&Prov
     if takes_cache_key(runtime) {
         body["prompt_cache_key"] = json!(runtime.cache_key);
     }
-    drop_refused(&mut body, &crate::model_limits::refused(runtime));
+    drop_refused(&mut body, &refused);
     merge_extra_body(&mut body, runtime);
     body
 }
@@ -1075,8 +1132,7 @@ fn note_broken(out: &mut LlmResponse) -> Result<(), ProviderError> {
     if out.finish_reason != "broken" {
         return Ok(());
     }
-    let whole = |c: &ToolCall| matches!(serde_json::from_str::<Value>(&c.arguments), Ok(Value::Object(_)));
-    if out.content.trim().is_empty() && !out.tool_calls.iter().any(whole) {
+    if out.content.trim().is_empty() && !out.tool_calls.iter().any(|c| is_whole(&c.arguments)) {
         let e = ProviderError::new(ErrorKind::Server, "The model's server broke the reply off before anything came (no resources or an error there).");
         return Err(ProviderError { spent: out.usage.clone(), ..e });
     }
@@ -1116,6 +1172,13 @@ fn block_text(v: &Value) -> String {
 struct CallParts {
     calls: Vec<ToolCall>,
     slots: BTreeMap<u64, usize>,
+    /// One for the arguments of each call.
+    watches: Vec<LoopWatch>,
+}
+
+/// The arguments of a call are all there.
+fn is_whole(arguments: &str) -> bool {
+    matches!(serde_json::from_str::<Value>(arguments), Ok(Value::Object(_)))
 }
 
 /// The call a piece belongs to, by its place or else by its id.
@@ -1148,7 +1211,7 @@ impl CallParts {
             if name.is_empty() || c.name.is_empty() {
                 return true;
             }
-            let whole = matches!(serde_json::from_str::<Value>(&c.arguments), Ok(Value::Object(_)));
+            let whole = is_whole(&c.arguments);
             let begun = !c.arguments.trim().is_empty();
             let new_id = id.is_some_and(|id| !c.id.is_empty() && c.id != id);
             // Half a call goes on, whatever id its next piece has.
@@ -1162,6 +1225,7 @@ impl CallParts {
         }
         let slot = slot.unwrap_or_else(|| {
             self.calls.push(ToolCall { id: String::new(), name: String::new(), arguments: String::new(), extra: None });
+            self.watches.push(LoopWatch::for_arguments());
             self.calls.len() - 1
         });
         if let Some(i) = index {
@@ -1175,9 +1239,28 @@ impl CallParts {
             c.name.push_str(name);
         }
         c.arguments.push_str(&args);
+        self.watches[slot].push(&args);
         if let Some(extra) = piece.get("extra_content").filter(|v| v.is_object()) {
             c.extra = Some(extra.clone());
         }
+    }
+
+    /// The call whose arguments go round in a circle and do not get to their
+    /// end, or that is followed by blanks for ever. (One that has all it needs
+    /// may hold whatever it likes.)
+    fn stuck(&self) -> Option<usize> {
+        let blanks = |w: &LoopWatch, c: &ToolCall| w.good() >= c.arguments.trim_end().len();
+        self.watches.iter().zip(&self.calls).position(|(w, c)| w.is_stuck() && (blanks(w, c) || !is_whole(&c.arguments)))
+    }
+
+    /// The same call up to where it began to repeat itself. Whether that is all
+    /// it needs: the model may have got stuck behind the last bracket.
+    fn leave_loop(&mut self, at: usize) -> bool {
+        let args = &mut self.calls[at].arguments;
+        let good = self.watches[at].good().min(args.len());
+        let good = (0..=good).rev().find(|i| args.is_char_boundary(*i)).unwrap_or(0);
+        args.truncate(good);
+        is_whole(args)
     }
 
     fn finish(self) -> Vec<ToolCall> {
@@ -1237,7 +1320,7 @@ async fn stream_openai_compat(
     if !runtime.api_key.is_empty() {
         req = if runtime.backend == "azure_openai" { req.header("api-key", &runtime.api_key) } else { req.bearer_auth(&runtime.api_key) };
     }
-    let resp = send(apply_headers(req, runtime), &chunk_tx, cancel_rx).await?;
+    let resp = send(apply_headers(req, runtime), headers_timeout(runtime), &chunk_tx, cancel_rx).await?;
 
     let mut out = LlmResponse::default();
     let mut calls = CallParts::default();
@@ -1245,7 +1328,9 @@ async fn stream_openai_compat(
     // The reply is complete; only the count of tokens may still come.
     let finished = AtomicBool::new(false);
     let mut heard = false;
-    let ended = read_sse(resp, stream_idle_timeout(runtime), &finished, &chunk_tx, cancel_rx, |event, data| {
+    // The answer came in one piece: nothing of it can be missing.
+    let mut whole = false;
+    let ended = read_sse(resp, stream_idle_timeout(runtime), ONLY_COMMENTS, &finished, &chunk_tx, cancel_rx, |event, data| {
         let ev = serde_json::from_str::<Value>(data).ok();
         if let Some(e) = error_in_stream(event, data, ev.as_ref()) {
             return if finished.load(Ordering::Relaxed) { Ok(true) } else { Err(e) };
@@ -1263,6 +1348,7 @@ async fn stream_openai_compat(
             }
             // `message`: the whole answer of a server that does not stream.
             let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else { continue };
+            whole |= choice.get("delta").is_none();
             if finish_of(choice.get("finish_reason")).is_none() && delta.get("content").and_then(Value::as_str).is_some_and(|t| !t.is_empty()) {
                 // A server that gives a reason too early.
                 finished.store(false, Ordering::Relaxed);
@@ -1306,13 +1392,24 @@ async fn stream_openai_compat(
                 calls.add(tc);
             }
         }
-        Ok(false)
+        // Nobody sees the arguments of a call arrive: a model stuck in them
+        // would go on for hours, up to its output limit.
+        Ok(out.finish_reason.is_empty() && calls.stuck().is_some())
     })
     .await?;
     if !heard && !ended {
         return Err(ProviderError::new(ErrorKind::Server, "The server closed the connection without an answer."));
     }
+    if let Some(at) = calls.stuck().filter(|_| out.finish_reason.is_empty()) {
+        if out.usage.is_empty() {
+            // Nobody says what a reply cost that was broken off: about this much.
+            let texts = [&out.content, &out.reasoning].into_iter().chain(calls.calls.iter().map(|c| &c.arguments));
+            out.spent.completion_tokens = texts.map(|t| crate::context::estimate_tokens(t)).sum::<usize>() as i64;
+        }
+        out.finish_reason = if calls.leave_loop(at) { "tool_calls" } else { "loop" }.into();
+    }
     out.cut = !ended && out.finish_reason.is_empty();
+    out.no_reason = ended && !whole && out.finish_reason.is_empty();
     out.tool_calls = calls.finish();
     note_broken(&mut out)?;
     if !details.is_empty() && !out.tool_calls.is_empty() {
@@ -1496,14 +1593,14 @@ async fn stream_responses(
     if !runtime.api_key.is_empty() {
         req = if runtime.backend == "azure_openai" { req.header("api-key", &runtime.api_key) } else { req.bearer_auth(&runtime.api_key) };
     }
-    let resp = send(apply_headers(req, runtime), &chunk_tx, cancel_rx).await?;
+    let resp = send(apply_headers(req, runtime), headers_timeout(runtime), &chunk_tx, cancel_rx).await?;
     let mut out = LlmResponse::default();
     let mut calls: BTreeMap<String, ToolCall> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut reasoning_items: Vec<Value> = Vec::new();
     let mut done = false;
     let finished = AtomicBool::new(false);
-    read_sse(resp, stream_idle_timeout(runtime), &finished, &chunk_tx, cancel_rx, |_, data| {
+    read_sse(resp, stream_idle_timeout(runtime), ONLY_COMMENTS, &finished, &chunk_tx, cancel_rx, |_, data| {
         let Ok(ev) = serde_json::from_str::<Value>(data) else { return Ok(false) };
         let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
         let item_key = |ev: &Value| {
@@ -1938,14 +2035,14 @@ async fn stream_anthropic(
     if !runtime.api_key.is_empty() {
         req = req.header("x-api-key", &runtime.api_key);
     }
-    let resp = send(apply_headers(req, runtime), &chunk_tx, cancel_rx).await?;
+    let resp = send(apply_headers(req, runtime), headers_timeout(runtime), &chunk_tx, cancel_rx).await?;
 
     let mut out = LlmResponse::default();
     let mut tc_map: BTreeMap<usize, ToolCall> = BTreeMap::new();
     let mut thinking: BTreeMap<usize, Value> = BTreeMap::new();
     let mut refusal = String::new();
     let finished = AtomicBool::new(false);
-    let ended = read_sse(resp, stream_idle_timeout(runtime), &finished, &chunk_tx, cancel_rx, |_, data| {
+    let ended = read_sse(resp, stream_idle_timeout(runtime), ONLY_COMMENTS, &finished, &chunk_tx, cancel_rx, |_, data| {
         let Ok(ev) = serde_json::from_str::<Value>(data) else { return Ok(false) };
         let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
         match ev.get("type").and_then(Value::as_str).unwrap_or("") {
@@ -2046,18 +2143,23 @@ async fn stream_anthropic(
     })
     .await?;
     out.cut = !ended && out.finish_reason.is_empty();
+    out.no_reason = ended && out.finish_reason.is_empty();
     if out.finish_reason == "refusal" && out.content.trim().is_empty() {
         let why = if refusal.is_empty() { String::new() } else { format!(" ({refusal})") };
         let e = ProviderError::new(ErrorKind::Refused, format!("The model's safety filter declined the request{why}."));
         return Err(ProviderError { spent: out.usage.clone(), ..e });
     }
     out.tool_calls = tc_map.into_values().collect();
-    for tc in &mut out.tool_calls {
-        if tc.arguments.trim().is_empty() {
-            tc.arguments = "{}".into();
+    note_broken(&mut out)?;
+    // (Where the reply may have broken off behind the name of the tool they stay
+    // empty: `runner` asks for the call again.)
+    if !(out.cut || out.no_reason) {
+        for tc in &mut out.tool_calls {
+            if tc.arguments.trim().is_empty() {
+                tc.arguments = "{}".into();
+            }
         }
     }
-    note_broken(&mut out)?;
     if !thinking.is_empty() {
         out.replay = Some(json!({ "thinking_blocks": thinking.into_values().collect::<Vec<_>>() }));
     }
@@ -2178,6 +2280,81 @@ mod tests {
         stream_chat(&reqwest::Client::new(), &rt, "s", &[json!({"role": "user", "content": "hi"})], &[], tx, cancel).await
     }
 
+    /// A server that reads each request, writes `begin` and then nothing more.
+    async fn stalled(begin: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut b = vec![0u8; 65_536];
+                let _ = s.read(&mut b).await;
+                let _ = s.write_all(begin.as_bytes()).await;
+                // Until the other side has had enough.
+                while s.read(&mut b).await.is_ok_and(|n| n > 0) {}
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn a_server_that_falls_silent_before_its_reply_is_given_up() {
+        let http = reqwest::Client::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (stop, cancel) = tokio::sync::watch::channel(false);
+        let short = Duration::from_millis(300);
+        let base = stalled("").await;
+        assert_eq!(send(http.post(&base), short, &tx, &mut cancel.clone()).await.unwrap_err().kind, ErrorKind::Timeout);
+        // The text of an error does not come: its status has to do.
+        let base = stalled("HTTP/1.1 502 X\r\ncontent-length: 100\r\n\r\n").await;
+        let resp = http.post(&base).send().await.unwrap();
+        let e = error_answer(resp, short, &mut cancel.clone()).await;
+        assert_eq!((e.kind, e.status), (ErrorKind::Server, Some(502)));
+        // Stop does not wait for it.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = stop.send(true);
+        });
+        let t = std::time::Instant::now();
+        let e = send(http.post(&base), Duration::from_secs(300), &tx, &mut cancel.clone()).await.unwrap_err();
+        assert!(e.kind == ErrorKind::Cancelled && t.elapsed() < ERROR_TEXT, "{e} after {:?}", t.elapsed());
+    }
+
+    #[tokio::test]
+    async fn comments_alone_do_not_keep_a_request_waiting_for_ever() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_stop, mut cancel) = tokio::sync::watch::channel(false);
+        let http = reqwest::Client::new();
+        let comments = |n: usize| vec![b": keep-alive\n\n".to_vec(); n];
+        let base = pieces_server("text/event-stream", comments(1_000)).await;
+        let resp = http.get(&base).send().await.unwrap();
+        let r = read_sse(resp, Duration::from_millis(200), Duration::from_millis(600), &AtomicBool::new(false), &tx, &mut cancel, |_, _| Ok(false)).await;
+        assert!(r.is_err_and(|e| e.kind == ErrorKind::Timeout));
+        // A model that does not show its thoughts has nothing else to send for a
+        // long time: many times as long as a stream may be silent.
+        let base = pieces_server("text/event-stream", [comments(120), vec![b"data: [DONE]\n\n".to_vec()]].concat()).await;
+        let resp = http.get(&base).send().await.unwrap();
+        let t = std::time::Instant::now();
+        let r = read_sse(resp, Duration::from_millis(400), ONLY_COMMENTS, &AtomicBool::new(false), &tx, &mut cancel, |_, _| Ok(false)).await;
+        assert!(r.is_ok_and(|ended| ended) && t.elapsed() > Duration::from_millis(1_200));
+    }
+
+    #[tokio::test]
+    async fn a_claude_call_cut_off_behind_its_name_stays_empty() {
+        const NAME: &str = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"read\",\"input\":{}}}\n\n";
+        const END: &str = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n";
+        const STOP: &str = "data: {\"type\":\"message_stop\"}\n\n";
+        for (rest, arguments, open) in [(vec![], "", true), (vec![STOP], "", true), (vec![END, STOP], "{}", false)] {
+            let pieces = [NAME].into_iter().chain(rest).map(|p| p.as_bytes().to_vec()).collect();
+            let mut rt = runtime("anthropic", "claude-sonnet-4-5", None);
+            rt.api_base = pieces_server("text/event-stream", pieces).await;
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (_stop, cancel) = tokio::sync::watch::channel(false);
+            let r = stream_chat(&reqwest::Client::new(), &rt, "s", &[json!({"role": "user", "content": "hi"})], &[], tx, cancel).await.unwrap();
+            assert_eq!((r.tool_calls.len(), r.tool_calls[0].arguments.as_str(), r.cut || r.no_reason), (1, arguments, open));
+        }
+    }
+
     #[tokio::test]
     async fn characters_cut_between_network_chunks_stay_whole() {
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Tiếng Việt đủ dấu\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".as_bytes();
@@ -2197,6 +2374,11 @@ mod tests {
         // The connection ends in the middle.
         let r = ask(pieces_server("text/event-stream", vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n".to_vec()]).await).await.unwrap();
         assert!(r.cut && r.content == "half");
+        // It ends in order, and nobody says why. A whole answer in one piece needs no reason.
+        let r = ask(pieces_server("text/event-stream", vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\ndata: [DONE]\n\n".to_vec()]).await).await.unwrap();
+        assert_eq!((r.no_reason, r.cut), (true, false));
+        let r = ask(pieces_server("application/json", vec![b"{\"choices\": [{\"message\": {\"content\": \"all\"}}]}".to_vec()]).await).await.unwrap();
+        assert_eq!((r.content.as_str(), r.no_reason, r.cut), ("all", false, false));
         // The last line has no line end.
         let r = ask(pieces_server("text/event-stream", vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}".to_vec()]).await).await.unwrap();
         assert!(!r.cut && r.content == "ok");
@@ -2381,6 +2563,11 @@ mod tests {
         let b = build_chat_body(&rt, find_provider_spec("custom"), "sys", &msgs, &[]);
         assert_eq!((b["messages"][2]["reasoning_content"].as_str(), b["messages"][3]["reasoning_content"].as_str()), (Some(""), Some("Hm.")));
         assert!(b["messages"][1].get("reasoning_content").is_none());
+        // Where an empty one is refused it gets a blank, and only there.
+        crate::model_limits::learn_refused(&rt, NO_EMPTY_REASONING);
+        let b = build_chat_body(&rt, find_provider_spec("custom"), "sys", &msgs, &[]);
+        assert_eq!((b["messages"][2]["reasoning_content"].as_str(), b["messages"][3]["reasoning_content"].as_str()), (Some(" "), Some("Hm.")));
+        assert!(b["messages"][1].get("reasoning_content").is_none());
         // A server that does not know the field is not asked again.
         crate::model_limits::learn_refused(&rt, "reasoning_content");
         assert!(!takes_reasoning_back(&rt));
@@ -2392,12 +2579,14 @@ mod tests {
         let of = |model: &str, base: &str| {
             let mut rt = runtime("custom", model, None);
             rt.api_base = base.into();
-            stream_idle_timeout(&rt).as_secs()
+            (stream_idle_timeout(&rt).as_secs(), headers_timeout(&rt).as_secs())
         };
-        assert_eq!(of("deepseek-ai/deepseek-v4.1-flash-1017", "https://relay.example/v1"), 900);
-        assert_eq!(of("deepseek-v4-flash", "https://api.deepseek.com"), 300);
-        assert_eq!(of("gpt-5.2", "https://relay.example/v1"), 300);
-        assert_eq!(of("qwen3:8b", "http://127.0.0.1:11434/v1"), 900);
+        assert_eq!(of("deepseek-ai/deepseek-v4.1-flash-1017", "https://relay.example/v1"), (900, 900));
+        assert_eq!(of("deepseek-v4-flash", "https://api.deepseek.com"), (300, 900));
+        // Nothing at all comes from one that collects the whole answer first.
+        assert_eq!(of("gpt-5.2", "https://relay.example/v1"), (300, 900));
+        // One on this computer reads the prompt before it says anything.
+        assert_eq!(of("qwen3:8b", "http://127.0.0.1:11434/v1"), (900, 3600));
     }
 
     #[tokio::test(start_paused = true)]

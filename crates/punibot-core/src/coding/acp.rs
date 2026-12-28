@@ -111,15 +111,19 @@ pub fn handle_fs(method: &str, params: &Value, scope: &WorkspaceScope, read_only
             if read_only {
                 return Err(rpc_error(-32000, "this task is read-only"));
             }
-            if let Some(parent) = resolved.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
             let content = params.get("content").and_then(Value::as_str).unwrap_or("");
-            std::fs::write(&resolved, content).map_err(|e| rpc_error(-32603, &e.to_string()))?;
+            // (In the words of Windows: by them `rules::locks` knows a file it holds.)
+            crate::tools::text_file::write_unless_held(&resolved, content.as_bytes()).map_err(|e| rpc_error(-32603, &e.to_string()))?;
             Ok(Value::Null)
         }
         _ => Err(rpc_error(-32601, "method not found")),
     }
+}
+
+/// [`handle_fs`] on a thread that may wait: a file somebody holds is tried again.
+async fn answer_fs(method: &str, params: Value, scope: &WorkspaceScope, read_only: bool) -> Result<Value, Value> {
+    let (method, scope) = (method.to_string(), scope.clone());
+    tokio::task::spawn_blocking(move || handle_fs(&method, &params, &scope, read_only)).await.unwrap_or_else(|e| Err(rpc_error(-32603, &e.to_string())))
 }
 
 /// Runs one task over ACP.
@@ -218,7 +222,7 @@ pub async fn run(
                                     }
                                     json!({ "jsonrpc": "2.0", "id": req_id, "result": pick_permission(&opts, read_only) })
                                 }
-                                "fs/read_text_file" | "fs/write_text_file" => match handle_fs(method, &params, &scope, read_only) {
+                                "fs/read_text_file" | "fs/write_text_file" => match answer_fs(method, params, &scope, read_only).await {
                                     Ok(r) => json!({ "jsonrpc": "2.0", "id": req_id, "result": r }),
                                     Err(e) => json!({ "jsonrpc": "2.0", "id": req_id, "error": e }),
                                 },

@@ -10,6 +10,7 @@ Trang phát hành: **<https://github.com/sarahglassseeen/puni/releases/latest>**
 
 - **`PUNI-Setup-<phiên bản>.exe`** (khuyên dùng): bộ cài tiếng Việt / tiếng Anh, không cần quyền quản trị. Cài vào `%LOCALAPPDATA%\Programs\PUNI`, tạo lối tắt Start menu, có mục gỡ trong *Settings → Apps*; khi gỡ sẽ hỏi có xoá dữ liệu không (mặc định giữ lại).
 - **`PUNI.exe`**: bản chạy ngay, không cần cài. Lần đầu chạy, PUNI tự tạo lối tắt trong Start menu và khởi động cùng Windows.
+- **`PUNI-Remote-<phiên bản>.apk`**: app điện thoại (Android 8 trở lên) để xem và điều khiển PUNI trên máy tính trong cùng mạng Wi-Fi. Mở APK trên điện thoại, cho phép cài từ nguồn này; rồi trên máy tính vào *Cài đặt → Điều khiển từ xa*, bật lên, bấm *Mở tường lửa* nếu trang báo đang bị chặn (Windows sẽ hỏi quyền quản trị), và quét mã QR.
 
 Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 
@@ -26,6 +27,7 @@ Hướng dẫn chi tiết và mã SHA-256 nằm trong trang phát hành.
 - **Quy tắc bắt buộc (`RULES.md`), ép bằng mã, không tốn token kiểm tra**: viết câu bình thường ("Không bao giờ chạy git push.", "Dùng pnpm, không dùng npm.", "Giảm giá tối đa 10%.") hoặc dòng lệnh (`Cấm lệnh:`, `Chỉ chạy:`, `Cấm sửa:`, `Chỉ sửa:`, `Cấm xoá:`, `Cấm đọc:`, `Hỏi trước:`, `Trước khi xong:`, `Trước khi commit:`, `Trước khi push:`, `Cấm công cụ:`, `Cấm:`, `Bắt buộc:`, `Tối đa:`, `Định dạng:`…). Lệnh và tệp trái quy tắc bị chặn trước khi chạy; điều không đọc thấy trong câu lệnh (script tự gọi `git push`, chương trình tự ghi tệp) bị chặn lúc chạy: tiến trình trái quy tắc bị dừng ngay khi vừa sinh ra, tệp bị cấm được giữ khoá trong lúc lệnh chạy (với build, trình quản lý gói và Git thì PUNI so lại sau khi chạy rồi trả tệp về như cũ). Câu trả lời trái quy tắc được máy sửa, trả cho AI viết lại một lần, hoặc cắt bỏ trước khi hiện. **Cài đặt → Quy tắc** cho biết từng dòng PUNI tự chặn, chặn một phần hay chỉ nhắc AI, và có ô để thử một câu hay một lệnh. Giới hạn: điều chỉ có nghĩa trong lời văn (giọng điệu, ý tứ) thì chỉ nhắc AI được; chương trình chạy bằng quyền quản trị hoặc do Windows khởi động hộ (WMI, lịch tác vụ) không bị theo dõi; mỗi lần giữ khoá được tối đa 3.000 tệp; chương trình tự lên mạng hay tự xoá dữ liệu trong cơ sở dữ liệu thì PUNI chỉ nhận ra qua câu lệnh và mã của nó, nên những câu như vậy ghi là “Một phần”. Lệnh: `/rules`, `/rules kiểm tra <nội dung>`, `/rules tải lại`.
 - **Giọng nói**: gọi "Hey PUNI", trò chuyện rảnh tay (chào tạm biệt thì PUNI trả lời rồi tự tắt), đọc câu trả lời bằng ElevenLabs (xem [hướng dẫn lấy token bằng F12](#hướng-dẫn-bật-giọng-nói-elevenlabs-lấy-token-bằng-f12) bên dưới).
 - **Linh vật cáo** trên màn hình; cảm xúc và cử chỉ do chính model đang trả lời quyết định.
+- **Điều khiển từ xa (PUNI Remote)**: chat với PUNI, xem AI đang làm gì, duyệt lệnh, trả lời câu hỏi và kế hoạch ngay trên điện thoại Android cùng mạng Wi-Fi. Kết nối mã hoá TLS có ghim chứng chỉ, ghép đôi bằng mã QR dùng một lần, thu hồi từng máy bất cứ lúc nào; không đi qua máy chủ trung gian nào. Mặc định tắt.
 - **Dynamic Island** phía trên màn hình (dựa trên 岛仔 / Daozai).
 - **Tuỳ chỉnh giao diện bằng AI (`/theme`)**: dùng lệnh `/theme <mô tả>` để nhờ AI tự thiết kế bảng màu, cỡ chữ, độ bo góc, hình nền và áp dụng trực tiếp ngay trên app (tương tự `/theme` của Antigravity), kèm 10 bộ giao diện có sẵn (`Catppuccin`, `Tokyo Night`, `Dracula`, `Nord`, `Everforest`, `Gruvbox Material`, `One Dark Pro`, `Vesper`, `Sakura`, `Mặc định`). Quản lý nhanh trong **Cài đặt → Chung** hoặc dùng `/theme list`, `/theme <tên>`, `/theme light|dark|system`, `/theme reset`.
 - **Kênh chat**: Telegram, Discord, Slack, Email, Matrix, Mattermost, Signal, Feishu, DingTalk, WeCom, QQ, WeChat, WhatsApp, Microsoft Teams, Linear…
@@ -49,7 +51,7 @@ Thử app mà không đụng dữ liệu thật: đặt biến môi trường `P
 
 | Thư mục | Nội dung |
 |---|---|
-| `crates/punibot-core` | Lõi: cấu hình, nhà cung cấp model, vòng lặp agent, tool, bộ nhớ, MCP, skill, lịch, kênh chat, giọng nói (ElevenLabs), Gemini Web |
+| `crates/punibot-core` | Lõi: cấu hình, nhà cung cấp model, vòng lặp agent, tool, bộ nhớ, MCP, skill, lịch, kênh chat, giọng nói (ElevenLabs), điều khiển từ xa (`remote/`), Gemini Web |
 | `crates/punibot-channels` | Driver cho từng nền tảng chat |
 | `crates/punibot-app` | App `PUNI.exe`: giao diện egui, khay hệ thống, micro, "Hey PUNI", trang cài đặt |
 | `crates/punibot-mascot`, `crates/punibot-pet` | Linh vật cáo: khung xương, vật lý, cử chỉ; cửa sổ linh vật trên desktop |
@@ -281,6 +283,7 @@ Ngày 22/12/2026, phần gọi công cụ, chạy lệnh, vòng lặp lập trì
 | Hình linh vật cáo | CTY GILOTEX VN | Vẽ bằng Nano Banana (Google) trên Google Flow, qua công cụ **gflow-cli** của ffroliva (<https://github.com/ffroliva/gflow-cli> · <https://ffroliva.github.io/gflow-cli/>, MIT); tách lớp và đóng gói bằng `scripts/mascot/` |
 | Earshot (phát hiện giọng nói) | pykeio — <https://github.com/pykeio/earshot> | MIT OR Apache-2.0, dùng qua crates.io |
 | Font chữ | Microsoft (Segoe UI, Cascadia Mono), Google Fonts (DM Sans) | Lấy từ Windows lúc chạy, không kèm trong repo |
+| App điện thoại PUNI Remote (APK ở trang phát hành) | CTY GILOTEX VN | Dùng AndroidX, Jetpack Compose, CameraX (Google), Kotlin, kotlinx.coroutines, kotlinx.serialization (JetBrains), OkHttp và Okio (Square — <https://github.com/square/okhttp>), ZXing core (<https://github.com/zxing/zxing>) theo Apache-2.0 (toàn văn ở `THIRD_PARTY_LICENSES/aizen-Apache-2.0.txt`); trong CameraX có libyuv (BSD 3-Clause, `THIRD_PARTY_LICENSES/libyuv-BSD-3-Clause.txt`), trong OkHttp có dữ liệu Public Suffix List (<https://publicsuffix.org/list/>, MPL 2.0); font icon Phosphor (MIT) |
 | Windows API | Microsoft | SAPI (nhận "Hey PUNI" khi chưa dạy giọng), GDI+ (đọc ảnh), waveIn/waveOut, DirectComposition, Job Object |
 | Inno Setup | Jordan Russell, Martijn Laan — <https://jrsoftware.org/isinfo.php> | Dùng để làm bộ cài `PUNI-Setup-*.exe` (Inno Setup License); bản dịch tiếng Việt các màn hình cài đặt do CTY GILOTEX VN viết (`installer/Vietnamese.isl`) |
 
@@ -300,9 +303,9 @@ Các crate dưới đây được tải qua Cargo, không chép vào repo; phiê
 | Crate | Phiên bản | Giấy phép | Trang |
 |---|---|---|---|
 | `ab_glyph` | 0.2.32 | Apache-2.0 | <https://github.com/alexheretic/ab-glyph> |
-| `aes` | 0.9.4 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/block-ciphers> |
+| `aes` | 0.8.4 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/block-ciphers> |
 | `async-trait` | 0.1.92 | MIT OR Apache-2.0 | <https://github.com/dtolnay/async-trait> |
-| `base64` | 0.23.1 | MIT OR Apache-2.0 | <https://github.com/marshallpierce/rust-base64> |
+| `base64` | 0.22.1 | MIT OR Apache-2.0 | <https://github.com/marshallpierce/rust-base64> |
 | `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT | <https://github.com/Lokathor/bytemuck> |
 | `chrono` | 0.4.45 | MIT OR Apache-2.0 | <https://github.com/chronotope/chrono> |
 | `chrono-tz` | 0.10.4 | MIT OR Apache-2.0 | <https://github.com/chronotope/chrono-tz> |
@@ -311,10 +314,10 @@ Các crate dưới đây được tải qua Cargo, không chép vào repo; phiê
 | `digest_auth` | 0.3.1 | MIT | <https://git.ondrovo.com/packages/digest_auth_rs> |
 | `dirs` | 5.0.1 | MIT OR Apache-2.0 | <https://github.com/soc/dirs-rs> |
 | `earshot` | 2.0.0 | MIT OR Apache-2.0 | <https://github.com/pykeio/earshot> |
-| `eframe` | 0.38.0 | MIT OR Apache-2.0 | <https://github.com/emilk/egui/tree/main/crates/eframe> |
+| `eframe` | 0.38.0 và 0.31.1 | MIT OR Apache-2.0 | <https://github.com/emilk/egui/tree/main/crates/eframe> |
 | `egui-wgpu` | 0.31.1 | MIT OR Apache-2.0 | <https://github.com/emilk/egui/tree/master/crates/egui-wgpu> |
 | `egui_commonmark` | 0.27.0 | MIT OR Apache-2.0 | <https://github.com/lampsitter/egui_commonmark> |
-| `egui_extras` | 0.38.0 | MIT OR Apache-2.0 | <https://github.com/emilk/egui> |
+| `egui_extras` | 0.31.1 | MIT OR Apache-2.0 | <https://github.com/emilk/egui> |
 | `flate2` | 1.1.11 | MIT OR Apache-2.0 | <https://github.com/rust-lang/flate2-rs> |
 | `futures-util` | 0.3.34 | MIT OR Apache-2.0 | <https://github.com/rust-lang/futures-rs> |
 | `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 | <https://github.com/strawlab/iana-time-zone> |
@@ -323,6 +326,7 @@ Các crate dưới đây được tải qua Cargo, không chép vào repo; phiê
 | `imap-proto` | 0.10.2 | MIT/Apache-2.0 | <https://github.com/djc/tokio-imap> |
 | `keyring` | 3.6.3 | MIT OR Apache-2.0 | <https://github.com/hwchen/keyring-rs> |
 | `libsqlite3-sys` | 0.30.1 | MIT | <https://github.com/rusqlite/rusqlite> |
+| `log` | 0.4.35 | MIT OR Apache-2.0 | <https://github.com/rust-lang/log> |
 | `lopdf` | 0.47.0 | MIT | <https://github.com/J-F-Liu/lopdf> |
 | `mailparse` | 0.18.0 | 0BSD | <https://github.com/staktrace/mailparse> |
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 | <https://github.com/RazrFalcon/memmap2-rs> |
@@ -330,8 +334,9 @@ Các crate dưới đây được tải qua Cargo, không chép vào repo; phiê
 | `native-tls` | 0.2.18 | MIT OR Apache-2.0 | <https://github.com/rust-native-tls/rust-native-tls> |
 | `pollster` | 0.4.0 | Apache-2.0/MIT | <https://github.com/zesterer/pollster> |
 | `qrcode` | 0.14.1 | MIT OR Apache-2.0 | <https://github.com/kennytm/qrcode-rust> |
-| `quick-xml` | 0.41.0 | MIT | <https://github.com/tafia/quick-xml> |
+| `quick-xml` | 0.37.5 | MIT | <https://github.com/tafia/quick-xml> |
 | `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib | <https://github.com/rust-windowing/raw-window-handle> |
+| `rcgen` | 0.13.2 | MIT OR Apache-2.0 | <https://github.com/rustls/rcgen> |
 | `regex` | 1.13.2 | MIT OR Apache-2.0 | <https://github.com/rust-lang/regex> |
 | `reqwest` | 0.12.28 | MIT OR Apache-2.0 | <https://github.com/seanmonstar/reqwest> |
 | `rfd` | 0.18.0 | MIT | <https://github.com/PolyMeilex/rfd> |
@@ -341,6 +346,7 @@ Các crate dưới đây được tải qua Cargo, không chép vào repo; phiê
 | `rrule` | 0.14.0 | MIT OR Apache-2.0 | <https://github.com/fmeringdal/rust-rrule> |
 | `rusqlite` | 0.32.1 | MIT | <https://github.com/rusqlite/rusqlite> |
 | `rust-embed` | 8.14.0 | MIT | <https://pyrossh.dev/repos/rust-embed> |
+| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | <https://github.com/rustls/pki-types> |
 | `serde` | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
 | `svgtypes` | 0.13.0 | MIT/Apache-2.0 | <https://github.com/RazrFalcon/svgtypes> |
@@ -348,7 +354,8 @@ Các crate dưới đây được tải qua Cargo, không chép vào repo; phiê
 | `tokio-rustls` | 0.26.6 | MIT OR Apache-2.0 | <https://github.com/rustls/tokio-rustls> |
 | `tokio-tungstenite` | 0.29.0 | MIT | <https://github.com/snapview/tokio-tungstenite> |
 | `tray-icon` | 0.27.0 | MIT OR Apache-2.0 | <https://github.com/tauri-apps/tray-icon> |
-| `tungstenite` | 0.29.0 | MIT OR Apache-2.0 | <https://github.com/snapview/tungstenite-rs> |
+| `tungstenite` | 0.28.0 | MIT OR Apache-2.0 | <https://github.com/snapview/tungstenite-rs> |
+| `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | <https://github.com/unicode-rs/unicode-normalization> |
 | `ureq` | 2.12.1 | MIT OR Apache-2.0 | <https://github.com/algesten/ureq> |
 | `url` | 2.5.9 | MIT OR Apache-2.0 | <https://github.com/servo/rust-url> |
 | `urlencoding` | 2.1.3 | MIT | <https://github.com/kornelski/rust_urlencoding> |
@@ -360,7 +367,7 @@ Các crate dưới đây được tải qua Cargo, không chép vào repo; phiê
 | `windows` | 0.58.0 | MIT OR Apache-2.0 | <https://github.com/microsoft/windows-rs> |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | <https://github.com/microsoft/windows-rs> |
 | `winresource` | 0.1.34 | MIT | <https://github.com/BenjaminRi/winresource> |
-| `zip` | 9.9.0 | MIT | <https://github.com/zip-rs/zip2> |
+| `zip` | 2.6.1 và 9.9.0 | MIT | <https://github.com/zip-rs/zip2> |
 | `zstd` | 0.13.6 | BSD-3-Clause | <https://github.com/gyscos/zstd-rs> |
 
 ---

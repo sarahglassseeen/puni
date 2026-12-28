@@ -681,9 +681,10 @@ impl CrewPage {
         let local_only = self.local_only;
         let check_aizen = !self.aizen_reg_checked;
         rt.spawn(async move {
+            crew::note_use();
             let cfg = st.config.read().await.clone();
             let enabled = Settings::from_config(&cfg).enabled;
-            let runtime = crew::detect_runtime(&cfg);
+            let runtime = crew::runtime(&cfg).await;
             let clis = crew::detect_clis();
             let mut aizen_checked = false;
             if check_aizen && clis.iter().any(|c| c.id == "aizen" && c.installed) {
@@ -1110,6 +1111,14 @@ impl CrewPage {
                 }
 
                 if loaded && !installed {
+                    if let Some(found) = status.as_ref().and_then(|s| s.refused.as_ref()) {
+                        let why = crew::refused_text(
+                            &found.display().to_string(),
+                            punibot_core::island::ui_vi(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(why).size(12.5).color(p.warn));
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if self.installing_runtime {

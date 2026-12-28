@@ -270,14 +270,17 @@ pub async fn read_session(state: &AppState, current: &str, args: &Value) -> Tool
 
 struct Messaging {
     sent: HashMap<String, VecDeque<Instant>>,
-    waits: HashMap<(String, String), tokio::task::JoinHandle<()>>,
+    /// Who waits for a reply of whom: the timer, and a number that tells it
+    /// from a later one of the same two.
+    waits: HashMap<(String, String), (u64, tokio::task::JoinHandle<()>)>,
+    timers: u64,
 }
 
 static MESSAGING: Mutex<Option<Messaging>> = Mutex::new(None);
 
 fn with_messaging<R>(f: impl FnOnce(&mut Messaging) -> R) -> R {
     let mut g = MESSAGING.lock().unwrap_or_else(|p| p.into_inner());
-    f(g.get_or_insert_with(|| Messaging { sent: HashMap::new(), waits: HashMap::new() }))
+    f(g.get_or_insert_with(|| Messaging { sent: HashMap::new(), waits: HashMap::new(), timers: 0 }))
 }
 
 fn strip_think(s: &str) -> String {
@@ -337,7 +340,7 @@ pub async fn send_session_message(state: &Arc<AppState>, cfg: &Config, current: 
     }
     // A message from A to B answers B's pending wait on A.
     with_messaging(|m| {
-        if let Some(h) = m.waits.remove(&(target.clone(), current.to_string())) {
+        if let Some((_, h)) = m.waits.remove(&(target.clone(), current.to_string())) {
             h.abort();
         }
     });
@@ -356,14 +359,34 @@ pub async fn send_session_message(state: &Arc<AppState>, cfg: &Config, current: 
     if expect {
         let secs = timeout.unwrap_or(30);
         let (state2, source, th) = (state.clone(), current.to_string(), target_handle.clone());
+        let pair = (current.to_string(), target.clone());
+        let mine = with_messaging(|m| {
+            m.timers += 1;
+            m.timers
+        });
+        let its = pair.clone();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(secs)).await;
+            // From here on nobody can call it off: the notice may start a turn, and
+            // a turn that is broken off from outside leaves its chat busy for good.
+            let due = with_messaging(|m| {
+                let own = m.waits.get(&its).is_some_and(|(n, _)| *n == mine);
+                if own {
+                    m.waits.remove(&its);
+                }
+                own
+            });
+            if !due {
+                return;
+            }
             let text = format!("No reply from @{th} after {secs} seconds.");
             let input = crate::agent::TurnInput::background(crate::agent::InputOrigin::Session, text.clone(), text);
-            let _ = Box::pin(crate::agent::deliver_background(&state2, &source, input)).await;
+            tokio::spawn(async move {
+                let _ = Box::pin(crate::agent::deliver_background(&state2, &source, input)).await;
+            });
         });
         with_messaging(|m| {
-            if let Some(old) = m.waits.insert((current.to_string(), target.clone()), handle) {
+            if let Some((_, old)) = m.waits.insert(pair, (mine, handle)) {
                 old.abort();
             }
         });

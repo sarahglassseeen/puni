@@ -302,26 +302,29 @@ impl Mattermost {
         self.user(user_id).await.and_then(|u| u["username"].as_str().map(str::to_string)).filter(|s| !s.is_empty())
     }
 
-    /// Python `_match_sender`: compare the sender's id, username or email
-    /// (per `allowFromMatchMode`) with `list`.
+    /// Python `_match_sender`: whether `list` lets the sender in.
     async fn match_sender(&self, sender_id: &str, list: &[String]) -> bool {
-        if list.is_empty() {
-            return false;
+        list.iter().any(|a| a == "*") || self.own_entry(sender_id, list).await.is_some()
+    }
+
+    /// The entry of `list` that is the sender's own: his id, username or email
+    /// (per `allowFromMatchMode`).
+    async fn own_entry(&self, sender_id: &str, list: &[String]) -> Option<String> {
+        if list.iter().all(|a| a == "*") {
+            return None;
         }
-        if list.iter().any(|a| a == "*") {
-            return true;
-        }
-        match self.cfg.match_mode.as_str() {
-            "username" => match self.username(sender_id).await {
-                Some(name) => list.iter().any(|a| a.trim_start_matches('@').eq_ignore_ascii_case(&name)),
-                None => false,
-            },
-            "email" => match self.user(sender_id).await.and_then(|u| u["email"].as_str().map(str::to_lowercase)) {
-                Some(email) if !email.is_empty() => list.iter().any(|a| a.to_lowercase() == email),
-                _ => false,
-            },
-            _ => list.iter().any(|a| a == sender_id),
-        }
+        let own = match self.cfg.match_mode.as_str() {
+            "username" => {
+                let name = self.username(sender_id).await?;
+                list.iter().find(|a| a.trim_start_matches('@').eq_ignore_ascii_case(&name))
+            }
+            "email" => {
+                let email = self.user(sender_id).await.and_then(|u| u["email"].as_str().map(str::to_lowercase)).filter(|e| !e.is_empty())?;
+                list.iter().find(|a| a.to_lowercase() == email)
+            }
+            _ => list.iter().find(|a| a.as_str() == sender_id),
+        };
+        own.cloned()
     }
 
     async fn channel_info(&self, channel_id: &str) -> (String, String) {
@@ -466,6 +469,9 @@ impl Mattermost {
             pre_auth = true;
         }
         let allowed = pre_auth || self.ctx.is_allowed(&sender);
+        // Core knows him by his id alone: `/pairing` is for people with an
+        // entry of their own, not for whoever a channel or `*` lets in.
+        let own = if is_dm { self.own_entry(&sender, &[self.cfg.dm_allow.as_slice(), self.cfg.allow_from.as_slice()].concat()).await } else { None };
 
         let mut text = strip_mention(&text, &bot_name);
         let thread_ts = if !root_id.is_empty() {
@@ -494,14 +500,14 @@ impl Mattermost {
         }
         let sender_name = if allowed { self.username(&sender).await } else { None };
         let msg = Inbound {
-            authorized: None,
+            authorized: Some(allowed),
             sender_id: sender,
             sender_name,
             chat_id: channel_id,
             text,
             media,
             is_dm,
-            authorization_id: None,
+            authorization_id: own,
             session_key,
             meta: json!({ "post_id": post_id, "root_id": thread_ts.unwrap_or_default(), "channel_type": ctype }),
         };

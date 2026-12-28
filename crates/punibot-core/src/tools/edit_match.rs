@@ -1054,6 +1054,16 @@ pub fn omission(new: &str, old: &str, hay: &str) -> Option<String> {
         "rest of", "remaining", "existing code", "existing content", "existing method", "existing function", "existing import", "unchanged", "same as before", "same as above", "previous code", "other code",
         "other methods", "other functions", "keep the", "omitted", "phần còn lại", "giữ nguyên", "như cũ", "các hàm khác", "không đổi",
     ];
+    // What else such a line is made of: a word that is not here tells of
+    // something ("giữ nguyên giá cho khách quen…").
+    const WORDS: &[&str] = &[
+        "the", "of", "this", "that", "code", "file", "files", "function", "functions", "method", "methods", "class", "classes", "component", "components", "module", "implementation", "content", "contents", "section", "sections",
+        "line", "lines", "logic", "import", "imports", "definition", "definitions", "body", "script", "page", "template", "styles", "handlers", "tests", "as", "is", "are", "it", "in", "same", "above", "below", "before", "unchanged",
+        "remain", "remains", "stay", "stays", "here", "goes", "go", "omitted", "for", "brevity", "existing", "rest", "remaining", "other", "and", "all", "previous", "original", "keep", "các", "phần", "hàm", "mã", "lớp", "tệp", "nội",
+        "dung", "đoạn", "dòng", "của", "còn", "lại", "giữ", "nguyên", "như", "cũ", "trên", "dưới", "bên", "ở", "đây", "khác", "không", "đổi", "thay", "gì", "này", "và", "vẫn", "được", "bản", "gốc", "trước", "đó", "phía", "sau",
+        "your", "html", "css", "js", "jsx", "config", "settings", "route", "routes", "handler", "props", "state", "variables", "fields", "style", "rules", "test", "case", "cases", "app", "chương", "trình", "trang", "đã", "có", "biến",
+        "cấu", "hình",
+    ];
     for line in new.lines() {
         let t = line.trim();
         if t.len() > 120 || !(t.contains("...") || t.contains('…')) {
@@ -1062,11 +1072,25 @@ pub fn omission(new: &str, old: &str, hay: &str) -> Option<String> {
         let body = t.trim_start_matches(['/', '#', '*', '-', '<', '!', ';', '(', '{', '%', ' ']);
         let marked = body.len() < t.len();
         let low = body.to_lowercase();
-        // "// ... rest of the code" or "# existing code ...", not "# wait for the remaining tasks...".
+        let end = low.trim_end_matches(['*', '/', '-', '>', '}', ')', '%', ' ']);
+        let comment = ["//", "/*", "<!--", "{/*"].iter().any(|m| t.starts_with(m)) && (end.ends_with("...") || end.ends_with('…'));
+        // "// ... rest of the code" or "# existing code ...", not "# wait for the remaining tasks...",
+        // "// keep the socket open while typing..." or an item of a list.
         let stands_for = if body.starts_with("...") || body.starts_with('…') {
             PHRASES.iter().any(|p| low.contains(p))
         } else {
-            PHRASES.iter().any(|p| low.trim_start_matches("the ").starts_with(p))
+            !t.starts_with("- ")
+                && PHRASES.iter().any(|p| {
+                    let Some(rest) = low.trim_start_matches("the ").strip_prefix(p) else { return false };
+                    // ("existing imports")
+                    let rest = rest.strip_prefix('s').unwrap_or(rest);
+                    let words = || rest.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+                    // "rest of the UserService class ..." has a name in it.
+                    let named = *p == "rest of" && words().any(|w| matches!(w, "class" | "function" | "method" | "component" | "module" | "file"));
+                    // A comment that breaks off there may name what it stands for: "remaining menu items ...".
+                    let names = comment && !matches!(*p, "keep the" | "giữ nguyên" | "không đổi") && !rest.contains(|c: char| c.is_numeric() || ",:;=+(".contains(c));
+                    words().filter(|w| !WORDS.contains(w)).count() <= if names { 2 } else { usize::from(named) }
+                })
         };
         if marked && stands_for && !old.contains(t) && !hay.contains(t) {
             return Some(t.to_string());
@@ -1323,6 +1347,46 @@ mod tests {
         assert!(omission("  # ... existing code ...\n", "", "").is_some());
         assert!(omission("// … phần còn lại giữ nguyên", "", "").is_some());
         assert!(omission("/* ... unchanged ... */", "", "").is_some());
+        for gone in ["# existing code ...", "// The rest of the code...", "// rest of the UserService class ...", "<!-- remaining sections unchanged ... -->", "// keep the existing methods as is...", "{/* Phần còn lại của file giữ nguyên… */}", "# Giữ nguyên các hàm khác ...", "// ... omitted for brevity"] {
+            assert!(omission(gone, "", "").is_some(), "{gone}");
+        }
+        // More than one of what is left out, and what it belongs to.
+        for gone in [
+            "// existing imports...",
+            "# existing methods ...",
+            "/* existing contents ... */",
+            "<!-- rest of the HTML ... -->",
+            "/* rest of the CSS ... */",
+            "// rest of your code ...",
+            "# rest of the config ...",
+            "// remaining routes ...",
+            "// Rest of the routes stay the same ...",
+            "{/* remaining menu items ... */}",
+            "<!-- Rest of the order form… -->",
+            "# remaining test cases ...",
+            "# Phần còn lại của chương trình giữ nguyên ...",
+            "<!-- Phần còn lại của trang giữ nguyên ... -->",
+            "// giữ nguyên các route cũ...",
+        ] {
+            assert!(omission(gone, "", "").is_some(), "{gone}");
+        }
+        for meant in [
+            "- Không đổi trả hàng giảm giá, hàng khuyến mãi...",
+            "* Giữ nguyên giá cho khách quen…",
+            "* Không đổi trả...",
+            "- Giữ nguyên...",
+            "// Keep the socket open while typing...",
+            "// Keep the button disabled...",
+            "// Giữ nguyên giá gốc...",
+            "// remaining = total - used...",
+            "// Remaining tries: three...",
+            "// Existing code calls this with null, so it may be empty...",
+            "# Remaining stock: 12, 7, 3...",
+            "# The rest of the day...",
+            "## Phần còn lại của tháng 12…",
+        ] {
+            assert!(omission(meant, "", "").is_none(), "{meant}");
+        }
         for fine in ["print(\"loading the rest of it...\")", "let rest = [...existing code];", "// see the docs...", "const a = {...rest};", "# the remaining files", "# wait for the remaining tasks..."] {
             assert!(omission(fine, "", "").is_none(), "{fine}");
         }

@@ -293,7 +293,7 @@ impl DbStore {
         broken && self.drop_index()
     }
 
-    fn drop_index(&self) -> bool {
+    pub(crate) fn drop_index(&self) -> bool {
         if !self.indexed.replace(false) {
             return false;
         }
@@ -550,7 +550,7 @@ mod tests {
         }
         {
             let d = db.lock().unwrap();
-            d.fork_session("websocket:a", "websocket:b", 0, None).unwrap();
+            d.fork_session("websocket:a", "websocket:b", Some(50), None).unwrap();
             d.truncate_from_time("websocket:b", 30).unwrap();
             d.conn.execute("UPDATE rs_messages SET content = 'đổi thành mùa hè' WHERE session_key = 'websocket:b' AND created_at_ms = 0", []).unwrap();
         }

@@ -33,6 +33,8 @@ pub struct ChannelsPage {
     statuses_at: Option<Instant>,
     pairing: Value,
     approved: Vec<(String, String)>,
+    /// The last code was approved after it had expired: what to say about that.
+    expired: Option<String>,
     /// channel → result line of the last check/save (written by tasks).
     notes: Arc<Mutex<HashMap<String, String>>>,
     /// channel → text typed for a sign-in code prompt.
@@ -135,6 +137,12 @@ fn state_text<'a>(t: &'a Tr, s: ChannelState) -> &'a str {
     }
 }
 
+/// Said when a pairing request is approved after its code has expired.
+pub fn expired_text(t: &Tr, request: &Value) -> String {
+    let field = |k: &str| request[k].as_str().unwrap_or("");
+    t.pairing_expired.replace("{code}", field("code")).replace("{sender}", field("sender_id")).replace("{channel}", field("channel"))
+}
+
 fn section(cfg: &Config, name: &str) -> Map<String, Value> {
     cfg.channels.get(name).and_then(Value::as_object).cloned().unwrap_or_default()
 }
@@ -208,6 +216,10 @@ impl ChannelsPage {
         let title = if requests.is_empty() { t.pairing.to_string() } else { format!("{} ({})", t.pairing, requests.len()) };
         crate::style::card(ui, |ui| crate::style::collapsing(RichText::new(title).family(crate::style::sb())).id_salt("pairing").default_open(!requests.is_empty()).show(ui, |ui| {
             ui.label(RichText::new(t.pairing_help).small().weak());
+            if let Some(text) = &self.expired {
+                let warn = style::palette(ui).warn;
+                ui.label(RichText::new(text).color(warn));
+            }
             if requests.is_empty() {
                 ui.label(RichText::new(t.no_pending).weak());
             }
@@ -220,11 +232,12 @@ impl ChannelsPage {
                     ui.label(RichText::new(code).monospace().strong());
                     ui.label(format!("{ch} · {who}"));
                     if ui.button(t.approve).clicked() {
-                        let _ = punibot_core::pairing::approve_code(code);
+                        self.expired = punibot_core::pairing::approve_code(code).err().map(|_| expired_text(t, r));
                         changed = true;
                     }
                     if ui.button(t.deny).clicked() {
                         let _ = punibot_core::pairing::deny_code(code);
+                        self.expired = None;
                         changed = true;
                     }
                 });

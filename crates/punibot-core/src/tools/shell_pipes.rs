@@ -31,7 +31,9 @@ pub fn keep_codes(cmd: &str) -> (&'static str, Cow<'_, str>) {
     // Bash's own switch.
     let plain: String = code.iter().collect();
     let found = if l.whole && !cmd.contains("PIPESTATUS") && !traces(&plain) { pipelines(&code) } else { None };
-    let Some(found) = found else { return ("set -o pipefail", Cow::Borrowed(cmd)) };
+    let Some(mut found) = found else { return ("set -o pipefail", Cow::Borrowed(cmd)) };
+    // (Behind a here-document without a proper end all is its text.)
+    found.retain(|p| p.to <= l.sure);
     if found.is_empty() {
         return ("", Cow::Borrowed(cmd));
     }
@@ -600,6 +602,7 @@ mod tests {
             ("out=\"$(npm test | tail -3)\"; echo \"$out\"", "out=\"$({ npm test | tail -3; __pipe ${PIPESTATUS[0]} ${PIPESTATUS[1]}; })\"; echo \"$out\""),
             ("(cd web && npm test) 2>&1 | tail -3", "{ (cd web && npm test) 2>&1 | tail -3; __pipe ${PIPESTATUS[0]} ${PIPESTATUS[1]}; }"),
             ("npm test |\n  tail -3\necho x", "{ npm test |\n  tail -3; __pipe ${PIPESTATUS[0]} ${PIPESTATUS[1]}; }\necho x"),
+            ("npm test 2>&1 |\\\ntail -3\necho x", "{ npm test 2>&1 |\\\ntail -3; __pipe ${PIPESTATUS[0]} ${PIPESTATUS[1]}; }\necho x"),
             ("cat <<EOF | node - | tail -1\na | b\nEOF\nls | head", "{ cat <<EOF | node - | tail -1; __pipe ${PIPESTATUS[1]} ${PIPESTATUS[2]}; }\na | b\nEOF\nls | head"),
             ("curl -s x | head -c 9 && echo y", "{ curl -s x | head -c 9; __pipe ${PIPESTATUS[0]/#23/0} ${PIPESTATUS[1]}; } && echo y"),
             ("npm test | while read l; do echo \"$l\"; done; ls", "{ npm test | while read l; do echo \"$l\"; done; __pipe ${PIPESTATUS[0]} ${PIPESTATUS[1]}; }; ls"),

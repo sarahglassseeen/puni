@@ -7,10 +7,12 @@
 //! When in doubt something stays: a line too much costs a few tokens, a missing
 //! one gives a wrong answer.
 
+use regex::Regex;
 use reqwest::Url;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::sync::LazyLock;
 
 use super::words::words;
 
@@ -495,15 +497,17 @@ impl<'a> Tree<'a> {
 
 /// Class and id words of things around the content.
 const AROUND: &[&str] = &[
-    "ad", "ads", "advert", "advertisement", "advertising", "adsbygoogle", "sponsor", "sponsored", "promo", "promotion", "newsletter", "subscribe", "subscription", "signup", "share", "sharing", "sharedaddy", "addtoany",
+    "ad", "ads", "advert", "advertisement", "advertising", "adsbygoogle", "sponsor", "sponsored", "newsletter", "subscribe", "signup", "share", "sharing", "sharedaddy", "addtoany",
     "social", "breadcrumb", "pagination", "pager", "sidebar", "navbar", "navigation", "nav", "navbox", "masthead", "popup", "modal", "overlay", "tooltip", "toast", "skip", "editsection", "catlink", "printfooter",
     "backlink", "noprint",
 ];
 /// Words of things that are around the content only when they are full of links.
 const PERHAPS: &[&str] = &[
     "related", "recommended", "recommendation", "recommend", "popular", "trending", "latest", "menu", "toc", "tag", "category", "widget", "banner", "footer", "header", "topbar", "toolbar", "language", "locale", "search",
-    "dropdown",
+    "dropdown", "promo", "promotion", "subscription",
 ];
+/// Words of boxes that want something of the reader: a price in them is bait.
+const ASKING: &[&str] = &["newsletter", "subscribe", "signup"];
 const CONSENT: &[&str] = &["cookie", "consent", "gdpr", "ccpa", "onetrust", "didomi", "cookiebot", "usercentrics", "iubenda", "osano"];
 /// Classes of text that is only for screen readers or never shown.
 const HIDING: &[&str] = &["sr-only", "visually-hidden", "visuallyhidden", "screen-reader-text", "screen-reader-only", "offscreen", "hidden", "d-none", "is-hidden", "u-hidden", "no-print", "print-only"];
@@ -546,6 +550,14 @@ impl Mark {
 struct Page<'a> {
     tree: Tree<'a>,
     marks: Vec<Mark>,
+    /// The first words of what [`Self::clear`] took out only for its name.
+    left_out: Vec<String>,
+}
+
+/// An amount of money, or a percentage.
+fn costs(text: &str) -> bool {
+    static MONEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\d\s?(?:đ|vnđ|vnd|đồng|triệu|nghìn|ngàn|tỷ|usd|eur)\b|\d\s?[₫$€£¥%]|[₫$€£¥]\s?\d").expect("pattern"));
+    MONEY.is_match(text)
 }
 
 fn visible_len(text: &str) -> u32 {
@@ -665,7 +677,7 @@ impl<'a> Page<'a> {
 
     fn new(html: &'a str, gentle: bool) -> Page<'a> {
         let tree = Tree::parse(html);
-        let mut p = Page { marks: vec![Mark::default(); tree.nodes.len()], tree };
+        let mut p = Page { marks: vec![Mark::default(); tree.nodes.len()], tree, left_out: Vec::new() };
         for i in 1..p.tree.nodes.len() {
             let up = p.marks[p.tree.nodes[i].parent];
             let name = p.tree.name(i);
@@ -683,6 +695,24 @@ impl<'a> Page<'a> {
         p
     }
 
+    /// The text below `at` that can be seen, in one line.
+    fn seen_text(&self, at: usize) -> String {
+        let mut out = String::new();
+        let mut todo = vec![at];
+        while let Some(n) = todo.pop().filter(|_| out.len() < 20_000) {
+            if self.marks[n].dead {
+                continue;
+            }
+            if let What::Text(s) = &self.tree.nodes[n].what {
+                out.push_str(&entities(s));
+                out.push(' ');
+            }
+            let kids: Vec<usize> = self.tree.kids(n).collect();
+            todo.extend(kids.into_iter().rev());
+        }
+        one_line(&out)
+    }
+
     /// Takes out what stands around the content: navigation, banners, share buttons.
     fn clear(&mut self) {
         let total = self.marks[0].len.max(1);
@@ -697,6 +727,12 @@ impl<'a> Page<'a> {
             }
             if !self.is_around(i, &m, total) {
                 continue;
+            }
+            // (Nobody misses what stands in the usual places, or asks about cookies.)
+            let by_name = m.prose() >= 60 && !matches!(name, "nav" | "footer" | "header" | "aside" | "form") && self.tree.attr(i, "role").is_none() && !self.has_word(i, CONSENT);
+            let text = if by_name { self.seen_text(i) } else { String::new() };
+            if !text.is_empty() && !text.to_lowercase().contains("cookie") {
+                self.left_out.push(text.chars().take(60).collect::<String>().trim_end().to_string());
             }
             self.marks[i].dead = true;
             // "Similar threads" says nothing without its list.
@@ -750,7 +786,11 @@ impl<'a> Page<'a> {
             return true;
         }
         let block = is_block(name) || name.contains('-');
-        (block || m.len < 40) && edge(AROUND) && (m.prose() < 600 || m.density() > 0.5) && !(m.heading && m.prose() > 250) || block && crowded && any(PERHAPS)
+        let named = (block || m.len < 40) && edge(AROUND) && (m.prose() < 600 || m.density() > 0.5) && !(m.heading && m.prose() > 250);
+        // What something costs is what the page was opened for, also in a
+        // `product-sidebar` or a `share-price`.
+        let price = named && !crowded && m.inputs == 0 && !any(ASKING) && costs(&self.seen_text(i));
+        named && !price || block && crowded && any(PERHAPS)
     }
 
     fn ancestor(&self, a: usize, b: usize) -> usize {
@@ -1484,6 +1524,8 @@ pub struct HtmlPage {
     pub needs_script: bool,
     /// A feed the page names.
     pub feed: Option<String>,
+    /// How what was left out for its name alone begins.
+    pub left_out: Vec<String>,
 }
 
 fn one_line(s: &str) -> String {
@@ -1559,12 +1601,14 @@ pub fn read(html: &str, address: &Url, plain: bool) -> HtmlPage {
     let root = page.root();
     page.drop_menus(root);
     out.text = write(&page, root);
+    out.left_out = std::mem::take(&mut page.left_out);
     // Too much was taken out: once more, and only what is hidden goes.
     let seen = visible_len(&out.text);
     if seen < 300 {
         let all = Page::new(html, true);
         if all.marks[0].len > seen * 2 + 100 {
             out.text = write(&all, 0);
+            out.left_out.clear();
         }
     }
     let seen = visible_len(&out.text);
@@ -1818,6 +1862,20 @@ mod tests {
         let filler = "The share of every maker is counted in units sold. ".repeat(12);
         let html = format!("<main><p>{filler}</p><div class=\"market-share-table\"><p>Acme 41 percent</p></div><div class=\"cmp-text\"><p>Component text</p></div><div class=\"post category-social-media\"><p>A post</p></div><div class=\"share-bar\"><p>Share this</p></div></main>");
         check(&md(&html), &["Acme 41 percent", "Component text", "A post"], &["Share this"]);
+    }
+
+    /// The price of today often stands in a box called "promo".
+    #[test]
+    fn prices_and_plans_stay_whatever_their_boxes_are_called() {
+        let filler = "Áo thun cổ tròn, vải cotton dày, giặt máy được, có năm màu và bốn cỡ. ".repeat(8);
+        let sell = "<span class=\"old-price\">200.000đ</span><span class=\"promo-price\">150.000đ</span><div class=\"share-price\"><b>25</b><sup>$</sup></div><div class=\"product-sidebar\"><p>Trả góp 0%</p></div><ul class=\"promotion-list\"><li>Tặng kèm túi vải</li></ul><div class=\"subscription-plans\"><p>Gói năm: mười hai tháng</p></div>";
+        let around = "<div class=\"newsletter\"><p>Giảm 10% khi đăng ký nhận tin</p></div><div class=\"share\"><a href=\"/a\">Facebook</a> <a href=\"/b\">Zalo</a></div><div class=\"popup\"><p>Tải ứng dụng của cửa hàng để nhận thông báo về các đợt hàng mới và mẹo giữ áo luôn đẹp như ngày đầu</p></div>";
+        let p = page(&format!("<html><body><main><h1>Áo thun</h1>{sell}<p>{filler}</p>{around}</main></body></html>"));
+        check(&p.text, &["200.000đ", "150.000đ", "25", "Trả góp 0%", "Tặng kèm túi vải", "Gói năm"], &["Giảm 10%", "Facebook", "Zalo", "Tải ứng dụng"]);
+        assert_eq!(p.left_out, ["Tải ứng dụng của cửa hàng để nhận thông báo về các đợt hàng"]);
+        for (text, is) in [("150.000 đ", true), ("Đ 5 điểm", false), ("$ 20", true), ("20 USD", true), ("trang 5", false), ("5 triệu", true)] {
+            assert_eq!(costs(text), is, "{text}");
+        }
     }
 
     #[test]

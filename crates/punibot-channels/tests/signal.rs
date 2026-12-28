@@ -145,6 +145,7 @@ async fn signal_end_to_end() {
     let root = std::env::temp_dir().join(format!("punibot-signal-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(root.join("workspace")).unwrap();
     std::env::set_var("PUNIBOT_HOME", root.join("home"));
+    punibot_core::island::set_lang("en");
     let llm_log: Log = Arc::default();
     let rpc: Log = Arc::default();
     let (events, _) = broadcast::channel(16);
@@ -218,6 +219,22 @@ async fn signal_end_to_end() {
     channels::send_outbound(&state, "signal", "grp==", "ping", &[], &[]).await.unwrap();
     let last = sends(&rpc.lock().unwrap()).last().cloned().unwrap();
     assert_eq!(last, json!({ "message": "ping", "groupId": "grp==" }));
+
+    // The stranger's code is not approved by the group that was let in as a
+    // whole, but by a person the owner named (without the `+`), in private.
+    let waiting = punibot_core::pairing::list_payload();
+    let code = waiting["requests"][0]["code"].as_str().unwrap().to_string();
+    let approve = format!("/pairing approve {code}");
+    let before = sends(&rpc.lock().unwrap()).len();
+    events.send(envelope("+15550003", json!({ "timestamp": 5, "message": approve, "groupInfo": group }))).unwrap();
+    let log = wait_for(&rpc, "the answer in the group", |l| sends(l).len() > before).await;
+    let refused = sends(&log)[before]["message"].as_str().unwrap().to_string();
+    assert!(refused.contains("PUNI app") && !refused.contains(&code), "{refused}");
+    assert!(!punibot_core::pairing::is_approved("signal", "+15550003"));
+    events.send(envelope("+15550002", json!({ "timestamp": 6, "message": approve }))).unwrap();
+    let log = wait_for(&rpc, "the approval", |l| sends(l).len() > before + 1).await;
+    assert!(sends(&log)[before + 1]["message"].as_str().unwrap().contains("approved"));
+    assert!(punibot_core::pairing::is_approved("signal", "+15550003"));
 
     state.channels.stop_all().await;
     let _ = std::fs::remove_dir_all(root);

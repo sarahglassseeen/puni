@@ -115,11 +115,16 @@ async fn agent_turn_streams_runs_a_tool_and_persists() {
 
     let mut deltas = String::new();
     let mut tool_done = false;
+    let mut in_list = false;
     let mut outcome = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while outcome.is_none() {
         let ev = tokio::time::timeout_at(deadline, bus.recv()).await.expect("turn timed out").unwrap();
         if ev.chat_id.as_deref() != Some(chat_id.as_str()) {
+            // The list of chats is read again once the new one is in it.
+            if matches!(ev.parsed(), AgentEvent::SessionsChanged) {
+                in_list |= sessions::list(&state, false).await.iter().any(|s| s.chat_id == chat_id);
+            }
             continue;
         }
         match ev.parsed() {
@@ -136,6 +141,7 @@ async fn agent_turn_streams_runs_a_tool_and_persists() {
     assert_eq!(outcome.as_deref(), Some("completed"));
     assert_eq!(deltas, "Hello world");
     assert!(tool_done, "list_dir should have run");
+    assert!(in_list, "a new chat stands in the list while it works");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
     // Persisted: user, assistant tool call, tool result, final answer.

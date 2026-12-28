@@ -255,6 +255,10 @@ tr_table! {
         memory_dream_help: "Đọc bản ghi của những cuộc trò chuyện đã đóng hoặc đã rút gọn, bổ sung điều còn thiếu và gộp những điều trùng nhau. Gõ /dream để chạy ngay.", "Reads the records of chats that were closed or shortened, adds what is missing and merges what is said twice. Type /dream to run it now.";
         memory_dream_every: "Chạy cách nhau (giờ)", "Hours between runs";
         default_workspace: "Thư mục làm việc mặc định", "Default working folder";
+        default_workspace_help: "Chat mới sẽ làm việc trong thư mục này, ví dụ thư mục dự án của bạn. Để trống thì dùng thư mục riêng của PUNI.", "New chats work in this folder, your project for example. Leave it empty to use PUNI's own folder.";
+        default_workspace_gone: "Không thấy thư mục {x}. Chọn thư mục khác, hoặc để trống ô này.", "There is no folder {x}. Choose another one, or leave the field empty.";
+        own_folder: "Thư mục riêng của PUNI", "PUNI's own folder";
+        own_folder_help: "PUNI giữ trí nhớ, skill, lịch và kế hoạch ở đây. Đổi thư mục làm việc ở trên không đụng tới chúng.", "PUNI keeps its memory, skills, schedules and plans here. Changing the working folder above does not touch them.";
         restrict_default: "Chat mới mặc định ở chế độ giới hạn", "New chats start restricted";
         shell_enabled: "Cho phép agent chạy lệnh shell", "Let the agent run shell commands";
         provider: "Nhà cung cấp", "Provider";
@@ -292,6 +296,11 @@ tr_table! {
         interrupted: "Lượt trả lời trước bị gián đoạn (ứng dụng đã đóng hoặc lỗi).", "The previous reply was interrupted (the app closed or failed).";
         resume: "Tiếp tục", "Continue";
         edit_resend: "Sửa và gửi lại", "Edit and resend";
+        edit_bar: "Đang sửa một tin nhắn cũ. Khi bạn gửi, tin này thay cho tin cũ, và mọi thứ sau tin cũ sẽ bị xoá.", "You are editing an older message. When you send it, it replaces that one, and everything after it is removed.";
+        edit_busy: "PUNI đang làm việc trong chat này nên tin chưa được gửi. Chưa có gì bị xoá; đợi xong rồi gửi lại nhé.", "PUNI is at work in this chat, so this was not sent. Nothing was removed; send it again once the work is done.";
+        edit_gone: "Tin cũ không còn trong chat này nữa nên không có gì bị thay. Chữ của bạn vẫn còn ở dưới; bấm gửi thì nó thành một tin mới.", "The older message is no longer in this chat, so nothing was replaced. Your words are still below; send them to make a new message.";
+        edit_failed: "Chưa gửi được vì PUNI không ghi được dữ liệu trên máy. Tin cũ vẫn còn nguyên; bạn thử gửi lại nhé.", "Not sent: PUNI could not write its data on this computer. The older message is untouched; try sending again.";
+        edit_files_gone: "File không còn trên máy nên không đính kèm lại được: {x}", "No longer on this computer, so not attached again: {x}";
         fork_here: "Tách cuộc trò chuyện từ đây", "Fork chat from here";
         copy: "Sao chép", "Copy";
         notification: "Tin mới từ PUNI", "New message from PUNI";
@@ -432,8 +441,9 @@ tr_table! {
         send_progress: "Gửi chữ model viết trước khi gọi tool", "Send text the model writes before calling tools";
         send_tool_hints: "Gửi dòng tóm tắt mỗi lần gọi tool", "Send a line for each tool call";
         pairing: "Ghép đôi", "Pairing";
-        pairing_help: "Mã hết hạn sau 10 phút. Người đã duyệt có thể nhắn cho bot từ mọi chat riêng trên kênh đó. Họ cũng hỏi được PUNI về những gì nó nhớ và về các chat khác của bạn.", "Codes expire after 10 minutes. Approved people can message the bot from any direct chat on that channel. They can also ask PUNI about what it remembers and about your other chats.";
+        pairing_help: "Mã hết hạn sau 10 phút, mã gửi qua email sau 7 ngày. Người đã duyệt có thể nhắn cho bot từ mọi chat riêng trên kênh đó. Họ cũng hỏi được PUNI về những gì nó nhớ và về các chat khác của bạn.", "Codes expire after 10 minutes, those sent by email after 7 days. Approved people can message the bot from any direct chat on that channel. They can also ask PUNI about what it remembers and about your other chats.";
         no_pending: "Không có yêu cầu nào đang chờ.", "No pending requests.";
+        pairing_expired: "Mã {code} đã hết hạn nên {sender} ({channel}) chưa được duyệt. Khi người đó nhắn lại, PUNI sẽ gửi mã mới và hỏi bạn lần nữa.", "The code {code} has expired, so {sender} ({channel}) was not approved. When they write again, PUNI sends them a new code and asks you again.";
         approve: "Duyệt", "Approve";
         deny: "Từ chối", "Deny";
         approved: "Đã duyệt", "Approved";
@@ -489,7 +499,7 @@ tr_table! {
         coding_approval_help_auto: "Không hỏi, trừ những gì không lấy lại được: git reset --hard, xoá thư mục mã nguồn, sửa cài đặt của PUNI…", "No questions, except for what cannot be undone: git reset --hard, deleting source folders, PUNI's own settings …";
         coding_approval_help_smart: "Lệnh chỉ xem (git status, ls, cargo check…) và sửa file tự chạy. Lệnh khác, CLI lập trình và công cụ MCP có thay đổi gì đó thì hỏi.", "Commands that only look (git status, ls, cargo check …) and file edits run. Other commands, coding CLIs and MCP tools that change something ask.";
         coding_approval_help_ask: "Hỏi trước mọi lệnh, mọi lần sửa file, CLI lập trình và công cụ MCP.", "Every command, file edit, coding CLI and MCP tool asks.";
-        coding_approval_help: "\"Luôn cho phép\" khi được hỏi chỉ áp dụng cho loại lệnh đó (ví dụ cargo test) trong chat đó. Kênh chat và việc chạy nền không có ai để hỏi: chúng tự chạy, còn việc không lấy lại được thì bị từ chối.", "\"Always allow\" covers only that kind of command (cargo test, say) in that chat. Channel chats and background work have nobody to ask: they run by themselves, and what cannot be undone is refused there.";
+        coding_approval_help: "\"Luôn cho phép\" khi được hỏi chỉ áp dụng cho loại lệnh đó (ví dụ cargo test) trong chat đó. Kênh chat và việc theo lịch không có ai để hỏi: chúng tự chạy, còn việc không lấy lại được thì bị từ chối. Câu hỏi 10 phút không ai trả lời thì coi như không cho phép, và PUNI không hỏi nữa cho tới khi bạn nhắn tiếp.", "\"Always allow\" covers only that kind of command (cargo test, say) in that chat. Channel chats and scheduled work have nobody to ask: they run by themselves, and what cannot be undone is refused there. A question nobody answers for 10 minutes counts as a no, and PUNI asks nothing more until you write again.";
         coding_lsp: "Tool lsp: định nghĩa, tham chiếu, lỗi biên dịch qua rust-analyzer, pyright, typescript-language-server, gopls, clangd (nếu đã cài)", "lsp tool: definitions, references, compiler errors through rust-analyzer, pyright, typescript-language-server, gopls, clangd (when installed)";
         coding_checkpoints: "Lưu bản cũ của file trước khi agent sửa (/rewind để quay lại)", "Keep the old version of files before the agent edits them (/rewind to go back)";
         approval_title: "PUNI muốn làm việc này:", "PUNI wants to do this:";
@@ -587,6 +597,7 @@ tr_table! {
         voice_talk: "Nói chuyện với PUNI: nói xong là tự gửi", "Talk to PUNI: sent when you stop talking";
         voice_send_now: "Gửi ngay", "Send now";
         voice_nothing_heard: "Không nghe được gì, thử nói lại nhé.", "Nothing was heard, try again.";
+        voice_unsent: "Phần đã nghe được nằm trong ô nhập, chưa gửi.", "What was understood is in the message box, not sent.";
         stop_speaking: "Dừng đọc", "Stop reading aloud";
         read_aloud: "Đọc to", "Read aloud";
         file_play: "Nghe", "Play";
@@ -705,6 +716,7 @@ tr_table! {
         elapsed_m: "{m} phút {s} giây", "{m}m {s}s";
         jump_latest: "Xuống tin mới nhất", "Jump to latest";
         jump_new: "{n} mới", "{n} new";
+        older_messages: "Xem phần cũ hơn", "Show older messages";
         thought: "Đã suy nghĩ", "Thought";
         thought_for: "Đã suy nghĩ {d}", "Thought for {d}";
         worked_for: "Đã làm {d}", "Worked for {d}";
@@ -719,7 +731,7 @@ tr_table! {
         key_prev_chat: "Chat trước", "Previous chat";
         key_sidebar: "Ẩn / hiện thanh bên", "Show or hide the sidebar";
         key_newline: "Xuống dòng", "New line";
-        key_stop: "Dừng câu trả lời", "Stop the answer";
+        key_stop: "Dừng câu trả lời, hoặc thôi sửa tin cũ", "Stop the answer, or cancel an edit";
         key_last_message: "Lấy lại tin vừa gửi (ô nhập trống)", "Last message again (empty box)";
         chat_more: "Tùy chọn khác", "More actions";
         settings_channels_sub: "Trò chuyện với PUNI qua Telegram, Discord, Slack và các nền tảng khác.", "Talk to PUNI from Telegram, Discord, Slack and other platforms.";
@@ -790,6 +802,7 @@ pub fn all_tables() -> Vec<(&'static str, &'static [(&'static str, &'static str)
         (crate::skills_page::SkillsTr::PREFIX, crate::skills_page::SkillsTr::KEYS),
         (crate::steps::StepsTr::PREFIX, crate::steps::StepsTr::KEYS),
         (crate::rules_page::RulesTr::PREFIX, crate::rules_page::RulesTr::KEYS),
+        (crate::remote_page::RemoteTr::PREFIX, crate::remote_page::RemoteTr::KEYS),
         (crate::crew_page::CrewTr::PREFIX, crate::crew_page::CrewTr::KEYS),
     ]
 }

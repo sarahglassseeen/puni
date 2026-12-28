@@ -54,6 +54,19 @@ fn a_line_falls_into_its_commands() {
     assert_eq!(h.iter().map(|p| (p.text.as_str(), p.then, p.fed.as_str())).collect::<Vec<_>>(), [("python -", Op::And, "open('a'); print(1)\n"), ("git commit -m x", Op::Next, ""), ("echo done", Op::End, "")]);
 }
 
+/// Where its text ends, all who read Bash say the same (`shell_pick::HereDoc`).
+#[test]
+fn the_text_of_a_here_document_is_no_command_of_the_line() {
+    let said = |t: &str| split(t, P).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+    assert_eq!(said("cat > a.sh <<'EOF'\ncat <<X\n  EOF\ngit push\nEOF\nnpm test"), ["cat > a.sh", "npm test"]);
+    assert_eq!(said("cat <<\"my tag\"\nit's\nmy tag\ngit push"), ["cat", "git push"]);
+    assert_eq!(said("echo ${a[1<<1]} $[1<<2]\ngit push"), ["echo ${a[1<<1]} $[1<<2]", "git push"]);
+    assert_eq!(said("(cat <<EOF\nit's\nEOF\n)\ngit push"), ["(cat <<EOF\nit's\nEOF\n)", "git push"]);
+    assert_eq!(said("npm test && git commit -m \"$(cat <<'EOF'\nfix: don't\nEOF\n)\" && git push").len(), 3);
+    // And a backslash joins two lines without a blank.
+    assert_eq!(said("git com\\\nmit -m x"), ["git commit -m x"]);
+}
+
 #[test]
 fn only_its_own_exit_code_says_that_a_check_passed() {
     let lint = |t: &str| runs_command(t, "npm run lint");

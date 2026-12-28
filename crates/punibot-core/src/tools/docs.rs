@@ -2,17 +2,25 @@
 //! `read_file`, `grep` and `web_fetch`. Office files are zip archives of XML
 //! parts; PDF text comes from lopdf.
 
+use lopdf::content::{Content, Operation};
+use lopdf::{Dictionary, Document, Encoding, Object, ObjectId, Stream};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
-use std::time::Instant;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
 
 /// Largest XML part we will inflate from an Office archive (zip-bomb guard).
 const MAX_PART_BYTES: u64 = 64 * 1024 * 1024;
 /// Most text taken out of one workbook.
 const MAX_SHEET_TEXT: usize = 64 * 1024 * 1024;
+/// Characters a row of a table may have on one line.
+const MAX_ROW_CHARS: usize = 2_000;
+/// The locator of a line that says what of a document could not be read.
+pub const INCOMPLETE: &str = "incomplete";
 
 /// One extracted line with a source locator such as `page=3,line=2`,
 /// `sheet='Data',row=7` or `slide=2`.
@@ -29,6 +37,11 @@ impl DocLine {
     /// The line as it is read.
     pub fn shown(&self) -> String {
         format!("{}{}", self.front, self.text)
+    }
+
+    /// Tells the reader that something is missing.
+    fn incomplete(what: String) -> Self {
+        DocLine { front: format!("({what})"), locator: INCOMPLETE.into(), ..Default::default() }
     }
 }
 
@@ -64,7 +77,13 @@ pub fn office_kind(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn lines_of(source: Box<dyn Source>, ext: &str) -> Result<Vec<DocLine>, String> {
-    let mut zip = zip::ZipArchive::new(source).map_err(|e| format!("failed to open {}: {e}", ext.to_uppercase()))?;
+    lines_up_to(source, ext, MAX_PART_BYTES)
+}
+
+/// `most`: bytes read of each part.
+fn lines_up_to(source: Box<dyn Source>, ext: &str, most: u64) -> Result<Vec<DocLine>, String> {
+    let zip = zip::ZipArchive::new(source).map_err(|e| format!("failed to open {}: {e}", ext.to_uppercase()))?;
+    let mut zip = Zip { zip, most };
     match ext {
         "docx" => docx_lines(&mut zip),
         "xlsx" => xlsx_lines(&mut zip),
@@ -76,13 +95,32 @@ fn lines_of(source: Box<dyn Source>, ext: &str) -> Result<Vec<DocLine>, String> 
 /// A file on disk, or bytes in memory.
 trait Source: Read + Seek {}
 impl<T: Read + Seek> Source for T {}
-type Zip = zip::ZipArchive<Box<dyn Source>>;
+struct Zip {
+    zip: zip::ZipArchive<Box<dyn Source>>,
+    most: u64,
+}
 
-fn read_part(zip: &mut Zip, name: &str) -> Option<String> {
-    let f = zip.by_name(name).ok()?;
-    let mut s = String::new();
-    f.take(MAX_PART_BYTES).read_to_string(&mut s).ok()?;
-    Some(s)
+/// A part of the archive, and whether that is all of it: what is too long or
+/// damaged is read as far as it goes.
+fn read_part(zip: &mut Zip, name: &str) -> Option<(String, bool)> {
+    let most = zip.most;
+    let f = zip.zip.by_name(name).ok()?;
+    let mut bytes = Vec::new();
+    let read = f.take(most.saturating_add(1)).read_to_end(&mut bytes);
+    if read.is_err() && bytes.is_empty() {
+        return None;
+    }
+    let whole = read.is_ok() && bytes.len() as u64 <= most;
+    bytes.truncate(usize::try_from(most).unwrap_or(usize::MAX));
+    let text = String::from_utf8(bytes).unwrap_or_else(|e| {
+        // The cut may lie inside a letter.
+        let (good, mut bytes) = (e.utf8_error().valid_up_to(), e.into_bytes());
+        if !whole && bytes.len() - good < 4 {
+            bytes.truncate(good);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    Some((text, whole))
 }
 
 fn local(name: &[u8]) -> &[u8] {
@@ -96,67 +134,193 @@ fn attr(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
     e.attributes().flatten().find(|a| a.key.as_ref() == key || local(a.key.as_ref()) == key).and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
 }
 
-/// Paragraph texts from a WordprocessingML/DrawingML part: `para` is the
-/// paragraph element's local name (`p`), `text` the run text (`t`).
-fn paragraphs(xml: &str) -> Vec<String> {
+/// What is open at a place of a document, from the outside in: a paragraph may
+/// hold a text box with paragraphs of its own, and a cell a whole table.
+enum Open {
+    /// `run`: inside a piece of text. (Outside of one a `tab` is a tab stop.)
+    Para { text: String, run: bool },
+    /// Its number in the document, and its rows so far.
+    Table { no: usize, rows: usize },
+    Row(Vec<Cell>),
+    Cell(Cell),
+}
+
+#[derive(Default)]
+struct Cell {
+    lines: Vec<String>,
+    /// Columns it covers besides its own.
+    more: usize,
+    /// It goes on from the cell above it.
+    above: bool,
+}
+
+impl Open {
+    /// How the innermost cell or row is laid out.
+    fn layout(open: &mut [Open], e: &quick_xml::events::BytesStart) {
+        let columns = || attr(e, b"val").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(100);
+        match (open.last_mut(), local(e.name().as_ref())) {
+            (Some(Open::Cell(c)), b"gridSpan") => c.more = columns().saturating_sub(1),
+            (Some(Open::Cell(c)), b"vMerge") => c.above = attr(e, b"val").is_none_or(|v| v == "continue"),
+            (Some(Open::Row(cells)), b"gridBefore") => cells.extend((0..columns()).map(|_| Cell::default())),
+            _ => {}
+        }
+    }
+
+    /// Adds to the text of the paragraph that is open.
+    fn say(open: &mut [Open], what: &str) {
+        if let Some(Open::Para { text, .. }) = open.last_mut() {
+            text.push_str(what);
+        }
+    }
+}
+
+/// The lines of a row of a table: one, with its cells parted by ` | `, so that
+/// a value stays under its heading and an empty cell is seen. (A single cell is
+/// a frame around text, and a row with very much text gives its cells lines of
+/// their own.)
+fn row_lines(cells: Vec<Cell>) -> Vec<String> {
+    let size: usize = cells.iter().flat_map(|c| &c.lines).map(|l| l.chars().count()).sum();
+    if size == 0 {
+        return Vec::new();
+    }
+    if cells.len() == 1 {
+        return cells.into_iter().flat_map(|c| c.lines).collect();
+    }
+    if size > MAX_ROW_CHARS {
+        let (mut column, mut out) = (1, Vec::new());
+        for c in cells {
+            out.extend(c.lines.into_iter().enumerate().map(|(i, l)| if i == 0 { format!("[column {column}] {l}") } else { l }));
+            column += 1 + c.more;
+        }
+        return out;
+    }
+    let mut row: Vec<String> = Vec::new();
+    for c in cells {
+        row.push(if c.above && c.lines.is_empty() { "(as above)".into() } else { c.lines.join(" / ") });
+        row.extend((0..c.more).map(|_| String::new()));
+    }
+    vec![row.join(" | ").trim_end().to_string()]
+}
+
+/// The lines of a WordprocessingML/DrawingML part with their places in tables
+/// (`table=1,row=2`, else empty), and whether all of it could be read:
+/// paragraphs (`p`), their text (`t`) and the rows of tables (`tbl`, `tr`, `tc`).
+fn paragraphs(xml: &str) -> (Vec<(String, String)>, bool) {
+    /// Lines go into the cell they stand in, else into the document.
+    fn keep(open: &mut [Open], out: &mut Vec<(String, String)>, lines: impl Iterator<Item = String>, place: &str) {
+        match open.iter_mut().rev().find_map(|o| if let Open::Cell(c) = o { Some(c) } else { None }) {
+            Some(c) => c.lines.extend(lines.filter(|l| !l.trim().is_empty())),
+            None => out.extend(lines.map(|l| (l, place.to_string()))),
+        }
+    }
     let mut reader = Reader::from_str(xml);
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut open: Vec<Open> = Vec::new();
+    let mut tables = 0;
     let mut in_text = false;
-    let mut in_para = false;
-    loop {
+    let whole = loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
-                b"p" => {
-                    in_para = true;
-                    cur.clear();
+                b"p" => open.push(Open::Para { text: String::new(), run: false }),
+                b"tbl" => {
+                    tables += 1;
+                    open.push(Open::Table { no: tables, rows: 0 });
+                }
+                b"tr" => open.push(Open::Row(Vec::new())),
+                b"tc" => open.push(Open::Cell(Cell { above: attr(&e, b"vMerge").is_some_and(|v| v == "1" || v == "true"), ..Default::default() })),
+                b"r" => {
+                    if let Some(Open::Para { run, .. }) = open.last_mut() {
+                        *run = true;
+                    }
                 }
                 b"t" => in_text = true,
-                _ => {}
+                b"br" | b"cr" => Open::say(&mut open, "\n"),
+                // The same once more, for programs that do not know the first way.
+                b"Fallback" => _ = reader.read_to_end(e.name()),
+                _ => Open::layout(&mut open, &e),
             },
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
-                b"tab" => cur.push('\t'),
-                b"br" | b"cr" => cur.push('\n'),
-                _ => {}
+                b"tab" | b"ptab" if matches!(open.last(), Some(Open::Para { run: true, .. })) => Open::say(&mut open, "\t"),
+                b"br" | b"cr" => Open::say(&mut open, "\n"),
+                b"noBreakHyphen" => Open::say(&mut open, "-"),
+                b"tc" => {
+                    if let Some(Open::Row(cells)) = open.last_mut() {
+                        cells.push(Cell::default());
+                    }
+                }
+                _ => Open::layout(&mut open, &e),
             },
             Ok(Event::Text(t)) if in_text => {
                 if let Ok(s) = t.unescape() {
-                    cur.push_str(&s);
+                    Open::say(&mut open, &s);
                 }
             }
             Ok(Event::End(e)) => match local(e.name().as_ref()) {
                 b"t" => in_text = false,
-                b"p" if in_para => {
-                    in_para = false;
-                    for l in cur.split('\n') {
-                        out.push(l.trim_end().to_string());
+                b"r" => {
+                    if let Some(Open::Para { run, .. }) = open.last_mut() {
+                        *run = false;
                     }
-                    cur.clear();
                 }
+                // (Each of these was opened, and what was opened in it is closed.)
+                b"p" | b"tbl" | b"tr" | b"tc" => match open.pop() {
+                    Some(Open::Para { text, .. }) => keep(&mut open, &mut out, text.split('\n').map(|l| l.trim_end().to_string()), ""),
+                    Some(Open::Cell(c)) => {
+                        if let Some(Open::Row(cells)) = open.last_mut() {
+                            cells.push(c);
+                        }
+                    }
+                    Some(Open::Row(cells)) => {
+                        let place = match open.last_mut() {
+                            Some(Open::Table { no, rows }) => {
+                                *rows += 1;
+                                format!("table={no},row={rows}")
+                            }
+                            _ => String::new(),
+                        };
+                        keep(&mut open, &mut out, row_lines(cells).into_iter(), &place);
+                    }
+                    Some(Open::Table { .. }) | None => {}
+                },
                 _ => {}
             },
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break true,
+            Err(_) => break false,
             _ => {}
         }
+    };
+    // What was still open when the text broke off.
+    for o in open {
+        let lines = match o {
+            Open::Para { text, .. } => vec![text],
+            Open::Cell(c) => c.lines,
+            Open::Row(cells) => row_lines(cells),
+            Open::Table { .. } => continue,
+        };
+        out.extend(lines.into_iter().map(|l| (l, String::new())));
     }
-    out
+    (out, whole)
 }
 
 fn docx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
-    let xml = read_part(zip, "word/document.xml").ok_or("missing word/document.xml")?;
+    let (xml, whole) = read_part(zip, "word/document.xml").ok_or("missing word/document.xml")?;
+    let (lines, read) = paragraphs(&xml);
     let mut out = Vec::new();
-    for (i, p) in paragraphs(&xml).into_iter().enumerate() {
+    for (i, (p, place)) in lines.into_iter().enumerate() {
         if p.trim().is_empty() {
             continue;
         }
-        out.push(DocLine { text: p, locator: format!("paragraph={}", i + 1), ..Default::default() });
+        out.push(DocLine { text: p, locator: if place.is_empty() { format!("paragraph={}", i + 1) } else { place }, ..Default::default() });
+    }
+    if !(whole && read) {
+        out.push(DocLine::incomplete("The document goes on here, but the rest of it is too long or damaged and was not read".into()));
     }
     Ok(out)
 }
 
 fn pptx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
-    let mut slides: Vec<(u32, String)> = (0..zip.len())
-        .filter_map(|i| zip.name_for_index(i).map(str::to_string))
+    let mut slides: Vec<(u32, String)> = (0..zip.zip.len())
+        .filter_map(|i| zip.zip.name_for_index(i).map(str::to_string))
         .filter_map(|n| {
             let num = n.strip_prefix("ppt/slides/slide")?.strip_suffix(".xml")?.parse::<u32>().ok()?;
             Some((num, n))
@@ -165,12 +329,16 @@ fn pptx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
     slides.sort();
     let mut out = Vec::new();
     for (num, name) in slides {
-        let Some(xml) = read_part(zip, &name) else { continue };
+        let (xml, whole) = read_part(zip, &name).unwrap_or_default();
         out.push(DocLine { text: format!("--- Slide {num} ---"), locator: format!("slide={num}"), ..Default::default() });
-        for p in paragraphs(&xml) {
+        let (lines, read) = paragraphs(&xml);
+        for (p, place) in lines {
             if !p.trim().is_empty() {
-                out.push(DocLine { text: p, locator: format!("slide={num}"), ..Default::default() });
+                out.push(DocLine { text: p, locator: format!("slide={num}{}{place}", if place.is_empty() { "" } else { "," }), ..Default::default() });
             }
+        }
+        if !(whole && read) {
+            out.push(DocLine::incomplete(format!("Slide {num} is too long or damaged and was not read to its end")));
         }
     }
     Ok(out)
@@ -309,7 +477,9 @@ fn col_index(cell_ref: &str) -> usize {
 fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
     // Shared strings.
     let mut shared: Vec<String> = Vec::new();
-    if let Some(xml) = read_part(zip, "xl/sharedStrings.xml") {
+    let mut all_shared = true;
+    if let Some((xml, whole)) = read_part(zip, "xl/sharedStrings.xml") {
+        all_shared = whole;
         let mut reader = Reader::from_str(&xml);
         let (mut cur, mut in_si, mut in_t) = (String::new(), false, false);
         loop {
@@ -322,6 +492,8 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                     b"t" => in_t = true,
                     _ => {}
                 },
+                // The cells count them: an empty one has its number, too.
+                Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"si" => shared.push(String::new()),
                 Ok(Event::Text(t)) if in_si && in_t => {
                     if let Ok(s) = t.unescape() {
                         cur.push_str(&s);
@@ -335,14 +507,18 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                     }
                     _ => {}
                 },
-                Ok(Event::Eof) | Err(_) => break,
+                Ok(Event::Eof) => break,
+                Err(_) => {
+                    all_shared = false;
+                    break;
+                }
                 _ => {}
             }
         }
     }
     // Sheet names in workbook order -> part paths through the relationships.
     let mut rels: HashMap<String, String> = HashMap::new();
-    if let Some(xml) = read_part(zip, "xl/_rels/workbook.xml.rels") {
+    if let Some((xml, _)) = read_part(zip, "xl/_rels/workbook.xml.rels") {
         let mut reader = Reader::from_str(&xml);
         loop {
             match reader.read_event() {
@@ -358,10 +534,10 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
             }
         }
     }
-    let styles = read_part(zip, "xl/styles.xml").map(|x| styles_of(&x)).unwrap_or_default();
+    let styles = read_part(zip, "xl/styles.xml").map(|(x, _)| styles_of(&x)).unwrap_or_default();
     let mut from_1904 = false;
     let mut sheets: Vec<(String, String)> = Vec::new();
-    if let Some(xml) = read_part(zip, "xl/workbook.xml") {
+    if let Some((xml, _)) = read_part(zip, "xl/workbook.xml") {
         let mut reader = Reader::from_str(&xml);
         let mut idx = 0;
         loop {
@@ -384,7 +560,7 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
     let mut out = Vec::new();
     let mut size = 0;
     for (name, part) in sheets {
-        let Some(xml) = read_part(zip, &part) else { continue };
+        let (xml, mut whole) = read_part(zip, &part).unwrap_or_default();
         out.push(DocLine { text: format!("--- Sheet: {name} ---"), locator: format!("sheet={name:?}"), ..Default::default() });
         // Which column is which, once the rows are known.
         let head = out.len();
@@ -452,7 +628,7 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                         let text = match cell_type.as_str() {
                             // Never calculated: a program wrote it, and nobody has opened it since.
                             _ if val.trim().is_empty() && !formula.is_empty() => format!("={formula}"),
-                            "s" => val.trim().parse::<usize>().ok().and_then(|i| shared.get(i).cloned()).unwrap_or_default(),
+                            "s" => val.trim().parse::<usize>().ok().and_then(|i| shared.get(i).cloned()).unwrap_or_else(|| if all_shared { String::new() } else { "[text not read]".into() }),
                             "b" => if val.trim() == "1" { "TRUE".into() } else { "FALSE".into() },
                             "" | "n" => as_shown(&val, styles.get(style).copied().unwrap_or_default(), from_1904),
                             _ => val.clone(),
@@ -472,6 +648,7 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                             let text = row.join("\t");
                             size += text.len();
                             if size > MAX_SHEET_TEXT {
+                                out.push(DocLine::incomplete(format!("The workbook is too long: it was read up to row {row_num} of the sheet {name:?}, and nothing behind that")));
                                 return Ok(out);
                             }
                             widest = widest.max(row.len());
@@ -480,7 +657,11 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                     }
                     _ => {}
                 },
-                Ok(Event::Eof) | Err(_) => break,
+                Ok(Event::Eof) => break,
+                Err(_) => {
+                    whole = false;
+                    break;
+                }
                 _ => {}
             }
         }
@@ -492,6 +673,12 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
             let what = if formulas == 1 { "1 cell holds a formula".to_string() } else { format!("{formulas} cells hold formulas, the first") };
             out.push(DocLine { front: format!("({what}: {f})"), ..Default::default() });
         }
+        if !whole {
+            out.push(DocLine::incomplete(format!("The sheet {name:?} is too long or damaged: its rows behind {row_num} were not read")));
+        }
+    }
+    if !all_shared {
+        out.push(DocLine::incomplete("The texts of this workbook are too long or damaged: cells whose text is missing say [text not read]".into()));
     }
     Ok(out)
 }
@@ -545,19 +732,505 @@ fn unlocked(doc: lopdf::Document) -> Result<lopdf::Document, String> {
     Ok(doc)
 }
 
-/// Text of each page in the range, as `(page_index, text)`.
-pub fn pdf_page_texts(path: &Path, pages: Option<&str>, max_pages: usize) -> Result<(Vec<(usize, String)>, usize), String> {
-    let doc = load_pdf(path)?;
-    let page_nums: Vec<u32> = doc.get_pages().keys().copied().collect();
-    let total = page_nums.len();
-    let (start, end) = parse_page_range(pages, total, max_pages)?;
-    let mut out = Vec::new();
-    if total == 0 {
-        return Ok((out, 0));
+/// A transform as PDF writes it: `[a b c d e f]`.
+type Matrix = [f64; 6];
+const UPRIGHT: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// First `a`, then `b`.
+fn both(a: &Matrix, b: &Matrix) -> Matrix {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
+
+fn moved(x: f64, y: f64, m: &Matrix) -> Matrix {
+    both(&[1.0, 0.0, 0.0, 1.0, x, y], m)
+}
+
+/// How wide the letters of the standard fonts are, which a PDF need not say: from
+/// the blank to `~`, in thousandths of the font size.
+const HELVETICA: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833,
+    722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334,
+    260, 334, 584,
+];
+const HELVETICA_BOLD: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833,
+    722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389,
+    280, 389, 584,
+];
+const TIMES: [u16; 95] = [
+    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889,
+    722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480,
+    200, 480, 541,
+];
+const TIMES_BOLD: [u16; 95] = [
+    250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722, 722, 667, 611, 778, 778, 389, 500, 778, 667, 944,
+    722, 778, 611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333, 278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500, 556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394,
+    220, 394, 520,
+];
+
+/// The same for any letter of a standard font called `name`.
+fn standard_width(c: char, name: &str) -> f64 {
+    let (times, bold) = (name.contains("Times"), name.contains("Bold"));
+    let one = |helvetica: u16, in_times: u16| if times { in_times } else { helvetica };
+    let w = match c {
+        ' '..='~' => {
+            let all = match (times, bold) {
+                (false, false) => &HELVETICA,
+                (false, true) => &HELVETICA_BOLD,
+                (true, false) => &TIMES,
+                (true, true) => &TIMES_BOLD,
+            };
+            all[c as usize - ' ' as usize]
+        }
+        '\u{fb01}' | '\u{fb02}' => one(500, 556),
+        '‘' | '’' => one(222, 333),
+        '“' | '”' => one(333, 444),
+        '•' => 350,
+        '−' => 570,
+        '—' | '…' => 1000,
+        _ => one(556, 500),
+    };
+    f64::from(w) / 1000.0
+}
+
+/// A font as far as its text matters: which letters its codes are, and how far
+/// each of them moves on, in parts of the font size.
+struct PdfFont<'a> {
+    letters: Encoding<'a>,
+    /// Two bytes are one code.
+    pairs: bool,
+    wide: HashMap<u32, f64>,
+    /// The same for runs of codes: first, last, width.
+    runs: Vec<(u32, u32, f64)>,
+    /// For the codes in neither.
+    other: f64,
+    /// The size of its letters, in parts of the font size.
+    em: f64,
+}
+
+impl<'a> PdfFont<'a> {
+    fn of(doc: &'a Document, font: &'a Dictionary) -> Option<Self> {
+        let letters = font.get_font_encoding_with_limit(doc, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE).ok()?;
+        let float = |o: &'a Object| doc.dereference(o).and_then(|(_, o)| o.as_float()).ok().map(f64::from);
+        let number = |d: &'a Dictionary, key: &[u8]| d.get(key).ok().and_then(float);
+        let list = |d: &'a Dictionary, key: &[u8]| d.get_deref(key, doc).and_then(Object::as_array).ok();
+        let name = font.get(b"BaseFont").and_then(Object::as_name).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+        let mut f = PdfFont { letters, pairs: false, wide: HashMap::new(), runs: Vec::new(), other: if name.contains("Courier") { 0.6 } else { 0.5 }, em: 1.0 };
+        let kind = font.get(b"Subtype").and_then(Object::as_name).unwrap_or_default();
+        if kind == b"Type0" {
+            f.pairs = true;
+            f.other = 1.0;
+            let below = list(font, b"DescendantFonts").and_then(|a| doc.dereference(a.first()?).ok()?.1.as_dict().ok());
+            let Some(below) = below else { return Some(f) };
+            if let Some(w) = number(below, b"DW") {
+                f.other = w / 1000.0;
+            }
+            // Only then a code is the number its width is listed under.
+            let same = font.get_deref(b"Encoding", doc).and_then(Object::as_name).is_ok_and(|n| n.starts_with(b"Identity"));
+            let items: &'a [Object] = match list(below, b"W") {
+                Some(w) if same => w,
+                _ => &[],
+            };
+            // `first [w w w]`, or `first last w`.
+            let at = |i: usize| items.get(i).and_then(float);
+            let mut i = 0;
+            while let Some(first) = at(i) {
+                if let Some(Ok((_, Object::Array(each)))) = items.get(i + 1).map(|o| doc.dereference(o)) {
+                    for (n, w) in each.iter().enumerate() {
+                        if let Some(w) = float(w) {
+                            f.wide.insert((first as u32).saturating_add(n as u32), w / 1000.0);
+                        }
+                    }
+                    i += 2;
+                } else {
+                    let (Some(last), Some(w)) = (at(i + 1), at(i + 2)) else { break };
+                    f.runs.push((first as u32, last as u32, w / 1000.0));
+                    i += 3;
+                }
+            }
+            return Some(f);
+        }
+        let own = kind == b"Type3";
+        let unit = list(font, b"FontMatrix").filter(|_| own).and_then(|m| float(m.first()?)).map_or(0.001, f64::abs);
+        let first = number(font, b"FirstChar").unwrap_or(0.0) as u32;
+        for (n, w) in list(font, b"Widths").into_iter().flatten().enumerate().take(256) {
+            if let Some(w) = float(w) {
+                f.wide.insert(first.saturating_add(n as u32), w * unit);
+            }
+        }
+        if own {
+            // Its size says nothing by itself: a letter is about twice as high as wide.
+            let drawn: Vec<f64> = f.wide.values().copied().filter(|w| *w > 0.0).collect();
+            if !drawn.is_empty() {
+                f.em = 2.0 * drawn.iter().sum::<f64>() / drawn.len() as f64;
+            }
+            f.other = f.em / 2.0;
+        } else if f.wide.is_empty() && !name.contains("Courier") {
+            for code in 0..=255u8 {
+                // (An accent makes no letter wider.)
+                if let Some(c) = f.letters.bytes_to_string(&[code]).ok().and_then(|t| t.chars().next()).and_then(|c| std::iter::once(c).nfd().next()) {
+                    f.wide.insert(u32::from(code), standard_width(c, &name));
+                }
+            }
+        }
+        Some(f)
     }
-    for idx in start..=end {
-        let text = doc.extract_text(&[page_nums[idx]]).unwrap_or_default();
-        out.push((idx, text.replace("\r\n", "\n")));
+
+    fn width(&self, code: u32) -> f64 {
+        let listed = self.wide.get(&code).copied().or_else(|| self.runs.iter().find(|(first, last, _)| (*first..=*last).contains(&code)).map(|r| r.2));
+        listed.unwrap_or(self.other)
+    }
+}
+
+/// What the operators of a page have set before a text is drawn.
+#[derive(Clone)]
+struct Drawn<'a> {
+    page: Matrix,
+    font: Option<Rc<PdfFont<'a>>>,
+    size: f64,
+    spacing: f64,
+    word: f64,
+    stretch: f64,
+    leading: f64,
+}
+
+impl Drawn<'_> {
+    fn new() -> Self {
+        Drawn { page: UPRIGHT, font: None, size: 1.0, spacing: 0.0, word: 0.0, stretch: 1.0, leading: 0.0 }
+    }
+}
+
+/// A place on the page where text begins or ends: the direction it runs in, and
+/// how large it is along that and across.
+#[derive(Clone, Copy)]
+struct Spot {
+    x: f64,
+    y: f64,
+    way: (f64, f64),
+    em: f64,
+    high: f64,
+}
+
+/// The text of the pages of a PDF, in the order it is drawn. A PDF has no words
+/// and no lines, only pieces of text with their places: where one begins says
+/// whether it goes on with the word before it, is the next word or cell, or
+/// stands on a new line.
+struct PdfText<'a> {
+    doc: &'a Document,
+    /// The fonts met so far, by where their dictionaries lie.
+    fonts: HashMap<*const Dictionary, Option<Rc<PdfFont<'a>>>>,
+    out: String,
+    /// Where the last text ended.
+    last: Option<Spot>,
+    /// The next text begins a line, wherever it stands.
+    anew: bool,
+    /// The forms being drawn, one inside the other: one may name itself.
+    inside: Vec<*const Stream>,
+    /// How many forms of this page may still be drawn, and how large they may be.
+    forms: usize,
+    bytes: usize,
+    /// Not all of the page was read.
+    left_out: bool,
+    /// The text being drawn is a word in parts, set wide throughout.
+    wide: bool,
+}
+
+impl<'a> PdfText<'a> {
+    fn new(doc: &'a Document) -> Self {
+        PdfText { doc, fonts: HashMap::new(), out: String::new(), last: None, anew: false, inside: Vec::new(), forms: 0, bytes: 0, left_out: false, wide: false }
+    }
+
+    fn page(&mut self, id: ObjectId) -> String {
+        let doc = self.doc;
+        self.out.clear();
+        (self.last, self.anew, self.left_out) = (None, false, false);
+        (self.forms, self.bytes) = (10_000, 64 * 1024 * 1024);
+        let (near, further) = doc.get_page_resources(id).unwrap_or_default();
+        let resources: Vec<&'a Dictionary> = near.into_iter().chain(further.into_iter().filter_map(|r| doc.get_dictionary(r).ok())).collect();
+        match doc.get_page_content_with_limit(id, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE) {
+            Ok(data) => self.walk(&data, &resources, Drawn::new()),
+            Err(_) => self.left_out = true,
+        }
+        self.put_on(id);
+        if self.left_out {
+            self.line("(Not all of this page could be read.)");
+        }
+        std::mem::take(&mut self.out).replace("\r\n", "\n")
+    }
+
+    /// Adds a line of its own.
+    fn line(&mut self, text: &str) {
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+        self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    /// An entry of the resources, those of the innermost form first.
+    fn find(&self, resources: &[&'a Dictionary], kind: &[u8], name: &[u8]) -> Option<&'a Object> {
+        let doc = self.doc;
+        resources.iter().copied().find_map(|r| r.get_deref(kind, doc).ok()?.as_dict().ok()?.get_deref(name, doc).ok())
+    }
+
+    fn font(&mut self, font: &'a Dictionary) -> Option<Rc<PdfFont<'a>>> {
+        let doc = self.doc;
+        self.fonts.entry(font as *const Dictionary).or_insert_with(|| PdfFont::of(doc, font).map(Rc::new)).clone()
+    }
+
+    fn walk(&mut self, data: &[u8], resources: &[&'a Dictionary], mut g: Drawn<'a>) {
+        let mut kept: Vec<Drawn<'a>> = Vec::new();
+        // Where text is drawn next, and where its line began.
+        let (mut at, mut begin) = (UPRIGHT, UPRIGHT);
+        for op in Content::<Vec<Operation>>::decode_iter(data) {
+            let Ok(op) = op else {
+                self.left_out = true;
+                break;
+            };
+            let n = |i: usize| op.operands.get(i).and_then(|o| o.as_float().ok()).map(f64::from);
+            let six = || Some([n(0)?, n(1)?, n(2)?, n(3)?, n(4)?, n(5)?]);
+            let name = || op.operands.first().and_then(|o| o.as_name().ok());
+            match op.operator.as_str() {
+                "q" if kept.len() < 10_000 => kept.push(g.clone()),
+                "Q" => g = kept.pop().unwrap_or(g),
+                "cm" => {
+                    if let Some(m) = six() {
+                        g.page = both(&m, &g.page);
+                    }
+                }
+                "BT" => (at, begin) = (UPRIGHT, UPRIGHT),
+                "Tf" => {
+                    let font = name().and_then(|n| self.find(resources, b"Font", n)).and_then(|o| o.as_dict().ok());
+                    g.font = font.and_then(|f| self.font(f));
+                    g.size = n(1).unwrap_or(g.size);
+                }
+                "Tc" => g.spacing = n(0).unwrap_or(0.0),
+                "Tw" => g.word = n(0).unwrap_or(0.0),
+                "Tz" => g.stretch = n(0).unwrap_or(100.0) / 100.0,
+                "TL" => g.leading = n(0).unwrap_or(0.0),
+                "Td" | "TD" => {
+                    let (x, y) = (n(0).unwrap_or(0.0), n(1).unwrap_or(0.0));
+                    if op.operator == "TD" {
+                        g.leading = -y;
+                    }
+                    begin = moved(x, y, &begin);
+                    at = begin;
+                }
+                "Tm" => {
+                    begin = six().unwrap_or(begin);
+                    at = begin;
+                }
+                "T*" | "'" | "\"" => {
+                    if op.operator == "\"" {
+                        (g.word, g.spacing) = (n(0).unwrap_or(0.0), n(1).unwrap_or(0.0));
+                    }
+                    begin = moved(0.0, -g.leading, &begin);
+                    at = begin;
+                    self.anew = true;
+                    if let Some(Object::String(text, _)) = op.operands.last() {
+                        self.show(&g, &mut at, text);
+                    }
+                }
+                "Tj" | "TJ" => {
+                    for o in &op.operands {
+                        let pieces = if let Object::Array(items) = o { items.as_slice() } else { std::slice::from_ref(o) };
+                        // The parts of a heading keep the spacing between them. Where it
+                        // makes a blank (see `show`), it is taken back behind the letters.
+                        let mut joints = pieces
+                            .windows(3)
+                            .filter_map(|w| match w {
+                                [Object::String(..), back, Object::String(..)] => back.as_float().ok(),
+                                _ => None,
+                            })
+                            .peekable();
+                        self.wide = joints.peek().is_some() && joints.all(|back| f64::from(back) / 1000.0 * g.size < g.spacing / 2.0);
+                        for piece in pieces {
+                            if let Object::String(text, _) = piece {
+                                self.show(&g, &mut at, text);
+                            } else if let Ok(back) = piece.as_float() {
+                                at = moved(-f64::from(back) / 1000.0 * g.size * g.stretch, 0.0, &at);
+                            }
+                        }
+                    }
+                    self.wide = false;
+                }
+                "Do" => {
+                    let form = name().and_then(|n| self.find(resources, b"XObject", n)).and_then(|o| o.as_stream().ok());
+                    if let Some(f) = form.filter(|f| f.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|s| s == b"Form")) {
+                        self.form(f, resources, g.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Draws a text at `at`, which moves on to its end.
+    fn show(&mut self, g: &Drawn<'a>, at: &mut Matrix, bytes: &[u8]) {
+        let Some(font) = &g.font else {
+            self.left_out = true;
+            return;
+        };
+        let size = if font.pairs { 2 } else { 1 };
+        // Ghostscript makes the blank in `. A` with letters set wide apart. (A
+        // whole word set that way is a heading and stays a word.)
+        let loose = !self.wide && bytes.len() <= 3 * size && g.spacing > 0.15 * g.size * font.em;
+        if loose && bytes.len() > size {
+            for code in bytes.chunks(size) {
+                self.show(g, at, code);
+            }
+            return;
+        }
+        let mut far = 0.0;
+        for code in bytes.chunks(size) {
+            far += font.width(code.iter().fold(0, |n, b| n * 256 + u32::from(*b))) * g.size + g.spacing;
+            if code == [32u8] {
+                far += g.word;
+            }
+        }
+        let from = both(at, &g.page);
+        let to = both(&moved((far - if loose { g.spacing } else { 0.0 }) * g.stretch, 0.0, at), &g.page);
+        *at = moved(far * g.stretch, 0.0, at);
+        let mut text = String::new();
+        // (Letters in front of one that has no name count.) There are encodings
+        // nobody here knows, those of older Chinese files for one.
+        if font.letters.write_to_string(bytes, &mut text).is_err() && !bytes.trim_ascii().is_empty() {
+            self.left_out = true;
+        }
+        if text.is_empty() {
+            return;
+        }
+        // (Some fonts call their blank a tab, which parts cells here.)
+        let text = text.replace('\t', " ");
+        let em = g.size * g.stretch * font.em;
+        let (wx, wy) = (em * from[0], em * from[1]);
+        let long = wx.hypot(wy);
+        let (way, em) = if long.is_finite() && long > 1e-9 { ((wx / long, wy / long), long) } else { ((1.0, 0.0), 1.0) };
+        let start = Spot { x: from[4], y: from[5], way, em, high: (g.size * font.em).abs() * from[2].hypot(from[3]) };
+        match self.between(&start) {
+            "\n" if self.out.ends_with('\n') => {}
+            " " if self.out.ends_with(char::is_whitespace) || text.starts_with(char::is_whitespace) => {}
+            s => self.out.push_str(s),
+        }
+        self.out.push_str(&text);
+        self.anew = false;
+        self.last = Some(Spot { x: to[4], y: to[5], ..start });
+    }
+
+    /// What stands between the last text and one that begins at `now`.
+    fn between(&self, now: &Spot) -> &'static str {
+        let Some(last) = &self.last else { return "" };
+        let (dx, dy) = (now.x - last.x, now.y - last.y);
+        let along = dx * now.way.0 + dy * now.way.1;
+        let across = (dx * now.way.1 - dy * now.way.0).abs();
+        let turned = now.way.0 * last.way.0 + now.way.1 * last.way.1 < 0.9;
+        // (Half a letter up or down: a small figure like the one in m².)
+        if self.anew || turned || across > now.high.max(last.high) * 0.5 || along < -now.em.max(last.em) {
+            "\n"
+        } else if along > now.em.max(last.em) * 1.5 {
+            "\t"
+        } else if along > now.em.min(last.em) * 0.15 {
+            " "
+        } else {
+            ""
+        }
+    }
+
+    /// The text of a form: a page laid into this one, a stamp, a field.
+    fn form(&mut self, f: &'a Stream, around: &[&'a Dictionary], mut g: Drawn<'a>) {
+        let doc = self.doc;
+        let me: *const Stream = f;
+        if self.inside.contains(&me) {
+            return;
+        }
+        let data = if self.inside.len() < 20 && self.forms > 0 { f.decompressed_content_with_limit(self.bytes).ok() } else { None };
+        let Some(data) = data else {
+            self.left_out = true;
+            return;
+        };
+        self.forms -= 1;
+        self.bytes = self.bytes.saturating_sub(data.len());
+        let own = f.dict.get_deref(b"Resources", doc).and_then(Object::as_dict).ok();
+        let resources: Vec<&'a Dictionary> = own.into_iter().chain(around.iter().copied()).collect();
+        let place: Vec<f64> = f.dict.get_deref(b"Matrix", doc).and_then(Object::as_array).into_iter().flatten().filter_map(|o| o.as_float().ok()).map(f64::from).collect();
+        if let Ok(m) = Matrix::try_from(place) {
+            g.page = both(&m, &g.page);
+        }
+        self.inside.push(me);
+        self.walk(&data, &resources, g);
+        self.inside.pop();
+    }
+
+    /// What lies on the page and is no part of it: fields somebody filled in,
+    /// text typed over it, stamps. Each is a line behind the text of the page.
+    fn put_on(&mut self, page: ObjectId) {
+        let doc = self.doc;
+        // Where the fields of a form find the fonts they do not name themselves.
+        let fonts: Vec<&'a Dictionary> = doc.catalog().ok().and_then(|c| c.get_deref(b"AcroForm", doc).ok()?.as_dict().ok()?.get_deref(b"DR", doc).ok()?.as_dict().ok()).into_iter().collect();
+        for a in doc.get_page_annotations(page).unwrap_or_default() {
+            let kind = a.get(b"Subtype").and_then(Object::as_name).unwrap_or_default();
+            let field = kind == b"Widget";
+            let hidden = a.get(b"F").and_then(Object::as_i64).is_ok_and(|f| f & 0x22 != 0);
+            if hidden || !field && kind != b"FreeText" && kind != b"Stamp" {
+                continue;
+            }
+            // (What a field is, it may have from the one above it.)
+            let mut up: Vec<&'a Dictionary> = vec![a];
+            let mut one = a;
+            while field && up.len() < 10 {
+                let Some(above) = one.get_deref(b"Parent", doc).ok().and_then(|o| o.as_dict().ok()) else { break };
+                up.push(above);
+                one = above;
+            }
+            let entry = |key: &[u8]| up.iter().copied().find_map(|d| d.get_deref(key, doc).ok());
+            let words = |key: &[u8]| entry(key).and_then(|o| lopdf::decode_text_string(o).ok()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            let look = a.get_deref(b"AP", doc).and_then(Object::as_dict).and_then(|ap| ap.get_deref(b"N", doc)).and_then(Object::as_stream).ok();
+            let sort = entry(b"FT").and_then(|o| o.as_name().ok()).unwrap_or_default();
+            let kept: &[u8] = if field { b"V" } else { b"Contents" };
+            let value = if field && sort == b"Btn" {
+                a.get(b"AS").and_then(Object::as_name).ok().filter(|s| *s != b"Off").map(|s| format!("[x] {}", String::from_utf8_lossy(s)))
+            } else {
+                // A typed value is kept as it is; drawn into boxes its figures stand apart.
+                let typed = words(b"V").filter(|_| field && sort == b"Tx");
+                typed.or_else(|| look.map(|f| self.apart(f, &fonts)).filter(|t| !t.is_empty())).or_else(|| words(kept))
+            };
+            if let Some(value) = value {
+                let name = words(b"TU").or_else(|| words(b"T")).filter(|_| field);
+                self.line(&name.map_or(value.clone(), |n| format!("{n}: {value}")));
+            }
+        }
+    }
+
+    /// The text of a form that stands for itself.
+    fn apart(&mut self, f: &'a Stream, fonts: &[&'a Dictionary]) -> String {
+        let page = std::mem::take(&mut self.out);
+        (self.last, self.anew) = (None, false);
+        self.form(f, fonts, Drawn::new());
+        std::mem::replace(&mut self.out, page).trim().to_string()
+    }
+}
+
+/// Text of each page in the range, as `(page_index, text)`, and how many pages
+/// there are. After `until` no further page is read.
+pub fn pdf_page_texts(path: &Path, pages: Option<&str>, max_pages: usize, until: Instant) -> Result<(Vec<(usize, String)>, usize), String> {
+    let doc = load_pdf(path)?;
+    let ids: Vec<ObjectId> = doc.page_iter().collect();
+    let total = ids.len();
+    let (start, end) = parse_page_range(pages, total, max_pages)?;
+    let mut reader = PdfText::new(&doc);
+    let mut out = Vec::new();
+    for (idx, id) in ids.into_iter().enumerate().take(end.saturating_add(1)).skip(start) {
+        if !out.is_empty() && Instant::now() > until {
+            break;
+        }
+        out.push((idx, reader.page(id)));
     }
     Ok((out, total))
 }
@@ -566,19 +1239,20 @@ pub fn pdf_page_texts(path: &Path, pages: Option<&str>, max_pages: usize) -> Res
 /// `until`, and how many pages it has.
 pub fn pdf_texts_in(bytes: &[u8], until: Instant) -> Result<(Vec<String>, usize), String> {
     let doc = unlocked(lopdf::Document::load_mem(bytes).map_err(|e| format!("failed to open PDF: {e}"))?)?;
-    let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    let pages: Vec<ObjectId> = doc.page_iter().collect();
+    let mut reader = PdfText::new(&doc);
     let mut out = Vec::new();
-    for n in &pages {
+    for id in &pages {
         if Instant::now() > until {
             break;
         }
-        out.push(doc.extract_text(&[*n]).unwrap_or_default().replace("\r\n", "\n"));
+        out.push(reader.page(*id));
     }
     Ok((out, pages.len()))
 }
 
 pub fn pdf_pages(path: &Path, pages: Option<&str>, max_pages: usize, max_chars: usize) -> Result<PdfExtract, String> {
-    let (texts, total) = pdf_page_texts(path, pages, max_pages)?;
+    let (texts, total) = pdf_page_texts(path, pages, max_pages, Instant::now() + Duration::from_secs(600))?;
     let mut text = String::new();
     let mut truncated = false;
     let start_page = texts.first().map(|t| t.0).unwrap_or(0);
@@ -697,6 +1371,232 @@ mod tests {
         assert_eq!(office_kind(&std::fs::read(&xlsx).unwrap()), Some("xlsx"));
         assert_eq!(office_kind(b"PK\x03\x04nothing"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cells of a table stay under their headings, whatever stands in them.
+    #[test]
+    fn a_row_of_a_word_table_is_one_line() {
+        let cell = |more: &str, text: &str| format!("<w:tc><w:tcPr><w:tcW w:w=\"100\"/>{more}</w:tcPr><w:p>{}</w:p></w:tc>", if text.is_empty() { String::new() } else { format!("<w:r><w:t>{text}</w:t></w:r>") });
+        let row = |cells: &[&str]| format!("<w:tr>{}</w:tr>", cells.iter().map(|c| cell("", c)).collect::<String>());
+        let body = [
+            "<w:p><w:r><w:t>Bảng giá</w:t></w:r></w:p>".to_string(),
+            format!("<w:tbl><w:tblPr/><w:tblGrid/>{}{}{}{}{}</w:tbl>", row(&["Tên", "Giá cũ", "Giá mới", "Ghi chú"]), row(&["Áo thun", "150.000", "", "hết hàng"]), row(&["Quần jean", "", "320.000", ""]), row(&["Mũ", "50.000", "", ""]), row(&["", "", "", ""])),
+            // Cells over several columns and rows, two paragraphs in one, a table in one.
+            format!("<w:tbl><w:tr>{}{}</w:tr><w:tr><w:trPr><w:gridBefore w:val=\"1\"/></w:trPr>{}{}</w:tr><w:tr>{}<w:tc><w:p><w:r><w:t>một</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>hai</w:t></w:r></w:p>{}</w:tc>{}</w:tr></w:tbl>", cell("<w:gridSpan w:val=\"2\"/>", "Tổng"), cell("<w:vMerge w:val=\"restart\"/>", "9"), cell("", "b"), cell("<w:vMerge/>", ""), cell("", "x"), format!("<w:tbl>{}</w:tbl>", row(&["trong", "ngoài"])), cell("<w:vMerge w:val=\"continue\"/>", "")),
+            // A frame around text is no table.
+            format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", ["Điều 1", "Điều 2"].map(|t| format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>")).concat()),
+            format!("<w:tbl>{}</w:tbl>", row(&["dài ".repeat(600).as_str(), "", "ngắn"])),
+            "<w:p><w:r><w:t>Hết</w:t></w:r></w:p>".to_string(),
+        ]
+        .concat();
+        let (lines, whole) = paragraphs(&format!("<w:document><w:body>{body}</w:body></w:document>"));
+        assert!(whole);
+        let long = format!("[column 1] {}", "dài ".repeat(600).trim_end());
+        let want = [
+            ("Bảng giá", ""),
+            ("Tên | Giá cũ | Giá mới | Ghi chú", "table=1,row=1"),
+            ("Áo thun | 150.000 |  | hết hàng", "table=1,row=2"),
+            ("Quần jean |  | 320.000 |", "table=1,row=3"),
+            ("Mũ | 50.000 |  |", "table=1,row=4"),
+            ("Tổng |  | 9", "table=2,row=1"),
+            (" | b | (as above)", "table=2,row=2"),
+            ("x | một / hai / trong | ngoài | (as above)", "table=2,row=3"),
+            ("Điều 1", "table=4,row=1"),
+            ("Điều 2", "table=4,row=1"),
+            (long.as_str(), "table=5,row=1"),
+            ("[column 3] ngắn", "table=5,row=1"),
+            ("Hết", ""),
+        ];
+        assert_eq!(lines.iter().map(|(text, place)| (text.as_str(), place.as_str())).collect::<Vec<_>>(), want);
+        // The same in slides, which write it in their own way.
+        let slide = "<p:sld><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Tên</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:endParaRPr/></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>Giá</a:t></a:r><a:br><a:rPr/></a:br><a:r><a:t>mới</a:t></a:r></a:p></a:txBody></a:tc></a:tr><a:tr><a:tc vMerge=\"1\"><a:txBody><a:p/></a:txBody></a:tc><a:tc/><a:tc><a:txBody><a:p><a:r><a:t>5</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></p:sld>";
+        let (lines, _) = paragraphs(slide);
+        assert_eq!(lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Tên |  | Giá / mới", "(as above) |  | 5"]);
+    }
+
+    /// A stamp in a text box, drawn twice for old and new programs, stands
+    /// inside the paragraph it is anchored in.
+    #[test]
+    fn a_text_box_does_not_swallow_its_paragraph() {
+        let dir = std::env::temp_dir().join(format!("punibot-docs-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.docx");
+        let stamp = "<w:txbxContent><w:p><w:pPr><w:tabs><w:tab w:val=\"left\"/></w:tabs></w:pPr><w:r><w:t>MẬT</w:t></w:r></w:p></w:txbxContent>";
+        let xml = format!(
+            "<w:document><w:body><w:p><w:pPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/></w:tabs></w:pPr><w:r><w:t xml:space=\"preserve\">Tổng giá trị hợp đồng: </w:t></w:r><w:r><mc:AlternateContent><mc:Choice Requires=\"wps\">{stamp}</mc:Choice><mc:Fallback>{stamp}</mc:Fallback></mc:AlternateContent></w:r><w:r><w:t>150.000.000 đồng</w:t></w:r></w:p><w:p><w:r><w:t>Hạn: 12</w:t><w:noBreakHyphen/><w:t>24 th</w:t><w:softHyphen/><w:t>áng</w:t><w:tab/><w:t>x</w:t></w:r></w:p></w:body></w:document>"
+        );
+        make_zip(&path, &[("word/document.xml", xml.as_str())]);
+        let lines: Vec<(String, String)> = office_lines(&path).unwrap().into_iter().map(|l| (l.text, l.locator)).collect();
+        let want = [("MẬT", "paragraph=1"), ("Tổng giá trị hợp đồng: 150.000.000 đồng", "paragraph=2"), ("Hạn: 12-24 tháng\tx", "paragraph=3")];
+        assert_eq!(lines, want.map(|(a, b)| (a.to_string(), b.to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What could not be read is said, and nothing takes the place of something else.
+    #[test]
+    fn a_document_that_is_read_in_part_says_so() {
+        let dir = std::env::temp_dir().join(format!("punibot-docs-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |parts: &[(&str, &str)], ext: &str, most: u64| -> Vec<String> {
+            let path = dir.join("x");
+            make_zip(&path, parts);
+            lines_up_to(Box::new(std::fs::File::open(&path).unwrap()), ext, most).unwrap().iter().map(DocLine::shown).collect()
+        };
+        let book = ("xl/workbook.xml", r#"<workbook><sheets><sheet name="Sổ" sheetId="1"/><sheet name="Mất" sheetId="2"/></sheets></workbook>"#);
+        let names = ("xl/sharedStrings.xml", "<sst><si><t>Tên</t></si><si/><si><t>An</t></si><si><t>Bình</t></si></sst>");
+        let rows: String = (1..=60).map(|r| format!(r#"<row r="{r}"><c r="A{r}" t="s"><v>{}</v></c><c r="B{r}"><v>{r}</v></c></row>"#, if r == 1 { 1 } else { 2 + r % 2 })).collect();
+        let sheet = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+        let all = read(&[book, names, ("xl/worksheets/sheet1.xml", sheet.as_str())], "xlsx", MAX_PART_BYTES);
+        assert_eq!(all[..5], ["--- Sheet: Sổ ---", "row\tA\tB", "1\t\t1", "2\tAn\t2", "3\tBình\t3"]);
+        assert_eq!(all[61..], ["60\tAn\t60", "--- Sheet: Mất ---", "(The sheet \"Mất\" is too long or damaged: its rows behind 0 were not read)"]);
+        // The end of the sheet, and of the texts, is over the limit.
+        let part = read(&[book, names, ("xl/worksheets/sheet1.xml", sheet.as_str())], "xlsx", 2_000);
+        assert!(part[4] == "3\tBình\t3" && !part.iter().any(|l| l.starts_with("60\t")), "{part:?}");
+        assert!(part.iter().any(|l| l.starts_with("(The sheet \"Sổ\" is too long or damaged: its rows behind ")), "{part:?}");
+        let long = names.1.replace("</sst>", &format!("<si><t>{}</t></si></sst>", "ộ".repeat(100)));
+        for most in 170..175 {
+            let part = read(&[("xl/workbook.xml", r#"<workbook><sheets><sheet name="A" sheetId="1"/></sheets></workbook>"#), ("xl/sharedStrings.xml", long.as_str()), ("xl/worksheets/sheet1.xml", r#"<sheetData><row r="1"><c r="A1" t="s"><v>3</v></c><c r="B1" t="s"><v>4</v></c></row></sheetData>"#)], "xlsx", most);
+            assert!(part[2] == "1\tBình\t[text not read]" && part.last().unwrap().starts_with("(The texts of this workbook are too long"), "{most}: {part:?}");
+        }
+        let text = format!("<w:document>{}</w:document>", "<w:p><w:r><w:t>một dòng</w:t></w:r></w:p>".repeat(50));
+        let part = read(&[("word/document.xml", text.as_str())], "docx", 1_000);
+        assert!(part[0] == "một dòng" && part.len() < 50 && part.last().unwrap().starts_with("(The document goes on here"), "{part:?}");
+        assert_eq!(read(&[("word/document.xml", text.as_str())], "docx", MAX_PART_BYTES).len(), 50);
+        // All of it stands in one table, which does not end either.
+        let part = read(&[("word/document.xml", text.replace("<w:document>", "<w:document><w:tbl><w:tr><w:tc>").as_str())], "docx", 1_000);
+        assert!(part[0] == "một dòng" && part.len() > 10 && part.last().unwrap().starts_with("(The document goes on here"), "{part:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PDF whose pages draw this, with the fonts `F1` (a standard one, without
+    /// widths), `F2` (every letter half as wide as it is high), `F3` (two bytes a
+    /// letter: 1 to 4 are Đ, ồ, n, g) and `F4` (in an encoding nobody here knows),
+    /// and with these forms.
+    fn pdf_of(pages: &[&str], forms: Vec<(&str, lopdf::Stream)>) -> lopdf::Document {
+        use lopdf::dictionary;
+        let mut doc = Document::with_version("1.5");
+        let root = doc.new_object_id();
+        let f1 = dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" };
+        let names = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /X def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n4 beginbfchar\n<0001> <0110>\n<0002> <1ED3>\n<0003> <006E>\n<0004> <0067>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+        let names = doc.add_object(Stream::new(Dictionary::new(), names.as_bytes().to_vec()));
+        let below = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "X", "W" => vec![1.into(), vec![Object::Integer(722)].into(), 2.into(), 4.into(), 500.into()] });
+        let f3 = dictionary! { "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "X", "Encoding" => "Identity-H", "DescendantFonts" => vec![below.into()], "ToUnicode" => names };
+        let f4 = dictionary! { "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "SimSun", "Encoding" => "GBK-EUC-H", "DescendantFonts" => vec![below.into()] };
+        let fonts = dictionary! { "F1" => f1, "F2" => half_wide(), "F3" => f3, "F4" => f4 };
+        let mut drawn = Dictionary::new();
+        for (name, form) in forms {
+            drawn.set(name, doc.add_object(form));
+        }
+        let mut kids: Vec<Object> = Vec::new();
+        for page in pages {
+            let content = doc.add_object(Stream::new(Dictionary::new(), page.as_bytes().to_vec()));
+            kids.push(doc.add_object(dictionary! { "Type" => "Page", "Parent" => root, "Contents" => content }).into());
+        }
+        let count = kids.len() as i64;
+        doc.objects.insert(root, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => count, "Resources" => dictionary! { "Font" => fonts, "XObject" => drawn } }));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => root });
+        doc.trailer.set("Root", catalog);
+        doc
+    }
+
+    fn half_wide() -> Dictionary {
+        lopdf::dictionary! { "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => "Arial", "Encoding" => "WinAnsiEncoding", "FirstChar" => 32, "Widths" => vec![Object::Integer(500); 224] }
+    }
+
+    fn pages_of(doc: &lopdf::Document) -> Vec<String> {
+        let mut reader = PdfText::new(doc);
+        doc.page_iter().map(|id| reader.page(id)).collect()
+    }
+
+    /// Words, cells and lines of a PDF are known by where they stand.
+    #[test]
+    fn pdf_words_and_cells_stand_apart() {
+        for (draws, want) in [
+            ("BT /F2 10 Tf 72 700 Td (Ao thun) Tj 150 0 Td (150.000) Tj 100 0 Td (320.000) Tj -250 -14 Td (Quan jean) Tj 150 0 Td (90.000) Tj ET", "Ao thun\t150.000\t320.000\nQuan jean\t90.000"),
+            // The parts of a word, and the word behind it.
+            ("BT /F2 10 Tf 72 700 Td (o) Tj 5 0 Td (ver) Tj 20 0 Td (all) Tj ET", "over all"),
+            ("BT /F2 10 Tf 72 700 Td [(T) 80 (est) -300 (word) -3000.5 (cell)] TJ ET", "Test word\tcell"),
+            ("BT /F2 10 Tf 14 TL 72 700 Td (a) Tj T* (b) Tj (c) ' 0 0 (d) \" ET", "a\nb\nc\nd"),
+            ("BT /F2 10 Tf 72 700 TD (a) Tj 0 -14 TD (b) Tj T* (c) Tj ET", "a\nb\nc"),
+            // A small figure above the line, a line in two text objects, a page upside down.
+            ("BT /F2 10 Tf 72 700 Td (25 m) Tj /F2 6 Tf 20 4 Td (2) Tj ET", "25 m2"),
+            ("BT /F2 10 Tf 72 700 Td (Tong) Tj ET BT /F2 10 Tf 1 0 0 1 97 700 Tm (cong) Tj ET", "Tong cong"),
+            ("q 0.75 0 0 -0.75 0 842 cm BT /F2 10 Tf 1 0 0 -1 72 100 Tm (mot) Tj 1 0 0 -1 72 114 Tm (hai) Tj ET Q", "mot\nhai"),
+            // The size of the letters stands in the font or in the place.
+            ("BT /F2 1 Tf 10 0 0 10 72 700 Tm (o) Tj 0.5 0 Td (ver) Tj 2 0 Td (all) Tj ET", "over all"),
+            // Blanks made of letters set apart; a heading set wide stays a word.
+            ("BT /F2 10 Tf 72 700 Td (x) Tj 5 Tc 5 0 Td (.E) Tj 0 Tc 15 0 Td (mbed) Tj ET", "x. Embed"),
+            ("BT /F2 10 Tf 2 Tc 72 700 Td (THONG BAO) Tj ET", "THONG BAO"),
+            // The same in parts, and blanks between letters whose spacing is taken back.
+            ("BT /F2 10 Tf 2 Tc 72 700 Td [(TH) 5 (ONG)] TJ ET", "THONG"),
+            ("BT /F2 10 Tf 2 Tc 72 700 Td [(T) 18 (H) 5 (ON) -3 (G) -300 (BA) 5 (O)] TJ ET", "THONG BAO"),
+            ("BT /F2 10 Tf 72 700 Td (belo) Tj 2.7 Tc 20 0 Td (wf) Tj 0 Tc 12.7 0 Td (or) Tj ET", "below for"),
+            ("BT /F2 10 Tf 3 Tc 72 700 Td [(fn) 300 (oa)] TJ 0 Tc 26 0 Td (rg) Tj ET", "f no arg"),
+            ("BT /F2 10 Tf 8 Tw 72 700 Td (a b) Tj 23 0 Td (c) Tj ET", "a bc"),
+            // Widths nobody wrote down, and those of letters with two bytes.
+            ("BT /F1 10 Tf 72 700 Td (Hel) Tj 15 0 Td (lo) Tj 10.56 0 Td (World) Tj ET", "Hello World"),
+            ("BT /F3 10 Tf 72 700 Td <0001> Tj 7.22 0 Td <00020003> Tj 10 0 Td <0004> Tj 8 0 Td <0001> Tj ET", "Đồng Đ"),
+        ] {
+            let doc = pdf_of(&[draws], Vec::new());
+            assert_eq!(pages_of(&doc), [want], "{draws}");
+            // Nothing is lost, and nothing is there twice.
+            let letters = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            assert_eq!(letters(want), letters(&doc.extract_text(&[1]).unwrap()), "{draws}");
+        }
+        // Damaged numbers and fonts end nothing.
+        for draws in ["BT /F2 0 Tf (a) Tj /F2 10 Tf 0 0 0 0 0 0 Tm (b) Tj ET", "Q Q BT /F2 10 Tf Td Tm TJ (c) Tj [[(d)]] TJ ET", "BT /Nope 10 Tf (e) Tj ET", "BT /F2 1e38 Tf 1e38 0 0 1e38 1e38 1e38 Tm (f) Tj (g) Tj ET", "BT (h) Tj ET", "/Nope Do cm"] {
+            pages_of(&pdf_of(&[draws], Vec::new()));
+        }
+        assert_eq!(pages_of(&pdf_of(&["BT /Nope 10 Tf (e) Tj ET"], Vec::new())), ["(Not all of this page could be read.)\n"]);
+        // A name in letters nobody here can read is missing beside its price.
+        let named = pdf_of(&["BT /F2 10 Tf 72 700 Td (12.500) Tj /F4 10 Tf 60 0 Td <B0B2> Tj ET", "BT /F2 10 Tf 72 700 Td (12.500) Tj /F4 10 Tf 60 0 Td ( ) Tj () Tj ET"], Vec::new());
+        assert_eq!(pages_of(&named), ["12.500\n(Not all of this page could be read.)\n", "12.500"]);
+    }
+
+    /// Pages laid into others, stamps and what somebody filled in.
+    #[test]
+    fn pdf_text_in_forms_and_fields_is_read() {
+        use lopdf::dictionary;
+        let form = |more: Dictionary, draws: &str| {
+            let mut dict = dictionary! { "Type" => "XObject", "Subtype" => "Form" };
+            dict.extend(&more);
+            Stream::new(dict, draws.as_bytes().to_vec())
+        };
+        let own = dictionary! { "Resources" => dictionary! { "Font" => dictionary! { "Own" => half_wide() } } };
+        let forms = vec![
+            // It draws itself once more, which nobody can.
+            ("Fm0", form(own, "BT /Own 10 Tf 72 650 Td (Inside 777) Tj ET /Fm0 Do")),
+            ("Fm1", form(dictionary! { "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 40.into()] }, "BT /F2 10 Tf (Stamp) Tj ET /Fm0 Do")),
+            ("Im0", Stream::new(dictionary! { "Subtype" => "Image" }, b"BT (no) Tj ET".to_vec())),
+        ];
+        let mut doc = pdf_of(&["BT /F2 10 Tf 72 700 Td (Own) Tj ET /Fm0 Do BT /F2 10 Tf 72 600 Td (After) Tj ET /Im0 Do", "/Fm1 Do"], forms);
+        assert_eq!(pages_of(&doc), ["Own\nInside 777\nAfter", "Stamp\nInside 777"]);
+        // Fields, words typed over the page, and one that is hidden.
+        let look = |doc: &mut Document, text: &str| {
+            let f = doc.add_object(form(Dictionary::new(), &format!("/Tx BMC BT /F2 10 Tf 2 2 Td ({text}) Tj ET EMC")));
+            dictionary! { "N" => f }
+        };
+        let parent = doc.add_object(dictionary! { "FT" => "Tx", "T" => Object::string_literal("Ho ten") });
+        let place = doc.add_object(dictionary! { "Font" => dictionary! { "F2" => half_wide() } });
+        let (typed, over) = (look(&mut doc, "N g u y e n"), look(&mut doc, "Da duyet"));
+        let notes: Vec<Object> = vec![
+            dictionary! { "Subtype" => "Widget", "Parent" => parent, "V" => Object::string_literal("Nguyen Van An"), "AP" => typed }.into(),
+            dictionary! { "Subtype" => "Widget", "FT" => "Btn", "TU" => Object::string_literal("Dong y"), "AS" => "Yes" }.into(),
+            dictionary! { "Subtype" => "Widget", "FT" => "Btn", "T" => Object::string_literal("Khong"), "AS" => "Off" }.into(),
+            dictionary! { "Subtype" => "Widget", "FT" => "Tx", "T" => Object::string_literal("Trong") }.into(),
+            dictionary! { "Subtype" => "FreeText", "AP" => over }.into(),
+            dictionary! { "Subtype" => "FreeText", "F" => 2, "Contents" => Object::string_literal("hidden") }.into(),
+            dictionary! { "Subtype" => "Link" }.into(),
+        ];
+        let first = doc.page_iter().next().unwrap();
+        doc.get_object_mut(first).and_then(Object::as_dict_mut).unwrap().set("Annots", notes);
+        doc.catalog_mut().unwrap().set("AcroForm", dictionary! { "DR" => place });
+        assert_eq!(pages_of(&doc)[0], "Own\nInside 777\nAfter\nHo ten: Nguyen Van An\nDong y: [x] Yes\nDa duyet\n");
+        // All of its text lies in a form: that is no scan.
+        let path = std::env::temp_dir().join(format!("punibot-{}.pdf", uuid::Uuid::new_v4().simple()));
+        doc.save(&path).unwrap();
+        assert_eq!(pdf_pages(&path, Some("2"), 20, 9_000).unwrap().text, "--- Page 2 ---\nStamp\nInside 777");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

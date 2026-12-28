@@ -612,15 +612,20 @@ fn members(root: &Path, which: Option<&str>) -> Vec<PathBuf> {
 
 // ------------------------------------------------------------------ recipes
 
-/// Lines that go on in the next one, as one.
-fn joined(text: &str) -> Vec<String> {
+/// Lines that go on in the next one, as one. Those of a recipe, which begin
+/// with one of `indent`, are a shell's: it puts nothing in the place of the line
+/// break, and `git pu\` + `sh` is a push. Elsewhere it counts as a blank.
+fn joined(text: &str, indent: &[char]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut goes_on = false;
     for l in text.lines() {
         let l = l.trim_end_matches('\r');
-        let more = l.ends_with('\\');
-        let l = l.strip_suffix('\\').unwrap_or(l);
+        // (Two of them are one that is meant as such.)
+        let more = l.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1;
+        let l = l.strip_suffix('\\').filter(|_| more).unwrap_or(l);
         match out.last_mut() {
+            // make takes one tab from the next line, just all of its blanks.
+            Some(last) if goes_on && last.starts_with(indent) => last.push_str(if indent == ['\t'] { l.strip_prefix('\t').unwrap_or(l) } else { l.trim_start() }),
             Some(last) if goes_on => {
                 last.push(' ');
                 last.push_str(l.trim_start());
@@ -644,7 +649,7 @@ fn make_recipes(text: &str, goals: &[String]) -> Vec<(String, String)> {
     let mut rules: Vec<Rule> = Vec::new();
     // So many variables are put in, all in all.
     let left = Cell::new(20_000);
-    for l in joined(text) {
+    for l in joined(text, &['\t']) {
         if let Some(cmd) = l.strip_prefix('\t') {
             if let Some(r) = rules.last_mut() {
                 r.lines.push(cmd.to_string());
@@ -753,7 +758,7 @@ fn just_recipes(text: &str, given: &[String]) -> Vec<(String, String)> {
     let mut vars: HashMap<String, String> = HashMap::new();
     let mut alias: HashMap<String, String> = HashMap::new();
     let mut list: Vec<Recipe> = Vec::new();
-    for l in joined(text) {
+    for l in joined(text, &[' ', '\t']) {
         if l.starts_with([' ', '\t']) {
             if let Some(r) = list.last_mut().filter(|_| !l.trim().is_empty()) {
                 r.lines.push(l.trim_start().to_string());
@@ -854,7 +859,7 @@ mod tests {
         let mk = "OUT ?= dist\nCLEAN = rm -rf $(OUT)\n.PHONY: all push\nall: build\n\nbuild: ## builds\n\t@npm run build\n\npush: build check\n\tgit push \\\n\t  origin main\n\t-$(CLEAN)\n\tcd web && npm i\ncheck: ; npm test\n%.o: %.c\n\tcc $<\n";
         let r = make_recipes(mk, &["push".into()]);
         assert_eq!(r.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["push", "build", "check"]);
-        assert!(r[0].1.contains("(git push  origin main\n)") && r[0].1.contains("(rm -rf dist\n)") && r[2].1.contains("npm test"), "{r:?}");
+        assert!(r[0].1.contains("(git push   origin main\n)") && r[0].1.contains("(rm -rf dist\n)") && r[2].1.contains("npm test"), "{r:?}");
         assert_eq!(make_recipes(mk, &[]).iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["build"], "the first target and what it needs");
         assert!(make_recipes(mk, &["push".into(), "OUT=x".into()])[0].1.contains("rm -rf x"));
         // One that swells with every step is read no further than that.
@@ -864,6 +869,9 @@ mod tests {
         let r = just_recipes(j, &["p".into(), "work".into()]);
         assert!(r[0].1.contains("(git push origin work\n)") && r[0].1.contains("(echo main\n)") && r[1].0 == "build", "{r:?}");
         assert!(matches!(told(&just_recipes(j, &["port".into()])[0].1), Some(How::Code(Lang::Python))));
+        // A word goes on behind the line break, but not behind two backslashes.
+        assert_eq!(make_recipes("A = 1 \\\n  2\nall:\n\tgit pu\\\n\tsh $(A)\n\techo a\\\\\n\tgit push\n", &[])[0].1, "(git push 1  2\n)\n(echo a\\\\\n)\n(git push\n)");
+        assert_eq!(just_recipes("all:\n    git pu\\\n      sh\n", &[])[0].1, "(git push\n)");
     }
 
     #[test]

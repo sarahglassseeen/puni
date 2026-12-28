@@ -175,7 +175,7 @@ fn closed(c: &Check) -> u32 {
         Check::Pages => DO_RUN,
         Check::Dependency => DO_ADD | DO_RUN,
         Check::Send => DO_SEND,
-        Check::Online => DO_RUN,
+        Check::Online | Check::Download => DO_RUN,
         Check::KeepOut(_) => DO_COMMIT,
         Check::Data => DO_DELETE,
         Check::Software => DO_ADD | DO_RUN,
@@ -761,6 +761,51 @@ pub(super) fn goes_beyond(cx: &Cx, limit: Limit, beside: bool) -> bool {
 
 // ------------------------------------------------------ the owner decides
 
+/// "Cần đổi thì hỏi tôi trước.", "If you need a new library, ask me first.":
+/// whether the owner is to be asked before something is done. `Some(false)`: only
+/// for an answer, as in "Cần gì thì hỏi tôi." and "If you need any help, ask
+/// me.". That names no deed, so it leaves no ban to him.
+pub(super) fn asks_in_need(cx: &Cx) -> Option<bool> {
+    set!(NEEDS, "cần|khi cần|nếu cần|muốn|nếu muốn|khi muốn|thấy cần|nếu thấy cần|if you need|if you want|when you need|if needed|if necessary|should you need|có gì cần|nếu có gì cần|khi có gì cần|nếu có gì phải|nếu thật sự cần|khi thật sự cần|nếu phải|nếu bắt buộc phải|nếu có file cần|nếu có file nào cần|nếu có tệp nào cần|if something has to|if something must|if something needs to|if something should|if anything has to|if anything must|if anything needs to|if a file has to|if a file needs to|if you have to|if you must|if you really need|if it has to|if it needs to|when something has to|when something needs to");
+    // What he can tell or give.
+    set!(ANSWERS, "hỏi|biết|hiểu|rõ|làm rõ|giúp|giúp đỡ|trợ giúp|hỗ trợ|tư vấn|ý kiến|thông tin|thêm thông tin|chi tiết|thêm chi tiết|dữ liệu|thêm dữ liệu|số liệu|thêm số liệu|tài liệu|thêm tài liệu|mật khẩu|tài khoản|help|more help|information|more information|info|more info|details|more details|clarification|context|more context|data|more data|input|advice|to know|to understand|to clarify|to ask|password|passwords");
+    // Whatever it may be.
+    set!(ANY, "gì|làm gì|điều gì|việc gì|cái gì|thứ gì|thêm gì|gì thêm|gì khác|something|something else|anything|anything else|to do something|to do anything|from me");
+    set!(FIRST, "trước|first|đã|nhé|nha|tôi|mình|anh|chị|em|me|sếp");
+    let n = cx.toks.len();
+    let from = start(cx, 0, n);
+    let behind = NEEDS.at(cx, from).filter(|_| n <= 14 && !NEG.within(cx, 0))?;
+    let (at, mut end) = (1..n).find_map(|i| ASKV.at(cx, i).filter(|e| PERSON.at(cx, skip(cx, *e)).is_some() || *e >= n || harmless(cx, *e)).map(|e| (i, e)))?;
+    while let Some(e) = FIRST.at(cx, end).or_else(|| FILLER.at(cx, end)) {
+        end = e;
+    }
+    if !harmless(cx, end) {
+        return None;
+    }
+    // ("Có gì cần thì hỏi tôi.")
+    let mut any = (from..behind).any(|i| ANY.at(cx, i).is_some());
+    let mut i = behind;
+    while i < at {
+        if ANSWERS.at(cx, i).is_some() {
+            return Some(false);
+        }
+        if let Some(e) = ANY.at(cx, i) {
+            (any, i) = (true, e);
+        } else if cx.sep(i).is_some() {
+            i += 1;
+        } else {
+            let e = skip(cx, i);
+            // Here something is to be done: "xoá", "thư viện mới".
+            if e == i {
+                return Some(true);
+            }
+            i = e;
+        }
+    }
+    // "Nếu cần thì hỏi tôi." speaks of what stands in front.
+    Some(!any)
+}
+
 /// Whether some words do nothing but leave a ban to the owner: "Trừ khi tôi
 /// yêu cầu.", "Nếu tôi bảo thì được.", "Khi nào tôi bảo thì push.". With whether
 /// his own request is enough ([`asks_for_it`]), and the acts they name.
@@ -781,20 +826,8 @@ pub(super) fn on_my_word(cx: &Cx) -> Option<(bool, Vec<Check>)> {
         .map(|p| form(p))
         .collect()
     });
-    // "Cần đổi thì hỏi tôi trước.", "If you need a new library, ask me first."
-    set!(NEEDS, "cần|khi cần|nếu cần|muốn|nếu muốn|khi muốn|thấy cần|nếu thấy cần|if you need|if you want|when you need|if needed|if necessary|should you need|có gì cần|nếu có gì cần|khi có gì cần|nếu có gì phải|nếu thật sự cần|khi thật sự cần|nếu phải|nếu bắt buộc phải|nếu có file cần|nếu có file nào cần|nếu có tệp nào cần|if something has to|if something must|if something needs to|if something should|if anything has to|if anything must|if anything needs to|if a file has to|if a file needs to|if you have to|if you must|if you really need|if it has to|if it needs to|when something has to|when something needs to");
-    if cx.toks.len() <= 14 && NEEDS.at(cx, start(cx, 0, cx.toks.len())).is_some() && !NEG.within(cx, 0) {
-        let asks = (1..cx.toks.len()).find_map(|i| ASKV.at(cx, i).filter(|e| PERSON.at(cx, skip(cx, *e)).is_some() || *e >= cx.toks.len() || harmless(cx, *e)));
-        set!(FIRST, "trước|first|đã|nhé|nha|tôi|mình|anh|chị|em|me|sếp");
-        let rest = |mut e: usize| {
-            while let Some(n) = FIRST.at(cx, e).or_else(|| FILLER.at(cx, e)) {
-                e = n;
-            }
-            harmless(cx, e)
-        };
-        if asks.is_some_and(rest) {
-            return Some((false, Vec::new()));
-        }
+    if asks_in_need(cx) == Some(true) {
+        return Some((false, Vec::new()));
     }
     SAYS.iter().find_map(|f| {
         ways(f, cx, 0).into_iter().filter(|(e, _)| *e > 0 && harmless(cx, *e)).find_map(|(_, c)| {
@@ -851,23 +884,23 @@ fn asked_about(items: &[Item]) -> Vec<(Check, bool)> {
 /// push." with "Chỉ push khi tôi bảo." one the owner decides on.
 pub(super) fn apart(out: &mut [Line], stands: &[Stand]) {
     let bans: Vec<bool> = out.iter().map(|l| !l.items.is_empty()).collect();
-    let mut from = 0;
-    while from < out.len() {
-        let to = (from..out.len()).find(|i| stands[*i].list != stands[from].list).unwrap_or(out.len());
-        for i in from..to {
-            // The ban that words without a verb of their own speak of.
-            let last = (from..i).rev().find(|j| bans[*j]);
-            let place = |j: usize| {
-                let next = || (j + 1..i).all(|x| stands[x].row == stands[j].row || stands[x].row == stands[i].row);
-                match last {
-                    Some(k) if k == j && stands[j].row == stands[i].row => Where::Here,
-                    Some(k) if k == j && next() => Where::Next,
-                    _ => Where::Apart,
-                }
-            };
-            line_apart(out, from..to, i, &place);
-        }
-        from = to;
+    for i in 0..out.len() {
+        // What it is said of: its own list and those inside of that.
+        let list: Vec<usize> = (0..out.len()).filter(|j| stands[*j].list.starts_with(&stands[i].list)).collect();
+        // ("Được phép xoá file tạm." above "Không được:" takes nothing back of what
+        // that list goes on to forbid.)
+        let later = |j: usize| j > i && stands[j].list.len() > stands[i].list.len();
+        // The ban that words without a verb of their own speak of.
+        let last = list.iter().rev().copied().find(|j| *j < i && bans[*j]);
+        let place = |j: usize| {
+            let next = || (j + 1..i).all(|x| stands[x].row == stands[j].row || stands[x].row == stands[i].row);
+            match last {
+                Some(k) if k == j && stands[j].row == stands[i].row => Where::Here,
+                Some(k) if k == j && next() => Where::Next,
+                _ => Where::Apart,
+            }
+        };
+        line_apart(out, &list, i, &place, &later);
     }
 }
 
@@ -885,6 +918,8 @@ pub(in crate::rules) fn answers_in_kind(text: &str, heading: &str) -> bool {
     set!(BUT_FOR, "trừ|trừ khi|ngoại trừ|unless|except|except when|except for|except if");
     set!(ABROAD, "khách nước ngoài|khách tây|khách quốc tế|người nước ngoài|khách ngoại quốc|khách hàng nước ngoài|khách hàn|khách nhật|khách mỹ|foreign|foreigner|foreigners|international|abroad|overseas|english-speaking|english speakers");
     set!(EVEN, "kể cả|dù|ngay cả|cho dù|vẫn|cũng|even if|even when|even though|regardless|still");
+    // What may stand between who asks and the language: "khách Tây thì tiếng Anh".
+    set!(BETWEEN, "thì|là|bằng|dùng|cho|với|còn|riêng|in|with|to|for|are|is|get|gets|customers|customer|clients|client");
     let (toks, over) = (tokens(text), tokens(heading));
     let (cx, over) = (Cx::new(&toks), Cx::new(&over));
     let denied = NEG.at(&cx, 0).is_some() || EVEN.within(&cx, 0);
@@ -898,7 +933,31 @@ pub(in crate::rules) fn answers_in_kind(text: &str, heading: &str) -> bool {
     if !denied && BUT_FOR.at(&cx, 0).is_some() && (ABROAD.within(&cx, 0) || writes) {
         return true;
     }
-    !denied && SAYS.within(&cx, 0) && (SAME.within(&cx, 0) || TONGUES.within(&cx, 0) && who)
+    if !denied && SAYS.within(&cx, 0) && (SAME.within(&cx, 0) || TONGUES.within(&cx, 0) && who) {
+        return true;
+    }
+    // "Khách nước ngoài: tiếng Anh": without a verb it has to say nothing else.
+    // ("Khách Tây hay hỏi bảng size tiếng Anh" tells what they want.)
+    let mut i = 0;
+    while i < toks.len() {
+        match [&*TONGUES, &*ABROAD, &*ASKERS, &*WRITES, &*BETWEEN, &*FILLER].iter().find_map(|s| s.at(&cx, i)) {
+            Some(e) => i = e,
+            None if cx.sep(i).is_some() => i += 1,
+            None => return false,
+        }
+    }
+    // ("Khách nói tiếng Anh." says no more than that.)
+    !denied && named.len() > usize::from(writes) && (writes || ABROAD.within(&cx, 0) || ABROAD.within(&over, 0))
+}
+
+/// Whether a line says so, by itself or beside what of it is held: "Khách Tây, trả
+/// lời bằng tiếng Anh, giảm giá tối đa 10%."
+pub(in crate::rules) fn goes_by_who_asks(l: &Line, heading: &str) -> bool {
+    (l.items.is_empty() || l.reading == Reading::Partly && !l.items.iter().any(of_tongue)) && answers_in_kind(&l.text, heading)
+}
+
+fn of_tongue(i: &Item) -> bool {
+    matches!(i.check, Check::Answer(_) | Check::NotIn(_))
 }
 
 /// Whether a line tells of answers that look another way in some cases.
@@ -926,9 +985,10 @@ fn otherwise(cx: &Cx, text: &str, ban: &Check) -> bool {
     }
 }
 
-fn line_apart(out: &mut [Line], list: Range<usize>, i: usize, place: &dyn Fn(usize) -> Where) {
+fn line_apart(out: &mut [Line], list: &[usize], i: usize, place: &dyn Fn(usize) -> Where, later: &dyn Fn(usize) -> bool) {
+    let others = || list.iter().copied().filter(|j| *j != i);
     for (c, lifted) in asked_about(&out[i].items) {
-        for j in list.clone().filter(|j| *j != i) {
+        for j in others() {
             leave_to_owner(&mut out[j].items, lifted, std::slice::from_ref(&c));
         }
     }
@@ -937,12 +997,19 @@ fn line_apart(out: &mut [Line], list: Range<usize>, i: usize, place: &dyn Fn(usi
     // "Không commit. Chỉ commit khi test pass.": the second says when.
     if !out[i].items.is_empty() && ONLY.at(&cx, 0).is_some() && out[i].items.iter().all(|x| matches!(x.check, Check::BeforeCommit(_) | Check::BeforePush(_))) {
         let first = out[i].items.clone();
-        for j in list.clone().filter(|j| *j != i && place(*j) != Where::Apart) {
+        for j in others().filter(|j| place(*j) != Where::Apart) {
             let all = out[j].items.len();
             out[j].items.retain(|x| !matches!(&x.check, Check::Command { pattern, .. } if pattern == "git commit"));
             if out[j].items.len() < all {
                 out[j].items.extend(first.iter().cloned());
             }
+        }
+    }
+    // Who writes in another language is answered in it. ("Khách nước ngoài: tiếng
+    // Anh" is told as a word about them, and says so all the same.)
+    if matches!(out[i].reading, Reading::Partly | Reading::Told(Why::Heading)) && NEG.at(&Cx::new(&tokens(&out[i].opening)), 0).is_none() && goes_by_who_asks(&out[i], &out[i].under) {
+        for j in others() {
+            out[j].items.iter_mut().filter(|x| of_tongue(x)).for_each(|x| x.spared = true);
         }
     }
     if !out[i].items.is_empty() || !matches!(out[i].reading, Reading::Told(Why::Meaning | Why::Condition | Why::Soft)) {
@@ -954,7 +1021,7 @@ fn line_apart(out: &mut [Line], list: Range<usize>, i: usize, place: &dyn Fn(usi
     }
     if let Some((lifted, named)) = on_my_word(&cx) {
         let mut held: Vec<Item> = Vec::new();
-        for j in list.clone().filter(|j| *j != i && (!named.is_empty() || place(*j) != Where::Apart)) {
+        for j in others().filter(|j| !named.is_empty() || place(*j) != Where::Apart) {
             if leave_to_owner(&mut out[j].items, lifted, &named) && held.is_empty() {
                 held = out[j].items.iter().filter(|x| x.spared || matches!(x.check, Check::Ask(_))).cloned().collect();
             }
@@ -966,10 +1033,9 @@ fn line_apart(out: &mut [Line], list: Range<usize>, i: usize, place: &dyn Fn(usi
             return;
         }
     }
-    // Who writes in another language is answered in it.
     if answers_in_kind(&out[i].text, &out[i].under) {
-        for j in list.clone().filter(|j| *j != i) {
-            out[j].items.iter_mut().filter(|x| matches!(x.check, Check::Answer(_) | Check::NotIn(_))).for_each(|x| x.spared = true);
+        for j in others() {
+            out[j].items.iter_mut().filter(|x| of_tongue(x)).for_each(|x| x.spared = true);
         }
     }
     let (found, text) = (Exception::read(&cx), out[i].text.clone());
@@ -977,7 +1043,7 @@ fn line_apart(out: &mut [Line], list: Range<usize>, i: usize, place: &dyn Fn(usi
         return;
     }
     let words: String = if out[i].text.chars().count() > 60 { out[i].text.chars().take(59).chain(['…']).collect() } else { out[i].text.trim_end_matches('.').to_string() };
-    for j in list.filter(|j| *j != i) {
+    for j in others().filter(|j| !later(*j)) {
         let (all, place) = (out[j].items.len(), place(j));
         out[j].items.retain(|x| !found.as_ref().is_some_and(|f| f.of(&x.check, place)) && !otherwise(&cx, &text, &x.check));
         let l = &mut out[j];

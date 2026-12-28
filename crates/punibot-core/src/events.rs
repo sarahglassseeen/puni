@@ -146,6 +146,10 @@ pub enum AgentEvent {
         text: String,
         #[serde(default)]
         resuming: bool,
+        /// The answer breaks off there: it was stopped, or the request failed.
+        /// `resuming` as well: nobody takes it for a finished one.
+        #[serde(default)]
+        cut: bool,
     },
     Message {
         #[serde(default)]
@@ -211,6 +215,11 @@ pub enum AgentEvent {
         #[serde(default)]
         summary: String,
     },
+    /// A permission request (`coding::approval`) was answered or ended.
+    ApprovalResolved {
+        #[serde(default)]
+        id: String,
+    },
     /// The agent asks the user to decide (`crate::ask_user`).
     QuestionRequest {
         #[serde(default)]
@@ -264,6 +273,12 @@ pub enum AgentEvent {
         #[serde(default)]
         effort: Option<String>,
     },
+    /// A chat was given another model preset (`crate::chat_model`); `None` is
+    /// the main model. Only on the bus, never stored.
+    ChatModel {
+        #[serde(default)]
+        preset: Option<String>,
+    },
     /// The model feels this at this point of its answer (`crate::mood`).
     Mood {
         #[serde(default)]
@@ -280,6 +295,7 @@ pub enum AgentEvent {
     SessionsChanged,
     ThemeChanged,
     PairingChanged,
+    RemoteChanged,
     HistoryInvalidated,
     #[serde(other)]
     Other,
@@ -303,9 +319,9 @@ mod tests {
             "stream_id": "s1", "text": "hi", "resuming": false, "response_sources": []
         });
         match AgentEvent::from_value(&row) {
-            AgentEvent::StreamEnd { text, resuming, .. } => {
+            AgentEvent::StreamEnd { text, resuming, cut, .. } => {
                 assert_eq!(text, "hi");
-                assert!(!resuming);
+                assert!(!resuming && !cut);
             }
             other => panic!("unexpected {other:?}"),
         }

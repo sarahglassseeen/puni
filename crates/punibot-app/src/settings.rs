@@ -9,7 +9,7 @@ use punibot_core::registry::find_provider_spec;
 use punibot_core::runtime::Runtime;
 use punibot_core::state::AppState;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::i18n::{Lang, Tr};
@@ -21,6 +21,7 @@ enum Tab {
     General,
     Providers,
     Channels,
+    Remote,
     Mcp,
     Plugins,
     Api,
@@ -135,12 +136,113 @@ impl ProviderEdit {
     }
 }
 
+/// The forms of all providers, with what `cfg` has for them.
+fn forms_of(cfg: &Config) -> BTreeMap<String, ProviderEdit> {
+    let mut forms: BTreeMap<String, ProviderEdit> = PROVIDER_SPECS.iter().map(|s| (s.name.to_string(), ProviderEdit::from(cfg.providers.get(s.name)))).collect();
+    for (name, p) in &cfg.providers {
+        forms.entry(name.clone()).or_insert_with(|| ProviderEdit::from(Some(p)));
+    }
+    forms
+}
+
+/// The providers the forms describe; empty forms are left out.
+fn from_forms(forms: &BTreeMap<String, ProviderEdit>) -> Result<BTreeMap<String, ProviderConfig>, String> {
+    let mut out = BTreeMap::new();
+    for (name, edit) in forms {
+        let p = edit.to_config(name)?;
+        let keep = p.api_key.is_some()
+            || p.api_base.is_some()
+            || p.extra_headers.is_some()
+            || p.extra_query.is_some()
+            || p.extra_body.is_some()
+            || p.display_name.is_some()
+            || p.api.is_some()
+            || p.thinking_style.is_some()
+            || p.use_proxy
+            || p.region.is_some()
+            || p.profile.is_some()
+            || find_provider_spec(name).is_none();
+        if keep {
+            out.insert(name.clone(), p);
+        }
+    }
+    Ok(out)
+}
+
+fn proxy_of(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    (!typed.is_empty()).then(|| typed.to_string())
+}
+
+/// `cfg` as this window gives it back when nothing was changed in it.
+fn unchanged(cfg: &Config, forms: &BTreeMap<String, ProviderEdit>) -> Config {
+    let mut base = cfg.clone();
+    if let Ok(p) = from_forms(forms) {
+        base.providers = p;
+    }
+    base.network.proxy = cfg.network.proxy.as_deref().and_then(proxy_of);
+    base
+}
+
+/// What two sides made of a value they both began with (`base`): what `mine`
+/// changed (also what it took away), and else what stands there now (`live`).
+/// Objects are looked at key by key, however deep; `mine` wins where both
+/// changed the same.
+fn both_changes(base: Option<&Value>, mine: Option<&Value>, live: Option<&Value>) -> Option<Value> {
+    if mine == base {
+        return live.cloned();
+    }
+    let (Some(Value::Object(m)), Some(Value::Object(l))) = (mine, live) else { return mine.cloned() };
+    let keys: BTreeSet<&String> = m.keys().chain(l.keys()).collect();
+    let part = |k: &String| Some((k.clone(), both_changes(base.and_then(|b| b.get(k)), m.get(k), l.get(k))?));
+    Some(Value::Object(keys.into_iter().filter_map(part).collect()))
+}
+
+/// [`both_changes`] of one part of the settings.
+fn joined<T: serde::Serialize + serde::de::DeserializeOwned + Clone>(base: &T, mine: &T, live: &T) -> T {
+    let json = |part: &T| serde_json::to_value(part).ok();
+    let all = both_changes(json(base).as_ref(), json(mine).as_ref(), json(live).as_ref());
+    all.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| mine.clone())
+}
+
+/// The settings to save: those there are now (`live`), with what was changed in
+/// this window (`mine`) since it was opened or last saved (`base`). What
+/// changed elsewhere meanwhile stays: `/model` typed on the phone, a skill
+/// switched off, cookies that were renewed.
+fn merged(base: &Config, mine: &Config, live: &Config) -> Config {
+    let mut next = live.clone();
+    next.providers = joined(&base.providers, &mine.providers, &live.providers);
+    next.network = joined(&base.network, &mine.network, &live.network);
+    next.tools.restrict_to_workspace = joined(&base.tools.restrict_to_workspace, &mine.tools.restrict_to_workspace, &live.tools.restrict_to_workspace);
+    next.tools.exec.enable = joined(&base.tools.exec.enable, &mine.tools.exec.enable, &live.tools.exec.enable);
+    next.tools.coding = joined(&base.tools.coding, &mine.tools.coding, &live.tools.coding);
+    next.tts = joined(&base.tts, &mine.tts, &live.tts);
+    let (b, m, l) = (&base.agents.defaults, &mine.agents.defaults, &live.agents.defaults);
+    let d = &mut next.agents.defaults;
+    *d = joined(b, m, l);
+    // The main model and its copy in the defaults (`config::set_main_model`)
+    // belong together: both come from whoever chose it.
+    let chosen_here = m.model_preset != b.model_preset;
+    if chosen_here || l.model_preset != b.model_preset {
+        let from = if chosen_here { m } else { l };
+        (d.model_preset, d.model, d.provider) = (from.model_preset.clone(), from.model.clone(), from.provider.clone());
+        (d.max_tokens, d.context_window_tokens, d.temperature, d.reasoning_effort) = (from.max_tokens, from.context_window_tokens, from.temperature, from.reasoning_effort.clone());
+    }
+    // The agent may have set this one for the time being (the tool `my`):
+    // that is not written down.
+    d.max_tool_iterations = m.max_tool_iterations;
+    next
+}
+
 pub struct SettingsWindow {
     pub open: bool,
     tab: Tab,
     /// The island section shown when `tab` is `Tab::Island` (`tab:<n>` / `plugin:<id>`).
     island_tab: String,
     cfg: Config,
+    /// The settings as they were when the window was opened or last saved
+    /// ([`merged`]).
+    base: Config,
     /// provider name -> form state.
     providers: BTreeMap<String, ProviderEdit>,
     filter: String,
@@ -169,6 +271,9 @@ pub struct SettingsWindow {
     /// The owner's rules (`rules` in config.json) and their page.
     rules: punibot_core::rules::Settings,
     rules_page: crate::rules_page::RulesPage,
+    /// PUNI Remote (`remote` in config.json) and its settings page.
+    remote: punibot_core::remote::Settings,
+    remote_page: crate::remote_page::RemotePage,
 }
 
 #[derive(Default)]
@@ -434,18 +539,17 @@ fn provider_models(ui: &mut egui::Ui, t: &Tr, provider: &str, cfg: &mut Config, 
 
 impl SettingsWindow {
     pub fn new(cfg: Config) -> Self {
-        let mut providers: BTreeMap<String, ProviderEdit> =
-            PROVIDER_SPECS.iter().map(|s| (s.name.to_string(), ProviderEdit::from(cfg.providers.get(s.name)))).collect();
-        for (name, p) in &cfg.providers {
-            providers.entry(name.clone()).or_insert_with(|| ProviderEdit::from(Some(p)));
-        }
+        let providers = forms_of(&cfg);
         let api = punibot_core::gemini_api::Settings::from_config(&cfg);
         let rules = punibot_core::rules::Settings::from_config(&cfg);
+        let remote = punibot_core::remote::Settings::from_config(&cfg);
+        let remote_page = crate::remote_page::RemotePage::new(&remote);
         Self {
             open: true,
             tab: Tab::General,
             island_tab: String::new(),
             proxy: cfg.network.proxy.clone().unwrap_or_default(),
+            base: unchanged(&cfg, &providers),
             cfg,
             providers,
             filter: String::new(),
@@ -466,6 +570,8 @@ impl SettingsWindow {
             api,
             rules,
             rules_page: Default::default(),
+            remote,
+            remote_page,
         }
     }
 
@@ -474,69 +580,63 @@ impl SettingsWindow {
         self.providers.keys().filter(|k| find_provider_spec(k).is_none()).cloned().collect()
     }
 
-    fn save(&mut self, rt: &Runtime, state: &Arc<AppState>) -> Result<(), String> {
-        self.api.port = self.api_port.trim().parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| "port: 1–65535".to_string())?;
+    fn save(&mut self, rt: &Runtime, state: &Arc<AppState>, lang: &Lang) -> Result<(), String> {
+        if self.tab == Tab::Api || self.api.enabled {
+            self.api.port = self.api_port.trim().parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| "port: 1–65535".to_string())?;
+        } else if let Ok(port) = self.api_port.trim().parse::<u16>() {
+            if port > 0 {
+                self.api.port = port;
+            }
+        }
         self.api.host = self.api.host.trim().to_string();
         if self.api.host.is_empty() {
             self.api.host = "127.0.0.1".into();
         }
         let api = self.api.clone();
+        if self.tab == Tab::Remote || self.remote.enabled {
+            self.remote_page.commit(&mut self.remote, lang)?;
+        } else if let Ok(port) = self.remote_page.port_text.trim().parse::<u16>() {
+            if port > 0 {
+                self.remote.port = port;
+                self.remote.device_name = self.remote.device_name.trim().to_string();
+            }
+        }
+        let remote = self.remote.clone();
         // RULES.md is written first: the rules of older versions now stand in it.
         self.rules_page.commit(&mut self.rules)?;
         let rules = self.rules.clone();
-        let mut out = BTreeMap::new();
-        for (name, edit) in &self.providers {
-            let p = edit.to_config(name)?;
-            let keep = p.api_key.is_some()
-                || p.api_base.is_some()
-                || p.extra_headers.is_some()
-                || p.extra_query.is_some()
-                || p.extra_body.is_some()
-                || p.display_name.is_some()
-                || p.api.is_some()
-                || p.thinking_style.is_some()
-                || p.use_proxy
-                || p.region.is_some()
-                || p.profile.is_some()
-                || find_provider_spec(name).is_none();
-            if keep {
-                out.insert(name.clone(), p);
-            }
+        self.cfg.providers = from_forms(&self.providers)?;
+        self.cfg.network.proxy = proxy_of(&self.proxy);
+        // (One that was there when it was chosen and is not now, on a drive
+        // that is not plugged in, does not keep the rest from being saved.)
+        let folder = self.cfg.agents.defaults.project_folder.trim().to_string();
+        if !folder.is_empty() && folder != self.base.agents.defaults.project_folder && !punibot_core::state::folder_is_there(&folder) {
+            return Err(crate::i18n::tr(lang).default_workspace_gone.replace("{x}", &folder));
         }
-        self.cfg.providers = out;
-        let proxy = self.proxy.trim();
-        self.cfg.network.proxy = (!proxy.is_empty()).then(|| proxy.to_string());
-        let ws = self.cfg.agents.defaults.workspace.trim().to_string();
-        if !ws.is_empty() {
-            punibot_core::config::ensure_bootstrap_files(std::path::Path::new(&ws));
-        }
+        self.cfg.agents.defaults.project_folder = folder;
         // Write only what this window edits over the live config, so changes
         // made elsewhere while it was open (skills switched on the Skills page,
         // a channel token saved by a QR sign-in, …) are kept.
-        let mine = self.cfg.clone();
         let saved = rt.block_on(async {
             let mut live = state.config.write().await;
-            let mut next = live.clone();
-            next.providers = mine.providers.clone();
-            next.network = mine.network.clone();
-            let disabled = std::mem::take(&mut next.agents.defaults.disabled_skills);
-            next.agents.defaults = mine.agents.defaults.clone();
-            next.agents.defaults.disabled_skills = disabled;
-            next.tools.restrict_to_workspace = mine.tools.restrict_to_workspace;
-            next.tools.exec.enable = mine.tools.exec.enable;
-            next.tools.coding = mine.tools.coding.clone();
-            next.tts = mine.tts.clone();
+            let mut next = merged(&self.base, &self.cfg, &live);
             api.write(&mut next);
             rules.write(&mut next);
+            remote.write(&mut next);
             save_config(&next).map_err(|e| e.to_string())?;
             *live = next.clone();
             Ok::<_, String>(next)
         })?;
+        self.providers = forms_of(&saved);
+        self.proxy = saved.network.proxy.clone().unwrap_or_default();
+        self.base = unchanged(&saved, &self.providers);
         self.cfg = saved;
         // A new key or a top-up: every model gets a new chance.
         state.model_health.clear();
         let st = state.clone();
         rt.spawn(async move { punibot_core::gemini_api::sync(&st).await });
+        let st = state.clone();
+        rt.spawn(async move { punibot_core::remote::sync(&st).await });
         Ok(())
     }
 
@@ -545,6 +645,11 @@ impl SettingsWindow {
     /// Open on the Channels section (the sidebar's "Channels" row).
     pub fn show_channels(&mut self) {
         self.tab = Tab::Channels;
+    }
+
+    /// Open on the Remote section (the header's quick Remote popover).
+    pub fn show_remote(&mut self) {
+        self.tab = Tab::Remote;
     }
 
     /// Open on a section by name (`PUNIBOT_DEV_PAGE=settings:<name>`).
@@ -561,6 +666,7 @@ impl SettingsWindow {
         self.tab = match name {
             "models" | "providers" => Tab::Providers,
             "channels" => Tab::Channels,
+            "remote" => Tab::Remote,
             "mcp" => Tab::Mcp,
             "plugins" => Tab::Plugins,
             "api" => Tab::Api,
@@ -589,11 +695,13 @@ impl SettingsWindow {
         let mut out = Outcome::default();
         let p = *crate::style::palette(ui);
         let rt_tr = crate::rules_page::RulesTr::get(&prefs.language);
+        let rm_tr = crate::remote_page::RemoteTr::get(&prefs.language);
         let tabs = [
             (Tab::General, Icon::SLIDERS, t.general),
             (Tab::Providers, Icon::KEY, t.providers),
             (Tab::Rules, Icon::SHIELD_CHECK, rt_tr.nav),
             (Tab::Channels, Icon::MESSAGE, t.channels),
+            (Tab::Remote, Icon::PAIRING, rm_tr.nav),
             (Tab::Mcp, Icon::PLUG, t.mcp),
             (Tab::Plugins, Icon::PACKAGE, t.plugins_tab),
             (Tab::Coding, Icon::CODE, t.coding_tab),
@@ -683,6 +791,7 @@ impl SettingsWindow {
                 Tab::Coding => Some(t.settings_coding_sub),
                 Tab::Voice => Some(t.settings_voice_sub),
                 Tab::Channels => Some(t.settings_channels_sub),
+                Tab::Remote => Some(rm_tr.subtitle),
                 Tab::Mcp => Some(t.settings_mcp_sub),
                 Tab::Plugins => Some(t.settings_plugins_sub),
                 Tab::Rules => Some(rt_tr.subtitle),
@@ -696,8 +805,9 @@ impl SettingsWindow {
                 ui.set_max_width(width);
                 match self.tab {
                     Tab::General => self.general(ui, t, prefs, &mut out, rt, state),
-                    Tab::Providers => self.providers(ui, t, rt, state),
+                    Tab::Providers => self.providers(ui, t, &prefs.language, rt, state),
                     Tab::Channels => self.channels.show(ui, t, rt, state, &mut self.cfg),
+                    Tab::Remote => self.remote_page.show(ui, &prefs.language, rt, state, &mut self.remote),
                     Tab::Mcp => self.mcp.servers(ui, t, rt, state, &mut self.cfg),
                     Tab::Plugins => self.mcp.plugins(ui, t, rt, state, &self.cfg),
                     Tab::Api => self.api_page(ui, t),
@@ -720,7 +830,7 @@ impl SettingsWindow {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if crate::style::primary_button(ui, Some(Icon::CHECK), t.save).clicked() {
-                    match self.save(rt, state) {
+                    match self.save(rt, state, &prefs.language) {
                         Ok(()) => {
                             self.status = Some(t.saved.to_string());
                             out.config_saved = true;
@@ -1005,14 +1115,16 @@ impl SettingsWindow {
         });
 
         crate::style::section(ui, t.default_workspace, None, None, |_| {}, |ui| {
+            let d = &mut self.cfg.agents.defaults;
             ui.horizontal(|ui| {
-                ui.add(crate::style::line_edit(&mut self.cfg.agents.defaults.workspace).desired_width(360.0));
+                ui.add(crate::style::line_edit(&mut d.project_folder).hint_text(d.workspace.clone()).desired_width(360.0));
                 if ui.button(t.choose_folder).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        self.cfg.agents.defaults.workspace = punibot_core::workspaces::clean_win_path(&dir);
+                        d.project_folder = punibot_core::workspaces::clean_win_path(&dir);
                     }
                 }
             });
+            ui.label(RichText::new(t.default_workspace_help).small().weak());
             ui.add_space(4.0);
             crate::style::toggle_row(ui, &mut self.cfg.tools.restrict_to_workspace, t.restrict_default);
             crate::style::toggle_row(ui, &mut self.cfg.tools.exec.enable, t.shell_enabled);
@@ -1021,6 +1133,11 @@ impl SettingsWindow {
             ui.label(RichText::new(t.proxy).family(crate::style::sb()));
             ui.add(crate::style::line_edit(&mut self.proxy).hint_text("http://127.0.0.1:7890 · socks5://…").desired_width(360.0));
             ui.label(RichText::new(t.proxy_help).small().weak());
+
+            ui.add_space(10.0);
+            let own = &self.cfg.agents.defaults.workspace;
+            ui.add(egui::Label::new(RichText::new(format!("{}: {own}", t.own_folder)).color(crate::style::palette(ui).muted_fg)).truncate()).on_hover_text(own.as_str());
+            ui.label(RichText::new(t.own_folder_help).small().weak());
 
             ui.add_space(10.0);
             let data = punibot_core::config::data_dir();
@@ -1521,7 +1638,7 @@ impl SettingsWindow {
         }
     }
 
-    fn providers(&mut self, ui: &mut egui::Ui, t: &Tr, rt: &Runtime, state: &Arc<AppState>) {
+    fn providers(&mut self, ui: &mut egui::Ui, t: &Tr, lang: &Lang, rt: &Runtime, state: &Arc<AppState>) {
         let eff = Arc::new(self.effective_cfg());
         self.main_models_section(ui, t, &eff);
         crate::style::search_input(ui, "providers-search", &mut self.filter, t.search_providers, ui.available_width());
@@ -1635,7 +1752,7 @@ impl SettingsWindow {
                     if let Some(e) = self.providers.get_mut("gemini_web") {
                         e.key = header;
                     }
-                    match self.save(rt, state) {
+                    match self.save(rt, state, lang) {
                         Ok(()) => {
                             self.status = Some(t.saved.to_string());
                             (t.gw_imported.replace("{n}", &n.to_string()), true)
@@ -1703,5 +1820,92 @@ fn island_icon(kind: &str) -> crate::icons::Icon {
         "plugins" => Icon::PACKAGE,
         "about" => Icon::INFO,
         _ => Icon::PLUG,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preset(model: &str) -> ModelPresetConfig {
+        ModelPresetConfig { model: model.into(), ..Default::default() }
+    }
+
+    /// Settings that are there when the window is opened: two models, a provider.
+    fn opened() -> Config {
+        let mut cfg = Config::default();
+        for name in ["a", "b"] {
+            cfg.agents.defaults.model_presets.insert(name.into(), preset(name));
+        }
+        punibot_core::config::set_main_model(&mut cfg, "a");
+        cfg.providers.insert("openai".into(), ProviderConfig { api_key: Some("sk-1".into()), ..Default::default() });
+        cfg
+    }
+
+    /// What is saved when `change` was made in the window while `elsewhere`
+    /// happened to the settings PUNI runs with.
+    fn saved(change: impl FnOnce(&mut Config, &mut BTreeMap<String, ProviderEdit>), elsewhere: impl FnOnce(&mut Config)) -> Config {
+        let (mut mine, mut live) = (opened(), opened());
+        let mut forms = forms_of(&mine);
+        let base = unchanged(&mine, &forms);
+        change(&mut mine, &mut forms);
+        mine.providers = from_forms(&forms).unwrap();
+        elsewhere(&mut live);
+        merged(&base, &mine, &live)
+    }
+
+    /// `/model b` on the phone while the Voice page is open on the PC.
+    #[test]
+    fn saving_one_page_leaves_alone_what_changed_elsewhere() {
+        let to_b = |live: &mut Config| {
+            punibot_core::config::set_main_model(live, "b");
+        };
+        let next = saved(|mine, _| mine.tts.wake = !mine.tts.wake, to_b);
+        assert_eq!(next.tts.wake, !Config::default().tts.wake);
+        assert_eq!((next.agents.defaults.model_preset.as_deref(), next.agents.defaults.model.as_str()), (Some("b"), "b"));
+        // Also when something else of the models was changed here.
+        let next = saved(|mine, _| mine.agents.defaults.model_presets.get_mut("a").unwrap().max_tokens = 5_000, to_b);
+        assert_eq!((next.agents.defaults.model_preset.as_deref(), next.agents.defaults.model_presets["a"].max_tokens), (Some("b"), 5_000));
+        // The main model was chosen here as well: this window was saved last.
+        let next = saved(
+            |mine, _| {
+                mine.agents.defaults.model_presets.insert("c".into(), preset("c"));
+                punibot_core::config::set_main_model(mine, "c");
+            },
+            to_b,
+        );
+        assert_eq!((next.agents.defaults.model_preset.as_deref(), next.agents.defaults.model.as_str()), (Some("c"), "c"));
+    }
+
+    #[test]
+    fn what_was_added_and_removed_on_both_sides_counts() {
+        let next = saved(
+            |mine, forms| {
+                forms.get_mut("openai").unwrap().key = "sk-2".into();
+                mine.agents.defaults.model_presets.remove("b");
+            },
+            |live| {
+                live.agents.defaults.model_presets.insert("d".into(), preset("d"));
+                live.agents.defaults.disabled_skills.push("x".into());
+                live.providers.insert("gemini_web".into(), ProviderConfig { api_key: Some("cookie".into()), ..Default::default() });
+                // For now only: the tool `my`.
+                live.agents.defaults.max_tool_iterations = 99;
+            },
+        );
+        let d = &next.agents.defaults;
+        assert_eq!(d.model_presets.keys().collect::<Vec<_>>(), ["a", "d"]);
+        assert_eq!((next.providers["openai"].api_key.as_deref(), next.providers["gemini_web"].api_key.as_deref()), (Some("sk-2"), Some("cookie")));
+        assert_eq!((d.disabled_skills.clone(), d.max_tool_iterations), (vec!["x".to_string()], Config::default().agents.defaults.max_tool_iterations));
+        // A provider that is taken out here goes, and nothing else does.
+        let next = saved(|_, forms| forms.get_mut("openai").unwrap().key.clear(), |live| live.network.proxy = Some("http://127.0.0.1:1".into()));
+        assert!(!next.providers.contains_key("openai") && next.network.proxy.is_some());
+    }
+
+    /// The field for the working folder of new chats is not PUNI's own folder.
+    #[test]
+    fn another_working_folder_leaves_punis_own_folder_alone() {
+        let own = opened().agents.defaults.workspace;
+        let next = saved(|mine, _| mine.agents.defaults.project_folder = "C:/dự án".into(), |_| {});
+        assert_eq!((next.agents.defaults.project_folder.as_str(), next.agents.defaults.workspace), ("C:/dự án", own));
     }
 }

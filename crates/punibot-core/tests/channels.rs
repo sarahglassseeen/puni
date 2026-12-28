@@ -103,7 +103,8 @@ impl ChannelFactory for FakeFactory {
 }
 
 /// A fake OpenAI server: the first request of each turn calls `list_dir`
-/// when the user text contains "tool", then answers "done".
+/// when the user text contains "tool" and searches the web when it contains
+/// "shop", then answers "done".
 async fn fake_llm() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -141,6 +142,11 @@ async fn fake_llm() -> String {
                         json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "list_dir", "arguments": "{\"path\": \".\"}"}}]}}]}),
                         json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
                     ]
+                } else if last_role == "user" && last_user.contains("shop") {
+                    vec![
+                        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "s1", "function": {"name": "web_search", "arguments": "{\"query\": \"áo thun cotton\"}"}}]}}]}),
+                        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+                    ]
                 } else {
                     vec![
                         json!({"choices": [{"delta": {"content": "do"}}]}),
@@ -162,10 +168,17 @@ async fn fake_llm() -> String {
     format!("http://{addr}/v1")
 }
 
+/// Who is approved stands in one file of the data folder: tests that change it
+/// take turns.
+static PAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn setup(name: &'static str, section: Value) -> (Arc<AppState>, Made) {
+    // The tests run side by side in one program: they share its data folder, so
+    // that none of them loses it when the next one begins.
+    static HOME: std::sync::Once = std::sync::Once::new();
+    HOME.call_once(|| std::env::set_var("PUNIBOT_HOME", std::env::temp_dir().join(format!("punibot-ch-home-{}", uuid::Uuid::new_v4().simple()))));
     let root = std::env::temp_dir().join(format!("punibot-ch-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(root.join("workspace")).unwrap();
-    std::env::set_var("PUNIBOT_HOME", root.join("home"));
     let mut cfg = Config::default();
     cfg.agents.defaults.auto_title = false;
     cfg.agents.defaults.workspace = root.join("workspace").to_string_lossy().to_string();
@@ -200,6 +213,7 @@ fn dm(text: &str, sender: &str) -> Inbound {
 async fn status_pairing_and_answers() {
     // Command replies follow the app's language; these tests check the English ones.
     punibot_core::island::set_lang("en");
+    let _turn = PAIRING.lock().await;
     let (state, made) = setup("fake1", json!({ "enabled": true, "token": "ok", "allowFrom": ["alice"] })).await;
     let ch = made.lock().unwrap()[0].clone();
     for _ in 0..50 {
@@ -243,6 +257,118 @@ async fn status_pairing_and_answers() {
     ch.log.lock().unwrap().clear();
     channels::send_outbound(&state, "fake1", "chat-alice", "ping", &[], &[]).await.unwrap();
     assert_eq!(ch.log.lock().unwrap()[0], Sent::Msg(OutKind::Answer, "ping".into(), json!({ "reply_to": 7 })));
+}
+
+/// "Khi khách hỏi giá: không tra mạng": what the customer writes says what the
+/// talk is about, whatever the model looks for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_customers_question_brings_up_the_rule_for_it() {
+    use punibot_core::rules::{parse, Settings};
+    punibot_core::island::set_lang("en");
+    let (state, made) = setup("fake9", json!({ "enabled": true, "token": "ok", "allowFrom": ["alice"] })).await;
+    let ch = made.lock().unwrap()[0].clone();
+    let mut cfg = state.config.read().await.clone();
+    Settings { rules: parse("## Khi khách hỏi giá\n- Không tra mạng.", ""), ..Default::default() }.write(&mut cfg);
+    *state.config.write().await = cfg;
+    // With the word, without accents, and one that goes on with both.
+    for (n, said) in ["Giá áo thun bao nhiêu vậy shop?", "gia ao khoac bao nhieu shop", "còn áo len thì sao shop?"].into_iter().enumerate() {
+        ch.log.lock().unwrap().clear();
+        assert!(ch.ctx.receive(ch.clone(), dm(said, "alice")).await);
+        wait_for(&ch.log, |l| l.contains(&Sent::Finished)).await;
+        let stored = state.db.lock().unwrap().get_messages("fake9:chat-alice").unwrap();
+        let results: Vec<&str> = stored.iter().filter(|m| m.role == "tool").map(|m| m.content.as_str()).collect();
+        assert!(results.len() == n + 1 && results[n].starts_with("Not run: this breaks the owner's Rule 1: Khi khách hỏi giá"), "{said}: {results:?}");
+    }
+}
+
+/// What PUNI answers to a command.
+async fn reply_to(ch: &Arc<Fake>, ctx: &ChannelContext, msg: Inbound) -> String {
+    ch.log.lock().unwrap().clear();
+    assert!(ctx.receive(ch.clone(), msg).await);
+    let log = ch.log.lock().unwrap().clone();
+    match log.as_slice() {
+        [Sent::Msg(OutKind::Command, text, _)] => text.clone(),
+        other => panic!("not one answer to a command: {other:?}"),
+    }
+}
+
+/// The code that waits for the owner's decision on this sender.
+fn code_for(channel: &str, sender: &str) -> Option<String> {
+    let waiting = punibot_core::pairing::list_payload();
+    let own = waiting["requests"].as_array().unwrap().iter().find(|r| r["channel"] == channel && r["sender_id"] == sender)?;
+    own["code"].as_str().map(str::to_string)
+}
+
+/// Whoever is approved may ask PUNI about everything, so approving is for the
+/// owner: in the app, or in the private chat of somebody he let in as a person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_or_everybody_cannot_approve_codes() {
+    use punibot_core::pairing::{approve_code, is_approved};
+    punibot_core::island::set_lang("en");
+    let _turn = PAIRING.lock().await;
+    // "-100" is a group that was let in as a whole.
+    let (_state, made) = setup("fake8", json!({ "enabled": true, "token": "ok", "allowFrom": ["alice", "-100"] })).await;
+    let ch = made.lock().unwrap()[0].clone();
+    let in_group = |text: &str, sender: &str| Inbound { chat_id: "-100".into(), is_dm: false, authorization_id: Some("-100".into()), ..dm(text, sender) };
+
+    // Mallory of that group writes in private: a code, but not how it is approved.
+    assert!(!ch.ctx.receive(ch.clone(), dm("hi", "mallory")).await);
+    let log = wait_for(&ch.log, |l| !l.is_empty()).await;
+    assert!(matches!(&log[0], Sent::Msg(OutKind::Pairing, t, _) if t.contains("pairing code") && t.contains("PUNI app") && !t.contains("/pairing") && !t.contains("approve ")), "{log:?}");
+    let code = code_for("fake8", "mallory").unwrap();
+    approve_code(&punibot_core::pairing::generate_or_get_code("fake8", "dave")).unwrap();
+
+    // In the group nobody decides on it, and nobody learns who else is in.
+    let first = reply_to(&ch, &ch.ctx, in_group("/pairing", "mallory")).await;
+    let (approve, deny) = (format!("/pairing approve {code}"), format!("/PAIRING@bot deny {code}"));
+    for (text, sender) in [("/pairing list", "mallory"), (approve.as_str(), "mallory"), (approve.as_str(), "alice"), (deny.as_str(), "eve"), ("/pairing revoke fake8 dave", "eve")] {
+        let r = reply_to(&ch, &ch.ctx, in_group(text, sender)).await;
+        assert_eq!(r, first, "{text} by {sender}");
+    }
+    assert!([code.as_str(), "mallory", "dave", "alice", "fake8", "/pairing"].iter().all(|w| !first.contains(*w)), "{first}");
+    assert!(code_for("fake8", "mallory").is_some() && !is_approved("fake8", "mallory") && is_approved("fake8", "dave"));
+    assert!(!reply_to(&ch, &ch.ctx, in_group("/help", "alice")).await.contains("pairing"));
+
+    // Nor somebody who is let in because everybody is, in private or not.
+    let mut open = ch.ctx.clone();
+    open.section.insert("allowFrom".into(), json!(["*"]));
+    for msg in [dm(&approve, "bob"), Inbound { authorized: Some(true), authorization_id: Some("*".into()), ..dm(&approve, "bob") }, in_group("/pairing list", "bob")] {
+        assert_eq!(reply_to(&ch, &open, msg).await, first);
+    }
+    assert!(!reply_to(&ch, &open, dm("/help", "bob")).await.contains("pairing"));
+    assert!(!is_approved("fake8", "mallory"));
+
+    // The private chat of a person the owner named: as in the app.
+    assert!(reply_to(&ch, &ch.ctx, dm("/help", "alice")).await.contains("/pairing"));
+    let list = reply_to(&ch, &ch.ctx, dm("/pairing", "alice")).await;
+    assert!(list.contains(&code) && list.contains("fake8:mallory") && list.contains("fake8:dave"), "{list}");
+    assert!(reply_to(&ch, &ch.ctx, dm(&approve, "alice")).await.contains("approved"));
+    assert!(is_approved("fake8", "mallory") && code_for("fake8", "mallory").is_none());
+
+    // Approved by pairing is let in as a person, too. But nobody lets himself in.
+    let own = punibot_core::pairing::generate_or_get_code("fake8", "mallory");
+    let r = reply_to(&ch, &ch.ctx, dm(&format!("/pairing approve {}", own.to_lowercase()), "mallory")).await;
+    assert!(r.contains("your own code") && code_for("fake8", "mallory") == Some(own), "{r}");
+    let other = punibot_core::pairing::generate_or_get_code("fake8", "erin");
+    assert!(reply_to(&ch, &ch.ctx, dm(&format!("/pairing approve {other}"), "mallory")).await.contains("approved"));
+    assert!(is_approved("fake8", "erin"));
+
+    // An entry of his own that is not his id: the driver has found it.
+    open.section.insert("allowFrom".into(), json!(["*", "@carol"]));
+    let carol = |entry: Option<&str>| Inbound { authorized: Some(true), authorization_id: entry.map(str::to_string), ..dm("/pairing list", "77") };
+    assert!(reply_to(&ch, &open, carol(Some("@carol"))).await.contains("fake8:erin"));
+    assert_eq!(reply_to(&ch, &open, carol(None)).await, first);
+}
+
+/// A Linear session looks like a direct chat to its driver, but it stands under
+/// an issue the whole team reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_others_read_along_in_is_no_place_for_pairing() {
+    punibot_core::island::set_lang("en");
+    let (_state, made) = setup("linear", json!({ "enabled": true, "token": "ok", "allowFrom": ["alice"] })).await;
+    let ch = made.lock().unwrap()[0].clone();
+    let r = reply_to(&ch, &ch.ctx, dm("/pairing list", "alice")).await;
+    assert!(r.contains("PUNI app") && !r.contains("Pending"), "{r}");
 }
 
 /// A reminder for a chat on a channel that cannot be reached.

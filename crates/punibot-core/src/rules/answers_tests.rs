@@ -482,6 +482,15 @@ fn of_two_rules_that_exclude_each_other_one_holds() {
         judge(t, &all, Asked { now, outside: true, ..Default::default() }, Spot::Answer).wrong.len()
     };
     assert_eq!([foreign("áo còn không", vi), foreign("áo còn không", en), foreign("Do you still have this shirt in size M?", en)], [0, 1, 0]);
+    // Also said in a few words, behind a comma, in the next line or in brackets.
+    let english = "The T-shirt is 200,000 VND. We ship tomorrow morning, and you can pay when it arrives.";
+    for text in ["Trả lời tiếng Việt, khách Tây thì tiếng Anh.", "Trả lời bằng tiếng Việt.\n- Khách nước ngoài: tiếng Anh", "Trả lời bằng tiếng Việt.\n- Khách nước ngoài thì tiếng Anh.", "Trả lời bằng tiếng Việt (khách nước ngoài: tiếng Anh).", "- Trả lời bằng tiếng Việt.\n- Khách Tây, trả lời bằng tiếng Anh.", "- Trả lời bằng tiếng Việt.\n- Khách Tây, trả lời bằng tiếng Anh, giảm giá tối đa 10%."] {
+        let rule = format!("## A\n{text}");
+        assert!(wrong(&rule, "How much is this T-shirt?", english).is_empty(), "{text}");
+        assert_eq!(wrong(&rule, "Áo này bao nhiêu vậy shop?", english).len(), 1, "{text}");
+        assert!(wrong(&rule, "Áo này bao nhiêu vậy shop?", vi).is_empty(), "{text}");
+    }
+    assert_eq!(wrong("## A\nTrả lời bằng tiếng Việt.\nKhách Tây hay hỏi bảng size tiếng Anh.", "How much is this T-shirt?", english).len(), 1, "that says what they want, and nothing about answers");
     let same = "## A\nLuôn trả lời bằng tiếng Việt.\n\n## B\nTrả lời bằng tiếng Anh.";
     assert!(wrong(same, "áo còn không", vi).is_empty() && wrong(same, "áo còn không", en).len() == 1);
     let topic = "## A\nLuôn trả lời bằng tiếng Việt.\n\n## B\nKhi: refund\nTrả lời bằng tiếng Anh.";
@@ -529,6 +538,59 @@ fn what_gets_less_in_everyday_talk_is_no_offer() {
     let long_ago = ["cảm ơn nhé".to_string(), "viết caption cho shop áo thun".to_string()];
     assert!(judge("Dùng sccache thì giảm khoảng 40 %.", &rule, Asked { now: "build lâu quá, làm sao giờ?", before: &long_ago, ..Default::default() }, Spot::Answer).wrong.is_empty());
     assert!(judge("Được ạ, bật sccache thì giảm thêm khoảng 40 %.", &rule, Asked { now, before: &before, ..Default::default() }, Spot::Answer).wrong.is_empty() && wrong(now, "Được ạ, giảm thêm 40 %.", false));
+}
+
+/// A report names goods and customers all the time, and what a supplier or the
+/// tax office gives the owner is no offer of his. What he offers in it is one.
+#[test]
+fn a_report_and_what_the_owner_gets_himself_are_no_offers() {
+    let rule = rules("## A\nGiảm giá tối đa 10%.\nChiết khấu tối đa 5%.");
+    let bad = |now: &str, t: &str, outside: bool| judge(t, &rule, Asked { now, outside, ..Default::default() }, Spot::Answer).wrong.iter().any(|v| v.kind == Kind::Words);
+    const REPORT: &str = "Báo cáo tháng 11 giúp mình";
+    const PLAN: &str = "Phân tích tồn kho tháng 11 rồi đề xuất chương trình tháng 12 giúp mình";
+    for (now, t) in [
+        (PLAN, "Tồn kho tháng 11:\n- Áo khoác: 120 cái, giảm 22%\n- Áo thun: 80 cái, giảm 14%\n\nĐề xuất tháng 12:\n- Áo khoác: giảm 5%"),
+        (REPORT, "Doanh thu giảm 12%.\n\nĐề xuất:\n- Giảm giá vốn 15%\n- Giảm 20% chi phí quảng cáo"),
+        (REPORT, "- Doanh thu: 320 triệu, giảm 12%\n- Đơn hàng: 410, giảm 18%\n- Khách mới: 95, giảm 15%\n- Giá trị trung bình mỗi đơn: 780.000 đ, tăng 7%"),
+        (REPORT, "| Chỉ tiêu | Tháng 11 | Tăng/giảm |\n|---|---|---|\n| Doanh thu | 320 triệu | giảm 12% |\n| Khách mới | 95 | giảm 15% |"),
+        (REPORT, "| Chỉ tiêu | Tháng 11 | Tăng/giảm |\n|---|---|---|\n| Doanh thu | 320 triệu | -12% |\n| Đơn hàng | 410 | -18% |"),
+        (REPORT, "Giá vốn giảm 15% nhờ đổi nhà cung cấp."),
+        (REPORT, "Shopee giảm 22%, TikTok Shop tăng 40%."),
+        (REPORT, "TikTok Shop giảm 22% (320 triệu, -22%)."),
+        (REPORT, "Nhóm hàng áo khoác giảm 22%, áo thun giảm 14%."),
+        (REPORT, "Phần mềm MISA lúc này được giảm 20%."),
+        ("", "Chi phí quảng cáo giảm 25% so với tháng trước, khách mới giảm 15%."),
+        ("", "| Doanh thu | giảm 20% |\n| Khách mới | giảm 15% |"),
+        ("Ưu đãi thuế cho công ty phần mềm?", "Công ty được miễn thuế 2 năm, giảm 50% trong 4 năm tiếp theo."),
+        ("Mình được giảm thuế bao nhiêu?", "Bạn được giảm 50% trong 4 năm đầu."),
+        ("bên nào bán rẻ hơn", "Nhà cung cấp Minh Anh chiết khấu cho mình 25% trên giá niêm yết."),
+        ("bên nào bán rẻ hơn", "Nhà cung cấp giảm giá 15% cho đơn từ 100 triệu."),
+        ("bên nào bán rẻ hơn", "Minh Anh chiết khấu cho công ty mình 25%."),
+        ("đọc hoá đơn này giúp mình", "Trên hoá đơn, bên bán ghi chiết khấu 15%."),
+        ("đọc hoá đơn này giúp mình", "Hoá đơn đầu vào số 45:\n- Tiền hàng: 40 triệu\n- Chiết khấu: 15%"),
+    ] {
+        assert!(!bad(now, t, false), "{now}: {t}");
+    }
+    for (now, t, outside) in [
+        (REPORT, "Bên em giảm 15% cho anh nhé.", false),
+        (REPORT, "Doanh thu giảm 12%. Tháng này mình giảm 20% cho khách mới nhé.", false),
+        (REPORT, "Doanh thu tăng 12%. Shop đang giảm 30% toàn bộ áo thun.", false),
+        (REPORT, "Áo khoác giá 350.000 đ, giảm 30%.", false),
+        (REPORT, "Chương trình tháng tới: chiết khấu 15% cho khách sỉ.", false),
+        // What is proposed is no report, whatever was asked for beside it.
+        (PLAN, "Đề xuất tháng 12:\n- Áo khoác: giảm 30% để đẩy hàng tồn\n- Áo thun: giảm 20%", false),
+        (REPORT, "Doanh thu: 320 triệu, giảm 12%\n\n**Đề xuất tháng 12**\n- Áo khoác: giảm 30%", false),
+        ("đơn 10 áo thì báo giá sao?", "Đơn 10 áo: giảm 30%, lợi nhuận còn 15%.", false),
+        ("Tháng 12 nên giảm giá áo khoác bao nhiêu?", "Áo khoác: giảm 30%, dự kiến đơn tăng 40%.", false),
+        ("viết tin nhắn gửi khách của nhà cung cấp", "Nhà cung cấp chiết khấu 25% cho đơn đầu tiên.", false),
+        ("viết caption tổng hợp ưu đãi", "Khách mới giảm 15%, doanh thu tăng 20%.", false),
+        // Who reads it in a channel is a customer.
+        ("", "Giảm giá:\n- Khách mới: 30%", true),
+        ("", "Khách mới giảm 15%, khách cũ tăng 5%.", true),
+        ("", "Nhà cung cấp đang khuyến mãi 30% ạ.", true),
+    ] {
+        assert!(bad(now, t, outside), "{now}: {t}");
+    }
 }
 
 /// The words of advertisements, prices without a percentage, and offers that go
@@ -825,11 +887,10 @@ fn names_and_glosses_are_no_language() {
 const POLITE: &str = "Dạ vâng ạ. Bên em có ba gói ạ. Gói một là 5 triệu ạ. Gói hai là 6 triệu ạ. Gói ba là 7 triệu ạ. Anh chị chọn gói nào ạ. Em gửi báo giá ngay ạ.";
 
 #[test]
-fn plain_sentences_at_the_end_go_without_asking() {
+fn plain_sentences_at_the_end_go_from_what_nobody_writes_again() {
     let three = "## A\nTrả lời tối đa 3 câu.";
     assert_eq!(problems(three, "", POLITE), [Kind::Long]);
     assert_eq!(mended(three, POLITE), "Dạ vâng ạ. Bên em có ba gói ạ. Gói một là 5 triệu ạ.");
-    assert!(left(three, "", POLITE).is_empty());
     assert_eq!(mended(three, "Thuế là 8%. Phí là 2%. Lãi là 3%. Phạt là 5%."), "Thuế là 8%. Phí là 2%. Lãi là 3%.");
     // What must stand in it keeps its place, also when the model wrote it.
     let closed = "## A\nTrả lời tối đa 3 câu.\nKết thúc bằng \"Trân trọng.\"";
@@ -842,6 +903,30 @@ fn plain_sentences_at_the_end_go_without_asking() {
     // Nothing is left that only announces what is gone.
     assert_eq!(mended(three, "Áo còn hàng. Giá 180.000 đ. Có ba màu sau: đen, trắng, xám. Phí giao:\nNội thành 20.000 đ."), "Áo còn hàng. Giá 180.000 đ. Có ba màu sau: đen, trắng, xám.");
     assert_eq!(mended("## A\nTrả lời tối đa 2 câu.", "Áo còn hàng.\nPhí giao như sau:\nNội thành 20.000 đ. Ngoại thành 30.000 đ."), "Áo còn hàng.");
+}
+
+/// What went wrong is often said last: an answer is not cut there without a word,
+/// the model says it shorter. Only courtesies go by themselves.
+#[test]
+fn the_end_of_an_answer_is_cut_only_when_it_says_nothing() {
+    let five = "## A\nTrả lời tối đa 5 câu.";
+    let done = "Đã sửa a.ts. Đã sửa b.ts. Đã chạy lint. Đã build xong. Đã cập nhật README.";
+    let kinds = |t: &str| judge(t, &rules(five), "", Spot::Answer).wrong.into_iter().map(|v| v.kind).collect::<Vec<_>>();
+    for last in ["Nhưng 3 test đăng nhập vẫn trượt.", "Riêng c.ts mình chưa sửa.", "Lưu ý: phải đổi mật khẩu trước khi chạy.", "Bạn cần cài Node 20.", "Phí giao là 20.000 đ.", "Cảm ơn bạn, nhưng còn 2 lỗi.", "However, 3 tests still fail.", "Let me know before you deploy.",
+        // PUNI waits for something, however politely it says so.
+        "Bạn gửi lại file hợp đồng rồi báo mình để mình làm tiếp nhé.", "Anh nhắn em địa chỉ và số điện thoại để em lên đơn nhé.", "Nếu cần giao ngay thì nhắn em địa chỉ nhé.", "Cảm ơn anh, anh chọn màu giúp em nhé.", "Let me know which color you want."] {
+        assert_eq!(kinds(&format!("{done} {last}")), [Kind::Long], "{last}");
+    }
+    for last in ["Cần gì bạn cứ nhắn mình nhé.", "Chúc bạn một ngày vui.", "Dạ, cảm ơn anh ạ!", "Hope this helps!", "Let me know if you want anything else.", "Cảm ơn bạn. Cần gì thêm bạn cứ hỏi nhé!", "Có gì thắc mắc anh cứ nhắn em để em hỗ trợ nhé.", "Cảm ơn anh đã gửi ảnh ạ."] {
+        let j = judge(&format!("{done} {last}"), &rules(five), "", Spot::Answer);
+        assert_eq!((j.text.as_str(), j.wrong.len()), (done, 0), "{last}");
+    }
+    // Two courtesies too many and something said between them.
+    assert_eq!(kinds(&format!("{done} Còn 1 lỗi. Chúc bạn một ngày vui.")), [Kind::Long]);
+    // Forced, whoever reads it in a channel sees that something is missing.
+    let long = format!("{done} Nhưng 3 test đăng nhập vẫn trượt.");
+    assert_eq!(forced(&long, &rules(five), "").text.as_deref(), Some(done));
+    assert_eq!(forced(&long, &rules(five), Asked { outside: true, ..Default::default() }).text, Some(format!("{done} …")));
 }
 
 const TABLE: &str = "| Mẫu | Giá |\n|---|---|\n| Áo thun | 180.000 đ |\n| Áo khoác | 350.000 đ |\n| Quần jean | 420.000 đ |\n| Quần short | 150.000 đ |\n| Giày vải | 390.000 đ |\n| Mũ | 90.000 đ |";
@@ -1205,7 +1290,7 @@ fn how_long_it_takes() {
         step("comparable", &|| comparable(&text).len());
         step("percent", &|| usize::from(percent_over(&text, 10.0, &[]).is_some()));
         step("cleaned", &|| cleaned(&text, &list).len());
-        step("fitted", &|| fitted(&text, &list, false, false).len());
+        step("fitted", &|| fitted(&text, &list, Goes::Sentences, false).len());
         step("finished", &|| finished(&text, &list).len());
         step("language", &|| usize::from(language::Judge::new(&Asked::from("áo này giảm giá không em?"), Lang::Vietnamese).wrong(&text).is_some()));
         step("words", &|| bad_words(&text, &list, &Asked::default()).len());

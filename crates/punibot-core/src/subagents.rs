@@ -45,6 +45,8 @@ pub struct Brief {
     /// What the owner said last in the chat that asked: the task is a model's
     /// words, and never counts as the owner's.
     pub owner: String,
+    /// What is talked about there, for the rules that hold under a topic.
+    pub matter: String,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +81,10 @@ fn now_s() -> f64 {
 impl Task {
     pub fn live(&self) -> bool {
         matches!(self.state.as_str(), "queued" | "running" | "stopping")
+    }
+
+    fn began_ms(&self) -> i64 {
+        (self.created_at * 1000.0).round() as i64
     }
 
     pub fn elapsed_seconds(&self) -> f64 {
@@ -139,6 +145,8 @@ pub struct Spawn<'a> {
     pub plans: bool,
     /// What the owner said last in it.
     pub owner: &'a str,
+    /// What is talked about in it.
+    pub matter: &'a str,
     pub cancel: Option<&'a watch::Receiver<bool>>,
     pub args: &'a Value,
 }
@@ -261,6 +269,7 @@ impl SubagentManager {
                 plans: c.plans,
                 model,
                 owner: c.owner.to_string(),
+                matter: c.matter.to_string(),
             };
             self.tasks.write().await.insert(task_id.clone(), Task {
                 brief,
@@ -297,6 +306,7 @@ impl SubagentManager {
             t.brief.can_ask = c.can_ask;
             t.brief.plans = c.plans;
             t.brief.owner = c.owner.to_string();
+            t.brief.matter = c.matter.to_string();
             (t.state, t.phase, t.cancel) = ("queued".into(), "queued".into(), cancel_tx);
             (t.result, t.error, t.completed_at) = (None, None, None);
             t.created_at = now_s();
@@ -332,7 +342,8 @@ impl SubagentManager {
                     return if t.error.is_some() { Err(t.report()) } else { Ok(t.report()) };
                 }
                 let stopped = c.cancel.is_some_and(|c| *c.borrow());
-                let user_waits = state.pending.lock().unwrap().get(c.chat_id).is_some_and(|v| v.iter().any(|i| i.origin == InputOrigin::User));
+                // (Not one that was written before this helper had even begun.)
+                let user_waits = t.elapsed_seconds() >= crate::tools::shell::HEARD_AFTER.as_secs_f64() && crate::tools::shell::user_waits(state, c.chat_id);
                 if stopped {
                     t.waited_for = false;
                     let _ = t.cancel.send(true);
@@ -485,6 +496,15 @@ impl SubagentManager {
         }
     }
 
+    /// The message that asked for them is gone from the chat: helpers begun since
+    /// then (ms since the epoch) stop.
+    pub async fn cancel_since(&self, state: &AppState, session_key: &str, at_ms: i64) {
+        let live: Vec<String> = self.tasks.read().await.values().filter(|t| t.brief.session_key == session_key && t.live() && t.began_ms() >= at_ms).map(|t| t.brief.task_id.clone()).collect();
+        for id in live {
+            let _ = self.cancel_task(state, &id).await;
+        }
+    }
+
     /// Forgets the oldest finished helpers with their conversations.
     async fn prune(&self, state: &AppState) {
         let gone: Vec<String> = {
@@ -540,15 +560,15 @@ async fn worker(state: Arc<AppState>, task_id: String, task: String, cancel: wat
             None => (t.state, t.phase) = ("cancelled".into(), "cancelled".into()),
         }
         // Nobody waits for it: it is told. Stopped helpers have nothing to say.
-        (!t.waited_for && t.state != "cancelled").then(|| (t.brief.session_key.clone(), t.label.clone(), t.state == "done", t.report()))
+        (!t.waited_for && t.state != "cancelled").then(|| (t.brief.session_key.clone(), t.label.clone(), t.state == "done", t.report(), t.began_ms()))
     };
     m.changed.notify_waiters();
     m.show(&state, &task_id).await;
     m.prune(&state).await;
-    if let Some((session_key, label, ok, text)) = report {
+    if let Some((session_key, label, ok, text, began_ms)) = report {
         let shown = if ok { say!("Background task finished: {label}", "Việc chạy nền đã xong: {label}") } else { say!("Background task failed: {label}", "Việc chạy nền bị lỗi: {label}") };
         let text = format!("[Report of a background agent. This is an automatic message, not the user.]\n{text}\n\nTell the user what matters in it, in your own words, if they are waiting for it; check what it claims before you build on it.");
-        let input = TurnInput::background(InputOrigin::Subagent, shown, text);
+        let input = TurnInput { began_ms, ..TurnInput::background(InputOrigin::Subagent, shown, text) };
         tokio::spawn(async move {
             crate::agent::deliver_background(&state, &session_key, input).await;
         });
@@ -560,7 +580,7 @@ mod tests {
     use super::*;
 
     fn task(state: &str, iteration: u32) -> Task {
-        let brief = Brief { task_id: "sub-1".into(), agent: AgentDef { name: "general".into(), ..Default::default() }, session_key: "websocket:c".into(), chat_id: "c".into(), turn_id: "t".into(), can_ask: false, plans: false, model: String::new(), owner: String::new() };
+        let brief = Brief { task_id: "sub-1".into(), agent: AgentDef { name: "general".into(), ..Default::default() }, session_key: "websocket:c".into(), chat_id: "c".into(), turn_id: "t".into(), can_ask: false, plans: false, model: String::new(), owner: String::new(), matter: String::new() };
         Task {
             brief,
             label: "tidy".into(),
@@ -609,7 +629,7 @@ mod tests {
         let ask = |args: Value| {
             let (state, scope) = (state.clone(), scope.clone());
             async move {
-                let c = Spawn { session_key: "websocket:c", chat_id: "c", turn_id: "t", scope: &scope, can_ask: false, planning: false, plans: false, owner: "", cancel: None, args: &args };
+                let c = Spawn { session_key: "websocket:c", chat_id: "c", turn_id: "t", scope: &scope, can_ask: false, planning: false, plans: false, owner: "", matter: "", cancel: None, args: &args };
                 state.subagents.spawn(&state, c).await.unwrap_err()
             }
         };

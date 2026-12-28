@@ -18,6 +18,7 @@ mod openai;
 mod research;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -152,6 +153,7 @@ pub async fn sync(state: &Arc<AppState>) {
     tokio::spawn(http::serve(
         listener,
         MAX_BODY,
+        true,
         move |req: Request| {
             let api = api.clone();
             async move { api.handle(req).await }
@@ -211,7 +213,32 @@ pub(crate) fn provider_error(proto: Proto, e: &crate::providers::ProviderError) 
     error(proto, status, kind, &e.message)
 }
 
-fn constant_eq(a: &str, b: &str) -> bool {
+/// A name or an address that belongs to this PC or its network: no page of the
+/// web comes from there.
+fn at_home(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    match h.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.segments()[0] & 0xfe00 == 0xfc00 || ip.segments()[0] & 0xffc0 == 0xfe80,
+        Err(_) => !h.contains('.') || [".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|s| h.ends_with(s)),
+    }
+}
+
+/// Whether a web page sent this, which any page can do: its script asks for
+/// 127.0.0.1, or for a name of its own that leads there. Browser extensions and
+/// desktop apps have an origin that is no page's.
+fn from_the_web(req: &Request) -> bool {
+    let host = |url: &str| reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string));
+    let page = match req.header("origin").map(str::trim) {
+        None | Some("") => req.header("sec-fetch-site").is_some_and(|s| s.eq_ignore_ascii_case("cross-site")),
+        Some(o) if o.starts_with("http://") || o.starts_with("https://") => !host(o).is_some_and(|h| at_home(&h)),
+        Some(o) => o == "null",
+    };
+    let asked = req.header("host").and_then(|h| host(&format!("http://{h}/")));
+    page || asked.is_some_and(|h| !at_home(&h) && h.trim_matches(['[', ']']).parse::<IpAddr>().is_err())
+}
+
+pub(crate) fn constant_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -298,6 +325,9 @@ impl Api {
         } else {
             return Reply::json(404, &json!({ "status": 404, "error": "Not Found", "message": format!("Cannot {} {}", req.method, req.path) }));
         };
+        if self.settings.api_key.is_empty() && from_the_web(&req) {
+            return error(proto, 403, if proto == Proto::Claude { "permission_error" } else { "forbidden" }, "This server has no API key, so web pages may not use it. Set one in PUNI (Settings → API server) and send it along.");
+        }
         if !self.authorized(&req) {
             return error(proto, 401, if proto == Proto::Claude { "authentication_error" } else { "invalid_api_key" }, "missing or wrong API key");
         }
@@ -388,5 +418,29 @@ impl Api {
             }
             _ => Reply::json(405, &json!({ "error": "method not allowed" })),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_pages_of_the_web_are_foreign() {
+        let from = |headers: &[(&str, &str)]| from_the_web(&Request { headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), ..Default::default() });
+        let host = ("host", "127.0.0.1:4981");
+        for origin in ["https://evil.example", "http://evil.example:4981", "null", "http://8.8.8.8", "https://127.0.0.1.evil.example"] {
+            assert!(from(&[host, ("origin", origin)]), "{origin}");
+        }
+        for origin in ["http://localhost:3000", "http://127.0.0.1:8080", "http://[::1]:5173", "http://192.168.1.7:3000", "chrome-extension://abcdef", "app://obsidian.md", "file://"] {
+            assert!(!from(&[host, ("origin", origin)]), "{origin}");
+        }
+        assert!(from(&[host, ("sec-fetch-site", "cross-site")]));
+        // A name of the page's own that leads to this PC.
+        assert!(from(&[("host", "evil.example:4981")]));
+        for h in ["127.0.0.1:4981", "localhost:4981", "[::1]:4981", "192.168.1.7:4981", "my-pc:4981", "host.docker.internal:4981"] {
+            assert!(!from(&[("host", h)]), "{h}");
+        }
+        assert!(!from(&[]));
     }
 }

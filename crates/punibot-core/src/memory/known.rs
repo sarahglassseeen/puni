@@ -29,6 +29,9 @@ pub struct Known {
     /// something of it is gone, what it was told may be gone as well.
     upto: usize,
     len: usize,
+    /// What it knew before the last news, and how long it was then. When it is
+    /// that long again, the news went with the message it stood behind.
+    before: Option<(String, usize)>,
 }
 
 pub type Chats = Mutex<HashMap<String, Known>>;
@@ -45,11 +48,17 @@ fn entries(block: &str) -> impl Iterator<Item = &str> {
 pub fn for_chat(chats: &Chats, key: &str, now: String, (upto, len): (usize, usize), own: &str) -> (String, Option<String>) {
     let mut chats = chats.lock().unwrap_or_else(|p| p.into_inner());
     chats.retain(|_, k| k.at.elapsed() < KEPT);
-    let anew = |now: String| Known { shown: now.clone(), told: now, at: Instant::now(), upto, len };
-    let Some(k) = chats.get_mut(key).filter(|k| k.upto == upto && k.len <= len) else {
+    let anew = |now: String| Known { shown: now.clone(), told: now, at: Instant::now(), upto, len, before: None };
+    let Some(k) = chats.get_mut(key).filter(|k| k.upto == upto && (k.len <= len || k.before.as_ref().is_some_and(|b| b.1 == len))) else {
         chats.insert(key.to_string(), anew(now.clone()));
         return (now, None);
     };
+    if k.len > len {
+        // Told once more behind the next message: the prompt can stay.
+        if let Some((told, _)) = k.before.take() {
+            k.told = told;
+        }
+    }
     (k.at, k.len) = (Instant::now(), len);
     if k.told == now {
         return (k.shown.clone(), None);
@@ -72,9 +81,14 @@ pub fn for_chat(chats: &Chats, key: &str, now: String, (upto, len): (usize, usiz
         *k = anew(now.clone());
         return (now, None);
     }
-    k.told = now;
+    let before = std::mem::replace(&mut k.told, now);
     let list = |head: &str, l: &[String]| if l.is_empty() { String::new() } else { format!("\n{head}\n{}", l.join("\n")) };
     let news = format!("{}{}", list("New:", &new), list("No longer there:", &gone));
+    if !news.is_empty() {
+        // It is told behind the message that comes next, and goes with it.
+        k.len = len + 1;
+        k.before = Some((before, len));
+    }
     (k.shown.clone(), (!news.is_empty()).then(|| format!("What you remember has changed since the list in your instructions was made. This is background, not a request.{news}")))
 }
 
@@ -131,6 +145,32 @@ mod tests {
         assert_eq!(for_chat(&chats, "b", block(&["- B"]), (0, 0), "").0, block(&["- B"]), "every chat has its own");
         // `/new`, or an earlier message written anew: what it was told is gone.
         assert_eq!(for_chat(&chats, "a", block(&["- C"]), (8, 1), ""), (block(&["- C"]), None));
+    }
+
+    /// Another chat has kept something, this one was told behind a message, and
+    /// that message is edited, or was a run with nothing to tell: the next one
+    /// has to come with it as well. The prompt stays, or all of the chat would be
+    /// read anew.
+    #[test]
+    fn news_is_not_lost_with_the_message_it_stood_behind() {
+        let (chats, first, now) = (Chats::default(), "- Tên là Lan.".to_string(), "- Tên là Lan.\n- Dùng pnpm.".to_string());
+        let ask = |now: &str, len: usize| for_chat(&chats, "a", now.to_string(), (0, len), "");
+        assert_eq!(ask(&first, 2), (first.clone(), None));
+        let told = |(shown, news): (String, Option<String>)| shown == first && news.is_some_and(|n| n.contains("New:\n- Dùng pnpm."));
+        for _ in 0..3 {
+            assert!(told(ask(&now, 4)), "the chat is as long as before it was told");
+        }
+        // Also when that message is edited later on.
+        assert_eq!(ask(&now, 6), (first.clone(), None));
+        assert!(told(ask(&now, 4)));
+        // More than that is gone: nobody knows what else was told there.
+        assert_eq!(ask(&now, 2), (now.clone(), None));
+        // The usual way: the message stays, and the list with it.
+        assert_eq!(for_chat(&chats, "b", first.clone(), (0, 2), ""), (first.clone(), None));
+        assert!(for_chat(&chats, "b", now.clone(), (0, 4), "").1.is_some());
+        for len in [5, 6, 6] {
+            assert_eq!(for_chat(&chats, "b", now.clone(), (0, len), ""), (first.clone(), None));
+        }
     }
 
     #[test]

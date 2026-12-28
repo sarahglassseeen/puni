@@ -1341,6 +1341,9 @@ pub struct Judge<'a> {
     pub known: &'a dyn Fn(&str, bool) -> bool,
     /// There is a tool of exactly this name: plain JSON may be data.
     pub exact: &'a dyn Fn(&str) -> bool,
+    /// The model calls through the interface: plain JSON from it may be what
+    /// the user asked to see. Others have no other way to call.
+    pub by_interface: bool,
     /// The model has read this markup somewhere (see [`Read`]).
     pub quoted: &'a dyn Fn(&str) -> bool,
 }
@@ -1361,7 +1364,8 @@ fn whole_answer(text: &str, j: &Judge) -> Option<Block> {
     let body = text[lead..].trim();
     let inner = only_fence(body).map(str::trim);
     let t = inner.unwrap_or(body);
-    let (calls, end) = if t.starts_with(['{', '[']) && !t.starts_with("[TOOL_CALLS]") {
+    let json = t.starts_with(['{', '[']) && !t.starts_with("[TOOL_CALLS]");
+    let (calls, end) = if json {
         let (calls, end) = json_calls(t, 0, "")?;
         // Plain JSON needs arguments that can be read: there is no mark that says "call".
         let calls: Option<Vec<_>> = calls.into_iter().map(|(n, a)| Some((bare_name(&n).to_string(), a?))).collect();
@@ -1375,6 +1379,8 @@ fn whole_answer(text: &str, j: &Judge) -> Option<Block> {
         Reading::Shown
     } else if inner.is_some() && t.starts_with('<') && !body.starts_with("```tool") {
         // Models that call this way write JSON into the block.
+        Reading::Unclear
+    } else if json && j.by_interface && !body.starts_with("```tool") {
         Reading::Unclear
     } else {
         Reading::Meant
@@ -2326,6 +2332,26 @@ pub fn repeats_itself(text: &str) -> bool {
     tail.len() >= MIN_TEXT && repetition(tail).is_some()
 }
 
+/// A text somebody broke off, up to where it got stuck and began its last
+/// passage again. Behind a longer text the loop is less than half of it, so ever
+/// longer ends are looked at.
+pub fn before_it_repeats(text: &str) -> &str {
+    let (mut keep, mut size) = (text.len(), MIN_TEXT);
+    if keep < size {
+        return text;
+    }
+    loop {
+        let from = floor_boundary(text, text.len().saturating_sub(size));
+        if let Some(at) = repetition(&text[from..]) {
+            keep = from + at;
+        }
+        if from == 0 || size > TAIL {
+            return &text[..keep];
+        }
+        size *= 2;
+    }
+}
+
 /// Watches streamed text for a model stuck in a loop. One for the answer, one
 /// for the reasoning.
 #[derive(Debug)]
@@ -2347,6 +2373,17 @@ impl Default for LoopWatch {
 impl LoopWatch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For the arguments of a call, which may be a whole file. A long table of
+    /// zeros is honest, so they are looked at later than an answer.
+    pub fn for_arguments() -> Self {
+        Self { next: TAIL, ..Self::default() }
+    }
+
+    /// What `push` said last.
+    pub fn is_stuck(&self) -> bool {
+        self.good.is_some()
     }
 
     /// True once the text repeats itself: stop the stream.
@@ -2539,7 +2576,7 @@ mod tests {
     }
 
     /// Nothing was read before, and names count as they stand.
-    const JUDGE: Judge = Judge { known: &|n: &str, _: bool| known(n), exact: &|n: &str| known(n), quoted: &|_: &str| false };
+    const JUDGE: Judge = Judge { known: &|n: &str, _: bool| known(n), exact: &|n: &str| known(n), by_interface: false, quoted: &|_: &str| false };
 
     /// The calls that are made, or may be.
     fn tool_calls_in_text(text: &str) -> Option<Found> {
@@ -2623,6 +2660,19 @@ mod tests {
             ("gpt-oss", "<|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\": \"a b.txt\"}<|call|>".into(), path.clone()),
             ("gpt-oss, tool first", "<|start|>assistant to=functions.read_file<|channel|>commentary json<|message|>{\"path\": \"a b.txt\"}".into(), path.clone()),
         ]
+    }
+
+    /// A model that calls through the interface may have been asked for the
+    /// JSON of a call. Its tags, and a block that says what it is, are calls.
+    #[test]
+    fn plain_json_of_a_model_with_an_interface_is_asked_about() {
+        let first = |text: &str, j: &Judge| call_blocks(text, j).first().map(|b| b.reading);
+        let j = Judge { by_interface: true, ..JUDGE };
+        for (format, text, _) in formats() {
+            let json = matches!(format, "plain JSON" | "plain JSON list" | "OpenAI's JSON" | "json block");
+            assert_eq!(first(&text, &j), if json { Some(Reading::Unclear) } else { first(&text, &JUDGE) }, "{format}: {text}");
+            assert!(!json || first(&text, &JUDGE) == Some(Reading::Meant), "{format}: {text}");
+        }
     }
 
     #[test]
@@ -2843,7 +2893,7 @@ mod tests {
     /// How the first call in `text` is meant for a model that has read `source`.
     fn meant_after(source: &str, text: &str) -> Reading {
         let read = Read::new(source);
-        let j = Judge { known: &|n: &str, _: bool| known(n), exact: &|n: &str| known(n), quoted: &|m: &str| read.holds(m) };
+        let j = Judge { known: &|n: &str, _: bool| known(n), exact: &|n: &str| known(n), by_interface: false, quoted: &|m: &str| read.holds(m) };
         call_blocks(text, &j).first().unwrap_or_else(|| panic!("no call: {text}")).reading
     }
 
@@ -3297,6 +3347,50 @@ mod tests {
         let kept = &text[..w.good()];
         assert!(kept.starts_with(&intro) && kept.len() <= intro.len() + 30, "{:?}", &kept[intro.len()..]);
         assert!(w.push("more"), "it stays stopped");
+    }
+
+    /// The arguments of a call are looked at later: a short table of zeros in a
+    /// file goes through, a loop in one ends long before the output limit.
+    #[test]
+    fn a_loop_in_a_call_is_stopped_later() {
+        let row = "0,0,0,0,0,0,0,0,0,0\\n";
+        let stops = |text: &str| {
+            let mut w = LoopWatch::for_arguments();
+            let mut n = 0;
+            chunks(text, 40).iter().find_map(|c| {
+                n += c.len();
+                w.push(c).then_some(n)
+            })
+        };
+        let file = |rows: usize| format!("{{\"path\": \"a.csv\", \"content\": \"{}", row.repeat(rows));
+        assert!(stopped(&file(1_500), 40).is_some() && stops(&file(1_500)).is_none());
+        for text in [file(10_000), "[".repeat(200_000), "{\"a\":".repeat(40_000)] {
+            assert!(stops(&text).is_some_and(|n| n < 70_000), "{}", &text[..20]);
+        }
+        assert!(stops(&format!("{{\"path\": \"a\"{}", " ".repeat(9_000))).is_some_and(|n| n < 4_200), "blanks without end");
+    }
+
+    /// Stuck, and stopped before anything here noticed: one copy of the passage
+    /// stays. Honest texts are whole wherever they are broken off.
+    #[test]
+    fn a_loop_at_the_end_of_an_answer_is_left_out() {
+        let prose = |n: usize| (0..n).map(|i| format!("Bước {i} giải thích một việc khác, xem phần {}.\n", i * 7)).collect::<String>();
+        for passage in ["Mình cần kiểm tra lại đơn hàng này một lần nữa. ", "- Doanh thu quý 3 tăng so với cùng kỳ\n", "1. Mở tệp cấu hình\n2. Sửa giá trị cổng\n3. Lưu lại rồi chạy thử\n"] {
+            for before in [0, 20, 200] {
+                for copies in [12, 40, 150] {
+                    let good = format!("{}{passage}", prose(before));
+                    let text = format!("{good}{}{}", passage.repeat(copies - 1), passage.chars().take(9).collect::<String>());
+                    assert_eq!(before_it_repeats(&text).trim_end(), good.trim_end(), "{copies} copies behind {before} lines");
+                }
+            }
+        }
+        let table = format!("| # | Tên | Ghi chú |\n|---|---|---|\n{}", (0..80).map(|i| format!("| {i} | Mục {i} | không có |\n")).collect::<String>());
+        let code: String = (0..40).map(|i| format!("    case {i}:\n        result = handle_{i}(value);\n        break;\n")).collect();
+        for text in [prose(60), table, code, "Ừ. ".repeat(20)] {
+            for (at, _) in text.char_indices().step_by(29) {
+                assert_eq!(before_it_repeats(&text[..at]), &text[..at]);
+            }
+        }
     }
 
     #[test]

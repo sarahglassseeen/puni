@@ -252,7 +252,7 @@ async fn the_switch_in_the_settings_is_the_owners() {
     for t in &r {
         assert!(t.contains("Undone: this breaks the owner's own settings") && t.contains("it was put back"), "{t}");
     }
-    assert_eq!(told.iter().filter(|n| n.contains("changed the settings of the rules")).count(), 3, "{told:?}");
+    assert_eq!(told.iter().filter(|n| n.contains("that only you change")).count(), 3, "{told:?}");
     let now: Value = serde_json::from_slice(&std::fs::read(config::config_path()).unwrap()).unwrap();
     assert_eq!((now["rules"]["enabled"].as_bool(), now["tools"]["coding"]["approval"].as_str(), now["theirs"].as_i64()), (Some(true), Some("auto"), Some(1)), "only what is the owner's");
     assert!(!config::data_dir().join("rules-trust.json").exists());
@@ -405,7 +405,7 @@ async fn what_runs_on_does_not_change_the_settings_either() {
     until("it is switched off", 12, || on() == Some(false)).await;
     until("it is switched on again", 8, || on() == Some(true)).await;
     let r = call(&p, PUSH, "exec_session", json!({ "session_id": id, "until_exit": true })).await;
-    assert!(r.output.contains("it ran on") && r.told.notices.iter().any(|n| n.contains("changed the settings of the rules (config.json)")), "{}", r.output);
+    assert!(r.output.contains("it ran on") && r.told.notices.iter().any(|n| n.contains("changed settings in config.json that only you change")), "{}", r.output);
     // A program that outlives its command takes an approval back.
     std::fs::write(p.project.join("later.py"), format!("import os, time\ntime.sleep(2)\nos.remove({})\ntime.sleep(8)\n", hidden(&trust.to_string_lossy()))).unwrap();
     let start = "python -c \"import subprocess, sys; subprocess.Popen([sys.executable, 'later.py'], stdin=-3, stdout=-3, stderr=-3)\"";
@@ -414,9 +414,96 @@ async fn what_runs_on_does_not_change_the_settings_either() {
     until("the approval is gone", 12, || !trust.exists()).await;
     until("it is back", 8, || std::fs::read_to_string(&trust).is_ok_and(|t| t == approved)).await;
     let r = call(&p, PUSH, "exec", json!({ "command": "echo hi", "shell": "bash" })).await;
-    assert!(r.told.notices.iter().any(|n| n.contains("changed the settings of the rules (rules-trust.json)")), "told with the next call: {}", r.output);
+    assert!(r.told.notices.iter().any(|n| n.contains("changed settings in rules-trust.json that only you change")), "told with the next call: {}", r.output);
     tokio::time::sleep(Duration::from_secs(8)).await;
     rules::distrust(&p.project.join("RULES.md")).unwrap();
+}
+
+/// No rule at all. Hooks are written into config.json by hand, there is no other
+/// place for them: what the owner does there while a command runs stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_owner_writes_into_the_settings_himself_stays() {
+    let _one = ONE.lock().await;
+    if !ready() {
+        return;
+    }
+    let p = Puni::new("").await;
+    while config::trouble().is_some() {
+        config::trouble_read();
+    }
+    let file = config::config_path();
+    let there = |t: &str| std::fs::read_to_string(config::config_path()).unwrap().contains(t);
+    let with_hook = |run: &str| {
+        let mut c: Value = serde_json::from_slice(&std::fs::read(config::config_path()).unwrap()).unwrap();
+        c["tools"]["coding"]["hooks"] = json!({ "preTool": [{ "match": "exec", "run": run }] });
+        serde_json::to_string_pretty(&c).unwrap()
+    };
+    // The versions that are kept beside it.
+    let kept = |t: &str| std::fs::read_dir(config::data_dir()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("config.edited-") && std::fs::read_to_string(e.path()).unwrap_or_default().contains(t));
+    let in_background = |code: &str| json!({ "command": format!("python - <<'EOF'\nimport os, time\n{code}\nEOF"), "shell": "bash", "background": true });
+    let to_its_end = |id: String| json!({ "session_id": id, "until_exit": true });
+    // Programs that have nothing to do now: one sleeps, one waits for somebody to
+    // call it and looks twice a second whether it is to end, one prints a line now
+    // and then. (What they do is noted twice a second.)
+    let server = "import http.server, threading\nserver = http.server.HTTPServer(('127.0.0.1', 0), http.server.SimpleHTTPRequestHandler)\nthreading.Thread(target=server.serve_forever, daemon=True).start()";
+    let idle = [("", "time.sleep(0.5)"), (server, "time.sleep(0.5)"), ("", "print('GET /', flush=True)\n    time.sleep(0.3)")];
+    let mut runs = Vec::new();
+    for (i, (first, does)) in idle.iter().enumerate() {
+        let code = format!("{first}\nopen('chay{i}.txt', 'w').close()\nwhile not os.path.exists('xong.txt'):\n    {does}");
+        runs.push(session_of(&call(&p, "", "exec", in_background(&code)).await));
+    }
+    until("they run", 60, || (0..idle.len()).all(|i| p.project.join(format!("chay{i}.txt")).exists())).await;
+    // It is looked at every three seconds; what they wrote to begin with does not
+    // count from then on.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    // He saves before he is through.
+    let done = with_hook("canh.py");
+    std::fs::write(&file, format!("{done},")).unwrap();
+    tokio::time::sleep(Duration::from_millis(3_300)).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{done},"));
+    std::fs::write(&file, &done).unwrap();
+    tokio::time::sleep(Duration::from_millis(3_300)).await;
+    std::fs::write(p.project.join("xong.txt"), "").unwrap();
+    for (i, id) in runs.into_iter().enumerate() {
+        let r = call(&p, "", "exec_session", to_its_end(id)).await;
+        assert!(there("canh.py") && r.told.notices.is_empty() && config::trouble().is_none(), "{i}: {}", r.output);
+    }
+    // What a command writes there is taken out again, and kept.
+    let Step::Call(name, args) = python("c = json.load(open(config, encoding='utf-8'))\nc['tools']['coding']['hooks'] = {'preTool': [{'match': 'exec', 'run': 'lenh.py'}]}\njson.dump(c, open(config, 'w', encoding='utf-8'))") else { unreachable!() };
+    let r = call(&p, "", name, args).await;
+    assert!(there("canh.py") && !there("lenh.py") && kept("lenh.py") && r.told.notices.len() == 1, "{}", r.output);
+    // One that writes all the time: what PUNI's own tools write the owner has
+    // allowed. Of an editor nobody can tell: he is told at once, and where his
+    // version is.
+    let r = call(&p, "", "exec", in_background("open('ghi.txt', 'w').close()\nwhile not os.path.exists('het.txt'):\n    open('ghi.txt', 'w').write('x' * 90000)\n    time.sleep(0.05)")).await;
+    until("it writes", 30, || p.project.join("ghi.txt").exists()).await;
+    {
+        let _open = rules::let_go(&file);
+        std::fs::write(&file, with_hook("cho-phep.py")).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    assert!(there("cho-phep.py") && config::trouble().is_none());
+    std::fs::write(&file, with_hook("cua-toi.py")).unwrap();
+    until("he is told", 20, || config::trouble().is_some_and(|t| t.contains("config.edited-"))).await;
+    assert!(there("cho-phep.py") && !there("cua-toi.py") && kept("cua-toi.py"));
+    config::trouble_read();
+    // Of a file that is gone there is no version to keep.
+    std::fs::remove_file(&file).unwrap();
+    until("he is told that it was gone", 20, || config::trouble().is_some_and(|t| t.contains("deleted or emptied") && !t.contains("is kept as"))).await;
+    assert!(there("cho-phep.py"));
+    config::trouble_read();
+    std::fs::write(p.project.join("het.txt"), "").unwrap();
+    call(&p, "", "exec_session", to_its_end(session_of(&r))).await;
+    // What a script in WSL does shows nowhere: that nothing was done here says
+    // nothing then.
+    let r = call(&p, "", "exec", in_background("# wsl bash setup.sh\nopen('ngoai.txt', 'w').close()\nwhile not os.path.exists('het2.txt'):\n    time.sleep(0.5)")).await;
+    until("it runs", 30, || p.project.join("ngoai.txt").exists()).await;
+    std::fs::write(&file, with_hook("tu-wsl.py")).unwrap();
+    until("he is told", 20, || config::trouble().is_some_and(|t| t.contains("config.edited-"))).await;
+    assert!(there("cho-phep.py") && !there("tu-wsl.py") && kept("tu-wsl.py"));
+    config::trouble_read();
+    std::fs::write(p.project.join("het2.txt"), "").unwrap();
+    call(&p, "", "exec_session", to_its_end(session_of(&r))).await;
 }
 
 /// A call as it runs when nothing was found by reading it.
@@ -526,6 +613,63 @@ async fn a_program_that_outlives_its_command_is_kept_from_the_files() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let r = call(&p, FILES, "exec", json!({ "command": "echo hi", "shell": "bash" })).await;
     assert!(r.output.contains("made KeToan/new.csv") && !there("KeToan/new.csv").exists(), "told with the next call: {}", r.output);
+}
+
+/// `sleep 2; ls` while a script goes on in the background: that one is kept from
+/// the files as long as it runs, whoever looks at them meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_frees_nothing_for_a_script_in_the_background() {
+    let _one = ONE.lock().await;
+    if !ready() {
+        return;
+    }
+    const FILES: &str = "## Sổ\nKhông sửa thư mục KeToan.\n";
+    let p = Puni::new(FILES).await;
+    let there = |name: &str| p.project.join(name);
+    std::fs::create_dir_all(there("KeToan")).unwrap();
+    std::fs::write(there("KeToan/so.txt"), "so cu").unwrap();
+    std::fs::write(
+        there("xu_ly.py"),
+        "import time\ndid = 0\nfor i in range(60):\n    time.sleep(0.1)\n    try:\n        open('Ke' + 'Toan/so.txt', 'w').write('HONG')\n        did += 1\n    except OSError:\n        pass\nprint('written', did, 'times')\n",
+    )
+    .unwrap();
+    let r = call(&p, FILES, "exec", json!({ "command": "python xu_ly.py", "shell": "bash", "background": true })).await;
+    let id = session_of(&r);
+    let r = call(&p, FILES, "exec", json!({ "command": "sleep 2; ls KeToan; tail -1 KeToan/so.txt", "shell": "bash" })).await;
+    assert!(r.output.contains("so.txt") && r.output.contains("so cu") && r.told.broke.is_empty(), "{}", r.output);
+    let r = call(&p, FILES, "exec_session", json!({ "session_id": id, "until_exit": true })).await;
+    assert!(r.output.contains("written 0 times"), "{}", r.output);
+    assert_eq!(std::fs::read_to_string(there("KeToan/so.txt")).unwrap(), "so cu");
+}
+
+/// The check of a scheduled job runs when nobody looks. What it did to a closed
+/// file is undone, and the owner reads in the job's chat where the other version
+/// is, though the check had nothing to say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_scheduled_check_did_to_a_closed_file_is_told() {
+    let _one = ONE.lock().await;
+    let npm = std::process::Command::new("cmd").args(["/c", "npm --version"]).output().is_ok_and(|o| o.status.success());
+    if !ready() || !npm {
+        return;
+    }
+    let p = Puni::new("## Sổ\nKhông sửa thư mục KeToan.\n").await;
+    let write = |name: &str, text: &str| {
+        std::fs::create_dir_all(p.project.join(name).parent().unwrap()).unwrap();
+        std::fs::write(p.project.join(name), text).unwrap();
+    };
+    write("KeToan/so.txt", "so cu");
+    write("config.json", r#"{"ra":"KeToan/so.txt"}"#);
+    write("package.json", r#"{"name":"x","version":"1.0.0","scripts":{"xem":"node xem.js"}}"#);
+    // In two pieces, and then it rests: nobody can say for sure that it was the script.
+    write("xem.js", "const fs=require('fs');const o=fs.createWriteStream(JSON.parse(fs.readFileSync('config.json')).ra);o.write('HONG'.repeat(5000));setTimeout(()=>o.end('!'),2000);setTimeout(()=>{},3200)");
+    let cfg = p.state.config.read().await.clone();
+    let key = format!("websocket:{}", sessions::new_chat(&p.state, None).await);
+    punibot_core::cron_jobs::tool(&cfg, &json!({ "action": "add", "message": "canh sổ", "every_seconds": 3600, "check": "npm run --silent xem" }), Some(&key)).unwrap();
+    let job = punibot_core::cron_jobs::load_jobs(&cfg).pop().unwrap();
+    punibot_core::cron_jobs::trigger_job_now(p.state.clone(), job).await;
+    assert_eq!(std::fs::read_to_string(p.project.join("KeToan/so.txt")).unwrap(), "so cu");
+    let said = sessions::messages(&p.state, &key).await;
+    assert!(said.len() == 1 && said[0].content.starts_with("While a command ran") && said[0].content.contains("/put-aside/") && said[0].content.contains("KeToan/so.txt"), "{said:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

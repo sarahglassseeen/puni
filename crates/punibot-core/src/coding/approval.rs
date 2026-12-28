@@ -15,11 +15,15 @@
 //! a running shell is judged like a command, text for another program asked
 //! about per program.
 //!
-//! Only turns the user started in a local chat ask; channel chats and
-//! background work (cron, triggers, subagents) cannot be asked: they run as
-//! in `auto`, and what cannot be undone is refused there. The question is an
-//! `approval_request` event; the GUI answers with [`answer`]. Without an
-//! answer in 10 minutes, or when the turn is stopped, the call is denied.
+//! Turns of a local chat ask: those the user started, and those the end of
+//! his background command or helper started, which go on with his work.
+//! Channel chats and scheduled work (cron, triggers, the heartbeat) have nobody
+//! to ask: they run as in `auto`, and what cannot be undone is refused there.
+//! The question is an `approval_request` event; the GUI answers with
+//! [`answer`]. Without an answer in 10 minutes ([`NOBODY_ANSWERED`]), or when
+//! the turn is stopped, the call is denied. Whoever did not answer is away:
+//! what has to be asked is refused at once then, until he writes again
+//! (`turn_tools::Host::is_away`).
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -80,6 +84,22 @@ pub fn pending(chat_id: &str) -> Vec<Waiting> {
     v
 }
 
+/// Questions waiting across all chats as `(chat_id, view)`, oldest first.
+pub fn all_pending() -> Vec<(String, Waiting)> {
+    let guard = PENDING.lock().unwrap_or_else(|p| p.into_inner());
+    let mut v: Vec<(String, Waiting)> = guard
+        .as_ref()
+        .map(|m| m.values().map(|p| (p.chat_id.clone(), p.view.clone())).collect())
+        .unwrap_or_default();
+    v.sort_by(|a, b| a.1.id.cmp(&b.1.id));
+    v
+}
+
+/// The chat id owning a pending approval request, if it is still waiting.
+pub fn chat_of(id: &str) -> Option<String> {
+    PENDING.lock().unwrap_or_else(|p| p.into_inner()).as_ref()?.get(id).map(|p| p.chat_id.clone())
+}
+
 /// Tools that change things.
 fn gated(tool: &str) -> bool {
     matches!(tool, "exec" | "write_file" | "edit_file" | "apply_patch" | "coding_agent" | "call_tool" | "run_cli_app") || tool.starts_with("mcp_")
@@ -102,7 +122,11 @@ pub fn protected_path(path: &Path) -> Option<&'static str> {
     let clean = crate::workspaces::clean_win_path(&crate::rules::real_path(path)).replace('/', "\\").to_lowercase();
     let data = crate::workspaces::clean_win_path(&crate::config::data_dir()).replace('/', "\\").to_lowercase();
     if let Some(rest) = clean.strip_prefix(&data).and_then(|r| r.strip_prefix('\\')) {
-        if rest == "config.json" || rest == "desktop.json" || rest.starts_with("auth\\") || rest.starts_with("plugin-data\\") {
+        // (The copies PUNI keeps of config.json may become the settings again.
+        // The devices of PUNI Remote may command it, and a program in `crew` or
+        // `facade` is started by it: `crew::candidate_dirs`.)
+        let settings = rest == "desktop.json" || rest.starts_with("config.") && rest.ends_with(".json");
+        if settings || ["auth", "plugin-data", "remote", "crew", "facade"].iter().any(|d| rest.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('\\'))) {
             return Some("changes PUNI's own settings or sign-ins");
         }
         // The owner's rules and which project rules they approved: changed in Settings only.
@@ -251,6 +275,33 @@ pub fn decide(g: &Gate, tool: &str, args: &Value) -> Decision {
             _ => ask(String::new(), vec![this]),
         };
     }
+    if tool == "crew" {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+        if action.is_empty() || crate::crew::is_read_only_tool_call(args) {
+            return Decision::Run;
+        }
+        match action.as_str() {
+            // The options of ssh can also start a program on this PC (ProxyCommand).
+            "mesh_add" | "mesh_connect" => return final_ask("connects to another computer over SSH"),
+            // Mostly words for an AI. But it is a terminal, and `!` in front of
+            // a line, or a shell in it, runs what is typed.
+            "type" => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                let text: Vec<&str> = text.lines().map(|l| l.trim_start().strip_prefix('!').unwrap_or(l)).collect();
+                let text = text.join("\n");
+                let dialect = crate::tools::shell_pick::pick(&text, None).map(|p| p.dialect()).unwrap_or(command_risk::Dialect::PowerShell);
+                let place = command_risk::Place { cwd: None, workspace: Path::new(&g.scope.project_path) };
+                match command_risk::classify(&text, dialect, Some(&place)) {
+                    Risk::Forbidden(why) => return Decision::Refuse(format!("Error: refused: it {why}.")),
+                    Risk::Dangerous(why) if !crate::tools::shell::explicitly_allowed(g.exec, &text) => return final_ask(&why),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        let this = format!("crew {action}");
+        return if !matches!(g.mode, "smart" | "ask") || g.allowed.contains(&this) { Decision::Run } else { ask(String::new(), vec![this]) };
+    }
     if is_file_tool(tool) {
         let files = super::checkpoint::paths_for(tool, args, g.scope);
         if let Some(why) = files.iter().find_map(|f| protected_path(f)) {
@@ -300,7 +351,7 @@ pub fn detail(tool: &str, args: &Value) -> String {
     };
     let lines = match tool {
         // The second call of a write that was turned down holds no text.
-        "write_file" if args.get("content").is_none() && args.get("confirm").and_then(Value::as_bool) == Some(true) => vec![say!("(the text of the call before, which was held back because the whole file would be replaced)", "(nội dung của lần gọi trước, bị giữ lại vì sẽ thay toàn bộ tệp)")],
+        "write_file" if args.get("content").is_none() && args.get("confirm").and_then(Value::as_bool) == Some(true) => vec![say!("(the text of the call before, which has not been written yet)", "(nội dung của lần gọi trước, chưa được ghi vào tệp)")],
         "write_file" => diff("", text(args, &["content"])),
         "edit_file" => diff(text(args, &["old_text"]), text(args, &["new_text"])),
         // (Both may be given, and both are done.)
@@ -341,6 +392,15 @@ pub fn summary(tool: &str, args: &Value) -> String {
             format!("Patch {}", paths.iter().map(|p| if dir.is_empty() { p.clone() } else { Path::new(&dir).join(p).to_string_lossy().into_owned() }).collect::<Vec<_>>().join(", "))
         }
         "coding_agent" => format!("Hand to {}: {}", s("agent"), s("task")),
+        "crew" => {
+            let all = args.get("all").and_then(Value::as_bool) == Some(true);
+            let ssh = args.get("ssh_args").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
+            let names = ["cli", "blueprint", "name", "target", "machine", "worktree"].into_iter().map(|k| s(k)).chain(all.then(|| "all".to_string())).chain(ssh);
+            let head: Vec<String> = std::iter::once(format!("PUNI Crew: {}", s("action"))).chain(names).filter(|w| !w.is_empty()).collect();
+            let (task, text, dir) = (s("task"), s("text"), s("workdir"));
+            let lines: String = task.lines().chain(text.lines()).map(|l| format!("\n> {l}")).collect();
+            format!("{}{lines}{}", head.join(" "), if dir.is_empty() { String::new() } else { format!("\n({dir})") })
+        }
         "call_tool" => format!("MCP tool {} {}", s("name"), args.get("arguments").map(|a| a.to_string()).unwrap_or_default()),
         other => format!("{other} {}", crate::tools::format_tool_hint(other, &args.to_string(), 120)),
     };
@@ -357,6 +417,9 @@ impl Drop for Gone {
         }
     }
 }
+
+/// How the result of a call begins whose question nobody answered.
+pub const NOBODY_ANSWERED: &str = "Error: nobody answered within 10 minutes";
 
 /// Asks and waits. `Ok(())` runs the call; `Err` is the tool result to give
 /// the model instead.
@@ -410,7 +473,7 @@ pub async fn ask(
             Ok(())
         }
         Some(Answer::Deny) => Err(format!("Error: the user did not allow this ({short}). Do not try to reach the same result another way (a script, another tool, an indirect command); ask the user or continue with what needs no permission.")),
-        None => Err(format!("Error: nobody answered within 10 minutes, so this was not run ({short}). Go on with what needs no permission, and say at the end what is waiting for the user.")),
+        None => Err(format!("{NOBODY_ANSWERED}, so this was not run ({short}). Go on with what needs no permission, and say at the end what is waiting for the user.")),
     }
 }
 
@@ -471,6 +534,39 @@ mod tests {
         let reads = Gate { mcp_reads: true, ..gate("smart", &scope, &ex, &[], true) };
         assert_eq!(decide(&reads, "mcp_github_get_issue", &json!({})), Decision::Run);
         assert!(asks(decide(&gate("smart", &scope, &ex, &[], true), "coding_agent", &json!({}))));
+    }
+
+    #[test]
+    fn what_another_cli_is_told_to_do_is_judged_too() {
+        let scope = WorkspaceScope::new(r"C:\work\app", true);
+        let ex = ExecToolConfig::default();
+        let crew = |mode: &str, can_ask: bool, allowed: &[String], args: Value| decide(&gate(mode, &scope, &ex, allowed, can_ask), "crew", &args);
+        let typed = |text: &str| json!({ "action": "type", "target": "dev1", "text": text });
+        for mode in ["auto", "smart", "ask"] {
+            for args in [typed("git reset --hard"), typed("!git clean -fdx"), typed("cd src\nrm -rf *"), json!({ "action": "mesh_connect", "ssh_args": ["-oProxyCommand=calc", "me@host"] }), json!({ "action": "mesh_add", "ssh_args": ["me@host"] })] {
+                assert!(matches!(crew(mode, true, &["crew type".into(), "crew mesh_connect".into(), "crew mesh_add".into()], args.clone()), Decision::Ask { why, remember } if !why.is_empty() && remember.is_empty()), "{mode}: {args}");
+                assert!(matches!(crew(mode, false, &[], args.clone()), Decision::Refuse(_)), "{mode}: {args}");
+            }
+            for action in ["status", "list", "clis", "screen", "mesh_list"] {
+                assert_eq!(crew(mode, true, &[], json!({ "action": action })), Decision::Run, "{mode}: {action}");
+            }
+        }
+        assert!(matches!(crew("auto", true, &[], typed("format c:")), Decision::Refuse(_)));
+        // Words for the AI at the other end are no commands.
+        for text in ["Remove the old tests, then find out why the build fails", "Đừng xoá thư mục src nhé, chỉ sửa file a.rs thôi", "don't reset the branch; commit what you have", "1", "/review"] {
+            assert_eq!(crew("auto", true, &[], typed(text)), Decision::Run, "{text}");
+            assert!(matches!(crew("smart", true, &[], typed(text)), Decision::Ask { why, .. } if why.is_empty()), "{text}");
+        }
+        // A yes counts for that kind of step.
+        for action in ["start", "send", "resume", "stop", "blueprint"] {
+            assert_eq!(crew("auto", true, &[], json!({ "action": action })), Decision::Run, "{action}");
+            let Decision::Ask { remember, .. } = crew("smart", true, &[], json!({ "action": action })) else { panic!("{action}") };
+            assert_eq!(remember, [format!("crew {action}")]);
+            assert_eq!(crew("ask", true, &remember, json!({ "action": action })), Decision::Run);
+        }
+        assert!(matches!(crew("ask", true, &["crew send".into()], json!({ "action": "start" })), Decision::Ask { .. }));
+        assert_eq!(summary("crew", &json!({ "action": "type", "target": "dev1", "text": "git reset --hard\ny", "workdir": "D:/x" })), "PUNI Crew: type dev1\n> git reset --hard\n> y\n(D:/x)");
+        assert_eq!(summary("crew", &json!({ "action": "mesh_connect", "ssh_args": ["-p", "22", "me@host"] })), "PUNI Crew: mesh_connect -p 22 me@host");
     }
 
     #[test]
@@ -594,7 +690,7 @@ mod tests {
         std::fs::write(data.join("config.json"), "{}").unwrap();
         let dir = data.to_string_lossy().replace('\\', "/");
         let asks = |c: &str| matches!(decide(&gate("auto", &scope, &ex, &[], true), "exec", &json!({ "command": c.replace("DATA", &dir), "shell": "bash" })), Decision::Ask { why, .. } if !why.is_empty());
-        for c in ["> DATA/RULES.md", "for f in DATA/*.json; do : > \"$f\"; done", "D=DATA; echo x > $D/config.json", "GIT_PAGER=cat git push -uf origin x", "FOO=1 git reset --hard", "bash <<'EOF'\nrm -rf src\nEOF", "echo 'rm -rf src' | sh"] {
+        for c in ["> DATA/RULES.md", "echo x > DATA/remote/devices.json", "mv DATA/remote DATA/old", "for f in DATA/*.json; do : > \"$f\"; done", "D=DATA; echo x > $D/config.json", "GIT_PAGER=cat git push -uf origin x", "FOO=1 git reset --hard", "bash <<'EOF'\nrm -rf src\nEOF", "echo 'rm -rf src' | sh"] {
             assert!(asks(c), "{c}");
         }
         // Behind a wildcard there may be a link to them.
@@ -612,7 +708,7 @@ mod tests {
             let _ = std::fs::remove_dir(&dir);
             assert!(asked, "{c}");
         }
-        for c in ["cat DATA/RULES.md", "echo x > DATA/workspace/a.md", "FOO=1 npm test", "bash <<'EOF'\nls\nEOF", "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; ls \"$tmp\"", "timeout 60 npm test", "npx concurrently 'npm run dev' 'npm run api'"] {
+        for c in ["cat DATA/RULES.md", "cat DATA/remote/devices.json", "echo x > DATA/workspace/a.md", "FOO=1 npm test", "bash <<'EOF'\nls\nEOF", "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; ls \"$tmp\"", "timeout 60 npm test", "npx concurrently 'npm run dev' 'npm run api'"] {
             assert!(!asks(c), "{c}");
         }
     }
@@ -622,6 +718,10 @@ mod tests {
         let data = crate::config::data_dir();
         assert!(protected_path(&data.join("config.json")).is_some());
         assert!(protected_path(&data.join("auth").join("x.json")).is_some());
+        for f in ["config.last-good.json", "config.backup-20261228-101500.json", "remote/devices.json", "remote/server.json", "remote", "crew/bin/facade.exe", "facade/bin/facade.exe"] {
+            assert!(protected_path(&data.join(f)).is_some(), "{f}");
+        }
+        assert!(protected_path(&data.join("remote-notes.md")).is_none());
         assert!(protected_path(&data.join("workspace").join("MEMORY.md")).is_none());
         assert!(protected_path(Path::new(r"C:\Users\x\.ssh\config")).is_some());
         assert!(protected_path(Path::new(r"C:\work\app\src\main.rs")).is_none());

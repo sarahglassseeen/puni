@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::Config;
-use crate::state::AppState;
+use crate::state::{AppState, WorkspaceScope};
 
 pub mod actions;
 mod beyond;
@@ -77,7 +77,7 @@ pub use reach::path_matches;
 pub use reply::{broken, forced, mend, show, Show, Spot};
 
 use change::{read_steady, Steady};
-use text::{is_fence, truncate_chars};
+use text::{blocks, truncate_chars, Block};
 
 /// The section of `config.json`.
 pub const KEY: &str = "rules";
@@ -86,8 +86,48 @@ pub const SCOPES: [&str; 3] = ["all", "app", "channels"];
 /// Settings of the time when a model checked: taken out of `config.json`.
 const GONE: [&str; 6] = ["check", "checkActions", "checkModel", "block", "remind", "reanchor"];
 
+/// A pattern that speaks of the folder `glob` names, as it holds there: that
+/// folder itself, what lies in it by its whole path (`KeToan/luong.xlsx` for
+/// `KeToan/**`), or a folder around it. The folder in front of it once more
+/// would be a place that is nowhere. `None`: it names something else.
+fn from_there(pattern: &str, glob: &str) -> Option<String> {
+    let parts = |p: &str| -> Vec<String> {
+        let all = reach::norm_path(&names::shown(p));
+        let mut all: Vec<String> = all.split('/').filter(|c| !matches!(*c, "" | ".")).map(str::to_string).collect();
+        while all.last().is_some_and(|c| matches!(c.as_str(), "*" | "**")) {
+            all.pop();
+        }
+        all
+    };
+    let (mut pattern, glob) = (pattern.trim(), glob.trim().trim_start_matches("./"));
+    while let Some(rest) = ["./", ".\\", "**/"].iter().find_map(|f| pattern.strip_prefix(f)) {
+        pattern = rest;
+    }
+    let (p, g) = (parts(pattern), parts(glob));
+    if p.is_empty() || g.is_empty() {
+        return None;
+    }
+    // Where the one ends the other begins: `D:/Shop/KeToan/**` and `KeToan/a.csv`.
+    if let Some(k) = (1..=p.len().min(g.len())).rev().find(|k| g[g.len() - k..] == p[..*k]) {
+        let mut front = glob.trim_end_matches(['/', '\\', '*']);
+        for _ in 0..k {
+            front = front.rsplit_once(['/', '\\']).map_or("", |(f, _)| f);
+        }
+        // (`/KeToan/a.csv`: seen from the project.)
+        let own = if glob.starts_with(['/', '\\']) { pattern } else { pattern.trim_start_matches(['/', '\\']) };
+        return Some(if front.is_empty() { own.to_string() } else { format!("{front}/{own}") });
+    }
+    // `KeToan` for `KeToan/2026/**`: of that folder the rule speaks.
+    if g.windows(p.len()).any(|w| w == p.as_slice()) {
+        return Some(glob.to_string());
+    }
+    // `KeToan/2025` for `KeToan/2026/**`: a place of its own.
+    (p[0] == g[0]).then(|| pattern.to_string())
+}
+
 /// The files both patterns name, as far as one pattern can say it: `*` and
-/// `KeToan/**` are `KeToan/**`, `*.xlsx` and `KeToan/**` are `KeToan/**/*.xlsx`.
+/// `KeToan/**` are `KeToan/**` (as are the owner's data there), `*.xlsx` and
+/// `KeToan/**` are `KeToan/**/*.xlsx`.
 fn both(pattern: &str, glob: &str) -> String {
     let named = |p: &str| !p.contains(['/', '\\']);
     // `Hợp đồng`, `src/utils`, `Quý 4.2026`: folders without a sign of it. What
@@ -97,8 +137,13 @@ fn both(pattern: &str, glob: &str) -> String {
         let below = ["/**/*", "/**", "/*", "/"].iter().find_map(|e| p.strip_suffix(e));
         below.or(Some(p).filter(|p| !file(p))).filter(|f| !f.is_empty() && !f.contains('*')).map(str::to_string)
     };
+    if pattern == "*" || pattern == checks::DATA {
+        return glob.to_string();
+    }
+    if let Some(p) = from_there(pattern, glob) {
+        return p;
+    }
     match (folder(pattern), folder(glob)) {
-        _ if pattern == "*" => glob.to_string(),
         (_, Some(f)) if named(pattern) => format!("{f}/**/{pattern}"),
         (Some(f), _) if named(glob) => format!("{f}/**/{glob}"),
         (_, Some(f)) if !pattern.contains(':') && !pattern.starts_with(['/', '\\', '~']) => format!("{f}/**/{}", pattern.trim_start_matches("./")),
@@ -158,6 +203,11 @@ pub struct Rule {
 #[derive(Debug, Clone, Default)]
 struct Heard {
     words: String,
+    /// The newest messages, whoever wrote them, for what holds under a topic
+    /// ([`Guard::asked`]); "": nobody has said.
+    matter: String,
+    /// The files he has allowed to be read in this turn ([`Guard::runs`]).
+    allowed: closed::Allowed,
     /// Where his chat works: it tells which folder a name means.
     folder: Option<PathBuf>,
     /// Some rule has foreigners answered in their own language: who writes in
@@ -287,9 +337,9 @@ impl Rule {
         out
     }
 
-    /// Everything code checks of it: directive lines and the sentences code
-    /// understood.
-    pub fn items(&self) -> Vec<Item> {
+    /// Everything code checks of it, as it is written: directive lines and the
+    /// sentences code understood, each with the topic that bounds it.
+    fn with_topics(&self) -> Vec<Item> {
         let mut out = self.directives();
         // "Cấm sửa: Hợp đồng" when no such folder was found: Settings says so,
         // and one that lies deeper than PUNI looks is protected all the same.
@@ -311,11 +361,15 @@ impl Rule {
             if in_files && it.globs.is_empty() && it.place != Place::Answers {
                 it.globs = self.globs.clone();
             }
-            // Commands and files are protected whatever is talked about.
-            if it.when.is_empty() && it.check.is_said() {
-                it.when = self.when.clone();
-            }
+            self.give_topic(it);
         }
+        out
+    }
+
+    /// Everything code checks of it now, in the chat at hand.
+    pub fn items(&self) -> Vec<Item> {
+        let mut out = self.with_topics();
+        self.judge_topics(&mut out);
         // "Không tạo file mới." under `Đường dẫn: KeToan/**`, or "… trong KeToan/."
         // in the sentence itself: none there.
         out = out.into_iter().flat_map(|it| if self.globs.is_empty() && it.globs.is_empty() { vec![it] } else { self.placed(it) }).collect();
@@ -328,6 +382,53 @@ impl Rule {
         // "Không dùng emoji trừ khi tôi yêu cầu", and the owner asked for some.
         out.retain(|it| !(it.spared && it.check.is_answer() && actions::wants(&self.heard.words, &it.check) == Some(true)));
         out
+    }
+
+    /// Gives a check the topic of the rule (`Khi: thuế`, "## Khi khách hỏi giá")
+    /// where it has none of its own and one bounds it. Commands and files are
+    /// protected whatever is talked about.
+    fn give_topic(&self, it: &mut Item) {
+        if !it.check.by_topic() {
+            (it.when, it.asked) = (Vec::new(), false);
+        } else if it.when.is_empty() {
+            // (A `Khi:` line loosens no ban on files and commands, as the note at
+            // the top of every RULES.md says.)
+            if !it.check.shuts_all() {
+                it.when = self.when.clone();
+            }
+            // (What is said under such a heading has its topic from there.)
+            if it.when.is_empty() && !it.check.is_said() {
+                (it.when, it.asked) = compile::topic(self.heading());
+            }
+        }
+    }
+
+    /// What must not be looked up or sent under a topic holds without it when
+    /// the newest messages are about that, and where nobody has said what the
+    /// talk is about. In another talk the words of the call may still be
+    /// ([`actions`]).
+    fn judge_topics(&self, items: &mut Vec<Item>) {
+        let bound = |it: &Item| !it.when.is_empty() && !it.check.is_said();
+        if !items.iter().any(bound) {
+            return;
+        }
+        let matter = if self.heard.matter.trim().is_empty() { &self.heard.words } else { &self.heard.matter };
+        // (One of them may be typed without accents and the next with them.)
+        let said: Vec<Vec<char>> = matter.lines().map(text::comparable).filter(|m| !m.is_empty()).collect();
+        items.retain_mut(|it| {
+            if !bound(it) {
+                return true;
+            }
+            let line = text::comparable(&it.line);
+            let plainly = text::plain(&line) == line;
+            let about = |w: &String| said.iter().any(|m| text::may_speak_of(m, &text::comparable(w), plainly));
+            let on = said.is_empty() || it.when.iter().any(about);
+            if on {
+                it.when.clear();
+            }
+            // (What a page on tax rates says is no reason to change nothing in it.)
+            on || !it.asked && !it.check.shuts_all()
+        });
     }
 
     /// A check of files as it holds in a rule with `Đường dẫn`, or in a sentence
@@ -361,10 +462,19 @@ impl Rule {
     /// Every line of it with how it is dealt with, for the owner.
     pub fn readings(&self) -> Vec<Line> {
         let mut out: Vec<Line> = Vec::new();
-        for item in self.directives() {
+        // Under a topic a ban on looking something up holds as far as words
+        // tell what the talk is about.
+        let bounded = |it: &mut Item| -> bool {
+            let looks = it.check.by_topic() && !it.check.is_said();
+            if looks {
+                self.give_topic(it);
+            }
+            looks && !it.when.is_empty()
+        };
+        for mut item in self.directives() {
             // (What a program does by itself a line for code sees no better than
             // a sentence does.)
-            let part = compile::in_part(std::slice::from_ref(&item.check));
+            let part = bounded(&mut item) || compile::in_part(std::slice::from_ref(&item.check));
             let l = match out.iter().position(|l| l.text == item.line) {
                 Some(i) => &mut out[i],
                 None => {
@@ -386,8 +496,13 @@ impl Rule {
         }
         for mut l in compile::lines(self.heading(), &self.text).iter().cloned() {
             // "Cấm: cam kết lãi": a few words, and no quotation marks.
-            if let Some((_, v)) = key_value(&l.text).filter(|(k, v)| l.items.is_empty() && l.hint.is_empty() && key_of(k) == Some(Key::Forbid) && v.split_whitespace().count() <= 6) {
+            if let Some((_, v)) = key_value(&l.text).filter(|(k, v)| l.items.is_empty() && l.hint.is_empty() && key_of(k) == Some(Key::Forbid) && v.split_whitespace().count() <= 6 && !v.contains(['"', '“', '«', '`'])) {
                 l.hint = names_nothing(Key::Forbid, v.trim().trim_end_matches('.'));
+            }
+            // (Each of them gets its topic.)
+            let part = l.items.iter_mut().filter_map(|it| bounded(it).then_some(())).count() > 0;
+            if part && l.reading == Reading::Enforced {
+                l.reading = Reading::Partly;
             }
             out.push(l);
         }
@@ -597,7 +712,10 @@ impl Settings {
 /// Rules as a chat that works in `project` has them: the disk there says which
 /// folder a name of several words means, and each knows of the others.
 pub fn in_project(mut rules: Vec<Rule>, project: Option<&Path>) -> Vec<Rule> {
-    rules.iter_mut().for_each(|r| r.heard.folder = project.map(Path::to_path_buf));
+    let allowed = closed::Allowed::default();
+    for r in &mut rules {
+        (r.heard.folder, r.heard.allowed) = (project.map(Path::to_path_buf), allowed.clone());
+    }
     know_each_other(&mut rules);
     rules
 }
@@ -605,7 +723,7 @@ pub fn in_project(mut rules: Vec<Rule>, project: Option<&Path>) -> Vec<Rule> {
 /// What one rule says of the others: "Khách nước ngoài: trả lời bằng tiếng Anh"
 /// beside "Luôn trả lời bằng tiếng Việt".
 fn know_each_other(all: &mut [Rule]) {
-    let foreign = |r: &Rule| r.enabled && compile::lines(&r.title, &r.text).iter().any(|l| l.items.is_empty() && compile::answers_in_kind(&l.text, if l.under.is_empty() { &r.title } else { &l.under }));
+    let foreign = |r: &Rule| r.enabled && compile::lines(&r.title, &r.text).iter().any(|l| compile::goes_by_who_asks(l, if l.under.is_empty() { &r.title } else { &l.under }));
     if all.iter().any(foreign) {
         all.iter_mut().for_each(|r| r.heard.by_asker = true);
     }
@@ -637,7 +755,7 @@ pub struct Guard {
     pub reminder: Option<String>,
     pub max_rewrites: u32,
     pub fallback: String,
-    /// The files that are never read.
+    /// The files that are not read: never, or not before the owner agrees.
     pub closed: Option<std::sync::Arc<Closed>>,
     /// The files the rules come from, with the text they were read from.
     pub texts: Vec<(PathBuf, String)>,
@@ -667,6 +785,37 @@ impl Guard {
     pub fn hear(&mut self, owner: &str) {
         for r in self.rules.iter_mut().chain(&mut self.channel_rules) {
             r.hear(owner);
+        }
+        // (What he has read himself is open.)
+        if self.closed.as_ref().is_some_and(|c| c.asks()) {
+            self.closed = Closed::of(&self.rules);
+        }
+    }
+
+    /// Tells the rules what this turn is about: the newest messages, whoever
+    /// wrote them. "Khi khách hỏi giá: không tra mạng" holds when they speak of
+    /// prices.
+    pub fn asked(&mut self, message: &str) {
+        for r in self.rules.iter_mut().chain(&mut self.channel_rules) {
+            r.heard.matter = message.to_string();
+        }
+    }
+
+    /// The turn goes on under rules that were read again: what it is about and
+    /// what the owner has allowed in it stay. (Behind it he is heard anew.)
+    fn goes_on(&mut self, old: &Guard) {
+        let Some(before) = old.rules.iter().chain(&old.channel_rules).next().map(|r| &r.heard) else { return };
+        for r in self.rules.iter_mut().chain(&mut self.channel_rules) {
+            (r.heard.matter, r.heard.allowed) = (before.matter.clone(), before.allowed.clone());
+        }
+    }
+
+    /// A call runs now. What it reads of the files the owner wants to be asked
+    /// about he has allowed or ordered, so that is open until the turn ends:
+    /// for searches, for scripts and in what commands print.
+    pub fn runs(&self, name: &str, args: &Value, scope: &WorkspaceScope) {
+        if self.broken.is_none() {
+            actions::note_read(&self.rules, name, args, scope);
         }
     }
 
@@ -804,7 +953,7 @@ pub fn prompt(rules: &[Rule]) -> String {
         let from = if r.origin.is_empty() || r.origin == "RULES.md" { String::new() } else { format!(" (project rules, {})", r.origin) };
         out.push_str(&format!("\n\n## {}{from}\n", r.label(i + 1)));
         // (A title that is all of the rule is said once.)
-        let text = Some(r.text.trim()).filter(|t| *t != r.title.trim()).unwrap_or_default();
+        let text = Some(r.text.trim_end()).filter(|t| t.trim() != r.title.trim()).unwrap_or_default();
         if !text.is_empty() {
             out.push('\n');
             out.push_str(text);
@@ -1032,7 +1181,7 @@ const REVIEW_CHARS: usize = 24_000;
 fn rules_text(rules: &[Rule]) -> String {
     let mut out = String::new();
     for (i, r) in rules.iter().enumerate() {
-        out.push_str(&format!("## {}\n{}\n", r.label(i + 1), r.text.trim()));
+        out.push_str(&format!("## {}\n{}\n", r.label(i + 1), r.text.trim_end()));
         for d in directives_text(r) {
             out.push_str(&d);
             out.push('\n');
@@ -1570,6 +1719,26 @@ impl Key {
     fn is_files(self) -> bool {
         matches!(self, Key::DenyEdit { .. } | Key::DenyDelete | Key::DenyCreate | Key::DenyRead | Key::OnlyEdit | Key::Files)
     }
+
+    /// What a line of it names, where words beside that may bound it.
+    fn names(self) -> Option<compile::Short> {
+        use compile::Short;
+        let all = || "*".to_string();
+        Some(match self {
+            Key::Require | Key::Starts | Key::Ends => Short::Words,
+            Key::Forbid => Short::Banned,
+            Key::Format | Key::Max => Short::Form,
+            Key::DenyRun => Short::Closed(Check::Command { pattern: all(), instead: String::new() }),
+            Key::DenyTool => Short::Closed(Check::Tool(all())),
+            Key::DenyEdit { .. } => Short::Closed(Check::Edit(all())),
+            Key::DenyDelete => Short::Closed(Check::Delete(all())),
+            Key::DenyCreate => Short::Closed(Check::Create(all())),
+            Key::DenyRead => Short::Closed(Check::Read(all())),
+            Key::OnlyEdit => Short::Open(Check::OnlyEdit(Vec::new())),
+            Key::OnlyRun => Short::Open(Check::OnlyCommands(Vec::new())),
+            _ => return None,
+        })
+    }
 }
 
 /// A key in small letters without accents.
@@ -1722,6 +1891,11 @@ fn directive(r: &mut Rule, key: &str, value: &str, late: bool) -> bool {
     let Some(k) = key_of(key) else { return false };
     let line = format!("{}: {}", key.trim(), value.trim());
     let value = if k.is_files() || matches!(k, Key::DenyRun | Key::OnlyRun | Key::DenyTool | Key::Ask | Key::Files) { unpolite(value) } else { value };
+    // "Bắt buộc: “Giá chưa gồm VAT” khi báo giá", "Cấm lệnh: git push (trừ nhánh
+    // dev)": as a sentence such a line keeps what bounds it.
+    if k.names().is_some_and(|n| compile::is_bounded(value, &n)) {
+        return false;
+    }
     let word = || {
         let v = crate::session_search::fold(without_remark(value));
         v.trim().trim_matches(|c: char| !c.is_alphanumeric()).to_string()
@@ -2004,7 +2178,7 @@ fn key_value(line: &str) -> Option<(String, String)> {
 /// when there is nothing to say.
 fn names_nothing(key: Key, entry: &str) -> String {
     match key {
-        k if (k.is_files() || matches!(k, Key::DenyRun | Key::OnlyRun)) && compile::has_condition(entry) => say!(
+        k if (k.is_files() || matches!(k, Key::DenyRun | Key::OnlyRun)) && (compile::has_condition(entry) || k.names().is_some_and(|n| compile::is_bounded(entry, &n))) => say!(
             "“{entry}” holds a condition or an exception, which code cannot weigh: write what is meant without it, or leave it as it is for the AI",
             "“{entry}” có điều kiện hoặc ngoại lệ nên máy không tự xét được: hãy ghi lại không kèm phần đó, hoặc để nguyên làm lời nhắc cho AI"
         ),
@@ -2056,15 +2230,19 @@ pub fn lint(text: &str) -> Vec<String> {
     }
     for r in rules {
         let mut under = r.title.clone();
-        let (mut head, mut fence) = (true, false);
-        for l in r.text.lines() {
-            if is_fence(l) {
-                fence = !fence;
-            }
-            if let Some(n) = heading(l).filter(|_| !fence) {
+        let mut head = true;
+        let all: Vec<&str> = r.text.lines().collect();
+        let lie = blocks(&all);
+        if let Some(l) = all.iter().zip(&lie).find(|(_, b)| **b == Block::Open).map(|(l, _)| l) {
+            let mark = if l.contains("~~~") { "~~~" } else { "```" };
+            out.push(at(&r.title, say!("a block of code begun with {mark} is never closed, so what stands below it is read as rules: write {mark} on a line of its own behind the code.", "một đoạn mã mở bằng {mark} nhưng không có dòng đóng, nên phần bên dưới vẫn được đọc như quy tắc: hãy thêm một dòng {mark} ngay sau đoạn mã.")));
+        }
+        for (l, b) in all.into_iter().zip(lie) {
+            let code = b != Block::Out;
+            if let Some(n) = heading(l).filter(|_| !code) {
                 under = l.trim_start()[n..].trim().to_string();
             }
-            let Some((key, k, v)) = key_value(l).filter(|_| !fence).and_then(|(k, v)| key_of(&k).map(|key| (key, k, v))) else {
+            let Some((key, k, v)) = key_value(l).filter(|_| !code).and_then(|(k, v)| key_of(&k).map(|key| (key, k, v))) else {
                 head &= l.trim().is_empty();
                 continue;
             };
@@ -2138,22 +2316,17 @@ pub fn warning() -> Option<String> {
 }
 
 /// The rules of a RULES.md text: one for every `## heading` (or `#`, when it
-/// has no `##`), and one for what stands before the first heading. Lines like
-/// `Cấm: "…"` are its directives ([`directive`]); `<!-- … -->` is a comment.
-/// Under a heading about something else than answers (`## API`) a line like
-/// `Format: json` speaks of that and stays a sentence.
+/// has no `##` or says what stands right under it), and one for what stands
+/// before the first heading. Lines like `Cấm: "…"` are its directives
+/// ([`directive`]); `<!-- … -->` is a comment. Under a heading about something
+/// else than answers (`## API`) a line like `Format: json` speaks of that and
+/// stays a sentence.
 pub fn parse(text: &str, origin: &str) -> Vec<Rule> {
     let text = strip_comments(text);
     let lines: Vec<&str> = text.lines().collect();
-    let mut fence = false;
-    let mut levels: Vec<usize> = Vec::new();
-    for l in &lines {
-        if is_fence(l) {
-            fence = !fence;
-        } else if let Some(n) = heading(l).filter(|_| !fence) {
-            levels.push(n);
-        }
-    }
+    let lie = blocks(&lines);
+    let heads = |i: usize| heading(lines[i]).filter(|_| lie[i] == Block::Out);
+    let levels: Vec<usize> = (0..lines.len()).filter_map(heads).collect();
     // `##` per rule; else `#` when several; else the biggest heading below a
     // single title (`###` rules under a `#` title).
     let ones = levels.iter().filter(|l| **l == 1).count();
@@ -2169,20 +2342,25 @@ pub fn parse(text: &str, origin: &str) -> Vec<Rule> {
     } else {
         0
     };
-    let mut sections: Vec<(String, Vec<&str>)> = vec![(String::new(), Vec::new())];
-    fence = false;
-    for l in lines {
-        let h = if fence || is_fence(l) { None } else { heading(l) };
-        if is_fence(l) {
-            fence = !fence;
-        }
-        match h {
-            Some(n) if n == level => sections.push((l.trim_start().trim_start_matches('#').trim().to_string(), Vec::new())),
-            // The document's own title above its rules.
-            Some(n) if n < level && sections.len() == 1 => {}
-            // A bigger heading among the rules begins one too.
-            Some(n) if n < level => sections.push((l.trim_start().trim_start_matches('#').trim().to_string(), Vec::new())),
-            _ => sections.last_mut().expect("one section at least").1.push(l),
+    // What stands under a heading up to the next one that begins a rule.
+    let below = |i: usize| (i + 1..lines.len()).take_while(|k| heads(*k).is_none_or(|n| n > level)).map(|k| lines[k]).collect::<Vec<_>>().join("\n");
+    // "# Những điều cấm" right above "## Git" is said of all rules under it.
+    let mut ban = String::new();
+    let mut sections: Vec<(String, Vec<(&str, Block)>)> = vec![(String::new(), Vec::new())];
+    for (i, l) in lines.iter().copied().enumerate() {
+        let title = l.trim_start().trim_start_matches('#').trim();
+        match heads(i) {
+            Some(n) if n == level => sections.push((format!("{ban}{title}"), Vec::new())),
+            // A bigger one is the document's own title, unless it says what stands
+            // below it; among the rules it begins one too.
+            Some(n) if n < level => {
+                let (begins, bans) = compile::title_says(without_remark(title), &below(i));
+                ban = if bans { format!("{title}{}", compile::UNDER) } else { String::new() };
+                if begins || sections.len() > 1 && !bans {
+                    sections.push((title.to_string(), Vec::new()));
+                }
+            }
+            _ => sections.last_mut().expect("one section at least").1.push((l, lie[i])),
         }
     }
     let mut out = Vec::new();
@@ -2191,15 +2369,11 @@ pub fn parse(text: &str, origin: &str) -> Vec<Rule> {
         let mut rest: Vec<&str> = Vec::new();
         let mut head = true;
         let mut under = r.title.clone();
-        fence = false;
-        for l in body {
-            if is_fence(l) {
-                fence = !fence;
-            }
+        for (l, lies) in body {
             if head && directive_line(l).is_empty() {
                 continue;
             }
-            if fence || is_fence(l) || l.trim_start().starts_with('|') {
+            if lies != Block::Out || l.trim_start().starts_with('|') {
                 head = false;
                 rest.push(l);
                 continue;
@@ -2221,11 +2395,22 @@ pub fn parse(text: &str, origin: &str) -> Vec<Rule> {
                 }
             }
         }
-        r.text = rest.join("\n").trim().to_string();
+        // (With the blanks in front of the first line: they tell which entries
+        // of a list stand inside of others.)
+        r.text = rest.join("\n").trim_end().to_string();
         // "## Không push" and nothing below it: the title is all of the rule.
-        let says = || r.title.split_whitespace().count() >= 4 || compile::lines("", &r.title).iter().any(|l| !l.items.is_empty());
-        if r.text.is_empty() && !r.has_directives() && says() {
-            r.text = r.title.clone();
+        if r.text.is_empty() && !r.has_directives() {
+            let (above, own) = r.title.rsplit_once(compile::UNDER).unwrap_or(("", r.title.as_str()));
+            // ("## Xoá file" under "# Những điều cấm" is an entry of that; "## Git"
+            // with nothing below it is none.)
+            let text = if above.is_empty() { own.to_string() } else { format!("- {own}") };
+            let words = own.split_whitespace().count();
+            if words >= 4 || (above.is_empty() || words > 1) && compile::lines(above, &text).iter().any(|l| !l.items.is_empty()) {
+                if !above.is_empty() {
+                    r.title = above.to_string();
+                }
+                r.text = text;
+            }
         }
         r.id = fingerprint(&format!("{origin}\n{}", r.title))[..12].to_string();
         if !r.text.is_empty() || r.has_directives() {
@@ -2276,7 +2461,7 @@ pub fn to_markdown(rules: &[Rule], vi: bool) -> String {
         }
         out.push('\n');
         if !r.text.trim().is_empty() {
-            out.push_str(r.text.trim());
+            out.push_str(r.text.trim_end());
             out.push_str("\n\n");
         }
     }
@@ -2347,6 +2532,12 @@ pub fn deals_with(l: &Line, vi: bool) -> String {
                     }
                 }
             }
+            // Under a topic the tool stays, and is refused when that is the matter.
+            if let Check::Tool(t) = &i.check {
+                if i.check.by_topic() && !i.when.is_empty() {
+                    d = if vi { format!("không dùng công cụ `{t}`") } else { format!("does not use the tool `{t}`") };
+                }
+            }
             // Where alone it looks, for words that could stand anywhere.
             if i.check == Check::Secret && i.place != Place::Files {
                 d = match (i.place, vi) {
@@ -2372,7 +2563,14 @@ pub fn deals_with(l: &Line, vi: bool) -> String {
                 d.push_str(&format!("{}{}", if vi { " trong " } else { " in " }, i.globs.iter().map(|g| names::shown(g).into_owned()).collect::<Vec<_>>().join(", ")));
             }
             if !i.when.is_empty() {
-                d.push_str(&format!("{}{}", if vi { ", khi nói về " } else { ", when it is about " }, i.when.join(", ")));
+                let about = i.when.join(", ");
+                d.push_str(&match (i.check.by_topic(), vi) {
+                    (true, true) => format!(", khi nói về {about}"),
+                    (true, false) => format!(", when it is about {about}"),
+                    // Files and commands are kept whatever is talked about.
+                    (false, true) => format!(" (luôn luôn, không chỉ khi nói về {about})"),
+                    (false, false) => format!(" (always, not only when it is about {about})"),
+                });
             }
             if i.spared && matches!(i.check, Check::Answer(_) | Check::NotIn(_)) {
                 d.push_str(if vi { ", trừ khi người hỏi viết bằng ngôn ngữ khác" } else { ", unless who asks writes in another language" });
@@ -2421,8 +2619,8 @@ pub fn try_out(sample: &str, rules: &[Rule], project: &Path, vi: bool) -> Vec<St
     let scope = crate::state::WorkspaceScope::new(&project.to_string_lossy(), false);
     let mut out = Vec::new();
     // As an answer.
-    let mended = mend(sample, rules, "", Spot::Answer);
-    for v in broken(&mended, rules, "", Spot::Answer) {
+    let reply::Judged { text: mended, wrong } = reply::judge(sample, rules, "", Spot::Answer);
+    for v in wrong {
         let q = if v.quote.is_empty() { String::new() } else { format!(" “{}”", v.quote) };
         // A language or a form cannot be put right by cutting.
         let last = match (v.kind == Kind::Form, vi) {

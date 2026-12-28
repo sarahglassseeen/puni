@@ -456,6 +456,9 @@ impl WaAgent {
             is_dm: true,
             meta: json!({ "message_id": msg.wamid, "wa_id": msg.sender }),
             authorized: Some(allowed),
+            // `allowFrom` may name him without the `user:`; the core asks for
+            // that entry when he uses /pairing.
+            authorization_id: msg.sender.strip_prefix("user:").map(str::to_string),
             ..Default::default()
         };
         self.ctx.receive(self.clone(), inbound).await;

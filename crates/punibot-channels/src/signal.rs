@@ -192,11 +192,13 @@ fn matches_alias(id: &str, aliases: &HashSet<String>) -> bool {
 /// `sender` (`+123|uuid`) against an allowlist whose entries may be single
 /// ids or composites; `*` allows everyone.
 fn matches_allowlist(sender: &str, allow: &[String]) -> bool {
-    if allow.iter().any(|a| a == "*") {
-        return true;
-    }
+    allow.iter().any(|a| a == "*") || own_entry(sender, allow).is_some()
+}
+
+/// The entry of an allowlist that is the sender's own.
+fn own_entry(sender: &str, allow: &[String]) -> Option<String> {
     let s = variants(sender);
-    !s.is_empty() && allow.iter().any(|a| !variants(a).is_disjoint(&s))
+    allow.iter().find(|a| a.as_str() != "*" && !variants(a).is_disjoint(&s)).cloned()
 }
 
 /// Every sender id the envelope carries (phone, UUID, service id).
@@ -769,7 +771,7 @@ impl Signal {
         let is_group = data.get("groupInfo").is_some_and(|g| !g.is_null()) || data.get("groupV2").is_some_and(|g| !g.is_null());
         let channel: Arc<dyn Channel> = self.clone();
 
-        let (chat_id, content) = if is_group {
+        let (chat_id, content, own) = if is_group {
             let chat_id = extract_group_id(data).unwrap_or_else(|| number.clone());
             if !self.cfg.group_enabled || (!self.cfg.group_open && !matches_group(&chat_id, &self.cfg.group_allow)) {
                 return;
@@ -789,19 +791,21 @@ impl Signal {
             if !body.is_empty() {
                 content.push_str(&if is_command { body } else { format!("[{display}]: {body}") });
             }
-            (chat_id, content)
+            (chat_id, content, None)
         } else {
             if !self.cfg.dm_enabled {
                 return;
             }
-            let approved = parts.iter().flat_map(|p| normalize_id(p)).any(|v| punibot_core::pairing::is_approved(&self.ctx.name, &v));
-            if !self.cfg.dm_open && !matches_allowlist(&sender_id, &self.cfg.dm_allow) && !approved {
+            // What lets him in as a person, not as one of everybody.
+            let own = own_entry(&sender_id, &self.cfg.dm_allow)
+                .or_else(|| parts.iter().flat_map(|p| normalize_id(p)).find(|v| punibot_core::pairing::is_approved(&self.ctx.name, v)));
+            if !self.cfg.dm_open && !matches_allowlist(&sender_id, &self.cfg.dm_allow) && own.is_none() {
                 // Core answers with a pairing code.
                 let msg = Inbound { sender_id: number.clone(), sender_name: name, chat_id: number, is_dm: true, ..Default::default() };
                 self.ctx.receive(channel, msg).await;
                 return;
             }
-            (number.clone(), text.clone())
+            (number.clone(), text.clone(), own)
         };
 
         let mut content = content;
@@ -826,6 +830,7 @@ impl Signal {
             meta: json!({ "group": is_group, "timestamp": data.get("timestamp") }),
             // The DM/group policy above already allowed this sender.
             authorized: Some(true),
+            authorization_id: own,
             ..Default::default()
         };
         self.ctx.receive(channel, msg).await;

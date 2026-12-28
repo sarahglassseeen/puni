@@ -540,7 +540,8 @@ fn rel(root: &Path, p: &Path) -> String {
     let ps = ps.trim_start_matches("//?/").to_string();
     let rs = root.to_string_lossy().replace('\\', "/");
     let rs = rs.trim_start_matches("//?/").trim_end_matches('/');
-    if ps.len() > rs.len() && ps[..rs.len()].eq_ignore_ascii_case(rs) && ps.as_bytes()[rs.len()] == b'/' {
+    // (The place may lie outside, and then the length of `root` may end inside a letter.)
+    if ps.len() > rs.len() && ps.get(..rs.len()).is_some_and(|front| front.eq_ignore_ascii_case(rs)) && ps.as_bytes()[rs.len()] == b'/' {
         ps[rs.len() + 1..].to_string()
     } else {
         ps
@@ -812,6 +813,11 @@ mod tests {
         assert_eq!(rel(Path::new(r"C:\Proj"), Path::new("c:/Proj/src/a.py")), "src/a.py");
         assert_eq!(rel(Path::new(r"C:\Proj"), Path::new("c:/Projx/a.py")), "c:/Projx/a.py");
         assert_eq!(rel(Path::new(r"\\?\C:\Proj"), Path::new("c:/Proj/a.py")), "a.py");
+        // Outside the project, where the length of its path ends inside a letter.
+        let (root, outside) = (r"C:\code\ab", "C:/code/Dự án/common/src/lib.rs");
+        assert!(!outside.is_char_boundary(root.len()));
+        assert_eq!(rel(Path::new(root), Path::new(outside)), outside);
+        assert_eq!(rel(Path::new(r"C:\Dự án"), Path::new("c:/Dự án/src/lib.rs")), "src/lib.rs");
     }
 
     /// Not a real test: the next one starts this binary again as a language

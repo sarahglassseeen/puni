@@ -27,6 +27,10 @@ fn home() -> &'static PathBuf {
     })
 }
 
+/// Who is approved stands in one file of the data folder: tests that change it
+/// take turns.
+static PAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 // ---------------------------------------------------------------------------
 // Fake HTTP server
 
@@ -144,6 +148,11 @@ fn posts_to(log: &Log, channel: &str) -> Vec<Value> {
     calls(log, "chat.postMessage").into_iter().filter(|p| p["channel"] == channel).collect()
 }
 
+/// The text of the `n`th message to a channel.
+async fn post(log: &Log, channel: &str, n: usize) -> String {
+    wait_for("a message", || posts_to(log, channel).get(n).map(|p| p["text"].as_str().unwrap_or("").to_string())).await
+}
+
 fn model_calls(log: &Log) -> Vec<String> {
     log.lock().unwrap().iter().filter(|r| r.path.starts_with("/v1/")).map(|r| r.body.clone()).collect()
 }
@@ -259,7 +268,7 @@ fn dm(user: &str, channel: &str, text: &str, ts: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_dm_gets_a_reply_with_reactions() {
-    let (state, log, mut socks) = start(json!({})).await;
+    let (state, log, mut socks) = start(json!({ "dm": { "policy": "open" } })).await;
     let mut ws = connect(&mut socks).await;
     assert_eq!(wait_running(&state).await, "bot @punibot in Team");
 
@@ -277,8 +286,91 @@ async fn open_dm_gets_a_reply_with_reactions() {
     state.channels.stop_all().await;
 }
 
+/// The owner filled in the two tokens and nothing else, or picked the default
+/// from the list: colleagues are asked for a pairing code, as on every other
+/// channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_is_let_in_unseen_by_default() {
+    let _turn = PAIRING.lock().await;
+    for (who, access) in [("U_NEW", json!({})), ("U_NEWER", json!({ "groupPolicy": "mention" }))] {
+        let (state, log, mut socks) = start(access).await;
+        let mut ws = connect(&mut socks).await;
+        wait_running(&state).await;
+
+        // The mention first: were it answered, that would show before the DM's reply.
+        event(&mut ws, json!({ "type": "app_mention", "user": who, "channel": "C0X5", "text": "<@UBOT> what is in the owner's mail?", "ts": "5.0" })).await;
+        event(&mut ws, dm(who, "D0X5", "hello?", "5.1")).await;
+        let posts = wait_for("the pairing reply", || Some(posts_to(&log, "D0X5")).filter(|p| !p.is_empty())).await;
+        let text = posts[0]["text"].as_str().unwrap();
+        assert!(text.contains("pairing code") && !text.contains("/pairing"), "{text}");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(model_calls(&log).is_empty() && posts_to(&log, "C0X5").is_empty(), "{:?}", posts_to(&log, "C0X5"));
+
+        // Once the owner has approved the code, both are answered.
+        let waiting = punibot_core::pairing::list_payload();
+        let code = waiting["requests"].as_array().unwrap().iter().find(|r| r["sender_id"] == who).unwrap()["code"].as_str().unwrap().to_string();
+        punibot_core::pairing::approve_code(&code).unwrap();
+        event(&mut ws, dm(who, "D0X5", "hello again", "5.2")).await;
+        wait_for("the reply", || posts_to(&log, "D0X5").iter().any(|p| p["text"] == "pong").then_some(())).await;
+        event(&mut ws, json!({ "type": "app_mention", "user": who, "channel": "C0X5", "text": "<@UBOT> hi", "ts": "5.3" })).await;
+        wait_for("the reply in the channel", || posts_to(&log, "C0X5").iter().any(|p| p["text"] == "pong").then_some(())).await;
+        state.channels.stop_all().await;
+    }
+}
+
+/// `*` and `open` are everybody, and a channel the owner names is let in as a whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn everybody_is_let_in_when_the_owner_says_so() {
+    for (i, access) in [json!({ "allowFrom": ["*"] }), json!({ "groupPolicy": "open", "dm": { "policy": "open" } }), json!({ "groupPolicy": "allowlist", "groupAllowFrom": ["C0Y1"], "dm": { "allowFrom": ["*"] } })].into_iter().enumerate() {
+        let (state, log, mut socks) = start(access.clone()).await;
+        let mut ws = connect(&mut socks).await;
+        wait_running(&state).await;
+        event(&mut ws, dm("U_ANY", "D0Y1", "ping", &format!("6{i}.0"))).await;
+        event(&mut ws, json!({ "type": "app_mention", "user": "U_ANY", "channel": "C0Y1", "text": "<@UBOT> ping", "ts": format!("6{i}.1") })).await;
+        for channel in ["D0Y1", "C0Y1"] {
+            let posts = wait_for("the reply", || Some(posts_to(&log, channel)).filter(|p| !p.is_empty())).await;
+            assert_eq!(posts[0]["text"], "pong", "{access} in {channel}");
+        }
+        state.channels.stop_all().await;
+    }
+}
+
+/// A channel that is let in as a whole does not decide who else gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_is_not_for_a_channel() {
+    punibot_core::island::set_lang("en");
+    let _turn = PAIRING.lock().await;
+    let (state, log, mut socks) = start(json!({ "groupPolicy": "allowlist", "groupAllowFrom": ["C0Z1"], "dm": { "allowFrom": ["U_BOSS"] } })).await;
+    let mut ws = connect(&mut socks).await;
+    wait_running(&state).await;
+    let code = punibot_core::pairing::generate_or_get_code("slack", "U_MATE");
+
+    event(&mut ws, json!({ "type": "message", "user": "U_MATE", "channel": "C0Z1", "channel_type": "channel", "text": format!("/pairing approve {code}"), "ts": "7.0" })).await;
+    let refused = post(&log, "C0Z1", 0).await;
+    assert!(refused.contains("PUNI app") && !refused.contains(&code), "{refused}");
+    assert!(!punibot_core::pairing::is_approved("slack", "U_MATE"));
+
+    // The boss, whose id stands in `dm.allowFrom`, can do it in private.
+    event(&mut ws, dm("U_BOSS", "D0Z1", &format!("/pairing approve {code}"), "7.1")).await;
+    assert!(post(&log, "D0Z1", 0).await.contains("approved"));
+    assert!(punibot_core::pairing::is_approved("slack", "U_MATE"));
+    assert!(model_calls(&log).is_empty());
+    state.channels.stop_all().await;
+}
+
+/// What Settings shows as the default is what the driver does.
+#[test]
+fn the_form_shows_the_real_defaults() {
+    let m = punibot_core::channels::settings::manifest("slack").unwrap();
+    let of = |field: &str| m.fields.iter().find(|f| f.field == field).unwrap();
+    assert_eq!(of("dm.policy").default_text(), "allowlist");
+    assert_eq!(of("groupPolicy").default_text(), "mention");
+    assert_eq!(of("groupPolicy").choices, ["allowlist", "mention", "open"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_dm_sender_gets_a_pairing_code() {
+    let _turn = PAIRING.lock().await;
     let (state, log, mut socks) = start(json!({ "dm": { "policy": "allowlist", "allowFrom": ["U_OK"] } })).await;
     let mut ws = connect(&mut socks).await;
     wait_running(&state).await;
@@ -292,7 +384,7 @@ async fn unknown_dm_sender_gets_a_pairing_code() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn channel_messages_need_a_mention_and_are_answered_once_in_a_thread() {
-    let (state, log, mut socks) = start(json!({})).await;
+    let (state, log, mut socks) = start(json!({ "allowFrom": ["U1"] })).await;
     let mut ws = connect(&mut socks).await;
     wait_running(&state).await;
 
@@ -334,7 +426,7 @@ async fn joining_a_thread_brings_its_context() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_message_reconnects() {
-    let (state, log, mut socks) = start(json!({})).await;
+    let (state, log, mut socks) = start(json!({ "allowFrom": ["U1"] })).await;
     let mut ws = connect(&mut socks).await;
     wait_running(&state).await;
     send(&mut ws, json!({ "type": "disconnect", "reason": "refresh_requested" })).await;

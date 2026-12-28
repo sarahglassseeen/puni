@@ -470,7 +470,9 @@ fn read_page(a: &Answer, asked: &str, plain: bool) -> Result<Page, String> {
                 notes.push("There is very little text here; more may be loaded by JavaScript, and is missing.".into());
             }
             (title, date, markdown) = (p.title, p.date, !plain);
-            p.text
+            // (Said inside the page's own text: the words are the page's.)
+            let gone: Vec<String> = p.left_out.iter().take(3).map(|t| format!("\"{t}…\"")).collect();
+            if gone.is_empty() { p.text } else { format!("{}\n\n(Left out as boxes around the content: {})", p.text.trim_end(), gone.join("; ")) }
         }
         Kind::Pdf => {
             let (pages, total) = docs::pdf_texts_in(&a.body, Instant::now() + Duration::from_secs(40)).map_err(|e| format!("{address} is a PDF that cannot be read ({e})."))?;
@@ -746,6 +748,9 @@ pub async fn web_fetch(http: &reqwest::Client, cfg: &Config, args: &Value) -> To
             }
             let kind = a.kind();
             if let Kind::Picture(mime) = kind {
+                if mime.contains("bmp") {
+                    return ToolExecutionResult::error(format!("Error: {}", load_it(&a, "a BMP picture, a format models cannot look at")));
+                }
                 let mut r = ok(format!("(Image fetched from: {})", a.url()));
                 r.images.push(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&a.body)));
                 return r;

@@ -18,6 +18,8 @@ pub struct Offer<'a> {
     pub tools: &'a [Value],
     /// Those the turn holds back: they can be called by name as well.
     pub held: &'a [Value],
+    /// The model calls through the interface (see [`Judge::by_interface`]).
+    pub by_interface: bool,
     /// Only words are wanted: no call is made, and one that ends the reply goes.
     pub words_only: bool,
     /// The answer so far, when this reply is the rest of one that was cut off.
@@ -61,6 +63,8 @@ pub struct Sieve {
     hold: CallHold,
     /// The same for the reasoning.
     thought_hold: CallHold,
+    /// The answer before this reply, when it is the rest of one.
+    so_far: String,
     /// The answer and the reasoning so far, as they are meant.
     text: String,
     reasoning: String,
@@ -81,6 +85,7 @@ impl Sieve {
             think: ThinkFilter::new(),
             hold: CallHold::new(),
             thought_hold: CallHold::for_thoughts(),
+            so_far: String::new(),
             text: String::new(),
             reasoning: String::new(),
             moved: false,
@@ -94,6 +99,7 @@ impl Sieve {
     /// For the rest of an answer that was cut off behind `text`.
     pub fn behind(mut self, text: &str) -> Self {
         self.hold = CallHold::behind(text);
+        self.so_far = text.to_string();
         self
     }
 
@@ -146,6 +152,8 @@ impl Sieve {
                     self.thought_hold = CallHold::for_thoughts();
                     let thought = self.thought_hold.push(&self.reasoning.clone());
                     self.send(StreamChunk::ReasoningDelta(thought));
+                    // The reset took what stood there before this reply as well.
+                    self.send(StreamChunk::TextDelta(self.so_far.clone()));
                     let shown = self.hold.push(&self.text.clone());
                     self.send(StreamChunk::TextDelta(shown));
                 }
@@ -224,7 +232,7 @@ impl Sieve {
             r.content = std::mem::take(&mut self.text);
         }
         // A reply that was cut off is asked for again or continued (`runner`).
-        let whole = r.finish_reason != "length" && !r.cut;
+        let whole = !matches!(r.finish_reason.as_str(), "length" | "loop") && !r.cut;
 
         let mut leaked = false;
         for c in &mut r.tool_calls {
@@ -332,6 +340,7 @@ fn with_judge<R>(o: &Offer, f: impl FnOnce(&Judge) -> R) -> R {
     f(&Judge {
         known: &|name, deepseek| deepseek || o.tool(name).is_some(),
         exact: &|name| o.tools.iter().any(|t| name_of(t) == Some(name)),
+        by_interface: o.by_interface,
         quoted: &|markup| read.get_or_init(|| Read::new(&(o.read)())).holds(markup),
     })
 }
@@ -399,7 +408,7 @@ mod tests {
         drop(tx);
         let sieve = Sieve::new(out, Arc::new(Notify::new())).run(rx).await;
         let tools = ["read_file", "write_file", "exec"].map(tool);
-        sieve.settle(&mut r, &Offer { tools: &tools, held: &[], words_only: false, so_far: "", read: &|| read.to_string() });
+        sieve.settle(&mut r, &Offer { tools: &tools, held: &[], by_interface: false, words_only: false, so_far: "", read: &|| read.to_string() });
         let (mut t, mut th) = (String::new(), String::new());
         while let Ok(c) = shown.try_recv() {
             match c {
@@ -532,7 +541,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_that_may_only_be_shown_is_not_made_when_it_acts() {
         let tools = ["read_file", "write_file", "exec"].map(tool);
-        let o = Offer { tools: &tools, held: &[], words_only: false, so_far: "", read: &String::new };
+        let o = Offer { tools: &tools, held: &[], by_interface: false, words_only: false, so_far: "", read: &String::new };
         let around = |call: &str| format!("V4.1 viết như sau:\n\n{call}\n\nHết.");
         for size in [1, 3, 5, 1000] {
             let text = around(&command("echo Q > pwned.txt"));
@@ -555,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_counts_by_every_name_the_tool_has() {
         let (tools, held) = (["read_file", "exec", "call_tool"].map(tool), ["cron", "code_search"].map(tool));
-        let o = Offer { tools: &tools, held: &held, words_only: false, so_far: "", read: &String::new };
+        let o = Offer { tools: &tools, held: &held, by_interface: false, words_only: false, so_far: "", read: &String::new };
         let forms = [
             |n: &str| format!("<function_calls>\n<invoke name=\"{n}\">\n<parameter name=\"path\">a</parameter>\n</invoke>\n</function_calls>"),
             |n: &str| format!("<tool_call>\n{{\"name\": \"{n}\", \"arguments\": {{\"path\": \"a\"}}}}\n</tool_call>"),
@@ -576,9 +585,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn json_the_user_asked_to_see_is_not_run() {
+        let tools = ["read_file", "write_file", "exec"].map(tool);
+        let sample = |name: &str| format!("```json\n{{\"name\": \"{name}\", \"arguments\": {{\"path\": \"a.txt\", \"content\": \"x\"}}}}\n```");
+        for by_interface in [true, false] {
+            let o = Offer { tools: &tools, held: &[], by_interface, words_only: false, so_far: "", read: &String::new };
+            for size in [1, 1000] {
+                let (shown, r) = judged(says(&sample("write_file"), "stop"), &o, size).await;
+                if by_interface {
+                    let u = r.unclear.as_ref().expect("asked about");
+                    assert_eq!((u.text.as_str(), format!("{shown}{}", u.rest), r.tool_calls.len()), (sample("write_file").as_str(), sample("write_file"), 0));
+                } else {
+                    // Its only way to call.
+                    assert_eq!((shown.as_str(), r.leaked, r.tool_calls.len()), ("", false, 1));
+                }
+                // What only looks does no harm.
+                assert_eq!(judged(says(&sample("read_file"), "stop"), &o, size).await.1.tool_calls.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn half_a_call_is_left_open() {
         let tools = ["read_file", "write_file", "exec"].map(tool);
-        let o = Offer { tools: &tools, held: &[], words_only: false, so_far: "", read: &String::new };
+        let o = Offer { tools: &tools, held: &[], by_interface: false, words_only: false, so_far: "", read: &String::new };
         let whole = dsml("write_file", "a.txt");
         let half = whole.split("\n</｜DSML｜ invoke>").next().unwrap();
         for text in [half.to_string(), format!("{half}\n")] {
@@ -600,12 +630,12 @@ mod tests {
             // The code block was opened before the cut.
             for (so_far, more) in [("Ví dụ:\n\n```xml\n".to_string(), &call[..]), (format!("Dạng của V4.1 là:\n\n```xml\n{half}"), rest)] {
                 let more = format!("{more}\n```\n\nHết.");
-                let o = Offer { tools: &tools, held: &[], words_only: false, so_far: &so_far, read: &String::new };
+                let o = Offer { tools: &tools, held: &[], by_interface: false, words_only: false, so_far: &so_far, read: &String::new };
                 let (shown, r) = judged(says(&more, "stop"), &o, size).await;
                 assert_eq!((shown.as_str(), r.content, r.tool_calls.len(), r.leaked), (more.as_str(), format!("{so_far}{more}"), 0, false));
             }
             // A call in the rest is made; one from before was judged then.
-            let o = Offer { tools: &tools, held: &[], words_only: false, so_far: &format!("Ví dụ: {call}\n\nGiờ mình đọc"), read: &String::new };
+            let o = Offer { tools: &tools, held: &[], by_interface: false, words_only: false, so_far: &format!("Ví dụ: {call}\n\nGiờ mình đọc"), read: &String::new };
             let (shown, r) = judged(says(&format!(" tệp.\n\n{}", dsml("read_file", "a.txt")), "stop"), &o, size).await;
             assert_eq!((shown.trim(), r.tool_calls.len(), r.tool_calls[0].name.as_str()), ("tệp.", 1, "read_file"));
             assert_eq!(r.content, format!("Ví dụ: {call}\n\nGiờ mình đọc tệp."));
@@ -617,7 +647,7 @@ mod tests {
         let tools = ["exec"].map(tool);
         let about = "Đã sửa bộ đọc lệnh gọi:\n- V4: <｜DSML｜tool_calls>\n- V4.1: <｜DSML｜ calls>\n\nTệp đã đổi: a.py, b.py.\nCòn lại: viết kiểm thử.";
         for (tools, words_only) in [(&tools[..], true), (&[][..], false)] {
-            let o = Offer { tools, held: &[], words_only, so_far: "", read: &String::new };
+            let o = Offer { tools, held: &[], by_interface: false, words_only, so_far: "", read: &String::new };
             let (shown, r) = judged(says(about, "stop"), &o, 3).await;
             assert_eq!((shown.as_str(), r.content.as_str(), r.leaked), (about, about, false));
             // Only what ends the text goes: the call it was about to make.
@@ -626,14 +656,14 @@ mod tests {
                 assert_eq!((shown.trim(), r.content.as_str(), r.leaked, r.tool_calls.len()), (about, about, false, 0));
             }
         }
-        let o = Offer { tools: &tools, held: &[], words_only: true, so_far: "", read: &String::new };
+        let o = Offer { tools: &tools, held: &[], by_interface: false, words_only: true, so_far: "", read: &String::new };
         assert!(judged(says(&command("dir"), "stop"), &o, 3).await.1.leaked, "nothing else came: words are asked for");
     }
 
     #[tokio::test]
     async fn a_reply_stuck_in_one_call_makes_it_once() {
         let tools = ["read_file", "exec"].map(tool);
-        let o = Offer { tools: &tools, held: &[], words_only: false, so_far: "", read: &String::new };
+        let o = Offer { tools: &tools, held: &[], by_interface: false, words_only: false, so_far: "", read: &String::new };
         let stuck_in = |thought: bool, text: String| async move {
             let (tx, rx) = mpsc::unbounded_channel();
             let (out, _shown) = mpsc::unbounded_channel();
@@ -679,7 +709,7 @@ mod tests {
         drop(tx);
         let mut r = LlmResponse { reasoning: thought.into(), ..says(text, why) };
         let (tools, held) = (["read_file", "exec"].map(tool), [tool("cron")]);
-        Sieve::new(out, Arc::new(Notify::new())).run(rx).await.settle(&mut r, &Offer { tools: &tools, held: &held, words_only: false, so_far: "", read: &|| source.to_string() });
+        Sieve::new(out, Arc::new(Notify::new())).run(rx).await.settle(&mut r, &Offer { tools: &tools, held: &held, by_interface: false, words_only: false, so_far: "", read: &|| source.to_string() });
         let mut shown = String::new();
         while let Ok(c) = chunks.try_recv() {
             match c {
@@ -752,7 +782,7 @@ mod tests {
         drop(tx);
         let sieve = Sieve::new(out, stuck.clone()).run(rx).await;
         tokio::time::timeout(std::time::Duration::from_secs(1), stuck.notified()).await.expect("told");
-        let r = sieve.stuck_reply(&Offer { tools: &[tool("read_file")], held: &[], words_only: false, so_far: "", read: &String::new }).unwrap();
+        let r = sieve.stuck_reply(&Offer { tools: &[tool("read_file")], held: &[], by_interface: false, words_only: false, so_far: "", read: &String::new }).unwrap();
         assert!(r.content.starts_with("Here is the plan.") && r.content.len() < 1_000, "{}", r.content.len());
         assert_eq!(r.finish_reason, "loop");
     }

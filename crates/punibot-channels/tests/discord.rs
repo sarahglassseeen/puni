@@ -294,6 +294,27 @@ async fn unknown_dm_sender_gets_a_pairing_code() {
     state.channels.stop_all().await;
 }
 
+/// A server is no place to decide who gets in, also for somebody who may do so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_works_in_private_only() {
+    punibot_core::island::set_lang("en");
+    let (http, log) = http_server().await;
+    let (gw_url, mut conns) = gateway().await;
+    let state = start(&http, &gw_url, json!({ "groupPolicy": "open" })).await;
+    let mut ws = next_conn(&mut conns).await;
+    hello(&mut ws, 45_000, 2).await;
+    ready(&mut ws, &gw_url).await;
+
+    send(&mut ws, message(2, "610", "G5", "42", "/pairing list", Some("guild"), &[])).await;
+    let replies = wait_for("the answer in the server", || Some(posts(&log, "G5")).filter(|p| !p.is_empty())).await;
+    assert!(replies[0].contains("PUNI app") && !replies[0].contains("Pending"), "{replies:?}");
+    send(&mut ws, message(3, "611", "DM5", "42", "/pairing list", None, &[])).await;
+    let replies = wait_for("the answer in private", || Some(posts(&log, "DM5")).filter(|p| !p.is_empty())).await;
+    assert!(replies[0].contains("Pending"), "{replies:?}");
+    assert!(model_calls(&log).is_empty());
+    state.channels.stop_all().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guild_messages_need_a_mention() {
     let (http, log) = http_server().await;

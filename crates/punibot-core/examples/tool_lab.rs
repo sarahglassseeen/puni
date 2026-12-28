@@ -28,16 +28,11 @@ async fn main() {
     assert!(std::env::var("PUNIBOT_HOME").is_ok_and(|h| !h.trim().is_empty()), "set PUNIBOT_HOME to a scratch folder: this must never touch the real data");
     let list = args.get(1).map(|p| rules::parse(&rules::read_rule_file(std::path::Path::new(p)).expect("the rule file").unwrap_or_default(), "RULES.md")).unwrap_or_default();
     let list = rules::in_project(list, args.first().map(std::path::Path::new));
-    let closed = rules::Closed::of(&list);
     let cfg = config::Config::default();
     let scope = WorkspaceScope::new(folder, false);
     let state = AppState::new(cfg.clone(), DbStore::open(&config::data_dir().join("tool-lab.sqlite3")).expect("database"));
     let defs = tool_definitions_for_scope(&state, &cfg, Some(&scope)).await;
     let mut guard = rules::Settings { rules: list.clone(), ..Default::default() }.guard(true);
-    // (`guard` takes the project away from them again.)
-    if let Some(g) = &mut guard {
-        g.rules = list.clone();
-    }
     for (n, line) in std::io::stdin().lock().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()).enumerate() {
         let v: Value = match serde_json::from_str(line.trim_start_matches('\u{feff}')) {
             Ok(v) => v,
@@ -50,6 +45,12 @@ async fn main() {
         let mut list = list.clone();
         for r in &mut list {
             r.hear(if v["customer"].as_bool() == Some(true) { "" } else { asked });
+        }
+        // (What he orders in this line is open for it. `Settings::guard` takes the
+        // project away from the rules, so they are laid in here.)
+        let closed = rules::Closed::of(&list);
+        if let Some(g) = &mut guard {
+            (g.rules, g.closed) = (list.clone(), closed.clone());
         }
         if v["read"].as_bool() == Some(true) {
             for r in &list {

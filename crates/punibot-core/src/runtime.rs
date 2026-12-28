@@ -42,18 +42,21 @@ impl Runtime {
             crate::coding::foreign::spawn_sync_loop(st.clone());
             let cfg = st.config.read().await.clone();
             st.channels.sync_all(&st, &cfg).await;
-            st.mcp.sync_from_config(&st.http, &cfg).await;
-            crate::gemini_api::sync(&st).await;
-            crate::island::sync(&st).await;
-            // Reconnect MCP servers that dropped or failed, with backoff.
-            let mcp = st.mcp.clone();
+            // A server that has to be fetched first takes a minute and more: the
+            // others do not wait for it.
+            let (mcp, http) = (st.mcp.clone(), st.http.clone());
             tokio::spawn(async move {
+                mcp.sync_from_config(&http, &cfg).await;
+                // Reconnect those that dropped or failed, with backoff.
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
                 loop {
                     tick.tick().await;
                     mcp.maintain().await;
                 }
             });
+            crate::gemini_api::sync(&st).await;
+            crate::island::sync(&st).await;
+            crate::remote::sync(&st).await;
         });
         Ok(Self { state, rt })
     }
@@ -70,4 +73,19 @@ impl Runtime {
     pub fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
         self.rt.block_on(fut)
     }
+}
+
+/// Starts, stops or changes the servers of PUNI's own as the settings say now.
+/// PUNI may have started without a readable config.json, with all of them
+/// switched off. (On its own: `/restart` may have come through one of them.)
+pub(crate) fn sync_servers(state: &Arc<AppState>) {
+    let st = state.clone();
+    tokio::spawn(async move {
+        crate::gemini_api::sync(&st).await;
+        // A test program cannot be started as the island.
+        if crate::config::runs_as_app() {
+            crate::island::sync(&st).await;
+        }
+        crate::remote::sync(&st).await;
+    });
 }

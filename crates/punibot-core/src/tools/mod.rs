@@ -2,7 +2,7 @@
 
 mod agent_tools;
 pub mod docs;
-mod edit_match;
+pub(crate) mod edit_match;
 pub mod file_state;
 mod files;
 pub(crate) mod ignore;
@@ -48,6 +48,9 @@ pub struct ToolExecutionResult {
     pub touched: Vec<std::path::PathBuf>,
     /// What the net below the owner's rules stopped or undid (`rules::net`).
     pub told: crate::rules::net::Told,
+    /// The session of a command that was waited for and has not ended: what
+    /// stands behind this call in the same reply may need what it does.
+    pub goes_on: Option<String>,
 }
 
 impl ToolExecutionResult {
@@ -58,7 +61,7 @@ impl ToolExecutionResult {
 }
 
 pub(crate) fn ok(s: String) -> ToolExecutionResult {
-    ToolExecutionResult { output: text_file::readable(s), is_error: false, file_edits: Vec::new(), images: Vec::new(), touched: Vec::new(), told: Default::default() }
+    ToolExecutionResult { output: text_file::readable(s), is_error: false, file_edits: Vec::new(), images: Vec::new(), touched: Vec::new(), told: Default::default(), goes_on: None }
 }
 
 /// An MCP result: its text, plus any images for the model to see.
@@ -618,8 +621,10 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
                 }
             }
             "code_search" => {
-                let (scope, args, closed) = (scope.clone(), args.clone(), cx.closed.cloned());
-                match tokio::task::spawn_blocking(move || crate::coding::code_search::tool(&scope, &args, closed.as_deref())).await {
+                let (scope, args, closed, cancel) = (scope.clone(), args.clone(), cx.closed.cloned(), cx.cancel.cloned());
+                // (Stop only ends the waiting for a thread: it has to look itself.)
+                let stop = move || cancel.as_ref().is_some_and(|c| *c.borrow());
+                match tokio::task::spawn_blocking(move || crate::coding::code_search::tool(&scope, &args, closed.as_deref(), &stop)).await {
                     Ok(Ok(out)) => ok(out),
                     Ok(Err(e)) => err(&e),
                     Err(e) => err(&e.to_string()),
@@ -693,7 +698,7 @@ pub fn execute_tool<'a>(cx: ToolCtx<'a>, call_id: &'a str, name: &'a str, args: 
                 Ok(out) => ok(out),
                 Err(e) => err(&e),
             },
-            "crew" => match crate::crew::tool(state, cfg, std::path::Path::new(&scope.project_path), args).await {
+            "crew" => match crate::crew::tool(state, cfg, scope, args).await {
                 Ok(out) => ok(out),
                 Err(e) => err(&e),
             },
@@ -760,15 +765,16 @@ async fn memory_tool(cx: &ToolCtx<'_>, args: &Value) -> ToolExecutionResult {
         return err("this is a temporary chat: nothing is read from memory or saved to it");
     }
     let (workspace, turn, call) = (cx.cfg.agents.defaults.workspace.clone(), cx.session_key.to_string(), args.clone());
-    let res = off_thread(move || match crate::memory::tool(std::path::Path::new(&workspace), &turn, &call) {
-        Ok(out) => ok(out),
-        Err(e) => ToolExecutionResult::error(e),
-    })
-    .await;
-    if !res.is_error && !cx.session_key.is_empty() && crate::memory::ops_from(args).is_ok_and(|ops| !ops.is_empty()) {
-        crate::memory::note_saved(cx.state, cx.session_key);
+    match tokio::task::spawn_blocking(move || crate::memory::tool(std::path::Path::new(&workspace), &turn, &call)).await {
+        Ok(Ok((out, changed))) => {
+            if changed && !cx.session_key.is_empty() {
+                crate::memory::note_saved(cx.state, cx.session_key);
+            }
+            ok(out)
+        }
+        Ok(Err(e)) => ToolExecutionResult::error(e),
+        Err(e) => err(&format!("the tool crashed: {e}")),
     }
-    res
 }
 
 async fn message_tool(state: &std::sync::Arc<AppState>, cfg: &Config, scope: &WorkspaceScope, session_key: &str, chat_id: &str, args: &Value) -> ToolExecutionResult {

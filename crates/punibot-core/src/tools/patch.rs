@@ -515,12 +515,15 @@ pub fn in_command(command: &str) -> Option<InCommand> {
     let found = head.captures(command)?;
     let dir = (1..=3).find_map(|i| found.get(i)).map(|m| m.as_str().to_string());
     let from = command.find("*** Begin Patch")?;
-    let mut to = command.find("*** End Patch").map(|e| e + "*** End Patch".len()).unwrap_or(command.len());
+    let mut to = command[from..].find("*** End Patch").map(|e| from + e + "*** End Patch".len()).unwrap_or(command.len());
     // The heredoc's own words: `<<'EOF'` in front, `EOF` behind; `@'` and `'@` in PowerShell.
     let mut front = command.get(found.get(0)?.end()..from)?.trim().to_string();
     let mut back = command[to..].trim();
     if let Some(at) = front.find("<<") {
-        let mark: String = front[at + 2..].trim_start_matches(['-', ' ']).chars().take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|')).collect();
+        let word = front[at + 2..].trim_start_matches(['-', ' ']);
+        // (In quotes it may have blanks: `<<'*** End Patch'`.)
+        let quoted = word.chars().next().filter(|q| matches!(q, '\'' | '"')).and_then(|q| word[1..].find(q)).map(|n| word[..n + 2].to_string());
+        let mark = quoted.unwrap_or_else(|| word.chars().take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|')).collect());
         let end = at + front[at..].find(&mark)? + mark.len();
         front.replace_range(at..end, "");
         let mark = mark.trim_matches(['\'', '"']);
@@ -590,7 +593,7 @@ impl Staged {
     /// The bytes the file will have; `None`: it will not be there.
     fn after(&self) -> Result<Option<Vec<u8>>, String> {
         match &self.text {
-            Some(t) => text_file::encode(t, self.encoding).map(Some),
+            Some(t) => text_file::encode(t, text_file::encoding_after(&self.path, &self.old_text, self.encoding, t)).map(Some),
             None => Ok(self.raw.clone()),
         }
     }
@@ -610,7 +613,7 @@ impl Stage<'_> {
         if path.is_dir() {
             return Err(format!("{name} is a folder"));
         }
-        let before = if path.exists() { Some(text_file::read(&path).map_err(|e| format!("{name}: {}", text_file::explain(&e)))?) } else { None };
+        let before = text_file::read_if_there(&path).map_err(|e| format!("{name}: {}", text_file::explain(&e)))?;
         let (mut text, mut encoding, mut raw) = (None, Encoding::Utf8, None);
         if let Some(b) = &before {
             match text_file::decode(b) {
@@ -1233,6 +1236,36 @@ mod tests {
         fs::set_permissions(ws.dir.join("locked.txt"), rights).unwrap();
     }
 
+    /// The same for files another program holds: none of them is taken for a
+    /// new one, and none is lost on the way.
+    #[cfg(windows)]
+    #[test]
+    fn files_somebody_holds_stay_whole() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let ws = Ws::new();
+        for f in ["reads.txt", "shut.txt", "old.txt", "a.txt"] {
+            ws.put(f, "một\nhai\n");
+        }
+        // One may be read meanwhile, the other may not.
+        let (reads, shut) = (fs::File::open(ws.dir.join("reads.txt")).unwrap(), fs::File::open(ws.dir.join("shut.txt")).unwrap());
+        reads.lock_shared().unwrap();
+        shut.lock().unwrap();
+        let r = ws.run(json!({ "edits": [
+            { "path": "reads.txt", "old_text": "hai", "new_text": "hai\nba" },
+            { "path": "shut.txt", "action": "create", "new_text": "mới\n" },
+            { "path": "a.txt", "old_text": "hai", "new_text": "2" },
+            { "path": "old.txt", "action": "move", "new_path": "shut.txt" },
+        ] }));
+        drop((reads, shut));
+        assert!(r.is_error && r.output.contains("edits 1, 2 and 4 are not") && r.output.contains("edit 1 (reads.txt): it could not be written: another program has the file open") && r.output.contains("shut.txt: another program has the file open"), "{}", r.output);
+        assert_eq!((ws.read("reads.txt").as_str(), ws.read("shut.txt").as_str(), ws.read("old.txt").as_str(), ws.read("a.txt").as_str()), ("một\nhai\n", "một\nhai\n", "một\nhai\n", "một\n2\n"));
+        // What cannot leave its old place is not in the new one either.
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(ws.dir.join("old.txt")).unwrap();
+        let r = ws.run(json!({ "edits": [{ "path": "old.txt", "action": "move", "new_path": "new.txt" }] }));
+        drop(held);
+        assert!(r.is_error && ws.read("old.txt") == "một\nhai\n" && !ws.dir.join("new.txt").exists(), "{}", r.output);
+    }
+
     #[test]
     fn hunks_that_fit_are_written() {
         let ws = Ws::new();
@@ -1303,6 +1336,11 @@ mod tests {
         assert_eq!(in_command(&format!("apply_patch @'\n{patch}\n'@")), whole(None, ""));
         assert_eq!(in_command(&format!("apply_patch \"{patch}\"")), whole(None, ""));
         assert_eq!(in_command("apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a\n+x\nEOF\n").unwrap().patch, "*** Begin Patch\n*** Add File: a\n+x");
+        // The patch's own last line as the word that ends it.
+        for tail in ["", "\n*** End Patch\n"] {
+            assert_eq!(in_command(&format!("apply_patch <<'*** End Patch'\n*** Begin Patch\n*** Add File: x\n+x\n*** End Patch{tail}")).unwrap().rest, "");
+        }
+        assert!(in_command("apply_patch *** End Patch *** Begin Patch").is_some_and(|p| p.patch == "*** Begin Patch"));
         assert!(in_command("echo '*** Begin Patch'").is_none() && in_command(&format!("apply_patches <<'EOF'\n{patch}\nEOF")).is_none());
         // Seen from another folder.
         fs::create_dir_all(ws.dir.join("sub")).unwrap();

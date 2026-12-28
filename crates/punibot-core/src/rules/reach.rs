@@ -32,8 +32,12 @@ pub(super) fn norm_path(p: &str) -> String {
 /// Whether `name`, as [`norm_path`] writes it or as the owner did, is there
 /// below `base`: Windows tells "Hoá đơn" from "Hóa đơn", people do not.
 pub(super) fn is_there(base: &Path, name: &str) -> bool {
+    there(base, name).is_some()
+}
+
+fn there(base: &Path, name: &str) -> Option<PathBuf> {
     let name = composed(name);
-    [name.clone(), tones(&name, true).into_owned().into(), tones(&name, false).into_owned().into()].iter().any(|n| base.join(&**n).exists())
+    [name.clone(), tones(&name, true).into_owned().into(), tones(&name, false).into_owned().into()].iter().map(|n| base.join(&**n)).find(|p| p.exists())
 }
 
 /// `path` as patterns are compared with it. Paths that exist come back from
@@ -71,6 +75,8 @@ struct Glob {
     literal: String,
     /// What stands behind them holds everything: `data/khach/**`, `data`.
     whole: bool,
+    /// ... and that itself: `/*.csv`; empty when it is all.
+    rest: String,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +128,7 @@ impl Glob {
         let literal: Vec<&str> = named.split('/').take_while(|p| !p.contains(['*', '?'])).collect();
         let whole = literal.len() == named.split('/').count();
         let literal = literal.join("/");
+        let rest = if whole { String::new() } else { format!("{}{}", &named[literal.len()..], if below { "/**" } else { "" }) };
         let how = if pat.is_empty() {
             How::Nothing
         } else if !pat.contains(['*', '?']) {
@@ -135,7 +142,7 @@ impl Glob {
             );
             regex::Regex::new(&re).map_or(How::Nothing, How::Like)
         };
-        Self { word, how, absolute, literal, whole }
+        Self { word, how, absolute, literal, whole, rest }
     }
 
     /// `path`: small letters, slashes. A relative pattern matches anywhere in it.
@@ -168,12 +175,26 @@ pub(super) struct Home {
     checkouts: RefCell<HashMap<PathBuf, bool>>,
     /// Those a command only makes now.
     coming: RefCell<Vec<String>>,
+    /// Where the places patterns name really lie, when a link leads there.
+    links: RefCell<HashMap<String, Option<PathBuf>>>,
 }
 
 impl Home {
     pub(super) fn new(project: &str) -> Self {
         let path = real_path(Path::new(project));
-        Self { text: text_of(&path).trim_end_matches('/').to_string(), path, root: OnceCell::new(), checkouts: RefCell::default(), coming: RefCell::default() }
+        Self { text: text_of(&path).trim_end_matches('/').to_string(), path, root: OnceCell::new(), checkouts: RefCell::default(), coming: RefCell::default(), links: RefCell::default() }
+    }
+
+    /// Where `place` really lies: `KeToan`, made with `mklink /J KeToan D:\So`,
+    /// is `D:\So`. `None`: right where it is called, or not there at all.
+    fn leads_to(&self, place: &str) -> Option<PathBuf> {
+        // (A server that is away would hold everything up.)
+        if super::locks::is_remote(Path::new(place)) {
+            return None;
+        }
+        let mut known = self.links.borrow_mut();
+        let look = || there(Path::new(""), place).map(|p| real_path(&p)).filter(|real| text_of(real).trim_end_matches('/') != norm_path(place));
+        known.entry(place.to_string()).or_insert_with(look).clone()
     }
 
     /// A command makes a working folder at `to`, out of the repository at `of`.
@@ -368,6 +389,8 @@ pub(super) struct Target<'a> {
     /// It names a folder of builds itself.
     names_made: bool,
     own: Cell<Option<bool>>,
+    /// The same pattern where a link leads, with that place.
+    link: OnceCell<Option<(PathBuf, Arc<Glob>)>>,
 }
 
 /// "Không sửa file .xlsx.": an ending is a kind, as "file Excel" is, and to
@@ -398,12 +421,38 @@ impl<'a> Target<'a> {
         let by_kind = !line.trim().is_empty() && !lock && !said.contains(low.trim_start_matches("./").trim_start_matches('*').trim_end_matches('/')) && !["thư mục", "folder", "director"].iter().any(|w| said.contains(w));
         let glob = Glob::of(low.trim_start_matches("./"));
         let names_made = low.split('/').any(|c| BUILD_DIRS.contains(&c) || c == ".git");
-        Self { glob, home, anchored, spares_new: by_kind || speaks_of_existing(line) || edits_a_kind(&low, line), by_kind, names_made, own: Cell::new(None) }
+        Self { glob, home, anchored, spares_new: by_kind || speaks_of_existing(line) || edits_a_kind(&low, line), by_kind, names_made, own: Cell::new(None), link: OnceCell::new() }
     }
 
     /// One very file.
     pub(super) fn file(path: &Path, home: &'a Home) -> Self {
-        Self { glob: Arc::new(Glob { word: false, how: How::Folder(text_of(path)), absolute: true, literal: text_of(path), whole: true }), home, anchored: false, spares_new: false, by_kind: false, names_made: true, own: Cell::new(None) }
+        Self { glob: Arc::new(Glob { word: false, how: How::Folder(text_of(path)), absolute: true, literal: text_of(path), whole: true, rest: String::new() }), home, anchored: false, spares_new: false, by_kind: false, names_made: true, own: Cell::new(None), link: OnceCell::new() }
+    }
+
+    /// The place it names as Windows reaches it, when a link leads there.
+    /// (Paths are compared as they really are, and those would not be below
+    /// what the owner calls by the name of the link.)
+    fn link(&self) -> Option<&(PathBuf, Arc<Glob>)> {
+        let look = || {
+            if self.glob.literal.is_empty() {
+                return None;
+            }
+            let place = if self.glob.absolute { self.glob.literal.clone() } else { format!("{}/{}", self.home.text, self.glob.literal) };
+            let real = self.home.leads_to(&place)?;
+            let glob = Glob::of(&format!("{}{}", text_of(&real).trim_end_matches('/'), self.glob.rest));
+            Some((real, glob))
+        };
+        self.link.get_or_init(look).as_ref()
+    }
+
+    /// ... to be looked at like a folder of its own: who goes through the
+    /// project follows no link.
+    pub(super) fn leads_to(&self) -> Option<&Path> {
+        self.link().map(|(real, _)| real.as_path())
+    }
+
+    fn at_link(&self, p: &str) -> bool {
+        self.link().is_some_and(|(_, glob)| glob.holds(p))
     }
 
     /// The project holds what the pattern names itself.
@@ -428,6 +477,10 @@ impl<'a> Target<'a> {
             return false;
         }
         let text = text_of(path);
+        // (What a link leads to is the folder itself, wherever it lies.)
+        if self.at_link(&text) {
+            return false;
+        }
         let Some(rest) = self.home.below(&text) else {
             return !self.home.is_checkout(&text) && !path.ancestors().find(|a| a.exists()).is_some_and(|a| self.glob.holds(&text_of(a)));
         };
@@ -455,7 +508,7 @@ impl<'a> Target<'a> {
     fn is_backup(&self, path: &Path) -> bool {
         let named = !self.glob.absolute && !self.anchored && self.glob.whole && !self.glob.literal.is_empty() && !self.glob.literal.contains('.');
         let text = text_of(path);
-        named && self.home.below(&text).is_none() && !self.home.is_checkout(&text) && self.own()
+        named && self.home.below(&text).is_none() && !self.at_link(&text) && !self.home.is_checkout(&text) && self.own()
     }
 
     /// In such a copy, made a while ago. (Never the folder the project has.)
@@ -468,6 +521,9 @@ impl<'a> Target<'a> {
     pub(super) fn meets_text(&self, p: &str) -> Meets {
         let p = &*norm_path(p);
         let yes = |b: bool| if b { Meets::Yes } else { Meets::No };
+        if self.at_link(p) {
+            return Meets::Yes;
+        }
         if self.glob.absolute {
             return yes(self.glob.holds(p));
         }
@@ -535,7 +591,7 @@ impl<'a> Target<'a> {
         }
         if !self.glob.absolute {
             let p = disk.real(&e.path);
-            if self.home.passing(&p) || e.role == Role::Deletes && self.home.below(&text_of(&p)).is_none() && is_passing_checkout(&p) {
+            if !self.at_link(&text_of(&p)) && (self.home.passing(&p) || e.role == Role::Deletes && self.home.below(&text_of(&p)).is_none() && is_passing_checkout(&p)) {
                 return None;
             }
         }
@@ -604,7 +660,8 @@ impl<'a> Target<'a> {
         let found = |what: String| Some(Found { what, above: false, unsure: false });
         // The folder it names lies in there.
         let named = if self.glob.absolute { self.glob.literal.clone() } else { format!("{}/{}", self.home.text, self.glob.literal) };
-        if self.glob.whole && !self.glob.literal.is_empty() && e.only == Only::All && named.starts_with(&format!("{text}/")) && is_there(Path::new(""), &named) {
+        let lies_here = |named: &str| self.glob.whole && !self.glob.literal.is_empty() && e.only == Only::All && named.starts_with(&format!("{text}/")) && is_there(Path::new(""), named);
+        if let Some(named) = std::iter::once(named).chain(self.link().map(|(_, g)| g.literal.clone())).find(|n| lies_here(n)) {
             return found(named);
         }
         if self.home.made_text(&text) && !self.names_made {

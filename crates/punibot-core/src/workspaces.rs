@@ -171,8 +171,13 @@ pub fn clean_win_path(p: &Path) -> String {
     clean_win_path_str(&p.to_string_lossy())
 }
 
+/// A path without the `\\?\` Windows puts in front of one it has looked up; a
+/// folder of the network has `\\?\UNC\server` for `\\server`.
 pub fn clean_win_path_str(s: &str) -> String {
-    s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(s).to_string(),
+    }
 }
 
 pub fn default_sidebar_state() -> Value {
@@ -304,6 +309,24 @@ pub fn resolve_file(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf, (u16, 
     }
 }
 
+/// [`resolve_file`] for the folder a command stands in. A drive that leads into
+/// the network stays that drive, as the project's own folder does: cmd.exe
+/// cannot stand in `\\server\share`, and a rule about `Z:\` would not know it.
+pub fn resolve_command_folder(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf, (u16, String)> {
+    let real = resolve_file(raw, scope)?;
+    if !in_network(&real) {
+        return Ok(real);
+    }
+    let given = Path::new(&scope.project_path).join(native_path(raw));
+    let same = !in_network(&given) && fs::canonicalize(&given).is_ok_and(|g| g == real);
+    Ok(if same { given } else { real })
+}
+
+/// `\\server\share\…`, not a drive that leads there.
+pub fn in_network(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+}
+
 /// Like [`resolve_file`] for reading: what is in [`read_roots`] may be read even
 /// in a restricted scope.
 pub fn resolve_read_path(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf, (u16, String)> {
@@ -357,7 +380,7 @@ pub fn native_path(raw: &str) -> String {
 
 /// `path` with links, junctions and short names resolved as far as it exists;
 /// the part that does not exist yet stays as it is.
-fn canonical(path: &Path) -> PathBuf {
+pub(crate) fn canonical(path: &Path) -> PathBuf {
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     let mut at = path.to_path_buf();
     let mut links = 0;
@@ -487,6 +510,27 @@ mod boundary_tests {
         assert!(!path_is_within(root, Path::new(r"C:\ws2\secret.txt")));
         assert!(!path_is_within(root, Path::new(r"C:\other")));
         assert!(path_is_within(Path::new(r"\\?\C:\ws"), Path::new(r"C:\WS\a.txt")) == cfg!(windows));
+    }
+
+    /// Windows spells a folder of the network in its own way, too.
+    #[test]
+    fn a_path_in_the_network_stays_one() {
+        for (raw, want) in [(r"\\?\UNC\srv\share\a.txt", r"\\srv\share\a.txt"), (r"\\?\C:\x\a.txt", r"C:\x\a.txt"), (r"\\srv\share\a.txt", r"\\srv\share\a.txt"), (r"C:\UNC\a.txt", r"C:\UNC\a.txt"), ("src/a.txt", "src/a.txt")] {
+            assert_eq!(clean_win_path_str(raw), want);
+        }
+        if cfg!(windows) {
+            let (long, short) = (Path::new(r"\\?\UNC\srv\share\du-an"), Path::new(r"\\SRV\share\du-an"));
+            assert!(path_is_within(long, &short.join("a.txt")) && path_is_within(short, &long.join("a.txt")));
+            assert!(!path_is_within(short, Path::new(r"\\srv\share\du-an-2\a.txt")) && !path_is_within(short, Path::new(r"C:\du-an\a.txt")));
+            assert!(in_network(long) && in_network(short) && !in_network(Path::new(r"\\?\C:\x")) && !in_network(Path::new(r"Z:\x")) && !in_network(Path::new("x")));
+        }
+        // On this PC's own disk the folder is the one that was looked up.
+        let dir = std::env::temp_dir().join(format!("punibot-scope-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(dir.join("inner")).unwrap();
+        let scope = WorkspaceScope::new(&dir.to_string_lossy(), true);
+        assert_eq!(resolve_command_folder("inner", &scope).unwrap(), resolve_file("inner", &scope).unwrap());
+        assert!(resolve_command_folder("..", &scope).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -16,19 +16,19 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
 use super::actions::{self, Call, Command};
 use super::checks::Check;
-use super::locks::{self, Closed, Files, Manner, Undone};
+use super::locks::{self, Closed, Files, Manner, Undone, Whose};
 use super::process::{self, Ban, Watch};
 use super::{Guard, Kind, Rule, Violation};
 use crate::coding::command_risk::{self, Run};
 use crate::config::config_path;
-use crate::proc::{Job, Warden};
+use crate::proc::{Diary, Job, Warden};
 use crate::tools::{execute_tool, ToolCtx, ToolExecutionResult};
 
 /// How long the files of a command in the background are held at most.
@@ -59,11 +59,15 @@ impl Told {
     }
 
     fn undone(&mut self, u: Undone) {
+        self.notices.push(u.notice);
+        // (It may have been the owner himself: no rule is broken by that.)
+        if !u.its {
+            self.lines.push(format!("({}. {}.)", u.violation.problem, u.violation.fix));
+            return;
+        }
         self.lines.push(process::told(&u.violation, true));
         self.broke.push(u.violation);
-        self.notices.push(u.notice);
     }
-
 }
 
 /// What holds for one call.
@@ -89,6 +93,8 @@ pub struct Net {
     watch: Arc<Watch>,
     files: Mutex<Option<Files>>,
     settings: Mutex<Option<Saved>>,
+    /// What its command does, as far as it runs in a job somebody knows.
+    doings: Mutex<Doings>,
     told: Mutex<Told>,
     owner: String,
     /// Its processes are looked at.
@@ -147,8 +153,16 @@ async fn keep_looking() {
         tokio::time::sleep(EVERY).await;
         let (goes_on, over) = {
             let mut left = lock(&LEFT);
+            // (Who made a file is told by what they did then, as with a command.)
+            left.iter().filter(|l| l.files.is_some() || l.settings.is_some()).for_each(|l| _ = l.job.note());
             let goes_on = look_after(&mut left);
-            let over: Vec<_> = left.iter_mut().filter(|l| !l.running || l.since.elapsed() > HELD_FOR).filter_map(|l| Some((l.owner.clone(), l.files.take()?))).collect();
+            let mut over = Vec::new();
+            for l in left.iter_mut().filter(|l| !l.running || l.since.elapsed() > HELD_FOR) {
+                if let Some(mut files) = l.files.take() {
+                    files.diary = l.watch.did_so_far();
+                    over.push((l.owner.clone(), files));
+                }
+            }
             (goes_on, over)
         };
         settings_of_left().await;
@@ -172,7 +186,8 @@ async fn keep_looking() {
 async fn settings_of_left() {
     let all: Vec<(Arc<Job>, String, Saved)> = lock(&LEFT).iter_mut().filter_map(|l| Some((l.job.clone(), l.owner.clone(), l.settings.take()?))).collect();
     for (job, owner, mut saved) in all {
-        if let Some(u) = saved.set_right().await {
+        if let Some(u) = saved.set_right(&Doings::of(&job)).await {
+            crate::config::tell_put_back(u.notice.clone());
             let mut told = Told::default();
             told.undone(u);
             lock(&LATE).push((owner, told));
@@ -217,11 +232,11 @@ impl Net {
 
     fn around(watch: Arc<Watch>, owner: &str) -> Self {
         let no = || AtomicBool::new(false);
-        Self { watch, files: Mutex::default(), settings: Mutex::default(), told: Mutex::default(), owner: owner.to_string(), watched: no(), started: no(), server: no(), over: no(), loose: no(), round: AtomicUsize::new(0), remains: false }
+        Self { watch, files: Mutex::default(), settings: Mutex::default(), doings: Mutex::default(), told: Mutex::default(), owner: owner.to_string(), watched: no(), started: no(), server: no(), over: no(), loose: no(), round: AtomicUsize::new(0), remains: false }
     }
 
     async fn hold(&self, plan: Plan) {
-        *lock(&self.settings) = Some(Saved::now(!plan.rules.is_empty()));
+        *lock(&self.settings) = Some(Saved::now(!plan.rules.is_empty(), process::is_handed_on(&plan.command)));
         locks::waive(&plan.allowed);
         if plan.closed.is_empty() && plan.rules.is_empty() {
             return;
@@ -251,11 +266,21 @@ impl Net {
     }
 
     /// Something is typed into its command: the rules as they are now.
-    async fn again(&self, plan: Plan) {
+    async fn again(&self, mut plan: Plan) {
+        // `ls` in a shell in which a script still runs: that one is kept from
+        // the files as before.
+        let before = lock(&self.files).as_ref().filter(|_| plan.manner.looks).and_then(Files::keeps);
+        if let Some((closed, elsewhere, manner, command)) = before {
+            (plan.closed, plan.elsewhere, plan.command) = (closed, elsewhere, command);
+            plan.manner = Manner { looks: true, ..manner };
+        }
         self.close().await;
         self.watch.follow(plan.bans.clone());
         self.attended();
+        let handed_on = lock(&self.settings).as_ref().is_some_and(|s| s.handed_on);
         self.hold(plan).await;
+        // (What ran in it before may still do so.)
+        lock(&self.settings).iter_mut().for_each(|s| s.handed_on |= handed_on);
     }
 
     /// Who looks at the processes, when a rule speaks about any and nobody
@@ -270,8 +295,13 @@ impl Net {
         self.started.store(true, Ordering::SeqCst);
     }
 
+    /// Its command runs in this job.
+    pub fn runs_in(&self, job: &Arc<Job>) {
+        *lock(&self.doings) = Doings::of(job);
+    }
+
     /// What the command and all it started did, and when.
-    pub fn keeps(&self, diary: Option<crate::proc::Diary>) {
+    pub fn keeps(&self, diary: Option<Diary>) {
         if let Some(f) = lock(&self.files).as_mut() {
             f.diary = diary;
         }
@@ -283,7 +313,10 @@ impl Net {
     }
 
     async fn close(&self) {
-        let Some(files) = lock(&self.files).take() else { return };
+        let Some(mut files) = lock(&self.files).take() else { return };
+        // (Its command may go on: then what it has done until now. And only the
+        // watch knows whether somebody else did a part of it.)
+        files.diary = self.watch.did_so_far().or(files.diary.take());
         // (Unseen, it may have been anything.)
         let code = self.watch.ran_code() || !self.watched.load(Ordering::SeqCst);
         let Some((files, undone)) = undo(files, code).await else { return };
@@ -298,7 +331,7 @@ impl Net {
         }
         self.watch.command_ended();
         self.close().await;
-        self.check_settings().await;
+        self.check_settings(false).await;
         self.attended();
         if let Some(job) = left.filter(|j| j.is_running()) {
             // What it left running is kept from the files as it was itself, but
@@ -311,6 +344,7 @@ impl Net {
                 Some(hold) => tokio::task::spawn_blocking(hold).await.ok(),
                 None => None,
             };
+            files.iter().for_each(|f| self.watch.tell(&f.held));
             let settings = lock(&self.settings).take().filter(|_| code);
             let mut left = lock(&LEFT);
             // One task looks when they end, as long as there are any.
@@ -330,7 +364,7 @@ impl Net {
 
     /// The call has returned, and its command goes on.
     async fn goes_on(self: &Arc<Self>) {
-        self.check_settings().await;
+        self.check_settings(false).await;
         if !self.loose.swap(true, Ordering::SeqCst) {
             lock(&LOOSE).0 += 1;
         }
@@ -351,7 +385,7 @@ impl Net {
             loop {
                 tokio::time::sleep(EVERY).await;
                 let Some(net) = net.upgrade().filter(|n| !n.over.load(Ordering::SeqCst) && n.round.load(Ordering::SeqCst) == round) else { return };
-                net.check_settings().await;
+                net.check_settings(true).await;
                 let _ = tokio::task::spawn_blocking(super::change::look).await;
                 if holds && began.elapsed() > HELD_FOR {
                     holds = false;
@@ -361,11 +395,17 @@ impl Net {
         });
     }
 
-    async fn check_settings(&self) {
+    /// `unseen`: nobody waits for the command, and what is said of it here would
+    /// be read once it is over.
+    async fn check_settings(&self, unseen: bool) {
         let Some(mut saved) = lock(&self.settings).take() else { return };
-        let undone = saved.set_right().await;
+        let doings = lock(&self.doings).clone();
+        let undone = saved.set_right(&doings).await;
         *lock(&self.settings) = Some(saved);
         if let Some(u) = undone {
+            if unseen {
+                crate::config::tell_put_back(u.notice.clone());
+            }
             lock(&self.told).undone(u);
         }
     }
@@ -402,6 +442,7 @@ impl Drop for Net {
         net.remains = true;
         std::mem::swap(&mut net.files, &mut self.files);
         std::mem::swap(&mut net.settings, &mut self.settings);
+        std::mem::swap(&mut net.doings, &mut self.doings);
         std::mem::swap(&mut net.told, &mut self.told);
         rt.spawn(async move {
             net.end(None).await;
@@ -444,16 +485,76 @@ fn late(owner: &str) -> Told {
 
 // ------------------------------------------------------------- the settings
 
+/// What a command does, to tell its work from what the owner does beside it.
+#[derive(Clone, Default)]
+struct Doings {
+    job: Weak<Job>,
+    notes: Option<Arc<Mutex<Diary>>>,
+}
+
+impl Doings {
+    fn of(job: &Arc<Job>) -> Self {
+        Self { job: Arc::downgrade(job), notes: Some(job.diary()) }
+    }
+
+    /// Until this moment; `None`: nobody noted it.
+    fn so_far(&self) -> Option<Diary> {
+        if let Some(job) = self.job.upgrade() {
+            job.note();
+        }
+        let so_far = lock(self.notes.as_ref()?).clone();
+        so_far.told()
+    }
+
+    /// Whether such a program is at work in it now.
+    fn has(&self, is: impl Fn(&str) -> bool) -> bool {
+        self.job.upgrade().is_some_and(|j| j.programs().iter().any(|(_, p)| is(&command_risk::program_name(&p.to_string_lossy()))))
+    }
+
+    /// It has opened an editor: what is saved there the owner has written.
+    fn has_editor(&self) -> bool {
+        const FOR_TEXT: &[&str] = &["notepad", "notepad++", "code", "code-insiders", "codium", "cursor", "windsurf", "subl"];
+        self.has(|p| FOR_TEXT.contains(&p))
+    }
+}
+
 /// `config.json` and the approvals as they were before a command. PUNI writes
 /// the first one all the time, so it cannot be held; the second one may not
-/// be there yet, and is not held once the call has returned.
+/// be there yet, and is not held once the call has returned. The owner may be
+/// at the first one himself, in an editor: hooks are written nowhere else.
 struct Saved {
+    /// When it was looked at last and nothing of the owner's had been changed: what
+    /// is found later was written since.
     at: Instant,
+    since: SystemTime,
     config: Content,
+    /// What the owner has written there meanwhile and is no JSON yet.
+    unfinished: Content,
     /// Rules are in force.
     rules: bool,
     trust: Content,
+    /// The command has its work done by somebody who is in none of its notes.
+    handed_on: bool,
 }
+
+/// config.json as PUNI's own file tools wrote it last, or as it was put back
+/// here, and when. For the tools the owner is asked every time.
+static BY_RIGHT: Mutex<Option<(Instant, Option<Vec<u8>>)>> = Mutex::new(None);
+
+pub(super) fn is_settings(path: &Path) -> bool {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let file = config_path();
+    name(path) == name(&file) && super::real_path(path) == super::real_path(&file)
+}
+
+pub(super) fn wrote_settings() {
+    if let Some(now) = content(&config_path()) {
+        *lock(&BY_RIGHT) = Some((Instant::now(), now));
+    }
+}
+
+/// File systems keep their own time, a tick behind.
+const TICK: Duration = Duration::from_millis(50);
 
 /// What a file holds, `Some(None)` when there is none; `None`: it cannot be read
 /// now, and nothing follows from that.
@@ -472,7 +573,8 @@ struct Changed {
     /// Its text before, and what it said.
     before: Option<Vec<u8>>,
     was: Value,
-    /// What it says now; `None`: gone, or no JSON any more.
+    /// ... and now; no JSON: it is gone, or none any more.
+    now: Option<Vec<u8>>,
     is: Option<Value>,
 }
 
@@ -481,38 +583,88 @@ impl Saved {
     /// the owner is asked, and the commands of his that run beside every step.
     const OWN: [&'static str; 3] = ["/rules", "/tools/coding/approval", "/tools/coding/hooks"];
 
-    fn now(rules: bool) -> Self {
-        Self { at: Instant::now(), config: content(&config_path()), rules, trust: content(&super::trust_store()) }
+    fn now(rules: bool, handed_on: bool) -> Self {
+        Self { at: Instant::now(), since: SystemTime::now(), config: content(&config_path()), unfinished: None, rules, trust: content(&super::trust_store()), handed_on }
     }
 
     /// Puts back what was changed, and goes by what the owner saved meanwhile.
-    async fn set_right(&mut self) -> Option<Undone> {
+    async fn set_right(&mut self, doings: &Doings) -> Option<Undone> {
         let mut undone = None;
         if self.changed().is_some() || self.trusts_itself() {
             // Settings may be saving at this very moment.
             tokio::time::sleep(Duration::from_millis(150)).await;
-            undone = self.put_back();
+            let at = (Instant::now(), SystemTime::now());
+            let mut changed = self.changed().map(|c| (self.who(&c, doings), c));
+            if let Some((_, c)) = changed.take_if(|(whose, _)| *whose == Whose::Others) {
+                self.accept(at, c);
+            }
+            undone = self.put_back(changed);
         }
         if undone.is_some() {
-            *self = Self::now(self.rules);
+            *self = Self::now(self.rules, self.handed_on);
         } else if super::is_saved(&super::trust_store()) {
             self.trust = content(&super::trust_store());
         }
         undone
     }
 
-    fn changed(&self) -> Option<Changed> {
-        // What PUNI saved meanwhile is the owner's own doing.
-        let before = crate::config::saved_since(self.at).map(|t| Some(t.into_bytes())).or_else(|| self.config.clone())?;
+    /// The settings as the owner left them last: before the command, or by what
+    /// PUNI wrote for him since.
+    fn left(&self) -> Content {
+        let own = lock(&BY_RIGHT).clone().filter(|(at, _)| *at > self.at);
+        let (at, config) = own.map_or_else(|| (self.at, self.config.clone()), |(at, c)| (at, Some(c)));
+        crate::config::saved_since(at).map(|t| Some(t.into_bytes())).or(config)
+    }
+
+    /// What became of the owner's part of it since the last look. Where nothing
+    /// did, the next look goes by this one.
+    fn changed(&mut self) -> Option<Changed> {
+        let at = (Instant::now(), SystemTime::now());
+        let before = self.left()?;
         let now = content(&config_path())?;
-        if now == before {
+        if self.unfinished.as_ref() == Some(&now) {
+            self.since = at.1 - TICK;
             return None;
         }
-        let read = |b: &[u8]| serde_json::from_slice::<Value>(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)).ok();
-        let was = before.as_deref().map_or(Some(json!({})), read)?;
-        let is = now.as_deref().and_then(read);
-        let same = is.as_ref().is_some_and(|is| Self::OWN.iter().all(|p| is.pointer(p) == was.pointer(p)));
-        (!same).then_some(Changed { before, was, is })
+        if now != before {
+            let read = |b: &[u8]| serde_json::from_slice::<Value>(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)).ok();
+            let was = before.as_deref().map_or(Some(json!({})), read)?;
+            let is = now.as_deref().and_then(read);
+            let same = is.as_ref().is_some_and(|is| Self::OWN.iter().all(|p| is.pointer(p) == was.pointer(p)));
+            if !same {
+                return Some(Changed { before, was, now, is });
+            }
+        }
+        self.goes_by(at, now);
+        None
+    }
+
+    /// From now on what stands there now is what the owner has left. `at`: when it
+    /// was read.
+    fn goes_by(&mut self, at: (Instant, SystemTime), now: Option<Vec<u8>>) {
+        (self.at, self.since) = (at.0, at.1 - TICK);
+        (self.config, self.unfinished) = (Some(now), None);
+    }
+
+    /// Who wrote what stands there now. Where no rule is in force the owner is not
+    /// bothered for what only somebody who hides it could have done.
+    fn who(&self, c: &Changed, doings: &Doings) -> Whose {
+        let was = self.unfinished.as_ref().unwrap_or(&c.before).as_deref().unwrap_or_default();
+        let whose = locks::who_wrote(&config_path(), was, c.now.as_deref(), self.since, doings.so_far().as_ref(), !self.rules);
+        // (What a script in WSL or in a container writes nobody has noted.)
+        let whose = if self.handed_on || doings.has(process::is_handed_on) { whose.max(Whose::Either) } else { whose };
+        if whose != Whose::Others && doings.has_editor() { Whose::Others } else { whose }
+    }
+
+    /// The owner has changed it himself: so it stays. `at`: when it was read.
+    fn accept(&mut self, at: (Instant, SystemTime), c: Changed) {
+        if c.is.is_none() {
+            // He is not through with it, and nothing can be read out of it: what
+            // comes next is compared with what he had before.
+            (self.since, self.unfinished) = (at.1 - TICK, Some(c.now));
+            return;
+        }
+        self.goes_by(at, c.now);
     }
 
     /// Somebody else than the owner approved a file, or took an approval back.
@@ -521,23 +673,35 @@ impl Saved {
         self.rules && matches!((&self.trust, content(&store)), (Some(was), Some(is)) if *was != is) && !super::is_saved(&store)
     }
 
-    fn put_back(&self) -> Option<Undone> {
-        let mut what = Vec::new();
-        if let Some(c) = self.changed() {
+    /// `changed`: what of config.json, and who it was.
+    fn put_back(&self, changed: Option<(Whose, Changed)>) -> Option<Undone> {
+        let (mut what, mut its, mut copy, mut emptied) = (Vec::new(), true, None, false);
+        if let Some((whose, c)) = changed {
+            // It may be the owner's work, whoever it looks like.
+            copy = c.now.as_deref().and_then(crate::config::keep_edited);
+            emptied = c.now.as_deref().is_none_or(|now| now.trim_ascii().is_empty());
             let bytes = match (c.is, c.before) {
                 // Everything else in it may be newer settings.
-                (Some(mut is), _) => {
+                (Some(mut is), before) => {
                     Self::OWN.iter().for_each(|p| set(&mut is, p, c.was.pointer(p).cloned()));
-                    serde_json::to_vec_pretty(&is).ok()?
+                    match before.filter(|_| is == c.was) {
+                        Some(before) => before,
+                        None => serde_json::to_vec_pretty(&is).ok()?,
+                    }
                 }
                 (None, Some(before)) => before,
                 (None, None) => return None,
             };
             let tmp = config_path().with_extension("json.back");
-            let _ = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, config_path()));
+            // (The nets of other commands go by it from then on.)
+            if std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, config_path())).is_ok() {
+                wrote_settings();
+            }
+            its = whose == Whose::Its;
             what.push("config.json");
         }
         if self.trusts_itself() {
+            its = true;
             let store = super::trust_store();
             let _open = super::let_go(&store);
             let _ = match self.trust.iter().flatten().next() {
@@ -546,16 +710,39 @@ impl Saved {
             };
             what.push("rules-trust.json");
         }
+        if what.is_empty() {
+            return None;
+        }
         let what = what.join(", ");
-        (!what.is_empty()).then(|| Undone {
-            violation: Violation {
-                rule: "own settings".into(),
-                problem: format!("the command changed what {what} says about the rules; it was put back"),
-                fix: "leave it as it is, and tell the user that only they change it, in Settings".into(),
-                kind: Kind::Words,
-                ..Default::default()
-            },
-            notice: say!("A command changed the settings of the rules ({what}); PUNI put them back", "Một lệnh đã sửa phần cài đặt quy tắc ({what}); PUNI đã trả lại như cũ"),
+        let told = |problem: String, fix: &str| Violation { rule: "own settings".into(), problem, fix: fix.into(), kind: Kind::Words, ..Default::default() };
+        let copy = copy.map(|c| c.display().to_string());
+        if !its && emptied {
+            return Some(Undone {
+                violation: told(format!("{what} was deleted or emptied while this ran, by this command or by the user, so it was put back"), "Leave it as it is; if the user did it, tell them to do so once more when this command is over"),
+                notice: say!(
+                    "While a command ran, {what} was deleted or emptied, by the command or by you. PUNI put it back as it was. If it was you: do it once more when the command is over",
+                    "Trong lúc chạy lệnh, {what} bị xoá hoặc bị làm trống, không rõ là do lệnh hay do bạn. PUNI đã trả lại như cũ. Nếu chính bạn làm thì đợi lệnh xong hãy làm lại"
+                ),
+                its,
+            });
+        }
+        if !its {
+            let file = copy.as_ref().map(|c| format!(" (the changed file: {c})")).unwrap_or_default();
+            let kept = copy.map(|c| say!("your version is kept as {c}; ", "bản của bạn nằm ở {c}; ")).unwrap_or_default();
+            return Some(Undone {
+                violation: told(format!("what {what} says about the rules, about when PUNI asks, or about hooks was changed while this ran, by this command or by the user, so it was put back{file}"), "Leave it as it is; if the user changed it, tell them to do so once more when this command is over"),
+                notice: say!(
+                    "While a command ran, settings in {what} that only you change (the rules, when PUNI asks, hooks) were changed, by the command or by you. PUNI put them back. If it was you: {kept}change {what} once more when the command is over, then type /restart in a chat",
+                    "Trong lúc chạy lệnh, những cài đặt chỉ bạn được đổi trong {what} (quy tắc, khi nào PUNI hỏi, hooks) bị sửa, không rõ là do lệnh hay do bạn. PUNI đã trả lại như cũ. Nếu chính bạn sửa thì {kept}đợi lệnh xong hãy sửa lại {what}, rồi gõ /restart trong chat"
+                ),
+                its,
+            });
+        }
+        let kept = copy.map(|c| say!(" (the changed file: {c})", " (bản bị sửa nằm ở {c})")).unwrap_or_default();
+        Some(Undone {
+            violation: told(format!("the command changed what {what} says about the rules, about when the user is asked, or about hooks; it was put back"), "leave it as it is, and tell the user that only they change it"),
+            notice: say!("A command changed settings in {what} that only you change (the rules, when PUNI asks, hooks); PUNI put them back{kept}", "Một lệnh đã sửa những cài đặt chỉ bạn được đổi trong {what} (quy tắc, khi nào PUNI hỏi, hooks); PUNI đã trả lại như cũ{kept}"),
+            its,
         })
     }
 }
@@ -710,14 +897,30 @@ fn only_builds(c: &Command) -> bool {
     made_of(c, builds)
 }
 
+/// The number of an entry of the stash: `stash@{1}`, `1`; without one it is the
+/// newest.
+fn entry_of(word: &str) -> usize {
+    let name = word.strip_prefix("refs/").unwrap_or(word);
+    let number = name.strip_prefix("stash@{").and_then(|n| n.strip_suffix('}')).unwrap_or(name);
+    number.parse().unwrap_or(0)
+}
+
 /// What a command that is kept from files does besides.
 fn manner(commands: &[Command]) -> Manner {
     let mut m = Manner::default();
     for (program, args) in commands.iter().flat_map(|c| &c.runs).map(peeled) {
-        let words: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        let sub = process::git_words(&words).into_iter().next().unwrap_or_default();
+        let words = process::git_words(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let word = |i: usize| words.get(i).map_or("", String::as_str);
         match program.as_str() {
-            "git" => m.git |= matches!(sub.as_str(), "checkout" | "switch" | "pull" | "merge" | "rebase" | "reset" | "stash" | "cherry-pick" | "revert" | "am"),
+            "git" => {
+                m.git |= matches!(word(0), "checkout" | "switch" | "pull" | "merge" | "rebase" | "reset" | "stash" | "cherry-pick" | "revert" | "am");
+                match (word(0), word(1)) {
+                    ("stash", "pop" | "apply") => m.unstashes = Some(entry_of(word(2))),
+                    ("stash", "list" | "show" | "drop" | "clear" | "branch" | "create" | "store") => {}
+                    ("stash", _) if m.unstashes.is_none() => m.stashes += 1,
+                    _ => {}
+                }
+            }
             "gh" => m.git |= args.starts_with(&["pr", "checkout"]),
             p => m.builds |= builds(p, &args),
         }
@@ -737,8 +940,15 @@ fn plan(cx: &ToolCtx<'_>, guard: Option<&Guard>, name: &str, args: &Value) -> Op
         return None;
     }
     let rules = guard.filter(|g| g.broken.is_none()).map(|g| g.rules_for(&tool, &args)).unwrap_or_default();
-    let call = Call::new(&tool, &args, cx.scope);
-    let mut plan = of_rules(&rules, &call, Path::new(&cx.cfg.agents.defaults.workspace), cx.session_key);
+    let workspace = Path::new(&cx.cfg.agents.defaults.workspace);
+    // To read a call means to read every script it runs, which may take seconds:
+    // not where no rule asks what is in them.
+    if rules.is_empty() {
+        // (Its words tell who does its work.)
+        let words = ["command", "cmd", "input"].iter().filter_map(|k| args.get(*k)?.as_str()).collect::<Vec<_>>().join("\n");
+        return Some(Plan { command: words, ..Plan::free(cx.scope, workspace, cx.session_key) });
+    }
+    let mut plan = of_rules(&rules, &Call::new(&tool, &args, cx.scope), workspace, cx.session_key);
     if tool.starts_with("mcp_") {
         // Its server runs all the time, not for this call.
         plan.bans.clear();
@@ -746,9 +956,16 @@ fn plan(cx: &ToolCtx<'_>, guard: Option<&Guard>, name: &str, args: &Value) -> Op
     Some(plan)
 }
 
+impl Plan {
+    /// No rule speaks of anything.
+    fn free(scope: &crate::state::WorkspaceScope, workspace: &Path, owner: &str) -> Self {
+        let project = PathBuf::from(crate::workspaces::clean_win_path_str(&scope.project_path));
+        Self { bans: Vec::new(), closed: Vec::new(), allowed: Vec::new(), manner: Manner::default(), command: String::new(), rules: Vec::new(), elsewhere: Vec::new(), workspace: workspace.to_path_buf(), owner: owner.to_string(), project }
+    }
+}
+
 fn of_rules(rules: &[Rule], call: &Call, workspace: &Path, owner: &str) -> Plan {
-    let project = PathBuf::from(crate::workspaces::clean_win_path_str(&call.scope.project_path));
-    let mut plan = Plan { bans: Vec::new(), closed: Vec::new(), allowed: Vec::new(), manner: Manner::default(), command: String::new(), rules: Vec::new(), elsewhere: Vec::new(), workspace: workspace.to_path_buf(), owner: owner.to_string(), project };
+    let mut plan = Plan::free(call.scope, workspace, owner);
     if rules.is_empty() {
         return plan;
     }
@@ -773,6 +990,8 @@ fn of_rules(rules: &[Rule], call: &Call, workspace: &Path, owner: &str) -> Plan 
             own: plan.closed.iter().any(Closed::spares_output) && call.runs_own_code(),
             ..manner(&call.commands)
         };
+    } else {
+        plan.manner.looks = true;
     }
     plan
 }
@@ -801,8 +1020,15 @@ fn elsewhere(call: &Call, project: &Path) -> Vec<PathBuf> {
 
 /// Runs a call inside the net (see the head of this file).
 pub async fn run(cx: ToolCtx<'_>, guard: Option<&Guard>, id: &str, name: &str, args: &Value) -> ToolExecutionResult {
+    // (It runs, so what it reads of the files the owner wants to be asked about
+    // he has allowed or ordered.)
+    if let Some(g) = guard {
+        g.runs(name, args, cx.scope);
+    }
     let sessions = &cx.state.exec_sessions;
-    let mut r = match plan(&cx, guard, name, args) {
+    // (Scripts are read for it, large ones, too.)
+    let planned = crate::proc::aside(|| plan(&cx, guard, name, args));
+    let mut r = match planned {
         None => {
             let mut r = execute_tool(cx, id, name, args).await;
             // A look at a command that still runs: what was stopped so far.
@@ -850,7 +1076,7 @@ pub async fn for_check(cfg: &crate::config::Config, project: &Path, command: &st
     let g = super::Settings::load(cfg).guard_for(true, Some(project)).filter(|g| g.broken.is_none() && !g.rules.is_empty())?;
     let scope = crate::state::WorkspaceScope::new(&crate::workspaces::clean_win_path(project), false);
     // (The call must not live on while the net is made: it cannot go to another thread.)
-    let plan = of_rules(&g.rules, &Call::new("exec", &json!({ "command": command }), &scope), Path::new(&cfg.agents.defaults.workspace), "");
+    let plan = crate::proc::aside(|| of_rules(&g.rules, &Call::new("exec", &json!({ "command": command }), &scope), Path::new(&cfg.agents.defaults.workspace), ""));
     Some(Net::new(plan).await)
 }
 

@@ -194,7 +194,16 @@ fn group(chat: i64, from: i64, text: &str) -> Value {
     message(json!({ "id": chat, "type": "supergroup", "title": "G" }), from, text)
 }
 
+/// Who is approved stands in one file of the data folder: tests that change it
+/// take turns.
+static PAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn start(reply: &str) -> Harness {
+    start_with(reply, json!({})).await
+}
+
+/// `extra`: settings that differ from the usual ones.
+async fn start_with(reply: &str, extra: Value) -> Harness {
     static HOME: OnceLock<std::path::PathBuf> = OnceLock::new();
     let home = HOME.get_or_init(|| {
         let p = std::env::temp_dir().join(format!("punibot-tg-{}", uuid_like()));
@@ -219,13 +228,14 @@ async fn start(reply: &str) -> Harness {
         "custom".to_string(),
         ProviderConfig { api_base: Some(llm_base), api_key: Some("test".to_string()), ..Default::default() },
     );
-    cfg.channels.insert(
-        "telegram".into(),
-        json!({
-            "enabled": true, "token": TOKEN, "apiBase": api_base, "allowFrom": ["111"],
-            "groupPolicy": "mention", "streaming": true, "streamEditInterval": 0.1,
-        }),
-    );
+    let mut section = json!({
+        "enabled": true, "token": TOKEN, "apiBase": api_base, "allowFrom": ["111"],
+        "groupPolicy": "mention", "streaming": true, "streamEditInterval": 0.1,
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        section[k] = v.clone();
+    }
+    cfg.channels.insert("telegram".into(), section);
     let db = DbStore::open(&root.join("sessions.sqlite3")).unwrap();
     let state = AppState::new(cfg.clone(), db);
     state.channels.sync_channel(&state, &cfg, "telegram").await;
@@ -254,6 +264,11 @@ fn reaction_cleared(chat: i64) -> impl Fn(&(String, Value)) -> bool {
     move |(m, b)| m == "setMessageReaction" && b["chat_id"] == json!(chat) && b["reaction"] == json!([])
 }
 
+/// A message with these words in it.
+fn said(chat: i64, words: &'static str) -> impl Fn(&(String, Value)) -> bool {
+    move |(m, b)| m == "sendMessage" && b["chat_id"] == json!(chat) && b["text"].as_str().is_some_and(|t| t.contains(words))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 
@@ -271,8 +286,39 @@ async fn allowed_dm_gets_a_reply() {
     assert!(h.bot.calls().iter().any(|(m, _)| m == "deleteWebhook"));
 }
 
+/// A group that is let in as a whole talks to PUNI, but its members do not
+/// decide who may do so in private.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_of_a_group_cannot_approve_themselves() {
+    punibot_core::island::set_lang("en");
+    let _turn = PAIRING.lock().await;
+    let h = start_with("Hi there", json!({ "allowFrom": ["@Boss", "-1007", "*"], "groupPolicy": "allowlist" })).await;
+    let code = punibot_core::pairing::generate_or_get_code("telegram", "333");
+
+    // The command menu, which everybody sees, does not name the command.
+    let (_, menu) = h.bot.wait_for("the command menu", |(m, _)| m == "setMyCommands").await;
+    assert!(menu.to_string().contains("cancel_goal") && !menu.to_string().contains("pairing"), "{menu}");
+
+    h.bot.push(group(-1007, 333, &format!("/pairing approve {code}")));
+    let (_, body) = h.bot.wait_for("the answer in the group", said(-1007, "PUNI app")).await;
+    assert!(!body["text"].as_str().unwrap().contains(&code), "{body}");
+    // `*` lets him in, too, but not as somebody the owner knows.
+    h.bot.push(dm(333, &format!("/pairing approve {code}")));
+    h.bot.wait_for("the answer in private", said(333, "PUNI app")).await;
+    assert!(!punibot_core::pairing::is_approved("telegram", "333"));
+
+    // The owner is known by the username he wrote down, and by it alone.
+    let mut boss = dm(444, &format!("/pairing approve {code}"));
+    boss["message"]["from"]["username"] = json!("boss");
+    h.bot.push(boss);
+    h.bot.wait_for("the approval", said(444, "approved")).await;
+    assert!(punibot_core::pairing::is_approved("telegram", "333"));
+    assert!(h.llm.lock().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_dm_sender_gets_a_pairing_code() {
+    let _turn = PAIRING.lock().await;
     let h = start("should not be used").await;
     h.bot.push(dm(222, "hi"));
     let (_, body) = h.bot.wait_for("the pairing reply", |(m, b)| m == "sendMessage" && b["chat_id"] == json!(222)).await;

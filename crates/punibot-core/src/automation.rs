@@ -10,12 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use crate::agent::{admit_and_wait, deliver_background, InputOrigin, TurnInput, TurnRequest};
 use crate::config::{Config, ResolvedModelRuntime};
 use crate::events::{chat_id_from_key, LOCAL_SESSION_PREFIX};
-use crate::providers::{stream_chat, StreamChunk};
 use crate::state::{AppState, WorkspaceScope};
 
 /// Session the heartbeat works in. Keys starting with `system:` are hidden from the chat list.
@@ -120,27 +119,37 @@ fn evaluate_tool() -> Value {
     })
 }
 
-/// The notification gate: asks the model whether a background result is worth
-/// showing. Fails closed (returns false) on any error.
-pub async fn evaluate_notification(state: &AppState, rt: &ResolvedModelRuntime, workspace: &Path, task: &str, response: &str) -> bool {
+/// The answer of the gate, also as a weaker model writes it: the arguments of
+/// the call, the same as text, or a plain yes or no in front. `None`: neither.
+fn wants_to_tell(said: &str) -> Option<bool> {
+    use crate::tools::repair::{mend_args, parse_loosely, Parsed};
+    if let Parsed::Good(mut v) | Parsed::Mended(mut v) = parse_loosely(said) {
+        mend_args(&[evaluate_tool()], "evaluate_notification", &mut v);
+        if let Some(yes) = v.get("should_notify").and_then(Value::as_bool) {
+            return Some(yes);
+        }
+    }
+    let first = said.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty())?.to_lowercase();
+    match first.as_str() {
+        "yes" | "true" | "có" => Some(true),
+        "no" | "false" | "không" => Some(false),
+        _ => None,
+    }
+}
+
+/// The notification gate: asks the model (the first of `chain` that answers)
+/// whether a background result is worth showing. `None`: no answer came, or
+/// none that can be read, which says nothing about the result.
+pub async fn evaluate_notification(state: &AppState, chain: &[ResolvedModelRuntime], workspace: &Path, task: &str, response: &str) -> Option<bool> {
     let system = crate::templates::workspace_override(workspace, "evaluator.md")
         .unwrap_or_else(|| crate::templates::render("agent/evaluator.md", json!({ "part": "system" })));
     let user = crate::templates::render("agent/evaluator.md", json!({ "part": "user", "task_context": task, "response": response }));
-    let mut rt = rt.clone();
-    rt.temperature = 0.0;
-    rt.max_tokens = rt.max_tokens.min(4096);
-    let (tx, mut rx) = mpsc::unbounded_channel::<StreamChunk>();
-    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    let (_c, cancel_rx) = tokio::sync::watch::channel(false);
-    let res = stream_chat(&state.http, &rt, &system, &[json!({ "role": "user", "content": user })], &[evaluate_tool()], tx, cancel_rx).await;
-    let _ = drain.await;
-    let Ok(resp) = res else { return false };
-    resp.tool_calls
-        .iter()
-        .find(|tc| tc.name == "evaluate_notification")
-        .and_then(|tc| serde_json::from_str::<Value>(&tc.arguments).ok())
-        .and_then(|v| v.get("should_notify").and_then(Value::as_bool))
-        .unwrap_or(false)
+    // One short call: there is nothing in it to think about at length.
+    let quiet = |rt: &ResolvedModelRuntime| ResolvedModelRuntime { temperature: 0.0, ..crate::config::background_runtime(rt, 1_000) };
+    let chain: Vec<ResolvedModelRuntime> = chain.iter().map(quiet).collect();
+    let (_open, cancel) = watch::channel(false);
+    let (resp, _) = crate::runner::ask_counted_as(state, "heartbeat", &chain, &system, &[json!({ "role": "user", "content": user })], &[evaluate_tool()], cancel).await.ok()?;
+    wants_to_tell(resp.tool_calls.iter().find(|tc| tc.name == "evaluate_notification").map_or(&resp.content, |tc| &tc.arguments))
 }
 
 /// Adds an assistant message to a chat outside any turn (heartbeat reports, automations that failed).
@@ -207,7 +216,7 @@ pub async fn heartbeat_tick(state: &Arc<AppState>) -> String {
         return say!("no active tasks", "không có việc nào cần làm");
     }
     let Some(target) = heartbeat_target(state, &cfg) else { return say!("there is no chat to report to", "chưa có chat nào để báo vào") };
-    let scope = WorkspaceScope::from_default(&cfg);
+    let scope = WorkspaceScope::of_home(&cfg);
     let mark = {
         let db = state.db.lock().unwrap();
         let _ = db.ensure_session(HEARTBEAT_SESSION_KEY, Some(&scope), None);
@@ -241,8 +250,11 @@ pub async fn heartbeat_tick(state: &Arc<AppState>) -> String {
         crate::tools::file_state::forget(HEARTBEAT_SESSION_KEY);
         return nothing();
     };
-    let rt = crate::config::resolve_model_runtime(&cfg, None);
-    if !evaluate_notification(state, &rt, &ws, &prompt, text).await {
+    // The run itself found it worth telling: only a clear no holds it back.
+    if evaluate_notification(state, &crate::runner::model_chain(&cfg, None), &ws, &prompt, text).await == Some(false) {
+        // The next run must not take it for told. What was done stays.
+        let _ = state.db.lock().unwrap().rewind(HEARTBEAT_SESSION_KEY, &mark, true, |t| t.trim() == result.text.trim());
+        crate::tools::file_state::forget(HEARTBEAT_SESSION_KEY);
         return nothing();
     }
     // A report written in PUNI's own session follows the app's rules; into a
@@ -475,6 +487,27 @@ mod tests {
         assert!(heartbeat_has_active_tasks(one));
         let bundled = crate::templates::builtin_source("HEARTBEAT.md").unwrap_or_default();
         assert!(!heartbeat_has_active_tasks(&bundled), "the default HEARTBEAT.md must not wake the agent");
+    }
+
+    #[test]
+    fn the_gate_is_understood_however_it_answers() {
+        for (said, meant) in [
+            (r#"{"should_notify": false, "reason": "routine"}"#, Some(false)),
+            (r#"{"should_notify": "false"}"#, Some(false)),
+            (r#"{"shouldNotify": "True"}"#, Some(true)),
+            ("{'should_notify': False, 'reason': 'nothing new',}", Some(false)),
+            ("```json\n{\"should_notify\": true}\n```", Some(true)),
+            ("No, nothing new here.", Some(false)),
+            ("**Không** cần báo.", Some(false)),
+            ("Yes: the bill is due.", Some(true)),
+            // Broken off, empty, or something else: no answer.
+            (r#"{"should_notify": fal"#, None),
+            ("{}", None),
+            ("", None),
+            ("Nothing in it is new.", None),
+        ] {
+            assert_eq!(wants_to_tell(said), meant, "{said}");
+        }
     }
 
     #[test]

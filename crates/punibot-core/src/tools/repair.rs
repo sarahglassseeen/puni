@@ -32,8 +32,19 @@ pub enum Parsed {
     Broken(String),
 }
 
-/// Reads tool arguments, however badly written.
+/// Reads tool arguments, however badly written. What can be read in two ways is
+/// `Broken`: a text that ended at a quote inside of it would be written into a
+/// file as a stump, and of two calls run together one would be lost.
 pub fn parse_args(raw: &str) -> Parsed {
+    parse(raw, true)
+}
+
+/// The same for an answer, where chatter may stand behind the object.
+pub fn parse_loosely(raw: &str) -> Parsed {
+    parse(raw, false)
+}
+
+fn parse(raw: &str, strict: bool) -> Parsed {
     let t = raw.trim().trim_start_matches('\u{feff}');
     if t.is_empty() || t == "null" || t == "\"\"" {
         return Parsed::Good(json!({}));
@@ -41,7 +52,7 @@ pub fn parse_args(raw: &str) -> Parsed {
     match serde_json::from_str::<Value>(t) {
         // Encoded twice.
         Ok(Value::String(inner)) => {
-            return match parse_args(&inner) {
+            return match parse(&inner, strict) {
                 Parsed::Good(v) => Parsed::Mended(v),
                 other => other,
             }
@@ -51,17 +62,18 @@ pub fn parse_args(raw: &str) -> Parsed {
     }
     // Fences and chatter around the object.
     let from = t.find(['{', '[']).unwrap_or(0);
-    let mut p = Lenient { chars: t[from..].chars().collect(), at: 0, cut: false };
-    match p.value() {
-        Some(v) if p.cut => {
-            let _ = v;
-            Parsed::CutOff
-        }
-        Some(v) if v.is_object() || v.is_array() => Parsed::Mended(v),
-        _ if p.cut => Parsed::CutOff,
+    let mut p = Lenient { chars: t[from..].chars().collect(), at: 0, cut: false, depth: 0, quotes: false, odd: false };
+    match p.value(None) {
+        // (With quotes in its texts it may only seem to be cut: its last bracket is there.)
+        _ if p.cut && !(strict && p.quotes && t.ends_with(['}', ']'])) => Parsed::CutOff,
+        Some(v) if !p.cut && (v.is_object() || v.is_array()) && (!strict || !p.odd && p.is_at_end()) => Parsed::Mended(v),
         _ => Parsed::Broken(serde_json::from_str::<Value>(t).err().map(|e| e.to_string()).unwrap_or_default()),
     }
 }
+
+/// Brackets inside brackets that are still read: every level takes some of the
+/// stack, and a model stuck on `[` writes thousands.
+const MAX_DEPTH: usize = 100;
 
 /// Recursive descent over almost-JSON: single quotes, bare keys, trailing
 /// commas, comments, `True`/`None`, raw line breaks and wrong escapes in
@@ -70,6 +82,11 @@ struct Lenient {
     chars: Vec<char>,
     at: usize,
     cut: bool,
+    depth: usize,
+    /// A text has quotes in it that should have been escaped ...
+    quotes: bool,
+    /// ... and one of them has no other half: the text may go on behind it.
+    odd: bool,
 }
 
 impl Lenient {
@@ -99,16 +116,30 @@ impl Lenient {
         }
     }
 
-    fn value(&mut self) -> Option<Value> {
+    /// Nothing is left but what closes: a fence, a tag, a bracket too many.
+    fn is_at_end(&mut self) -> bool {
+        static CLOSERS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:[\s}\];]|```|</[^<>]{0,60}>|<[|｜][^<>]{0,60}>)*$").expect("regex"));
+        self.space();
+        CLOSERS.is_match(&self.chars[self.at..].iter().collect::<String>())
+    }
+
+    /// `pair`: it belongs to a name in an object, and that object has names
+    /// without quotes.
+    fn value(&mut self, pair: Option<bool>) -> Option<Value> {
         self.space();
         match self.peek() {
             None => {
                 self.cut = true;
                 None
             }
-            Some('{') => self.object(),
-            Some('[') => self.array(),
-            Some(q @ ('"' | '\'' | '“' | '”')) => self.string(q).map(Value::String),
+            Some('{' | '[') if self.depth >= MAX_DEPTH => None,
+            Some(open @ ('{' | '[')) => {
+                self.depth += 1;
+                let v = if open == '{' { self.object() } else { self.array() };
+                self.depth -= 1;
+                v
+            }
+            Some(q @ ('"' | '\'' | '“' | '”')) => self.string(q, pair).map(Value::String),
             Some(_) => self.word(),
         }
     }
@@ -116,6 +147,7 @@ impl Lenient {
     fn object(&mut self) -> Option<Value> {
         self.at += 1;
         let mut m = Map::new();
+        let mut bare = false;
         loop {
             self.space();
             match self.peek() {
@@ -134,8 +166,9 @@ impl Lenient {
                 _ => {}
             }
             let key = match self.peek() {
-                Some(q @ ('"' | '\'' | '“' | '”')) => self.string(q)?,
+                Some(q @ ('"' | '\'' | '“' | '”')) => self.string(q, None)?,
                 _ => {
+                    bare = true;
                     let from = self.at;
                     while self.peek().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '$' | '.')) {
                         self.at += 1;
@@ -158,7 +191,7 @@ impl Lenient {
                 }
                 _ => return None,
             }
-            let v = self.value();
+            let v = self.value(Some(bare));
             if let Some(v) = v {
                 m.insert(key, v);
             } else if !self.cut {
@@ -201,7 +234,7 @@ impl Lenient {
                 }
                 _ => {}
             }
-            match self.value() {
+            match self.value(None) {
                 Some(v) => a.push(v),
                 None if self.cut => return Some(Value::Array(a)),
                 None => return None,
@@ -212,22 +245,51 @@ impl Lenient {
         }
     }
 
-    /// What follows a quote that really ends a string.
-    fn ends_here(&self, after: usize) -> bool {
-        let rest = self.chars[after..].iter().copied().find(|c| !c.is_whitespace());
-        matches!(rest, None | Some(',' | '}' | ']' | ':'))
+    fn past_blanks(&self, mut at: usize) -> usize {
+        while self.chars.get(at).is_some_and(|c| c.is_whitespace()) {
+            at += 1;
+        }
+        at
     }
 
-    fn string(&mut self, quote: char) -> Option<String> {
+    /// What follows a quote that really ends a string.
+    fn ends_here(&self, after: usize, quote: char, pair: Option<bool>) -> bool {
+        let at = self.past_blanks(after);
+        match self.chars.get(at) {
+            None | Some('}' | ']' | ':') => true,
+            Some(',') => pair.is_none_or(|bare| self.pair_follows(at + 1, quote, bare)),
+            _ => false,
+        }
+    }
+
+    /// Behind a comma: the next name of the object, written as its names are,
+    /// and not a word of the text, as in `{ name: "shop", version: 1 }` or
+    /// `print("hi", end="")`.
+    fn pair_follows(&self, after: usize, quote: char, bare: bool) -> bool {
+        let from = self.past_blanks(after);
+        let word = self.chars[from..].iter().take_while(|c| c.is_alphanumeric() || matches!(**c, '_' | '-' | '$' | '.')).count();
+        let sign = self.chars.get(self.past_blanks(from + word));
+        word == 0 || bare && matches!(sign, Some(':' | '=')) || quote == '\'' && sign == Some(&':')
+    }
+
+    fn string(&mut self, quote: char, pair: Option<bool>) -> Option<String> {
         self.at += 1;
         let closes = |c: char| c == quote || (matches!(quote, '“' | '”') && matches!(c, '“' | '”' | '"'));
         let mut out = String::new();
+        let mut kept = 0;
         while let Some(c) = self.peek() {
             self.at += 1;
             if closes(c) {
                 // An unescaped quote inside the text is kept.
-                if self.ends_here(self.at) {
+                if self.ends_here(self.at, quote, pair) {
+                    self.odd |= kept % 2 == 1;
                     return Some(out);
+                }
+                // (The one in "it's" stands for itself.)
+                let apostrophe = c == '\'' && out.ends_with(char::is_alphanumeric) && self.peek().is_some_and(char::is_alphanumeric);
+                if matches!(quote, '"' | '\'') && !apostrophe {
+                    kept += 1;
+                    self.quotes = true;
                 }
                 out.push(c);
                 continue;
@@ -1271,6 +1333,54 @@ mod tests {
         assert_eq!(v(r#"{"path": "C:\Users\PC\x.rs"}"#), json!({ "path": "C:\\Users\\PC\\x.rs" }));
         assert_eq!(v(r#"{"a": [1, 2,], "b": null /* why */}"#), json!({ "a": [1, 2], "b": null }));
         assert!(matches!(parse_args("hello there"), Parsed::CutOff | Parsed::Broken(_) | Parsed::Mended(_)));
+        assert_eq!(v("{'text': 'it's fine', 'n': 1}"), json!({ "text": "it's fine", "n": 1 }));
+        assert_eq!(v(r#"{path: "a", note: "x"}}"#), json!({ "path": "a", "note": "x" }));
+        assert_eq!(v("{\"path\": \"a\",}</tool_call><|im_end|>"), json!({ "path": "a" }));
+        // Behind an answer there may be more.
+        assert_eq!(parse_loosely("{\"done\": true,} That is all."), Parsed::Mended(json!({ "done": true })));
+    }
+
+    /// A text with plain quotes in it is read as it was meant, or not at all.
+    #[test]
+    fn a_text_does_not_end_at_a_quote_inside_of_it() {
+        for (raw, content) in [
+            (r#"{"path":"q.py","content":"import sys\nprint("hi", end="")\n"}"#, "import sys\nprint(\"hi\", end=\"\")\n"),
+            (r#"{"path":"q.py","content":"node -e "console.log({a: "x", b: 1})""}"#, "node -e \"console.log({a: \"x\", b: 1})\""),
+            (r#"{'path': 'q.py', 'content': 'print('hi', end='')'}"#, "print('hi', end='')"),
+        ] {
+            assert_eq!(ready("write_file", raw).args, json!({ "path": "q.py", "content": content }), "{raw}");
+        }
+        let p = ready("edit_file", r#"{"path":"q.js","old_text":"x","new_text":"const cfg = { host: "localhost", port: 80 }"}"#);
+        assert_eq!(p.args["new_text"], "const cfg = { host: \"localhost\", port: 80 }");
+        for (tool, raw) in [
+            ("write_file", r#"{"path":"q.js","content":"module.exports = { name: "shop", version: "1.0" };\n"}"#),
+            ("write_file", r#"{path: "q.js", content: "module.exports = { name: "shop", version: "1.0" };\n"}"#),
+            ("write_file", r#"{"path":"a.md","content":"add "name": "x", "version": "1" to package.json"}"#),
+            ("write_file", r#"{"path":"a.json","content":"{"name": "x", "version": 1}"}"#),
+            ("write_file", r#"{"path":"a.py","content":"f("x", "y", "z")"}"#),
+            ("edit_file", r#"{"path":"q.js","old_text":"x","new_text":"const cfg = { host: "localhost" };"}"#),
+            ("exec", r#"{"command":"git commit -m "x", yield_time_ms: 5}"#),
+            ("exec", r#"{"command":"git commit -m "x", "yield_time_ms": 5}"#),
+            // Two calls that ran together.
+            ("read_file", r#"{"path":"p.js"}{"path":"cs.md"}"#),
+        ] {
+            let e = prepare(&defs(), tool, raw, false).error.unwrap_or_else(|| panic!("{raw}"));
+            assert!(e.contains("not valid JSON") && e.contains("Nothing was run"), "{raw}: {e}");
+        }
+    }
+
+    /// A model stuck on brackets: every level takes some of the stack, and an
+    /// overflow ends the program.
+    #[test]
+    fn brackets_without_end_are_only_broken() {
+        let read = || {
+            for deep in ["[".repeat(200_000), "{\"a\":".repeat(200_000), format!("{{\"todos\":{}", "[{\"a\":".repeat(100_000))] {
+                assert!(matches!(parse_args(&deep), Parsed::Broken(_)));
+            }
+            let nested = format!("{{'a': {}1{}}}", "[".repeat(60), "]".repeat(60));
+            assert!(matches!(parse_args(&nested), Parsed::Mended(_)));
+        };
+        std::thread::Builder::new().stack_size(1 << 20).spawn(read).unwrap().join().unwrap();
     }
 
     #[test]

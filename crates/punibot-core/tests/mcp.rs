@@ -3,12 +3,16 @@
 //! HTTP+SSE transport.
 
 use base64::Engine;
-use punibot_core::config::Config;
+use punibot_core::commands::{self, UserInput};
+use punibot_core::config::{Config, ProviderConfig};
+use punibot_core::db::DbStore;
 use punibot_core::mcp::{McpRuntimeManager, ServerStatus};
+use punibot_core::state::AppState;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -67,6 +71,7 @@ fn fake_stdio_server() {
     };
     let mut extra = false;
     let mut got_ping_reply = false;
+    let mut got_cancelled = false;
     let text = |t: &str| json!({ "content": [{ "type": "text", "text": t }] });
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -79,7 +84,14 @@ fn fake_stdio_server() {
             continue;
         }
         let args = &msg["params"]["arguments"];
+        if method == "initialize" && std::env::var("PUNIBOT_FAKE_SLOW").is_ok_and(|p| std::path::Path::new(&p).exists()) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
         let result = match method.as_str() {
+            "notifications/cancelled" => {
+                got_cancelled = true;
+                continue;
+            }
             "initialize" => json!({
                 "protocolVersion": "2025-06-18",
                 "capabilities": { "tools": { "listChanged": true }, "resources": {}, "prompts": {} },
@@ -101,6 +113,7 @@ fn fake_stdio_server() {
                         json!({ "name": "image", "inputSchema": { "type": "object" } }),
                         json!({ "name": "add", "inputSchema": { "type": "object" } }),
                         json!({ "name": "got_ping", "inputSchema": { "type": "object" } }),
+                        json!({ "name": "got_cancelled", "inputSchema": { "type": "object" } }),
                     ];
                     if extra {
                         tools.push(json!({ "name": "extra", "inputSchema": { "type": "object" } }));
@@ -112,7 +125,10 @@ fn fake_stdio_server() {
                 "echo" => text(args["text"].as_str().unwrap_or("")),
                 "boom" => json!({ "content": [{ "type": "text", "text": "bad" }], "isError": true }),
                 "slow" => {
-                    std::thread::sleep(Duration::from_secs(3));
+                    if let Some(mark) = args["mark"].as_str() {
+                        std::fs::write(mark, "").unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(3000)));
                     text("late")
                 }
                 "crash" => std::process::exit(3),
@@ -123,6 +139,7 @@ fn fake_stdio_server() {
                     text("added")
                 }
                 "got_ping" => text(&got_ping_reply.to_string()),
+                "got_cancelled" => text(&got_cancelled.to_string()),
                 "extra" => text("extra!"),
                 _ => json!({ "content": [], "isError": true }),
             },
@@ -195,6 +212,84 @@ async fn stdio_server_end_to_end() {
     // toolTimeout = 1 s.
     let slow = call(&mgr, "mcp_fake_slow", json!({})).await.unwrap_err();
     assert!(slow.contains("timed out after 1s"), "{slow}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_is_stopped_is_taken_back_and_leaves_the_server_usable() {
+    let exe = std::env::current_exe().unwrap();
+    let (slow_start, begun) = (home().join("slow-start"), home().join("slow-begun"));
+    let cfg = config(json!({
+        "stopped": {
+            "command": exe.to_string_lossy(),
+            "args": ["fake_stdio_server", "--exact", "--nocapture", "--quiet", "--test-threads=1"],
+            "env": { "PUNIBOT_FAKE_MCP": "1", "PUNIBOT_FAKE_SLOW": slow_start.to_string_lossy() },
+            "toolTimeout": 30
+        }
+    }));
+    let mgr = Arc::new(McpRuntimeManager::new());
+    mgr.sync_from_config(&reqwest::Client::new(), &cfg).await;
+    let (st, err) = status(&mgr, "stopped").await;
+    assert_eq!(st, ServerStatus::Connected, "{err:?}");
+    let wait = || tokio::time::sleep(Duration::from_millis(20));
+
+    // The server hears that nobody waits for the call any more.
+    let (m, mark) = (mgr.clone(), begun.to_string_lossy().to_string());
+    let waiting = tokio::spawn(async move { call(&m, "mcp_stopped_slow", json!({ "ms": 500, "mark": mark })).await });
+    while !begun.exists() {
+        wait().await;
+    }
+    waiting.abort();
+    assert!(waiting.await.is_err());
+    assert_eq!(call(&mgr, "mcp_stopped_got_cancelled", json!({})).await.unwrap(), "true");
+
+    // Its process is gone, and the user presses Stop while it is being started
+    // again for a call: it goes on being connected, and its tools stay.
+    std::fs::write(&slow_start, "").unwrap();
+    assert!(call(&mgr, "mcp_stopped_crash", json!({})).await.is_err());
+    let m = mgr.clone();
+    let waiting = tokio::spawn(async move { call(&m, "mcp_stopped_echo", json!({ "text": "hi" })).await });
+    while status(&mgr, "stopped").await.0 != ServerStatus::Connecting {
+        wait().await;
+    }
+    waiting.abort();
+    assert!(waiting.await.is_err());
+    let connected = tokio::time::timeout(Duration::from_secs(60), async {
+        while status(&mgr, "stopped").await.0 != ServerStatus::Connected {
+            wait().await;
+        }
+    });
+    assert!(connected.await.is_ok(), "{:?}", status(&mgr, "stopped").await);
+    assert!(tool_names(&mgr).await.contains(&"mcp_stopped_echo".to_string()));
+    assert_eq!(call(&mgr, "mcp_stopped_echo", json!({ "text": "again" })).await.unwrap(), "again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_keeps_the_running_settings_when_the_file_has_an_error_in_it() {
+    let path = home().join("config.json");
+    let mut cfg = config(json!({}));
+    cfg.providers.insert("openai".into(), ProviderConfig { api_key: Some("sk-running".into()), ..Default::default() });
+    let state = AppState::new(cfg, DbStore::open(&home().join("restart.sqlite3")).unwrap());
+    punibot_core::island::set_lang("en");
+    let restart = || async {
+        let mut events = state.events.subscribe();
+        commands::submit(&state, UserInput { chat_id: "r".into(), text: "/restart".into(), attachments: vec![], model_preset: None, voice: false }).await;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), events.recv()).await.expect("a reply").unwrap();
+            if event.payload["event"] == "message" {
+                return event.payload["text"].as_str().unwrap_or("").to_string();
+            }
+        }
+    };
+    let key = || async { state.config.read().await.providers["openai"].api_key.clone().unwrap() };
+
+    std::fs::write(&path, "{\n  \"providers\": { \"openai\": { \"apiKey\": \"sk-file\" } },\n  , \"tools\": {}\n}").unwrap();
+    let said = restart().await;
+    assert!(said.contains("line 3") && said.contains("goes on with the settings"), "{said}");
+    assert_eq!(key().await, "sk-running");
+    std::fs::write(&path, "{\n  \"providers\": { \"openai\": { \"apiKey\": \"sk-file\" } },\n  \"agents\": { \"defaults\": { \"maxTokens\": \"lots\" } }\n}").unwrap();
+    let said = restart().await;
+    assert!(said.contains("Reloaded") && said.contains("agents.defaults.maxTokens"), "{said}");
+    assert_eq!(key().await, "sk-file");
 }
 
 // ---------------------------------------------------------------------------
@@ -459,6 +554,42 @@ async fn streamable_http_with_oauth_sign_in() {
     assert_eq!(status(&mgr, "remote").await.0, ServerStatus::AuthorizationRequired);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_over_http_has_the_time_its_tool_was_given() {
+    home();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicU32::new(0));
+    let counted = calls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let Some(req) = read_req(&mut sock).await else { return };
+                let msg: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let Some(result) = mcp_answer(&msg).filter(|_| msg.get("id").is_some()) else {
+                    respond(&mut sock, 202, &[], "").await;
+                    return;
+                };
+                if msg["method"] == "tools/call" {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                }
+                respond(&mut sock, 200, &[("Content-Type", "application/json".into())], &rpc_result(&msg["id"], result)).await;
+            });
+        }
+    });
+    let cfg = config(json!({ "long": { "type": "streamableHttp", "url": format!("{base}/mcp"), "toolTimeout": 30 } }));
+    let mgr = Arc::new(McpRuntimeManager::new());
+    // PUNI's own client ends what takes longer than this.
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(1)).build().unwrap();
+    mgr.sync_from_config(&http, &cfg).await;
+    let (st, err) = status(&mgr, "long").await;
+    assert_eq!(st, ServerStatus::Connected, "{err:?}");
+    assert_eq!(call(&mgr, "mcp_long_echo", json!({ "text": "at last" })).await.unwrap(), "at last");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "asked for once");
+}
+
 // ---------------------------------------------------------------------------
 // Legacy HTTP+SSE
 
@@ -503,13 +634,19 @@ async fn legacy_sse_transport() {
 
     let cfg = config(json!({ "old": { "url": format!("{base}/sse") } }));
     let mgr = Arc::new(McpRuntimeManager::new());
-    mgr.sync_from_config(&reqwest::Client::new(), &cfg).await;
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(1)).build().unwrap();
+    mgr.sync_from_config(&http, &cfg).await;
     let (st, err) = status(&mgr, "old").await;
     assert_eq!(st, ServerStatus::Connected, "{err:?}");
     let view = mgr.snapshot().await.into_iter().find(|s| s.name == "old").unwrap();
     assert_eq!(view.transport, "sse");
     assert_eq!(view.server_info, "remote 2");
     assert_eq!(call(&mgr, "mcp_old_echo", json!({ "text": "via sse" })).await.unwrap(), "via sse");
+    // The stream outlives the time PUNI's client gives a request.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (st, err) = status(&mgr, "old").await;
+    assert_eq!(st, ServerStatus::Connected, "{err:?}");
+    assert_eq!(call(&mgr, "mcp_old_echo", json!({ "text": "still there" })).await.unwrap(), "still there");
 }
 
 // ---------------------------------------------------------------------------

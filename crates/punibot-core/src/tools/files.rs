@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::docs;
 use super::edit_match::{self, Pick};
@@ -23,6 +24,8 @@ const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const DEFAULT_LIMIT: usize = 2000;
 const MAX_PDF_PAGES: usize = 20;
 const MAX_GREP_PDF_PAGES: usize = 100;
+/// So long a search goes on to another file, or page of a PDF.
+const SEARCH_TIME: Duration = Duration::from_secs(30);
 /// Characters of a page of search results.
 const MAX_RESULT_CHARS: usize = 20_000;
 /// Characters of one line `read_file` shows, and `grep`.
@@ -110,11 +113,17 @@ pub fn detect_image_mime(head: &[u8]) -> Option<&'static str> {
         Some("image/gif")
     } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
         Some("image/webp")
-    } else if head.starts_with(b"BM") && head.len() > 14 {
+    } else if is_bmp(head) {
         Some("image/bmp")
     } else {
         None
     }
+}
+
+/// The two letters alone begin many a text (`BM01/QT-05: Phiếu đề nghị`): the
+/// zeros behind the size and the length of the header tell the picture.
+fn is_bmp(head: &[u8]) -> bool {
+    head.starts_with(b"BM") && head.get(6..10).is_some_and(|z| z == [0u8; 4]) && head.get(14..18).is_some_and(|h| matches!(h, [12 | 16 | 40 | 52 | 56 | 64 | 108 | 124, 0, 0, 0]))
 }
 
 /// Decode file bytes to text: honours UTF-8/UTF-16 BOMs, falls back to
@@ -231,6 +240,10 @@ pub fn read_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
         return ok(format!("(Empty file: {raw})"));
     }
     if let Some(mime) = detect_image_mime(&bytes[..bytes.len().min(64)]) {
+        if mime == "image/bmp" {
+            let full = clean_win_path(&path).replace('\'', "''");
+            return err(&format!("{raw} is a BMP picture, a format models cannot look at. Turn it into a PNG and read that, in PowerShell: Add-Type -AssemblyName System.Drawing; $p = [Drawing.Image]::FromFile('{full}'); $p.Save('{full}.png', [Drawing.Imaging.ImageFormat]::Png); $p.Dispose()"));
+        }
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         let mut r = ok(format!("(Image file: {raw})"));
@@ -258,6 +271,8 @@ pub fn read_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     // The notes at the end need some of the room.
     let mut left = room - 400;
     let mut end = offset - 1;
+    // The lines shown in full: of one that was cut nobody knows the rest.
+    let mut seen: Vec<(usize, usize)> = Vec::new();
     for (i, line) in lines.iter().enumerate().take(total).skip(offset - 1).take(limit) {
         let rendered = format!("{}| {}\n", i + 1, clip_line(line, MAX_LINE_CHARS));
         let size = rendered.chars().count();
@@ -267,6 +282,12 @@ pub fn read_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
         left = left.saturating_sub(size);
         out.push_str(&rendered);
         end = i + 1;
+        if line.chars().count() <= MAX_LINE_CHARS {
+            match seen.last_mut() {
+                Some(l) if l.1 == i => l.1 = end,
+                _ => seen.push((end, end)),
+            }
+        }
     }
     if end < total {
         out.push_str(&format!("\n(Showing lines {offset}-{end} of {total}. Use offset={} to continue.)", end + 1));
@@ -279,7 +300,10 @@ pub fn read_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     if encoding == text_file::Encoding::Broken {
         out.push_str("\n(Some bytes of this file are no text; each is shown as \u{fffd} and stays as it is when you edit.)");
     }
-    file_state::lines_read(cx.reader, &path, &range, hash, if offset == 1 && end == total { (1, usize::MAX) } else { (offset, end) });
+    if seen == [(1, total)] {
+        seen = vec![(1, usize::MAX)];
+    }
+    file_state::lines_read(cx.reader, &path, &range, hash, seen);
     ok(out)
 }
 
@@ -478,8 +502,26 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     if path.is_dir() {
         return err(&format!("{raw} is a folder, not a file"));
     }
-    let before = text_file::read(&path).ok();
-    let existed = path.exists();
+    // What cannot be written now need not be sent again. (`asked`: the hash of
+    // the text it may replace without a question, see `settled`.)
+    let later = |why: &str, text: String, asked: u64| {
+        file_state::keep_refused(cx.reader, &path, text, asked);
+        let call = json!({ "path": raw, "confirm": true });
+        err(&format!("failed to write {raw}: {why}. Nothing was written, your text is kept: to try again, call write_file with {call} and no content."))
+    };
+    let before = match text_file::read_if_there(&path) {
+        Ok(b) => b,
+        // It is there: taken for a new file, it would be written over unseen.
+        Err(e) => return later(&format!("what it holds now cannot be read: {}", text_file::explain(&e)), content, refused.map_or(0, |(_, asked)| asked)),
+    };
+    // A line that looks as if it stood for text left out: asked about once.
+    let meant = confirmed && refused.as_ref().is_some_and(|(text, _)| *text == content);
+    let stands_for = |line: &str, text: String| {
+        file_state::keep_refused(cx.reader, &path, text, 0);
+        let call = json!({ "path": raw, "confirm": true });
+        err(&format!("{} Your text is kept: if the line is meant just as it stands, call write_file with {call} and no content.", super::patch::omission_error(raw, line)))
+    };
+    let existed = before.is_some();
     let mut old_text = String::new();
     let mut unseen = None;
     let (text, encoding) = match &before {
@@ -496,8 +538,8 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
             };
             match text_file::decode(b) {
                 Ok((old, enc)) => {
-                    if let Some(line) = edit_match::omission(&content, "", &old) {
-                        return err(&super::patch::omission_error(raw, &line));
+                    if let Some(line) = edit_match::omission(&content, "", &old).filter(|_| !meant) {
+                        return stands_for(&line, content);
                     }
                     let (total, lost) = (old.lines().count(), lost_unseen(&old, &content, &seen));
                     if !settled && (lost.len() > UNSEEN_LINES || lost.iter().map(|(_, l)| l.chars().count()).sum::<usize>() > UNSEEN_CHARS) {
@@ -515,6 +557,7 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
                     }
                     // Keep the file's own line breaks.
                     let text = if old.contains('\n') { edit_match::with_line_breaks(&content, edit_match::line_break(&old)) } else { content };
+                    let enc = text_file::encoding_after(&path, &old, enc, &text);
                     old_text = old;
                     (text, enc)
                 }
@@ -532,8 +575,8 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
             (text, enc)
         }
     };
-    if let Some(line) = edit_match::omission(&text, "", &old_text) {
-        return err(&super::patch::omission_error(raw, &line));
+    if let Some(line) = edit_match::omission(&text, "", &old_text).filter(|_| !meant) {
+        return stands_for(&line, text);
     }
     // New text an old code page cannot hold: the whole file becomes UTF-8.
     let bytes = text_file::encode(&text, encoding).unwrap_or_else(|_| text.as_bytes().to_vec());
@@ -543,7 +586,7 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
         return ok(format!("{} already has exactly this content; nothing changed.", shown(cx.scope, &path)));
     }
     if let Err(e) = text_file::write_whole(&path, &bytes, before.as_deref()) {
-        return err(&format!("failed to write {raw}: {}", text_file::explain(&e)));
+        return later(&text_file::explain(&e), text, before.as_deref().map_or(0, file_state::hash));
     }
     file_state::was_written(cx.reader, &path, hash);
     let ev = file_edit(cx.call_id, "write_file", &path, &old_text, &text, !existed);
@@ -602,6 +645,7 @@ pub fn edit_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
         Ok(e) => e,
         Err(e) => return err(&e),
     };
+    let encoding = text_file::encoding_after(&path, &existing, encoding, &edited.text);
     let out = match text_file::encode(&edited.text, encoding) {
         Ok(b) => b,
         Err(e) => return err(&format!("{raw}: {e}")),
@@ -1217,11 +1261,19 @@ struct Line {
     text: String,
 }
 
-/// Lines of a searchable file: plain text, or extracted PDF/Office text.
-fn searchable_lines(path: &Path, pages: Option<&str>) -> Result<Option<Vec<Line>>, String> {
+/// Lines of a searchable file: plain text, or extracted PDF/Office text, and
+/// what of a document is not among them (else empty). Of a PDF at most
+/// `max_pages` are read, and none more after `until`.
+fn searchable_lines(path: &Path, pages: Option<&str>, max_pages: usize, until: Instant) -> Result<Option<(Vec<Line>, String)>, String> {
     let ext = docs::ext_of(path);
     if ext == "pdf" {
-        let (texts, _) = docs::pdf_page_texts(path, pages, MAX_GREP_PDF_PAGES)?;
+        let (texts, total) = docs::pdf_page_texts(path, pages, max_pages, until)?;
+        let (first, last) = (texts.first().map_or(1, |t| t.0 + 1), texts.last().map_or(0, |t| t.0 + 1));
+        let missing = if last < total && (pages.is_none() || Instant::now() > until) {
+            format!("only pages {first}-{last} of {total} were searched; pages='{}-{}' goes on", last + 1, (last + MAX_GREP_PDF_PAGES).min(total))
+        } else {
+            String::new()
+        };
         let mut out = Vec::new();
         let mut no = 0;
         for (idx, body) in texts {
@@ -1230,17 +1282,19 @@ fn searchable_lines(path: &Path, pages: Option<&str>) -> Result<Option<Vec<Line>
                 out.push(Line { no, locator: format!("page={},line={}", idx + 1, j + 1), text: l.to_string() });
             }
         }
-        return Ok(Some(out));
+        return Ok(Some((out, missing)));
     }
     if docs::is_office(&ext) {
-        return Ok(Some(docs::office_lines(path)?.into_iter().enumerate().filter(|(_, l)| l.front.is_empty() || !l.text.is_empty()).map(|(i, l)| Line { no: i + 1, locator: l.locator, text: l.text }).collect()));
+        let all = docs::office_lines(path)?;
+        let missing = all.iter().filter(|l| l.locator == docs::INCOMPLETE).map(|l| l.front.trim_matches(['(', ')'])).collect::<Vec<_>>().join("; ");
+        return Ok(Some((all.into_iter().enumerate().filter(|(_, l)| l.front.is_empty() || !l.text.is_empty()).map(|(i, l)| Line { no: i + 1, locator: l.locator, text: l.text }).collect(), missing)));
     }
     let Ok(bytes) = fs::read(path) else { return Ok(None) };
     if detect_image_mime(&bytes[..bytes.len().min(64)]).is_some() {
         return Ok(None);
     }
     match decode_text(&bytes) {
-        Ok(t) => Ok(Some(t.lines().enumerate().map(|(i, l)| Line { no: i + 1, locator: String::new(), text: l.to_string() }).collect())),
+        Ok(t) => Ok(Some((t.lines().enumerate().map(|(i, l)| Line { no: i + 1, locator: String::new(), text: l.to_string() }).collect(), String::new()))),
         Err(_) => Ok(None),
     }
 }
@@ -1352,6 +1406,8 @@ struct Scan<'a> {
     binary: usize,
     large: usize,
     document_error: Option<String>,
+    /// Documents that were not searched to their end, and what is missing.
+    in_part: Vec<String>,
     left_out: Vec<PathBuf>,
     /// What `.gitignore` kept out of the last run.
     ignored: Option<Walk>,
@@ -1413,7 +1469,7 @@ impl Scan<'_> {
 
     /// Searches one file; returns by how much `enough` came nearer.
     fn look(&mut self, path: &Path, ways: &[Matcher], hits: &mut [Hits]) -> usize {
-        if self.started.elapsed().as_secs() > 30 {
+        if self.started.elapsed() > SEARCH_TIME {
             self.timed_out = true;
             return 0;
         }
@@ -1427,8 +1483,13 @@ impl Scan<'_> {
             self.large += 1;
             return 0;
         }
-        let lines = match self.lines(path) {
-            Ok(Some(l)) => l,
+        let lines = match self.lines(path, self.started + SEARCH_TIME) {
+            Ok(Some((l, missing))) => {
+                if !missing.is_empty() {
+                    self.in_part.push(format!("({}: {missing})", rel(&self.base, path)));
+                }
+                l
+            }
             Ok(None) => {
                 self.binary += 1;
                 return 0;
@@ -1454,14 +1515,16 @@ impl Scan<'_> {
         0
     }
 
-    fn lines(&self, path: &Path) -> Result<Option<Vec<Line>>, String> {
-        let mut lines = searchable_lines(path, self.pages.filter(|_| docs::ext_of(path) == "pdf"))?;
-        for l in lines.iter_mut().flatten() {
+    fn lines(&self, path: &Path, until: Instant) -> Result<Option<(Vec<Line>, String)>, String> {
+        // (Of a file that was named every page is worth the time.)
+        let max_pages = if self.root == path { usize::MAX } else { MAX_GREP_PDF_PAGES };
+        let mut found = searchable_lines(path, self.pages.filter(|_| docs::ext_of(path) == "pdf"), max_pages, until)?;
+        for l in found.iter_mut().flat_map(|(lines, _)| lines) {
             if let std::borrow::Cow::Owned(text) = composed(&l.text) {
                 l.text = text;
             }
         }
-        Ok(lines)
+        Ok(found)
     }
 }
 
@@ -1519,6 +1582,7 @@ pub fn grep(scope: &WorkspaceScope, args: &Value, room: usize, closed: Option<&C
         binary: 0,
         large: 0,
         document_error: None,
+        in_part: Vec::new(),
         left_out: Vec::new(),
         ignored: None,
         closed,
@@ -1566,7 +1630,8 @@ pub fn grep(scope: &WorkspaceScope, args: &Value, room: usize, closed: Option<&C
                 rest.push((display, todo.count()));
                 continue;
             }
-            let Ok(Some(lines)) = scan.lines(path) else { continue };
+            // (The pages the match was found in, once more.)
+            let Ok(Some((lines, _))) = scan.lines(path, Instant::now() + 2 * SEARCH_TIME) else { continue };
             let is_hit = |i: usize| found.binary_search_by(|(from, to)| if *to < i { std::cmp::Ordering::Less } else if *from > i { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).is_ok();
             let mut block: Vec<String> = Vec::new();
             let mut last_shown: Option<usize> = None;
@@ -1660,6 +1725,10 @@ pub fn grep(scope: &WorkspaceScope, args: &Value, room: usize, closed: Option<&C
     }
     if scan.timed_out {
         notes.push("(stopped after 30 s: the folder is large; narrow path or glob)".into());
+    }
+    notes.extend(scan.in_part.iter().take(8).cloned());
+    if scan.in_part.len() > 8 {
+        notes.push(format!("(and {} more documents were searched only in part)", scan.in_part.len() - 8));
     }
     if scan.binary > 0 {
         notes.push(format!("(skipped {} binary/unreadable files)", scan.binary));
@@ -1905,6 +1974,46 @@ mod tests {
         let r = full("k4", json!({ "path": "a.bin", "content": "x" }));
         assert!(r.is_error && r.output.contains("not a text file"), "{}", r.output);
         assert!(!full("k4", json!({ "path": "a.bin", "confirm": true })).is_error);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A list open in a spreadsheet, a log its program writes: what cannot be
+    /// read or written now is there all the same.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_somebody_holds_is_neither_new_nor_gone() {
+        let d = tmp();
+        let sc = scope(&d);
+        let c = cx(&sc, "held");
+        let p = d.join("so.txt");
+        let old: String = (1..=200).map(|i| format!("khách {i}\n")).collect();
+        fs::write(&p, &old).unwrap();
+        let write = |text: &str| write_file(&c, &json!({ "path": "so.txt", "content": text }));
+        let edit = |old: &str| edit_file(&c, &json!({ "path": "so.txt", "old_text": old, "new_text": "x" }));
+        let go = || write_file(&c, &json!({ "path": "so.txt", "confirm": true }));
+        // Nobody else may read it.
+        let held = fs::File::open(&p).unwrap();
+        held.lock().unwrap();
+        let r = write("mới\n");
+        assert!(r.is_error && r.output.contains("what it holds now cannot be read: another program has the file open") && r.output.contains("Nothing was written"), "{}", r.output);
+        assert!(edit("khách 7\n").is_error);
+        drop(held);
+        assert_eq!(fs::read_to_string(&p).unwrap(), old);
+        // Free again, the kept text has to ask like any other.
+        let r = go();
+        assert!(r.is_error && r.output.contains("200 lines you have not seen"), "{}", r.output);
+        assert!(!go().is_error);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "mới\n");
+        // Everybody may read it, nobody may write.
+        let held = fs::File::open(&p).unwrap();
+        held.lock_shared().unwrap();
+        let r = write("một dòng dài hơn\n");
+        assert!(r.is_error && r.output.contains("failed to write so.txt: another program has the file open"), "{}", r.output);
+        assert!(edit("mới").is_error);
+        drop(held);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "mới\n");
+        assert!(!go().is_error);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "một dòng dài hơn\n");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -2244,6 +2353,142 @@ mod tests {
         let closed = Closed::of(&crate::rules::parse("## A\nCấm đọc: big.log", "RULES.md")).unwrap();
         let out = super::grep(&sc, &json!({ "pattern": "needle", "path": "big.log" }), 9_000, Some(&closed)).output;
         assert!(out.contains("was not searched: the owner's rules keep it closed"), "{out}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A line that looks like a placeholder may be meant: one word is enough.
+    #[test]
+    fn a_line_like_a_placeholder_can_be_insisted_on() {
+        let d = tmp();
+        let sc = scope(&d);
+        let reader = uuid::Uuid::new_v4().to_string();
+        let c = cx(&sc, &reader);
+        let old: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+        let text = "# ghi chú\n# Phần còn lại giữ nguyên...\n";
+        fs::write(d.join("long.txt"), &old).unwrap();
+        for (f, questions) in [("new.txt", 1), ("long.txt", 2)] {
+            let mut r = write_file(&c, &json!({ "path": f, "content": text }));
+            assert!(r.is_error && r.output.contains("placeholder line `# Phần còn lại giữ nguyên...`") && r.output.contains("\"confirm\":true"), "{}", r.output);
+            for _ in 1..questions {
+                // That lines nobody has seen would go is a question of its own.
+                r = write_file(&c, &json!({ "path": f, "confirm": true }));
+                assert!(r.is_error && r.output.contains("100 lines you have not seen"), "{}", r.output);
+            }
+            assert!(!write_file(&c, &json!({ "path": f, "confirm": true })).is_error);
+            assert_eq!(fs::read_to_string(d.join(f)).unwrap(), text);
+        }
+        // Prices and rules of a shop are no placeholders.
+        let r = write_file(&c, &json!({ "path": "shop.md", "content": "- Không đổi trả hàng giảm giá, hàng khuyến mãi...\n* Giữ nguyên giá cho khách quen…\n" }));
+        assert!(!r.is_error, "{}", r.output);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// `BM` begins a picture, and the number of many a form.
+    #[test]
+    fn a_text_that_begins_like_a_picture_is_a_text() {
+        let dir = tmp();
+        let sc = scope(&dir);
+        let c = cx(&sc, "bm");
+        let text = "BM01/QT-05: Phiếu đề nghị thanh toán;Số tiền\nBM02;150000\n";
+        fs::write(dir.join("bm.csv"), text).unwrap();
+        let mut picture = b"BM\x3a\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0".to_vec();
+        picture.resize(58, 0);
+        fs::write(dir.join("it's.bmp"), &picture).unwrap();
+        assert_eq!((detect_image_mime(text.as_bytes()), detect_image_mime(&picture), detect_image_mime(b"BM")), (None, Some("image/bmp"), None));
+        let r = read_file(&c, &json!({ "path": "bm.csv" }));
+        assert!(r.images.is_empty() && r.output.starts_with("1| BM01/QT-05: Phiếu đề nghị"), "{}", r.output);
+        assert!(grep(&sc, &json!({ "pattern": "150000" })).output.contains("bm.csv:2"));
+        // A real one is no picture for a model either.
+        let r = read_file(&c, &json!({ "path": "it's.bmp" }));
+        assert!(r.is_error && r.images.is_empty() && r.output.contains("it''s.bmp.png'"), "{}", r.output);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A picture written into a page: whoever saw the beginning of that line
+    /// does not know what it replaces.
+    #[test]
+    fn a_line_shown_in_part_was_not_seen() {
+        let dir = tmp();
+        let sc = scope(&dir);
+        let reader = uuid::Uuid::new_v4().to_string();
+        let c = cx(&sc, &reader);
+        let page = format!("<p>đầu</p>\n<img src=\"data:image/png;base64,{}\">\n<p>cuối</p>\n", "A".repeat(24_000));
+        fs::write(dir.join("page.html"), &page).unwrap();
+        assert!(read_file(&c, &json!({ "path": "page.html" })).output.contains("more characters in this line]"));
+        let write = |args: Value| write_file(&c, &args);
+        let r = write(json!({ "path": "page.html", "content": "<p>mới</p>\n" }));
+        assert!(r.is_error && r.output.contains("1 lines you have not seen would be gone:\n2| <img src="), "{}", r.output);
+        assert_eq!(fs::read_to_string(dir.join("page.html")).unwrap(), page);
+        assert!(!write(json!({ "path": "page.html", "confirm": true })).is_error);
+        // An edit leaves it alone, and a page without such a line needs no question.
+        fs::write(dir.join("b.html"), &page).unwrap();
+        read_file(&c, &json!({ "path": "b.html" }));
+        assert!(!edit_file(&c, &json!({ "path": "b.html", "old_text": "đầu", "new_text": "ĐẦU" })).is_error);
+        assert!(write(json!({ "path": "b.html", "content": "x\n" })).is_error);
+        fs::write(dir.join("c.html"), "<p>dòng</p>\n".repeat(200)).unwrap();
+        read_file(&c, &json!({ "path": "c.html" }));
+        let r = write(json!({ "path": "c.html", "content": "x\n" }));
+        assert!(!r.is_error && !r.output.contains("gone"), "{}", r.output);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Windows PowerShell reads a script without the mark in an old code page,
+    /// where the letters of `Đồng` hold a quotation mark.
+    #[test]
+    fn a_script_gets_its_mark_with_its_first_accent() {
+        let dir = tmp();
+        let sc = scope(&dir);
+        let reader = uuid::Uuid::new_v4().to_string();
+        let c = cx(&sc, &reader);
+        let marked = |f: &str| fs::read(dir.join(f)).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]);
+        for f in ["a.ps1", "b.ps1", "c.ps1", "d.py"] {
+            fs::write(dir.join(f), "Write-Host \"Total\"\r\n").unwrap();
+            read_file(&c, &json!({ "path": f }));
+        }
+        let new = "Write-Host \"Đồng bộ xong: $n\"";
+        for f in ["a.ps1", "d.py"] {
+            let r = edit_file(&c, &json!({ "path": f, "old_text": "Write-Host \"Total\"", "new_text": new }));
+            assert!(!r.is_error && fs::read_to_string(dir.join(f)).unwrap().ends_with(&format!("{new}\r\n")), "{}", r.output);
+        }
+        assert!(!write_file(&c, &json!({ "path": "b.ps1", "content": format!("{new}\n") })).is_error);
+        assert!(!edit_file(&c, &json!({ "path": "c.ps1", "old_text": "Total", "new_text": "Sum" })).is_error);
+        assert_eq!(["a.ps1", "b.ps1", "c.ps1", "d.py"].map(marked), [true, true, false, false]);
+        // What was written is what the conversation knows.
+        let r = edit_file(&c, &json!({ "path": "a.ps1", "old_text": "xong", "new_text": "rồi" }));
+        assert!(!r.is_error && !r.output.contains("those changes are kept") && marked("a.ps1"), "{}", r.output);
+        let edits = json!([{ "path": "e.ps1", "action": "create", "new_text": "$n = 1\n" }, { "path": "e.ps1", "action": "append", "new_text": format!("{new}\n") }]);
+        let r = super::super::patch::apply_patch(&c, &json!({ "edits": edits }));
+        assert!(!r.is_error && marked("e.ps1"), "{}", r.output);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A search in a long PDF says how far it came.
+    #[test]
+    fn a_long_pdf_is_not_said_to_be_searched_when_it_was_not() {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let dir = tmp();
+        let sc = scope(&dir);
+        let mut doc = Document::with_version("1.5");
+        let root = doc.new_object_id();
+        let font = dictionary! { "F1" => dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" } };
+        let mut kids: Vec<Object> = Vec::new();
+        for n in 1..=105 {
+            let draws = format!("BT /F1 12 Tf 72 700 Td (page {n}{}) Tj ET", if n == 104 { " needle" } else { "" });
+            let content = doc.add_object(Stream::new(dictionary! {}, draws.into_bytes()));
+            kids.push(doc.add_object(dictionary! { "Type" => "Page", "Parent" => root, "Contents" => content }).into());
+        }
+        doc.objects.insert(root, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 105, "Resources" => dictionary! { "Font" => font } }));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => root });
+        doc.trailer.set("Root", catalog);
+        doc.save(dir.join("long.pdf")).unwrap();
+        let ask = |args: Value| grep(&sc, &args).output;
+        let some = ask(json!({ "pattern": "needle", "glob": "*.pdf" }));
+        assert!(some.starts_with("No matches found") && some.contains("(long.pdf: only pages 1-100 of 105 were searched; pages='101-105' goes on)"), "{some}");
+        assert!(ask(json!({ "pattern": "page 7$", "glob": "*.pdf" })).contains("only pages 1-100 of 105"), "with a match there may be more, too");
+        for args in [json!({ "pattern": "needle", "path": "long.pdf" }), json!({ "pattern": "needle", "glob": "*.pdf", "pages": "101-105" })] {
+            let out = ask(args.clone());
+            assert!(out.contains("[page=104,line=1]") && !out.contains("were searched"), "{args}: {out}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

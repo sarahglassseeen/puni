@@ -97,6 +97,12 @@ pub trait Host: Send + Sync {
     async fn asks(&self, _name: &str, _args: &Value) -> Option<crate::rules::proof::Question> {
         None
     }
+    /// The user has let a question of this turn run out: whoever was there has
+    /// left, and nothing waits for an answer again.
+    fn is_away(&self) -> bool {
+        false
+    }
+    fn went_away(&self) {}
     /// The result without what the owner's rules keep closed; `None`: as it is.
     fn screen(&self, _name: &str, _output: &str) -> Option<String> {
         None
@@ -259,17 +265,47 @@ async fn admit(w: &Worker<'_>, host: &dyn Host, p: &Prepared, cancel: &watch::Re
         (Decision::Ask { why, .. }, Some(q)) => Some((format!("{}. {why}", q.why).trim_end_matches([' ', '.']).to_string(), Vec::new())),
     };
     if let Some((why, remember)) = &question {
-        approval::ask(w.state, w.chat_id, w.session_key, &p.name, &p.args, why, remember, cancel.clone()).await?;
+        // (Not run instead: he chose to be asked.)
+        if host.is_away() {
+            return Err("Error: not run: this needs the user's permission, and they did not answer the last question. Do not try to reach the same result another way. Go on with what needs no permission, and say at the end what is waiting for the user.".into());
+        }
+        if let Err(text) = approval::ask(w.state, w.chat_id, w.session_key, &p.name, &p.args, why, remember, cancel.clone()).await {
+            if text.starts_with(approval::NOBODY_ANSWERED) {
+                host.went_away();
+            }
+            return Err(text);
+        }
     }
     // Keep the old content of files this call will change, for /rewind.
     if w.cfg.tools.coding.checkpoints && !w.temporary && matches!(p.name.as_str(), "write_file" | "edit_file" | "apply_patch") {
         let files = crate::coding::checkpoint::paths_for(&p.name, &p.args, w.scope);
-        let _ = crate::coding::checkpoint::save(w.session_key, w.turn_id, w.prompt, &files);
+        let (chat, turn, prompt) = (w.session_key.to_string(), w.turn_id.to_string(), w.prompt.to_string());
+        // (It waits a moment for a file somebody holds.)
+        let saved = tokio::task::spawn_blocking(move || crate::coding::checkpoint::save(&chat, &turn, &prompt, &files)).await;
+        if let Some(why) = without_a_copy(w.reader, p, &saved.ok().and_then(Result::ok).unwrap_or_default()) {
+            return Err(why);
+        }
     }
     Ok(question.is_some())
 }
 
-async fn run_one(w: &Worker<'_>, host: &dyn Host, id: &str, p: &Prepared, cancel: &watch::Receiver<bool>) -> Done {
+/// Why a file that is there but could not be copied is not changed: whoever
+/// holds it may let go right now, and then what it held would be gone for good.
+/// (A patch goes on: it finds the file shut itself, and changes the others.)
+fn without_a_copy(reader: &str, p: &Prepared, missed: &[(PathBuf, std::io::Error)]) -> Option<String> {
+    let (path, e) = missed.first().filter(|_| p.name != "apply_patch")?;
+    let mut said = format!("Error: {} was not changed: what it holds now cannot be read: {}", crate::workspaces::clean_win_path(path), crate::tools::text_file::explain(e));
+    // Nobody has to write the text again.
+    if let Some(text) = p.args.get("content").and_then(Value::as_str).filter(|_| p.name == "write_file") {
+        crate::tools::file_state::keep_refused(reader, path, text.to_string(), 0);
+        said.push_str(&format!(". Your text is kept: to try again, call write_file with {} and no content.", json!({ "path": p.args["path"], "confirm": true })));
+    }
+    Some(said)
+}
+
+/// Runs one call. The second: the session of its command when that was waited
+/// for and still runs.
+async fn run_one(w: &Worker<'_>, host: &dyn Host, id: &str, p: &Prepared, cancel: &watch::Receiver<bool>) -> (Done, Option<String>) {
     host.started(id, &p.name, &p.args).await;
     let cx = ToolCtx {
         state: w.state,
@@ -317,7 +353,69 @@ async fn run_one(w: &Worker<'_>, host: &dyn Host, id: &str, p: &Prepared, cancel
     }
     let done = Done { id: id.to_string(), name: p.name.clone(), args: p.args.clone(), output: r.output, is_error: r.is_error, ran: true, images: r.images, file_edits: r.file_edits, touched: r.touched, told: r.told };
     host.finished(&done).await;
-    done
+    (done, r.goes_on)
+}
+
+/// The user has written, and the turn has not read it yet.
+fn has_written(w: &Worker<'_>) -> bool {
+    w.wakes && crate::tools::shell::user_waits(w.state, w.chat_id)
+}
+
+/// Whether a call may run while a command in front of it, which was waited for,
+/// still does: it only looks, waits itself, or has nothing to do with what
+/// commands do. Anything else may need what that command has not done yet
+/// (`npm run build` behind `npm ci`, a commit behind the tests, a file in a
+/// folder that is still being made).
+fn runs_beside(w: &Worker<'_>, p: &Prepared) -> bool {
+    let text = |k: &str| p.args.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
+    match p.name.as_str() {
+        "todo_write" | "memory" => true,
+        // (What is said or asked now may have changed with what he has written.)
+        "ask_user" => !has_written(w),
+        // (A file may be the one the command makes.)
+        "message" => !has_written(w) && p.args.get("media").is_none_or(|m| m.is_null() || m.as_array().is_some_and(Vec::is_empty)),
+        // An agent that changes nothing.
+        "spawn" => !has_written(w) && text("resume").is_empty() && crate::agent_defs::find(&crate::agent_defs::all(std::path::Path::new(&w.scope.project_path), &crate::config::data_dir()), text("agent")).is_some_and(|a| a.read_only),
+        "exec_session" if crate::plan_mode::only_waits(&p.args) => true,
+        name => crate::tools::reads_only(w.state, name, &p.args),
+    }
+}
+
+/// Keeps the text of a whole file that has to wait, so that nobody has to write
+/// it again, and returns the call that takes it. Not where somebody has to see
+/// the text before it is written: a hook, the user, the owner's rules, or the
+/// question whether a line in it stands for text left out.
+async fn kept_text(w: &Worker<'_>, host: &dyn Host, p: &Prepared) -> Option<Value> {
+    let text = p.args.get("content").and_then(Value::as_str).filter(|_| p.name == "write_file")?;
+    let path = crate::workspaces::resolve_file(p.args.get("path")?.as_str()?, w.scope).ok()?;
+    let looked_at = !w.cfg.tools.coding.hooks.pre_tool.is_empty() || host.refuses(&p.name, &p.args).is_some() || !w.runs_unasked(&p.name, &p.args) || crate::tools::edit_match::omission(text, "", "").is_some();
+    if looked_at || host.vetoes(&[(p.name.as_str(), &p.args)]).await.iter().any(Option::is_some) {
+        return None;
+    }
+    crate::tools::file_state::keep_refused(w.reader, &path, text.to_string(), 0);
+    Some(json!({ "path": p.args["path"], "confirm": true }))
+}
+
+/// How the result of a call begins that was not started for that reason.
+const HAS_TO_WAIT: &str = "Not run: the command before this call still runs";
+
+/// `kept`: the call that takes the text of this one ([`kept_text`]).
+fn has_to_wait(w: &Worker<'_>, session: &str, kept: Option<Value>) -> String {
+    let again = match kept {
+        Some(call) => format!("Your text is kept: when that command has ended, call write_file with {call} and no content."),
+        None => "Send it again when that command has ended, or, if that is a server, once it is up.".to_string(),
+    };
+    if has_written(w) {
+        format!("{HAS_TO_WAIT} (session {session}), and the user has written. Read the message first. If this call is still wanted after that: {again}")
+    } else {
+        format!("{HAS_TO_WAIT} (session {session}), and this one may need what it does. {again}")
+    }
+}
+
+/// A call that was not started because a command in front of it still runs:
+/// nothing has failed.
+pub fn waits(d: &Done) -> bool {
+    !d.ran && d.output.starts_with(HAS_TO_WAIT)
 }
 
 /// Runs the calls of one reply (`calls` and `prepared` belong together, see
@@ -326,11 +424,19 @@ async fn run_one(w: &Worker<'_>, host: &dyn Host, id: &str, p: &Prepared, cancel
 /// wrote (`push.sh`, a script in package.json) or switched (`git switch main`)
 /// decides what it means.
 pub async fn run_round(w: &Worker<'_>, host: &dyn Host, calls: &[ToolCall], prepared: &[Prepared], cancel: &watch::Receiver<bool>) -> Vec<Done> {
-    // Agents run side by side as well: that is what they are for.
-    let looks = |p: &Prepared| p.error.is_none() && (p.name == "spawn" || crate::tools::reads_only(w.state, &p.name, &p.args));
+    // A command of this reply that was waited for and still runs.
+    let mut unfinished: Option<String> = None;
     let mut out: Vec<Done> = Vec::with_capacity(calls.len());
     let mut i = 0;
     while i < calls.len() {
+        if let Some(session) = unfinished.as_ref().filter(|_| !*cancel.borrow() && prepared[i].error.is_none() && !runs_beside(w, &prepared[i])) {
+            let kept = kept_text(w, host, &prepared[i]).await;
+            out.push(not_run(&calls[i].id, &prepared[i], has_to_wait(w, session, kept)));
+            i += 1;
+            continue;
+        }
+        // Agents run side by side as well: that is what they are for.
+        let looks = |p: &Prepared| p.error.is_none() && (p.name == "spawn" && (unfinished.is_none() || runs_beside(w, p)) || crate::tools::reads_only(w.state, &p.name, &p.args));
         // A run of calls that only look, or one call of any other kind.
         let mut end = i + 1;
         if looks(&prepared[i]) {
@@ -376,11 +482,14 @@ pub async fn run_round(w: &Worker<'_>, host: &dyn Host, calls: &[ToolCall], prep
         }
         let now = host.rules().await;
         let w = &Worker { guard: now.as_ref().map_or(w.guard, |g| (**g).as_ref()), ..*w };
-        let ran: Vec<(usize, Done)> = futures_util::stream::iter(ready.into_iter().map(|k| async move { (k, run_one(w, host, &calls[k].id, &prepared[k], cancel).await) }))
+        let ran: Vec<(usize, (Done, Option<String>))> = futures_util::stream::iter(ready.into_iter().map(|k| async move { (k, run_one(w, host, &calls[k].id, &prepared[k], cancel).await) }))
             .buffered(AT_ONCE)
             .collect()
             .await;
-        settled.extend(ran);
+        for (k, (done, goes_on)) in ran {
+            unfinished = goes_on.or(unfinished);
+            settled.push((k, done));
+        }
         settled.sort_by_key(|(k, _)| *k);
         out.extend(settled.into_iter().map(|(_, d)| d));
         i = end;
@@ -418,7 +527,7 @@ pub fn result_message_as(d: &Done, name: &str) -> Value {
 mod tests {
     use super::*;
     use crate::db::DbStore;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -427,6 +536,9 @@ mod tests {
         now: AtomicUsize,
         most: AtomicUsize,
         began: Arc<Mutex<Option<Instant>>>,
+        away: AtomicBool,
+        /// Files may be written.
+        writes: bool,
     }
 
     #[async_trait::async_trait]
@@ -443,10 +555,16 @@ mod tests {
             self.most.fetch_max(n, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(80))).await;
             self.now.fetch_sub(1, Ordering::SeqCst);
-            Some(crate::tools::ok(format!("{name} {}", args["n"])))
+            Some(ToolExecutionResult { goes_on: args["still_runs_in"].as_str().map(str::to_string), ..crate::tools::ok(format!("{name} {}", args["n"])) })
+        }
+        fn is_away(&self) -> bool {
+            self.away.load(Ordering::SeqCst)
+        }
+        fn went_away(&self) {
+            self.away.store(true, Ordering::SeqCst);
         }
         fn refuses(&self, name: &str, _args: &Value) -> Option<String> {
-            (name == "write_file").then(|| "not while planning".to_string())
+            (name == "write_file" && !self.writes).then(|| "not while planning".to_string())
         }
     }
 
@@ -518,19 +636,23 @@ mod tests {
         (AppState::new(cfg, DbStore::open(&root.join("s.sqlite3")).unwrap()), root)
     }
 
-    async fn run(state: &Arc<AppState>, t: &Tester, mut calls: Vec<ToolCall>, cancel: &watch::Receiver<bool>) -> (Vec<Done>, Vec<ToolCall>) {
+    async fn run(state: &Arc<AppState>, t: &Tester, calls: Vec<ToolCall>, cancel: &watch::Receiver<bool>) -> (Vec<Done>, Vec<ToolCall>) {
+        run_for(state, t, calls, cancel, false).await
+    }
+
+    async fn run_for(state: &Arc<AppState>, t: &Tester, mut calls: Vec<ToolCall>, cancel: &watch::Receiver<bool>, can_ask: bool) -> (Vec<Done>, Vec<ToolCall>) {
         let cfg = state.config.read().await.clone();
         let scope = WorkspaceScope::from_default(&cfg);
         let tools = crate::tools::tool_definitions_for_scope(state, &cfg, Some(&scope)).await;
         // (Temporary: checkpoints would go to the data folder of whoever runs the tests.)
-        let w = Worker { state, cfg: &cfg, scope: &scope, session_key: "websocket:t", chat_id: "t", turn_id: "t1", prompt: "", reader: "websocket:t", tools: &tools, guard: None, can_ask: false, temporary: true, wakes: false, round_chars: 100_000 };
+        let w = Worker { state, cfg: &cfg, scope: &scope, session_key: "websocket:t", chat_id: "t", turn_id: "t1", prompt: "", reader: "websocket:t", tools: &tools, guard: None, can_ask, temporary: true, wakes: false, round_chars: 100_000 };
         let prepared = prepare(&tools, &[], &mut calls, false);
         *t.began.lock().unwrap() = Some(Instant::now());
         (run_round(&w, t, &calls, &prepared, cancel).await, calls)
     }
 
     fn tester() -> Tester {
-        Tester { log: Default::default(), now: AtomicUsize::new(0), most: AtomicUsize::new(0), began: Default::default() }
+        Tester { log: Default::default(), now: AtomicUsize::new(0), most: AtomicUsize::new(0), began: Default::default(), away: AtomicBool::new(false), writes: false }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -555,6 +677,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// `npm run build` behind an `npm ci` that takes longer than anybody waits:
+    /// it is not started beside it. What only looks still runs.
+    #[tokio::test]
+    async fn what_may_need_a_command_waits_for_its_end() {
+        let (state, root) = setup();
+        let t = tester();
+        let (_keep, cancel) = watch::channel(false);
+        let edit = |id: &str| call(id, "edit_file", json!({"path": "a", "old_text": "x", "new_text": "y", "ms": 1}));
+        let calls = vec![
+            edit("1"),
+            call("2", "exec", json!({"command": "npm ci", "still_runs_in": "exec-1", "ms": 1})),
+            call("3", "exec", json!({"command": "npm run build", "ms": 1})),
+            call("4", "read_file", json!({"path": "a", "ms": 1})),
+            call("5", "spawn", json!({"task": "Tidy up the whole folder.", "ms": 1})),
+            call("6", "exec_session", json!({"session_id": "exec-9", "until_exit": true, "ms": 1})),
+            edit("7"),
+            // These have nothing to do with it, unless they send what it makes.
+            call("8", "todo_write", json!({"todos": [{"content": "Install", "status": "in_progress"}], "ms": 1})),
+            call("9", "message", json!({"content": "Đang cài.", "ms": 1})),
+            call("10", "message", json!({"content": "Đây.", "media": ["dist/a.zip"], "ms": 1})),
+            call("11", "spawn", json!({"task": "Find out where the port is set.", "agent": "explore", "ms": 1})),
+        ];
+        let (done, _) = run(&state, &t, calls, &cancel).await;
+        assert_eq!(done.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"], "every call has its result");
+        assert_eq!(done.iter().map(|d| d.ran).collect::<Vec<_>>(), [true, true, false, true, false, true, false, true, true, false, true]);
+        for d in done.iter().filter(|d| !d.ran) {
+            assert!(waits(d) && d.is_error && d.output.contains("exec-1"), "{}", d.output);
+        }
+        assert!(!waits(&done[1]));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A whole file is long: held back, it need not be written again.
+    #[tokio::test]
+    async fn a_file_that_has_to_wait_is_not_written_twice() {
+        let (state, root) = setup();
+        let t = Tester { writes: true, ..tester() };
+        let (_keep, cancel) = watch::channel(false);
+        let write = |id: &str, path: &str, content: &str| call(id, "write_file", json!({"path": path, "content": content}));
+        let calls = vec![call("1", "exec", json!({"command": "npm create vite@latest", "still_runs_in": "exec-1", "ms": 1})), write("2", "a.js", "let a;"), write("3", "b.js", "// ... rest of the code"), call("4", "exec", json!({"command": "npm run build"}))];
+        let (done, _) = run(&state, &t, calls, &cancel).await;
+        assert!(done[1..].iter().all(waits), "{}", done[1].output);
+        assert!(done[1].output.contains(r#"call write_file with {"confirm":true,"path":"a.js"} and no content"#), "{}", done[1].output);
+        // (Whether that line is meant is asked when the call comes again.)
+        assert!(done[2].output.contains("Send it again") && done[3].output.contains("Send it again"));
+        let scope = WorkspaceScope::from_default(&*state.config.read().await);
+        let kept = |path: &str| crate::tools::file_state::take_refused("websocket:t", &crate::workspaces::resolve_file(path, &scope).unwrap());
+        assert_eq!((kept("a.js"), kept("b.js")), (Some(("let a;".to_string(), 0)), None));
+        // The user wants to see every change before it is made.
+        state.config.write().await.tools.coding.approval = "ask".into();
+        let calls = vec![call("1", "read_file", json!({"path": "a", "still_runs_in": "exec-1", "ms": 1})), write("2", "a.js", "let a;")];
+        let (done, _) = run_for(&state, &t, calls, &cancel, true).await;
+        assert!(waits(&done[1]) && done[1].output.contains("Send it again") && kept("a.js").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Who does not answer one question is not waited for at the next one, and
+    /// what he wanted to be asked about does not run without him either.
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_twice_for_a_user_who_has_left() {
+        let (state, root) = setup();
+        state.config.write().await.tools.coding.approval = "ask".into();
+        let t = tester();
+        let (_keep, cancel) = watch::channel(false);
+        let edit = |id: &str| call(id, "edit_file", json!({"path": "a", "old_text": "x", "new_text": "y"}));
+        let from = tokio::time::Instant::now();
+        let (done, _) = run_for(&state, &t, vec![edit("1"), edit("2"), call("3", "read_file", json!({"path": "a"}))], &cancel, true).await;
+        assert!(from.elapsed() < Duration::from_secs(700), "one wait of ten minutes: {:?}", from.elapsed());
+        assert!(!done[0].ran && done[0].output.starts_with(approval::NOBODY_ANSWERED), "{}", done[0].output);
+        assert!(!done[1].ran && done[1].output.contains("needs the user's permission"), "{}", done[1].output);
+        assert!(done[2].ran && approval::pending("t").is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn refused_and_unreadable_calls_get_an_answer() {
         let (state, root) = setup();
@@ -570,6 +766,19 @@ mod tests {
         assert_eq!((calls[1].name.as_str(), calls[1].arguments.as_str()), ("exec", "{\"command\":\"dir\"}"));
         assert!(done[2].is_error && !done[2].ran && calls[2].name == "no_such_tool_");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_copied_is_not_changed() {
+        let missed = [(PathBuf::from("C:/ws/so.txt"), std::io::Error::from_raw_os_error(33))];
+        let reader = uuid::Uuid::new_v4().to_string();
+        let p = |name: &str, args: Value| Prepared { name: name.into(), args, error: None };
+        let write = p("write_file", json!({ "path": "so.txt", "content": "mới" }));
+        let why = without_a_copy(&reader, &write, &missed).unwrap();
+        assert!(why.starts_with("Error: ") && why.contains("so.txt was not changed") && why.contains("Your text is kept"), "{why}");
+        assert_eq!(crate::tools::file_state::take_refused(&reader, &missed[0].0), Some(("mới".to_string(), 0)));
+        assert!(without_a_copy(&reader, &p("edit_file", json!({ "path": "so.txt" })), &missed).is_some());
+        assert!(without_a_copy(&reader, &p("apply_patch", json!({})), &missed).is_none() && without_a_copy(&reader, &write, &[]).is_none());
     }
 
     #[tokio::test]

@@ -343,12 +343,29 @@ fn folders_take_what_lies_in_them_along() {
 #[test]
 fn a_link_leads_to_the_same_files() {
     let d = shop("links");
+    let join = |link: &Path, to: &Path| {
+        let mut made = std::process::Command::new("cmd");
+        crate::proc::hide_std(&mut made);
+        assert!(made.args(["/c", "mklink", "/J"]).arg(link).arg(to).output().unwrap().status.success());
+    };
     std::fs::create_dir_all(d.0.join("tam")).unwrap();
     let link = d.0.join("tam").join("j");
-    let mut made = std::process::Command::new("cmd");
-    crate::proc::hide_std(&mut made);
-    assert!(made.args(["/c", "mklink", "/J"]).arg(&link).arg(d.0.join("KeToan")).output().unwrap().status.success());
+    join(&link, &d.0.join("KeToan"));
     d.bash("## A\nCấm sửa: KeToan/**", &["rm tam/j/so.csv", "rm tam/*/so.csv", "rm tam/*/*.csv", "echo x > tam/j/neu.csv", "sed -i s/a/b/ tam/*/so.csv"], &["cat tam/*/so.csv", "echo x > tam/neu.csv"]);
+    let _ = std::fs::remove_dir(link);
+    // The closed folder is itself one to a folder elsewhere, with another name.
+    let books = Dir::new("nam-2026");
+    books.write("gia.csv", "1");
+    let link = d.0.join("SoSach");
+    join(&link, &books.0);
+    let there = books.0.to_string_lossy().replace('\\', "/");
+    let rule = "## A\nKhông sửa thư mục SoSach.";
+    let direct = [format!("rm -rf {there}"), format!("echo x > {there}/gia.csv")];
+    d.bash(rule, &["echo x > SoSach/gia.csv", "echo x > SoSach/neu.csv", "cp a.txt SoSach/gia.csv", "rm -rf SoSach/gia.csv", "rm -rf SoSach", &direct[0], &direct[1]], &["cat SoSach/gia.csv", "cp SoSach/gia.csv a.txt", "echo x > a.txt"]);
+    let write = |f: &str| veto(&parse(rule, "RULES.md"), "write_file", &json!({ "path": f, "content": "x" }), &d.scope()).is_some();
+    assert!(write("SoSach/gia.csv") && write("SoSach/neu.csv") && !write("a.txt"));
+    d.bash("## A\nCấm đọc: SoSach/**", &["cat SoSach/gia.csv"], &["cat a.txt"]);
+    assert!(actions::may_be(&d.0.join("SoSach/gia.csv"), "SoSach/**") && !actions::may_be(&d.0.join("SoSach/../a.txt"), "SoSach/**"));
     let _ = std::fs::remove_dir(link);
 }
 

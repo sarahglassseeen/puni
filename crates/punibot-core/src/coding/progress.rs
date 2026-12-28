@@ -4,13 +4,16 @@
 //!
 //! A turn has `base` rounds. A round that brings something new (a file changed,
 //! a result not seen before) costs none of them, up to `most` rounds in all;
-//! a round that brings nothing eats one. So long work is not cut off in the
-//! middle, and a turn that goes in circles ends early.
+//! a round that brings nothing eats one, and so does a failure, unless it is the
+//! next one of somebody who mends: a command that fails otherwise than before,
+//! after files were changed. So long work is not cut off in the middle, and a
+//! turn that goes in circles ends early.
 
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 
 pub struct CallOutcome<'a> {
     pub name: &'a str,
@@ -29,6 +32,12 @@ pub enum Verdict {
     Nudge(String),
     /// No more tools: the model has to answer now, and why.
     Stop(String),
+}
+
+/// What a [`Verdict::Stop`] has found, without its order to answer now: for a
+/// model that goes on because the user has said something new.
+pub fn finding(stop: &str) -> &str {
+    stop.split("Do not call tools any more").next().unwrap_or(stop).trim_end()
 }
 
 /// The same call with the same result: first word, plain word, the end.
@@ -57,6 +66,7 @@ struct Call {
     after_edits: u32,
     round: u32,
     edits: u32,
+    changes: u32,
 }
 
 pub struct Ledger {
@@ -68,6 +78,10 @@ pub struct Ledger {
     flat: u32,
     /// How often files were changed.
     edits: u32,
+    /// The same with every call that may have changed some ([`may_change`]).
+    changes: u32,
+    /// `changes` when a command failed last.
+    failed_at: u32,
     calls: HashMap<u64, Call>,
     results: HashSet<u64>,
     /// Every result since the user's message, also those that were cut away.
@@ -152,6 +166,42 @@ fn shown(name: &str, args: &Value) -> String {
     format!("{name}({a})")
 }
 
+/// A build, a type check or a test run that ended well.
+fn passed_check(c: &CallOutcome) -> bool {
+    !c.is_error && c.name == "exec" && c.args.get("command").and_then(Value::as_str).is_some_and(super::check_commands::is_check_command)
+}
+
+/// Whether a call may have changed files although nobody saw one change: a
+/// command is watched only at the files the model has opened, a helper not at
+/// all. So `sed -i` or a script behind a look with `cat` is an edit as well.
+fn may_change(c: &CallOutcome) -> bool {
+    if matches!(c.name, "coding_agent" | "spawn") {
+        return !c.is_error;
+    }
+    let text = |k: &str| c.args.get(k).and_then(Value::as_str);
+    let Some(command) = text("command").filter(|_| c.name == "exec") else { return false };
+    let does_more = || !super::check_commands::is_check_command(command) && !super::approval::is_read_only_command(command, text("shell"));
+    !c.is_error && does_more() || writes_source(command, text("shell"))
+}
+
+/// Whether a command line itself writes a file of the kind people work on. In
+/// `sed -i … && cargo test` that has been done, however the test ends; where the
+/// output of a test goes to a log, nothing was changed.
+fn writes_source(command: &str, shell: Option<&str>) -> bool {
+    use super::command_files::{effects, Effect, Role};
+    let dialect = crate::tools::shell_pick::pick(command, shell).map_or(super::command_risk::Dialect::PowerShell, |p| p.dialect());
+    // (Any folder will do: only the names count.)
+    let here = Some(Path::new(r"C:\-"));
+    let source = |e: &Effect| matches!(e.role, Role::Writes | Role::Moves | Role::Deletes) && super::code_search::is_source(&e.path);
+    super::command_runs::runs(command, dialect, here).iter().any(|r| effects(r, here).iter().any(source))
+}
+
+/// Whether the same answer after every edit is as it should be: a check that
+/// passes, a command that prints nothing, a look at what nobody has changed.
+fn may_stay_the_same(c: &CallOutcome) -> bool {
+    !c.is_error && (c.output.starts_with("(no output)") || (LOOKING.contains(&c.name) && c.name != "web_fetch") || passed_check(c))
+}
+
 /// How loud: 0 nothing, 1 first word, 2 plain word, 3 the end.
 fn level(n: u32, at: (u32, u32, u32)) -> u8 {
     match n {
@@ -173,6 +223,8 @@ impl Ledger {
             eaten: 0,
             flat: 0,
             edits: 0,
+            changes: 0,
+            failed_at: 0,
             calls: HashMap::new(),
             results: HashSet::new(),
             ever: HashSet::new(),
@@ -184,8 +236,7 @@ impl Ledger {
 
     /// The user said something, or a check sent the model back to work.
     pub fn new_input(&mut self) {
-        let edits = self.edits;
-        *self = Ledger { most: self.most, edits, ..Ledger::new(self.base, true) };
+        *self = Ledger { most: self.most, edits: self.edits, changes: self.changes, failed_at: self.failed_at, ..Ledger::new(self.base, true) };
     }
 
     /// The older part of the conversation was shortened: what was read there is
@@ -230,6 +281,7 @@ impl Ledger {
         };
         let (mut progress, mut news, mut keeping_books, mut repeated) = (false, false, true, false);
         let mut this_round: HashSet<u64> = HashSet::new();
+        let mut failed_at = self.failed_at;
         for c in calls {
             let args = canonical(c.args);
             let key = hash(&[c.name, &args]);
@@ -241,27 +293,38 @@ impl Ledger {
             let new_result = self.results.insert(result);
             self.fresh |= self.ever.insert(result) || c.changed_files;
             let new_call = !self.calls.contains_key(&key);
+            // Small steps with the same check behind each are work, too.
+            let checked = self.calls.get(&key).is_some_and(|e| e.changes != self.changes) && passed_check(c);
             if c.changed_files {
                 self.edits += 1;
             }
-            if c.changed_files || (!c.is_error && (new_result || (new_call && !LOOKING.contains(&c.name)))) {
+            if c.changed_files || may_change(c) {
+                self.changes += 1;
+            }
+            // Without an edit in front of it, one more error may as well be a guess.
+            let failed_command = c.is_error && matches!(c.name, "exec" | "exec_session");
+            let mending = failed_command && new_result && self.changes > self.failed_at;
+            if failed_command {
+                failed_at = self.changes;
+            }
+            if c.changed_files || mending || checked || (!c.is_error && (new_result || (new_call && !LOOKING.contains(&c.name)))) {
                 progress = true;
             }
             news |= new_result;
 
             // The same call, the same result.
-            let (round, edits) = (self.used, self.edits);
-            let e = self.calls.entry(key).or_insert(Call { result, same: 0, after_edits: 0, round, edits });
+            let (round, edits, changes) = (self.used, self.edits, self.changes);
+            let e = self.calls.entry(key).or_insert(Call { result, same: 0, after_edits: 0, round, edits, changes });
             if e.result != result {
                 (e.same, e.after_edits) = (0, 0);
             } else if edits != e.edits && !c.changed_files {
-                e.after_edits += 1;
+                e.after_edits = if may_stay_the_same(c) { 0 } else { e.after_edits + 1 };
                 e.same = 0;
-            } else if round - e.round > FORGET_AFTER {
+            } else if checked || round - e.round > FORGET_AFTER {
                 e.same = 0;
             }
             e.same += 1;
-            (e.result, e.round, e.edits) = (result, round, edits);
+            (e.result, e.round, e.edits, e.changes) = (result, round, edits, changes);
             let (same, after_edits) = (e.same, e.after_edits);
             repeated |= same > 1;
             let at = if c.waits { POLLS } else { REPEATS };
@@ -275,12 +338,21 @@ impl Ledger {
                 }
             });
             if after_edits == EDITS_WITHOUT_EFFECT {
-                say(1, &|| format!("{} has given the same result after {after_edits} edits: {}\nYour edits may not reach what runs: another copy of the file, a build that was not made again, a cached result, another cause. Find that out first (print something from the changed place, check which file is loaded) before you edit further.", shown(c.name, c.args), excerpt(c.output)));
+                say(1, &|| {
+                    let what = format!("{} has given the same result after {after_edits} edits: {}", shown(c.name, c.args), excerpt(c.output));
+                    if c.is_error {
+                        format!("{what}\nYour edits may not reach what runs: another copy of the file, a build that was not made again, a cached result, another cause. Find that out first (print something from the changed place, check which file is loaded) before you edit further.")
+                    } else {
+                        format!("{what}\nIf this is what it should say, go on. If your edits were meant to change it, they may not reach what runs: another copy of the file, a build that was not made again, a cached result. Find that out before you edit further.")
+                    }
+                });
             }
 
             // The same error, whatever is tried.
             // A patch of which a part did not fit has written the rest.
-            if c.is_error && !c.changed_files {
+            // The last line of a test run reads the same as long as one test fails:
+            // what tells that somebody gets on is the rest of it.
+            if c.is_error && !c.changed_files && !mending {
                 let n = self.errors.entry(hash(&[c.name, &error_shape(c.output)])).or_insert(0);
                 *n += 1;
                 let n = *n;
@@ -300,6 +372,7 @@ impl Ledger {
                 });
             }
         }
+        self.failed_at = failed_at;
 
         if progress {
             self.flat = 0;
@@ -352,6 +425,11 @@ mod tests {
         l.round(&[CallOutcome { changed_files: true, ..call("edit_file", &json!({ "path": "a.rs", "n": n }), "Edited a.rs") }]);
     }
 
+    /// A command that ends with an error.
+    fn failing(l: &mut Ledger, command: &str, output: &str) -> Verdict {
+        l.round(&[CallOutcome { is_error: true, ..call("exec", &json!({ "command": command }), output) }])
+    }
+
     #[test]
     fn the_same_call_with_the_same_result_is_noticed_and_stopped() {
         let mut l = Ledger::new(40, false);
@@ -367,6 +445,7 @@ mod tests {
                 }
                 Verdict::Stop(t) => {
                     assert!(t.contains("Do not call tools"), "{t}");
+                    assert!(finding(&t).contains("no match") && !finding(&t).contains("Do not call"), "{}", finding(&t));
                     seen.push(100 + i);
                 }
             }
@@ -380,7 +459,7 @@ mod tests {
         for i in 0..20 {
             edit(&mut l, i);
             let out = format!("{} failed", 20 - i);
-            assert_eq!(one(&mut l, "exec", json!({"command": "cargo test"}), &out), Verdict::Ok, "round {i}");
+            assert_eq!(failing(&mut l, "cargo test", &out), Verdict::Ok, "round {i}");
             if l.used() >= 22 {
                 break;
             }
@@ -397,6 +476,41 @@ mod tests {
             one(&mut l, "exec", json!({"command": format!("step {i}")}), "done");
         }
         assert_eq!(l.rounds_left(), 0);
+    }
+
+    /// Test after test is mended. The edits read alike (one line each), and so
+    /// does the end of every run.
+    #[test]
+    fn mending_is_no_circle_although_every_run_still_fails() {
+        let mut l = Ledger::new(40, false);
+        for i in 0..60 {
+            edit(&mut l, i);
+            let out = format!("test result: FAILED. {i} passed; {} failed\n\nerror: test failed, to rerun pass `--lib`\nExit code: 101\nElapsed: 3.{i}s", 300 - i);
+            assert_eq!(failing(&mut l, "cargo test", &out), Verdict::Ok, "run {i}");
+        }
+        assert!(l.rounds_left() > 2, "{}", l.rounds_left());
+        // Several checks behind one edit belong to it, all of them.
+        let mut l = Ledger::new(6, false);
+        for i in 0..9 {
+            edit(&mut l, i);
+            let (args, build, test) = (json!({ "command": "npm run build" }), format!("error TS2322 in line {i}\nExit code: 2"), format!("{i} passed\nExit code: 1"));
+            let test_args = json!({ "command": "npm test" });
+            let v = l.round(&[CallOutcome { is_error: true, ..call("exec", &args, &build) }, CallOutcome { is_error: true, ..call("exec", &test_args, &test) }]);
+            assert_eq!(v, Verdict::Ok, "{i}");
+        }
+        // One failing command after another without an edit is guessing.
+        let mut l = Ledger::new(40, false);
+        for i in 0..40 {
+            failing(&mut l, &format!("try {i}"), &format!("no {} here\nExit code: 1", "x".repeat(i + 1)));
+        }
+        assert_eq!(l.rounds_left(), 0);
+        // And edits after which it fails as before are a circle.
+        let mut l = Ledger::new(40, false);
+        let end = (1..20).find(|i| {
+            edit(&mut l, *i);
+            matches!(failing(&mut l, "cargo test", "3 failed\nerror: test failed\nExit code: 101"), Verdict::Stop(_))
+        });
+        assert_eq!(end, Some(12));
     }
 
     #[test]
@@ -432,12 +546,98 @@ mod tests {
         let mut told = 0;
         for i in 0..7 {
             edit(&mut l, i);
-            if let Verdict::Nudge(t) = one(&mut l, "exec", json!({"command": "pytest"}), "Exit code: 1\nE  assert 2 == 3") {
-                assert!(t.contains("may not reach what runs"), "{t}");
+            if let Verdict::Nudge(t) = failing(&mut l, "pytest", "E  assert 2 == 3\nExit code: 1") {
+                assert!(t.contains("Your edits may not reach what runs"), "{t}");
                 told += 1;
             }
         }
         assert_eq!(told, 1);
+    }
+
+    /// Who opens a file with `cat` and mends it with `sed`, or has a helper do
+    /// it, mends it all the same: only nobody has seen the change.
+    #[test]
+    fn mending_with_commands_and_helpers_is_no_circle_either() {
+        let test = |i: usize| format!("test result: FAILED. {i} passed; {} failed\n\nerror: test failed, to rerun pass `--lib`\nExit code: 101\nElapsed: 3.{i}s", 300 - i);
+        let sed = |i: usize| json!({ "command": format!("sed -i 's/a{i}/b/' src/a.rs") });
+        let edits: [&dyn Fn(&mut Ledger, usize) -> Verdict; 3] = [
+            &|l, i| one(l, "exec", sed(i), "(no output)\nExit code: 0\nElapsed: 0.1s"),
+            &|l, i| one(l, "exec", json!({ "command": format!("python fix.py {i}") }), "(no output)\nExit code: 0"),
+            &|l, i| one(l, "coding_agent", json!({ "agent": "codex", "task": format!("mend test {i}") }), "[Codex finished in 30 s]\n\nDone."),
+        ];
+        for (n, mend) in edits.iter().enumerate() {
+            let mut l = Ledger::new(40, false);
+            for i in 0..60 {
+                assert_eq!(mend(&mut l, i), Verdict::Ok, "way {n}, step {i}");
+                assert_eq!(failing(&mut l, "cargo test", &test(i)), Verdict::Ok, "way {n}, run {i}");
+            }
+            assert!(l.rounds_left() > 2, "way {n}: {}", l.rounds_left());
+        }
+        // Both in one call, and a script that is written and run at once.
+        let mut l = Ledger::new(40, false);
+        for i in 0..60 {
+            assert_eq!(failing(&mut l, &format!("sed -i 's/a{i}/b/' src/a.rs && cargo test"), &test(i)), Verdict::Ok, "{i}");
+        }
+        let mut l = Ledger::new(40, false);
+        for i in 0..60 {
+            assert_eq!(failing(&mut l, &format!("cat > a.py <<'EOF'\nprint({i})\nEOF\npython a.py"), &format!("{i} rows\nValueError: bad row\nExit code: 1")), Verdict::Ok, "{i}");
+        }
+        // Small steps with a check that passes behind each.
+        let mut l = Ledger::new(40, false);
+        for i in 0..45 {
+            assert_eq!(one(&mut l, "exec", sed(i), "(no output)\nExit code: 0"), Verdict::Ok, "{i}");
+            assert_eq!(one(&mut l, "exec", json!({"command": "cargo check --quiet"}), "(no output)\nExit code: 0"), Verdict::Ok, "{i}");
+        }
+        // A look, a check that passed and a log of the output are no edits.
+        for (between, run) in [("cat src/a.rs", "cargo test"), ("cargo check", "cargo test"), ("git status", "cargo test 2>&1 | tee run.log")] {
+            let mut l = Ledger::new(40, false);
+            for i in 0..40 {
+                one(&mut l, "exec", json!({ "command": between }), &format!("text {i}\nExit code: 0"));
+                failing(&mut l, run, &test(i));
+            }
+            assert_eq!(l.rounds_left(), 0, "{between}");
+        }
+        // The same step again and again ends as ever.
+        for (step, failed) in [("python fix.py", true), ("sed -i 's/a/b/' src/a.rs", false)] {
+            let mut l = Ledger::new(40, false);
+            let end = (1..30).find(|_| {
+                let first = one(&mut l, "exec", json!({ "command": step }), "(no output)\nExit code: 0");
+                let then = if failed { failing(&mut l, "cargo test", "3 failed\nerror: test failed\nExit code: 101") } else { one(&mut l, "exec", json!({"command": "cargo check"}), "(no output)\nExit code: 0") };
+                matches!(first, Verdict::Stop(_)) || matches!(then, Verdict::Stop(_))
+            });
+            assert_eq!(end, Some(8), "{step}");
+        }
+        let mut l = Ledger::new(40, false);
+        let both = json!({ "command": "sed -i 's/a/b/' src/a.rs && cargo check" });
+        assert!((0..8).any(|_| matches!(one(&mut l, "exec", both.clone(), "(no output)\nExit code: 0"), Verdict::Stop(_))));
+    }
+
+    /// Small steps with a check behind each: nobody has to look for a fault then.
+    #[test]
+    fn a_check_that_passes_may_always_say_the_same() {
+        let mut l = Ledger::new(40, false);
+        for i in 0..45 {
+            edit(&mut l, i);
+            let out = format!("(no output)\nExit code: 0\nElapsed: {i}.1s");
+            assert_eq!(one(&mut l, "exec", json!({"command": "cargo check --quiet"}), &out), Verdict::Ok, "{i}");
+        }
+        let mut l = Ledger::new(40, false);
+        for i in 0..8 {
+            edit(&mut l, i);
+            assert_eq!(one(&mut l, "exec", json!({"command": "pytest -q"}), &format!("12 passed in 0.{i}s\nExit code: 0")), Verdict::Ok, "{i}");
+            assert_eq!(one(&mut l, "exec", json!({"command": "rm -rf out"}), "(no output)\nExit code: 0"), Verdict::Ok, "{i}");
+            assert_eq!(one(&mut l, "read_file", json!({"path": "other.rs"}), "text"), Verdict::Ok, "{i}");
+        }
+        // A program that goes on printing the wrong thing is worth a word.
+        let mut l = Ledger::new(40, false);
+        let mut told = Vec::new();
+        for i in 0..7 {
+            edit(&mut l, i);
+            if let Verdict::Nudge(t) = one(&mut l, "exec", json!({"command": "node app.js"}), "total: 0\nExit code: 0") {
+                told.push(t);
+            }
+        }
+        assert!(told.len() == 1 && told[0].contains("may not reach what runs") && told[0].contains("If this is what it should say, go on"), "{told:?}");
     }
 
     #[test]
@@ -482,7 +682,8 @@ mod tests {
         for i in 1..=14 {
             match one(&mut l, if i % 2 == 0 { "rg" } else { "grep" }, json!({"pattern": format!("p{i}")}), "No matches found") {
                 Verdict::Nudge(_) => said.push(i),
-                Verdict::Stop(_) => {
+                Verdict::Stop(t) => {
+                    assert!(finding(&t).ends_with("had not seen before."), "{}", finding(&t));
                     said.push(100 + i);
                     break;
                 }

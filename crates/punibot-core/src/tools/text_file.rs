@@ -1,11 +1,12 @@
 //! Text files as they are on disk: their encoding survives an edit, new files
-//! get the one Windows programs expect, and a file another program holds for a
-//! moment (virus scanner, editor) is tried again.
+//! get the one Windows programs expect, a file another program holds for a
+//! moment (virus scanner, editor) is tried again, and a write that fails leaves
+//! what was there.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
@@ -162,6 +163,13 @@ pub fn encoding_for_new(path: &Path, text: &str) -> Encoding {
     }
 }
 
+/// Encoding for the `new` text of a file that held `old` in `enc`: with its
+/// first accent such a script needs the mark, too. One that had accents without
+/// it stays as it is, for PowerShell 7 reads it so.
+pub fn encoding_after(path: &Path, old: &str, enc: Encoding, new: &str) -> Encoding {
+    if enc == Encoding::Utf8 && old.is_ascii() { encoding_for_new(path, new) } else { enc }
+}
+
 /// `text` with the line breaks a new file of this kind needs (`cmd.exe`
 /// misreads labels in batch files with bare LF).
 pub fn breaks_for_new(path: &Path, text: &str) -> String {
@@ -197,13 +205,108 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     patient(|| fs::read(path))
 }
 
+/// What a file holds; `None` only when there is none. One that is there and
+/// cannot be read is an error: taken for a new file, it would be written over.
+pub fn read_if_there(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    }
+}
+
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    put(path, bytes, None, true)
+}
+
+/// [`write`] for a caller who has looked: `before` is what he found there
+/// (`None`: no file). What has changed or come to be since then stays.
+pub fn write_whole(path: &Path, bytes: &[u8], before: Option<&[u8]>) -> io::Result<()> {
+    put(path, bytes, Some(before), true)
+}
+
+/// [`write`] for somebody nobody has judged, an agent that has PUNI write for
+/// it: a file PUNI holds, the owner's rules above all, stays shut to it.
+pub fn write_unless_held(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    put(path, bytes, None, false)
+}
+
+/// When this fails, everything is as it was: a file that is there is written
+/// over in place and never emptied first, and only one that was made here goes
+/// away again. (In place, not beside it and then moved: so it keeps its
+/// attributes and its other names, and whoever reads it may go on.)
+fn put(path: &Path, bytes: &[u8], seen: Option<Option<&[u8]>>, judged: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     // A command in the background may be kept from it (`rules::net`).
-    let _open = crate::rules::let_go(path);
-    patient(|| fs::write(path, bytes))
+    let _open = judged.then(|| crate::rules::let_go(path));
+    patient(|| match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(mut file) => over(&mut file, bytes, seen),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => anew(path, bytes),
+        Err(e) => Err(e),
+    })
+}
+
+/// Puts `bytes` in the place of all that the file holds.
+fn over(file: &mut fs::File, bytes: &[u8], seen: Option<Option<&[u8]>>) -> io::Result<()> {
+    let mut old = Vec::new();
+    file.read_to_end(&mut old)?;
+    if seen.is_some_and(|s| s != Some(old.as_slice())) {
+        return Err(changed());
+    }
+    let time = file.metadata().and_then(|m| m.modified()).ok();
+    let len = bytes.len() as u64;
+    let mut lay = || -> io::Result<()> {
+        // Room for more comes first: a full disk says so while nothing is lost.
+        if bytes.len() > old.len() {
+            file.set_len(len)?;
+        }
+        // Then what will be cut off, as it is: only a write asks whether
+        // somebody holds that part, and nothing is changed yet.
+        file.seek(io::SeekFrom::Start(len))?;
+        file.write_all(old.get(bytes.len()..).unwrap_or_default())?;
+        file.rewind()?;
+        file.write_all(bytes)?;
+        file.set_len(len)
+    };
+    let done = lay();
+    if done.is_err() {
+        lay_back(file, &old, time);
+    }
+    done
+}
+
+/// The file as it was before a write that failed. Piece by piece: a part that
+/// somebody holds cannot be written, but then the new text is not in it either.
+fn lay_back(file: &mut fs::File, old: &[u8], time: Option<SystemTime>) {
+    const PIECE: usize = 1 << 16;
+    let _ = file.set_len(old.len() as u64);
+    for (n, piece) in old.chunks(PIECE).enumerate() {
+        let _ = file.seek(io::SeekFrom::Start((n * PIECE) as u64)).and_then(|_| file.write_all(piece));
+    }
+    if let Some(t) = time {
+        let _ = file.set_modified(t);
+    }
+}
+
+/// Makes a file, or leaves none.
+fn anew(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // (A link to a file that is not there: that one is made.)
+    let to = fs::read_link(path).ok().map(|to| path.parent().unwrap_or(path).join(to));
+    let path = to.as_deref().unwrap_or(path);
+    let made = fs::OpenOptions::new().write(true).create_new(true).open(path);
+    let mut file = made.map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { changed() } else { e })?;
+    let done = file.write_all(bytes);
+    drop(file);
+    if done.is_err() {
+        let _ = patient(|| fs::remove_file(path));
+    }
+    done
+}
+
+/// Somebody else was at the file after the caller had looked.
+fn changed() -> io::Error {
+    io::Error::other("another program has changed it at this very moment")
 }
 
 pub fn remove(path: &Path) -> io::Result<()> {
@@ -211,23 +314,12 @@ pub fn remove(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-/// [`write`] that leaves no half file: when it fails in the middle (a full
-/// disk), what was there `before` is put back.
-pub fn write_whole(path: &Path, bytes: &[u8], before: Option<&[u8]>) -> io::Result<()> {
-    or_put_back(path, before, || write(path, bytes))
-}
-
-fn or_put_back(path: &Path, before: Option<&[u8]>, act: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    act().inspect_err(|_| put_back(path, before))
-}
-
-/// The file as it was: with these bytes, or not there.
+/// Takes back a write that went well, because another one that belongs to it
+/// did not: the file with these bytes again, or gone, when it was made then.
 pub fn put_back(path: &Path, before: Option<&[u8]>) {
-    let _open = crate::rules::let_go(path);
     let _ = match before {
-        Some(b) if fs::read(path).is_ok_and(|now| now == b) => Ok(()),
-        Some(b) => fs::write(path, b),
-        None => fs::remove_file(path),
+        Some(b) => write(path, b),
+        None => remove(path),
     };
 }
 
@@ -237,6 +329,17 @@ pub fn explain(e: &io::Error) -> String {
         "another program has the file open (close it there, then try again)".into()
     } else if e.kind() == io::ErrorKind::PermissionDenied {
         "access denied (read-only file, or a folder that needs administrator rights)".into()
+    } else {
+        e.to_string()
+    }
+}
+
+/// The same for the user.
+pub fn explain_to_user(e: &io::Error) -> String {
+    if busy(e) {
+        say!("another program has the file open; close it there and try again", "một chương trình khác đang mở file; hãy đóng file ở đó rồi thử lại")
+    } else if e.kind() == io::ErrorKind::PermissionDenied {
+        say!("access denied (a read-only file, or a folder that needs administrator rights)", "Windows không cho phép (file chỉ đọc, hoặc thư mục cần quyền quản trị)")
     } else {
         e.to_string()
     }
@@ -286,23 +389,110 @@ mod tests {
         assert_eq!(decode(b"\x00\x01"), Err("binary"));
     }
 
-    #[test]
-    fn a_failed_write_leaves_the_file_as_it_was() {
+    fn tmp() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("punibot-half-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
-        let (old, new) = (dir.join("old.txt"), dir.join("new.txt"));
-        fs::write(&old, "all of it").unwrap();
-        // The disk is full after a few bytes.
-        let half = |p: &Path| {
-            fs::write(p, "al").unwrap();
-            Err(io::Error::other("no space left"))
+        dir
+    }
+
+    /// Another program holds the file: some let others read it meanwhile, some
+    /// do not. Emptied first, it would be lost.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_write_leaves_the_file_as_it_was() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::LockFileEx;
+        use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+        let dir = tmp();
+        let p = dir.join("so.txt");
+        // (More than one piece, see `lay_back`.)
+        let old = "khách hàng 1\n".repeat(8_000);
+        fs::write(&p, &old).unwrap();
+        let open = || fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        let was = fs::metadata(&p).unwrap().modified().unwrap();
+        let as_it_was = |what: &str| {
+            assert!(fs::read_to_string(&p).unwrap() == old, "{what}");
+            assert_eq!(fs::metadata(&p).unwrap().modified().unwrap(), was, "{what}");
         };
-        assert!(or_put_back(&old, Some(b"all of it"), || half(&old)).is_err());
-        assert!(or_put_back(&new, None, || half(&new)).is_err());
-        assert_eq!(fs::read_to_string(&old).unwrap(), "all of it");
-        assert!(!new.exists());
-        write_whole(&new, b"x", None).unwrap();
-        assert_eq!(fs::read_to_string(&new).unwrap(), "x");
+        for alone in [false, true] {
+            let held = fs::File::open(&p).unwrap();
+            let got = if alone { held.lock() } else { held.lock_shared() };
+            got.unwrap();
+            for new in ["ngắn\n".to_string(), old.replace('1', "2"), old.repeat(2), String::new()] {
+                assert!(busy(&over(&mut open(), new.as_bytes(), None).unwrap_err()));
+            }
+            let e = write_whole(&p, b"x", Some(old.as_bytes())).unwrap_err();
+            assert!(explain(&e).contains("another program has the file open"), "{e}");
+            drop(held);
+            as_it_was("held");
+        }
+        // Only some of it, behind the end of the new text.
+        let held = fs::File::open(&p).unwrap();
+        let mut part = OVERLAPPED { Anonymous: OVERLAPPED_0 { Anonymous: OVERLAPPED_0_0 { Offset: 100, OffsetHigh: 0 } }, ..Default::default() };
+        assert_ne!(unsafe { LockFileEx(held.as_raw_handle(), 0, 0, 5, 0, &mut part) }, 0);
+        for new in ["ngắn\n", ""] {
+            assert!(busy(&over(&mut open(), new.as_bytes(), None).unwrap_err()));
+        }
+        drop(held);
+        as_it_was("held in part");
+        // The disk is full after a few bytes.
+        let mut file = open();
+        file.write_all("dở dang".repeat(9_500).as_bytes()).unwrap();
+        lay_back(&mut file, old.as_bytes(), Some(was));
+        drop(file);
+        as_it_was("half");
+        // And with nobody in the way it is written, longer and shorter.
+        for new in [old.repeat(2), "ngắn\n".to_string(), String::new()] {
+            write(&p, new.as_bytes()).unwrap();
+            assert!(fs::read_to_string(&p).unwrap() == new);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_file_that_is_not_there_is_new() {
+        let dir = tmp();
+        let p = dir.join("a.txt");
+        assert_eq!(read_if_there(&p).unwrap(), None);
+        assert_eq!(read_if_there(&dir.join("no/such/folder.txt")).unwrap(), None);
+        // (A folder cannot be read as a file, but it is there.)
+        assert!(read_if_there(&dir).is_err());
+        write_whole(&dir.join("deep/er/b.txt"), b"b", None).unwrap();
+        // It has come to be, or changed, since the caller looked.
+        fs::write(&p, "theirs").unwrap();
+        for before in [None, Some(b"mine".as_slice())] {
+            let e = write_whole(&p, b"x", before).unwrap_err();
+            assert!(explain(&e).contains("changed it at this very moment"), "{e}");
+            assert!(anew(&p, b"x").is_err());
+            assert_eq!(read_if_there(&p).unwrap().unwrap(), b"theirs");
+        }
+        write_whole(&p, b"mine", Some(b"theirs")).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"mine");
+        // Taken back: what it held, or gone again.
+        put_back(&p, Some(b"theirs"));
+        put_back(&dir.join("deep/er/b.txt"), None);
+        assert_eq!(fs::read(&p).unwrap(), b"theirs");
+        assert!(!dir.join("deep/er/b.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Its other names, that it is hidden, and somebody who reads it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_written_over_stays_the_same_file() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const HIDDEN: u32 = 2;
+        let dir = tmp();
+        let (p, other) = (dir.join("a.txt"), dir.join("b.txt"));
+        fs::OpenOptions::new().write(true).create_new(true).attributes(HIDDEN).open(&p).unwrap().write_all(b"one").unwrap();
+        fs::hard_link(&p, &other).unwrap();
+        let mut reader = fs::File::open(&p).unwrap();
+        write_whole(&p, b"one and two", Some(b"one")).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"one and two");
+        assert_eq!(fs::metadata(&p).unwrap().file_attributes() & HIDDEN, HIDDEN);
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "one and two");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -311,6 +501,16 @@ mod tests {
         assert_eq!(encoding_for_new(Path::new("a.ps1"), "Write-Host 'Chào'"), Encoding::Utf8Bom);
         assert_eq!(encoding_for_new(Path::new("a.ps1"), "Write-Host 'Hi'"), Encoding::Utf8);
         assert_eq!(encoding_for_new(Path::new("a.py"), "print('Chào')"), Encoding::Utf8);
+        for (name, old, enc, new, want) in [
+            ("a.ps1", "x", Encoding::Utf8, "Chào", Encoding::Utf8Bom),
+            ("a.vbs", "x", Encoding::Utf8, "Chào", Encoding::Utf16Le),
+            ("a.ps1", "x", Encoding::Utf8, "y", Encoding::Utf8),
+            ("a.ps1", "Chào", Encoding::Utf8, "Chào bạn", Encoding::Utf8),
+            ("a.ps1", "caf\u{e9}", Encoding::Bytes, "caf\u{e9}s", Encoding::Bytes),
+            ("a.py", "x", Encoding::Utf8, "Chào", Encoding::Utf8),
+        ] {
+            assert_eq!(encoding_after(Path::new(name), old, enc, new), want, "{name}: {old} -> {new}");
+        }
         assert_eq!(breaks_for_new(Path::new("a.BAT"), "@echo off\n:x\n"), "@echo off\r\n:x\r\n");
         assert_eq!(breaks_for_new(Path::new("a.sh"), "x\n"), "x\n");
     }

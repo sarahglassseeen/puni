@@ -118,6 +118,23 @@ pub fn fetched_body(lines: &[Line], uid: &str) -> Option<Vec<u8>> {
     own.or(fetches.first()).and_then(|l| l.literals.iter().max_by_key(|b| b.len()).cloned())
 }
 
+/// Where a mailbox stands when it is opened.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Opened {
+    pub uidvalidity: Option<u32>,
+    /// The UID the next message will get. Some servers leave it out here
+    /// ([`Imap::uidnext`]).
+    pub uidnext: Option<u32>,
+}
+
+/// `STATUS "INBOX" (UIDNEXT 4392)` → 4392.
+fn status_uidnext(line: &str) -> Option<u32> {
+    let up = line.to_ascii_uppercase();
+    // From the end: the mailbox may be called anything.
+    let (_, value) = up.strip_prefix("STATUS ")?.rsplit_once("UIDNEXT ")?;
+    value.trim_end_matches(')').trim().parse().ok()
+}
+
 /// `* OK [CODE value]` → value.
 fn resp_code(lines: &[Line], code: &str) -> Option<String> {
     let pat = format!("[{code} ");
@@ -276,14 +293,22 @@ impl Imap {
         Err(Error::Auth(if r.text.is_empty() { r.status } else { r.text }))
     }
 
-    /// SELECT (or EXAMINE, read-only). Returns UIDVALIDITY.
-    pub async fn select(&mut self, mailbox: &str, read_only: bool) -> Result<Option<u32>, Error> {
+    /// SELECT (or EXAMINE, read-only).
+    pub async fn select(&mut self, mailbox: &str, read_only: bool) -> Result<Opened, Error> {
         let name = encode_mailbox(mailbox);
         let r = self.cmd(&[Arg::Atom(if read_only { "EXAMINE" } else { "SELECT" }), Arg::Str(&name)]).await?;
         if !r.ok() {
             return Err(Error::Server(format!("mailbox '{mailbox}' cannot be opened: {}", r.text)));
         }
-        Ok(resp_code(&r.lines, "UIDVALIDITY").and_then(|v| v.parse().ok()))
+        let number = |code: &str| -> Option<u32> { resp_code(&r.lines, code)?.parse().ok() };
+        Ok(Opened { uidvalidity: number("UIDVALIDITY"), uidnext: number("UIDNEXT") })
+    }
+
+    /// The UID the next message will get, asked for by itself.
+    pub async fn uidnext(&mut self, mailbox: &str) -> Result<Option<u32>, Error> {
+        let name = encode_mailbox(mailbox);
+        let r = self.cmd(&[Arg::Atom("STATUS"), Arg::Str(&name), Arg::Atom("(UIDNEXT)")]).await?;
+        Ok(r.lines.iter().find_map(|l| status_uidnext(&l.text)))
     }
 
     pub async fn uid_search(&mut self, criteria: &str) -> Result<Vec<String>, Error> {
@@ -380,5 +405,8 @@ mod tests {
         assert_eq!(fetched_body(&lines[..1], "12"), None);
         let ok = vec![Line { text: "OK [UIDVALIDITY 3857529045] UIDs valid".into(), literals: vec![] }];
         assert_eq!(resp_code(&ok, "UIDVALIDITY").as_deref(), Some("3857529045"));
+        assert_eq!(status_uidnext("STATUS \"INBOX\" (UIDNEXT 4392)"), Some(4392));
+        assert_eq!(status_uidnext("STATUS \"uidnext 5 (UIDNEXT 6)\" (UIDNEXT 7)"), Some(7));
+        assert_eq!(status_uidnext("STATUS INBOX (MESSAGES 3)"), None);
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::rules::{parse, veto};
+use crate::rules::{ask_first, parse, veto, Guard, Settings};
 use crate::state::WorkspaceScope;
 use serde_json::{json, Value};
 
@@ -238,4 +238,158 @@ fn a_closed_file_from_a_mac_is_closed_by_the_usual_letters() {
         let c = Closed::of(&parse(&format!("## A\nCấm đọc: {rule}"), "RULES.md")).unwrap();
         assert!(c.holds(&Path::new(r"C:\x").join(&name)) && !c.holds(Path::new(r"C:\x\luong thang.xlsx")), "{rule}");
     }
+}
+
+/// A project with a file for the wages and one for the books.
+fn books() -> Repo {
+    Repo::new(&[("KeToan/luong.csv", "Tên;Lương\nNguyễn Văn A;25000000\n"), ("KeToan/so.csv", "Ngày;Thu\n01/02;1250000\n"), ("src/a.ts", "x")])
+}
+
+fn guard(r: &Repo, rule: &str) -> Guard {
+    Settings { rules: parse(&format!("## Sổ\n{rule}"), "RULES.md"), ..Default::default() }.guard_for(true, Some(&r.0)).unwrap()
+}
+
+/// Whether `file` is closed now.
+fn shut(g: &Guard, r: &Repo, file: &str) -> bool {
+    g.closed.as_ref().is_some_and(|c| c.holds(&r.0.join(file)))
+}
+
+/// The owner wants to be asked before a file is read: until he has agreed it is
+/// closed like any other, also to what finds it without naming it.
+#[test]
+fn a_file_he_wants_to_be_asked_about_is_closed_until_he_agrees() {
+    let r = books();
+    let luong = "KeToan/luong.csv";
+    let read = json!({ "path": luong });
+    for rule in ["Không đọc file KeToan/luong.csv khi chưa hỏi tôi.", "Không đọc file KeToan/luong.csv trừ khi tôi yêu cầu.", "Hỏi trước: đọc KeToan/luong.csv", "Hỏi tôi trước khi đọc KeToan/luong.csv."] {
+        let mut g = guard(&r, rule);
+        let globs = |g: &Guard| (g.closed.as_ref().unwrap().rg_globs(&r.0).len(), g.closed.as_ref().unwrap().pathspecs(&r.0, true).len());
+        let printed = |g: &Guard| g.closed.as_ref().unwrap().screen("tong: Nguyễn Văn A;25000000", &[&r.0]);
+        assert!(shut(&g, &r, luong) && !shut(&g, &r, "KeToan/so.csv") && globs(&g).0 > 0 && globs(&g).1 > 0, "{rule}");
+        assert!(printed(&g).is_some_and(|t| !t.contains("25000000") && t.contains(luong) && t.contains("read_file")), "{rule}: {:?}", printed(&g));
+        // What he has done otherwise opens nothing.
+        for said in ["Đọc file src/a.ts giúp mình", "Xem lương tháng này giúp mình", "Xem báo cáo rồi ghi kết quả vào luong.csv", "Đừng đọc luong.csv", "Tìm giúp mình thông tin về A", "Đọc luong.csv trên Desktop giúp mình"] {
+            g.hear(said);
+            assert!(shut(&g, &r, luong), "{rule}: {said}");
+        }
+        for said in ["Đọc file luong.csv giúp mình", "Xem lỗi trong KeToan/luong.csv giúp mình", "Xem luong.csv trong thư mục KeToan giúp mình", "doc file luong.csv giup minh"] {
+            g.hear(said);
+            assert!(!shut(&g, &r, luong) && printed(&g).is_none(), "{rule}: {said}");
+        }
+        g.hear("");
+        assert!(shut(&g, &r, luong) && ask_first(&g.rules, "read_file", &read, &r.scope()).is_some(), "{rule}");
+        // He has allowed it: open for whatever comes, until the turn ends.
+        g.runs("read_file", &read, &r.scope());
+        assert!(!shut(&g, &r, luong) && globs(&g) == (0, 0) && printed(&g).is_none(), "{rule}");
+        assert!(ask_first(&g.rules, "read_file", &read, &r.scope()).is_none(), "{rule}: asked twice");
+        g.hear("Tiếp tục đi");
+        assert!(!shut(&g, &r, luong), "{rule}");
+        assert!(shut(&guard(&r, rule), &r, luong), "{rule}: the next turn asks again");
+    }
+}
+
+/// One file of a folder that was allowed is no leave for the others.
+#[test]
+fn what_he_allows_is_open_and_nothing_beside_it() {
+    let r = books();
+    let (luong, so) = ("KeToan/luong.csv", "KeToan/so.csv");
+    let after = |name: &str, args: Value| {
+        let g = guard(&r, "Hỏi trước: đọc KeToan/**");
+        assert!(shut(&g, &r, luong) && shut(&g, &r, so));
+        g.runs(name, &args, &r.scope());
+        (shut(&g, &r, luong), shut(&g, &r, so))
+    };
+    let bash = |c: &str| json!({ "command": c, "shell": "bash" });
+    assert_eq!(after("read_file", json!({ "path": so })), (true, false));
+    assert_eq!(after("exec", bash("cat KeToan/so.csv")), (true, false));
+    assert_eq!(after("exec", bash("cat KeToan/s*.csv")), (true, false));
+    // What goes through all of them was allowed for all of them.
+    assert_eq!(after("grep", json!({ "pattern": "A", "path": "KeToan" })), (false, false));
+    assert_eq!(after("exec", bash("grep -rn A .")), (false, false));
+    // Calls that read none of them say nothing about them.
+    assert_eq!(after("read_file", json!({ "path": "src/a.ts" })), (true, true));
+    assert_eq!(after("grep", json!({ "pattern": "A" })), (true, true));
+    // His own words open what they name.
+    let said = |words: &str| {
+        let mut g = guard(&r, "Hỏi trước: đọc KeToan/**");
+        g.hear(words);
+        (shut(&g, &r, luong), shut(&g, &r, so))
+    };
+    assert_eq!(said("Đọc so.csv trong KeToan rồi tính tổng giúp mình"), (true, false));
+    assert_eq!(said("Đọc thư mục KeToan giúp mình"), (false, false));
+    assert_eq!(said("Đọc các file .csv trong KeToan giúp mình"), (false, false));
+    assert_eq!(said("Đọc src/a.ts giúp mình"), (true, true));
+    // Programs with globs of their own cannot let one file through.
+    let g = guard(&r, "Hỏi trước: đọc KeToan/**");
+    g.runs("read_file", &json!({ "path": so }), &r.scope());
+    assert_eq!(g.closed.as_ref().unwrap().rg_globs(&r.0), ["!**/KeToan", "!**/KeToan/**"]);
+    // A flat ban beside it holds whatever he allows.
+    let g = guard(&r, "Cấm đọc: KeToan/luong.csv\nHỏi trước: đọc KeToan/**");
+    g.runs("grep", &json!({ "pattern": "A", "path": "KeToan" }), &r.scope());
+    assert!(shut(&g, &r, luong) && !shut(&g, &r, so));
+    // Rules that are read again in the middle of the turn know of it.
+    let mut again = guard(&r, "Hỏi trước: đọc KeToan/**\nKhông push.");
+    let old = guard(&r, "Hỏi trước: đọc KeToan/**");
+    old.runs("read_file", &json!({ "path": so }), &r.scope());
+    again.goes_on(&old);
+    again.hear("");
+    assert!(shut(&again, &r, luong) && !shut(&again, &r, so));
+}
+
+/// His order opens what it names. What he leaves out, or what a word of his
+/// sentence only may mean, stays closed: he is asked, and a search passes it over.
+#[test]
+fn an_order_to_read_opens_no_more_than_it_names() {
+    let r = books();
+    let heard = |said: &str| {
+        let mut g = guard(&r, "Không đọc file trong thư mục KeToan trừ khi tôi yêu cầu.");
+        g.hear(said);
+        g
+    };
+    let asked = |g: &Guard, name: &str, args: Value| ask_first(&g.rules, name, &args, &r.scope()).is_some();
+    // Whether the wages are open, and the books.
+    for (said, opens) in [
+        ("Đọc thư mục KeToan giúp mình", [true, true]),
+        ("Đọc hết file trong KeToan rồi tính tổng giúp mình", [true, true]),
+        ("Đọc 2 file này giúp mình: luong.csv, so.csv", [true, true]),
+        ("Đọc và kiểm tra luong.csv giúp mình", [true, false]),
+        ("Đọc KeToan/luong.csv rồi báo cáo giúp mình. Đừng sửa gì trong luong.csv nhé.", [true, false]),
+        ("Đọc file so trong KeToan rồi tính tổng giúp mình", [false, true]),
+        ("doc file so trong KeToan giup minh", [false, true]),
+        ("Đọc hết file trong KeToan (trừ luong.csv)", [false, true]),
+        ("Đọc hết file trong KeToan nhưng bỏ qua luong.csv", [false, true]),
+        ("Đọc hết file trong KeToan. Riêng file lương thì thôi.", [false, true]),
+        ("Đọc so.csv giúp mình, luong.csv thì khỏi", [false, true]),
+        ("Đọc file báo cáo trong KeToan giúp mình", [false, false]),
+        ("Đọc so.csv trong nhap giúp mình", [false, false]),
+        ("Đọc các file .csv của tháng trước trong KeToan giúp mình", [false, false]),
+        ("doc file thu chi trong KeToan giup minh", [false, false]),
+    ] {
+        let g = heard(said);
+        let files = ["KeToan/luong.csv", "KeToan/so.csv"];
+        assert_eq!(files.map(|f| !shut(&g, &r, f)), opens, "{said}");
+        assert_eq!(files.map(|f| !asked(&g, "read_file", json!({ "path": f }))), opens, "{said}: the card");
+    }
+    // What goes through the whole folder shows all of it.
+    let through = |said: &str| asked(&heard(said), "exec", json!({ "command": "grep -rn A .", "shell": "bash" }));
+    assert!(!through("Đọc thư mục KeToan giúp mình") && !through("Đọc hết file trong KeToan giúp mình"));
+    for said in ["Đọc thư mục KeToan (trừ luong.csv) giúp mình", "Đọc hết file trong KeToan, bỏ qua luong.csv", "Đọc file so trong KeToan giúp mình"] {
+        assert!(through(said), "{said}");
+    }
+}
+
+/// The model hears that files were left out and how the owner is asked.
+#[test]
+fn a_search_says_which_files_he_can_be_asked_about() {
+    let r = books();
+    let c = guard(&r, "Hỏi trước: đọc KeToan/**").closed.unwrap();
+    let told = c.may_be_asked(&[&r.0]).unwrap();
+    assert!(told.contains("KeToan/luong.csv, KeToan/so.csv") && told.contains("read_file"), "{told}");
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let shown = |c: &Arc<Closed>, text: &str| rt.block_on(c.screened(text.to_string(), vec![r.0.clone()], true));
+    let found = format!("src/a.ts:1: x\n\n{}", left_out(2));
+    assert_eq!(shown(&c, &found), format!("{found}\n{told}"));
+    assert_eq!(shown(&c, "src/a.ts:1: x"), "src/a.ts:1: x");
+    // Where nothing can be asked nothing is said.
+    assert_eq!(shown(&closed("KeToan/**"), &found), found);
 }

@@ -87,6 +87,18 @@ impl ProviderError {
         Self { lost_calls: true, ..Self::new(ErrorKind::Other, say!("{n} tool calls in a row could not be read.", "{n} lệnh gọi công cụ liên tiếp không đọc được.")) }
     }
 
+    /// An answer that is not finished after its rest was asked for `n` times:
+    /// nothing went wrong, it is only longer than the model may write.
+    pub fn endless(model: &str, n: u32) -> Self {
+        Self::new(
+            ErrorKind::OutputCap,
+            say!(
+                "This answer is longer than {model} may write at once, and after asking for the rest {n} times it is still not finished. Write \"go on\" for what is missing, or raise the output length of this model in Settings → Providers.",
+                "Câu trả lời này dài hơn mức {model} viết được một lần, đã xin viết tiếp {n} lần mà vẫn chưa hết. Nhắn \"viết tiếp\" để lấy phần còn thiếu, hoặc tăng độ dài trả lời của model này trong Cài đặt → Nhà cung cấp."
+            ),
+        )
+    }
+
     /// An HTTP error answer.
     pub fn from_status(code: u16, retry_after: Option<Duration>, body: &str) -> Self {
         let mut e = Self::read(Some(code), body);
@@ -112,6 +124,13 @@ impl ProviderError {
         matches!(self.kind, ErrorKind::Network | ErrorKind::Timeout | ErrorKind::RateLimited | ErrorKind::Server)
     }
 
+    /// Why an answer breaks off that would break off there every time: the
+    /// safety filter ended it, or it is longer than the model may write. No
+    /// request has failed, and another try brings no more of it.
+    pub fn ends_there(&self) -> bool {
+        matches!(self.kind, ErrorKind::OutputCap | ErrorKind::Refused)
+    }
+
     /// Worth trying the next model in the fallback chain.
     pub fn should_fall_back(&self) -> bool {
         !matches!(self.kind, ErrorKind::Cancelled)
@@ -127,7 +146,8 @@ impl ProviderError {
     /// must be passed back to the API.").
     pub fn wants_reasoning(&self) -> bool {
         static MISSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"pass(?:ed)? (?:it )?back|(?:is|are) (?:missing|required)|must be (?:provided|included|sent)|missing.{0,40}reasoning_content").expect("regex"));
-        let t = self.body.to_lowercase();
+        // (Some write it like a word: "The reasoning content … must be passed back".)
+        let t = self.body.to_lowercase().replace("reasoning content", "reasoning_content");
         t.contains("reasoning_content") && MISSED.is_match(&t)
     }
 
@@ -195,6 +215,8 @@ impl ProviderError {
         let when = self.retry_after.filter(|d| d.as_secs() >= 5).map(|d| say_wait(d, vi)).unwrap_or_default();
         let text = match (self.kind, vi) {
             (ErrorKind::Cancelled | ErrorKind::NoApiKey, _) => return self.message.clone(),
+            // Ours (`endless`): a provider that refuses a length has words for it.
+            (ErrorKind::OutputCap, _) if self.body.is_empty() => return self.message.clone(),
             (_, true) if self.lost_calls => format!("Lệnh gọi công cụ của {model} đến đây ở dạng chữ hỏng, đã hỏi lại mà vẫn vậy, nên chưa có gì được chạy. Nhiều khả năng bộ đọc lệnh gọi công cụ (tool parser) của {provider} không hợp với model này. Chọn model hoặc nhà cung cấp khác, hoặc báo cho bên vận hành {provider}."),
             (_, false) if self.lost_calls => format!("The tool calls of {model} arrive here as broken text, also after asking again, so nothing was run. The likely cause is the tool parser of {provider}, which does not fit this model. Choose another model or provider, or tell whoever runs {provider}."),
             (ErrorKind::Auth, true) => format!("{provider} không chấp nhận khóa API hoặc lần đăng nhập này. Kiểm tra lại trong Cài đặt → Nhà cung cấp."),
@@ -674,18 +696,21 @@ pub fn refused_field(body: &str) -> Option<&'static str> {
     static WORDS: LazyLock<Vec<(&'static str, Regex)>> =
         LazyLock::new(|| FIELDS.iter().map(|f| (*f, Regex::new(&format!(r"(?:^|[^a-z0-9_]){f}(?:[^a-z0-9_]|$)")).expect("regex"))).collect());
     let t = body.to_lowercase();
-    if !REJECT.is_match(&t) {
+    // The word stands right in front of what is said about it: an error about
+    // one tool's schema must not take all of them away.
+    static TOOLS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:not|n't) support (?:tools|tool[- _]?(?:use|call)|function)|(?:tools?|tool (?:use|calling)|function calling)\\?[`'"]? (?:is|are) not (?:supported|enabled)|not (?:supported|enabled) for (?:tool|function) (?:use|calling)|requires --enable-auto-tool-choice|tools? (?:is|are) unsupported"#).expect("regex")
+    });
+    let rejects = REJECT.is_match(&t);
+    if TOOLS.is_match(&t) || (rejects && t.contains("support tool use")) {
+        return Some("tools");
+    }
+    if !rejects {
         return None;
     }
-    static TOOLS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:not|n't) support (?:tools|tool[- _]?(?:use|call)|function)|(?:tools?|tool (?:use|calling)|function calling) (?:is|are) not (?:supported|enabled)|support tool use|requires --enable-auto-tool-choice|tools? (?:is|are) unsupported").expect("regex")
-    });
     static IMAGES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:not|n't) support (?:image|vision|multi-?modal|visual)|(?:image|image_url|vision|multi-?modal)(?: input| content)?s? (?:is|are) not (?:supported|allowed)|support image input|(?:unsupported|unknown|unexpected|invalid).{0,40}image_url|image_url.{0,60}(?:unsupported|not supported|unknown|unexpected)|image input is not supported").expect("regex")
     });
-    if TOOLS.is_match(&t) {
-        return Some("tools");
-    }
     if IMAGES.is_match(&t) {
         return Some("images");
     }
@@ -1037,6 +1062,17 @@ mod tests {
             (r#"{"error":{"message":"\"thinking.type.disabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior."}}"#, Some("thinking.disabled")),
             (r#"{"error":{"message":"registry.ollama.ai/library/gemma:2b does not support tools"}}"#, Some("tools")),
             (r#"{"object":"error","message":"\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set"}"#, Some("tools")),
+            (r#"{"error":{"message":"No endpoints found that support tool use. To learn more about provider routing, visit the docs."}}"#, Some("tools")),
+            (r#"{"error":{"code":400,"message":"Function calling is not enabled for models/gemma-3-27b-it","status":"INVALID_ARGUMENT"}}"#, Some("tools")),
+            (r#"{"error":{"message":"`tool calling` is not supported with this model","type":"invalid_request_error"}}"#, Some("tools")),
+            (r#"{"error":{"message":"google/gemma-2-9b-it is not supported for function calling","type":"invalid_request_error"}}"#, Some("tools")),
+            (r#"{"error":{"message":"'tools' is not supported for this model"}}"#, Some("tools")),
+            (r#"{"error":{"message":"\"tools\" is not supported for this model"}}"#, Some("tools")),
+            // About one tool, or about how one is chosen.
+            (r#"{"error":{"message":"Invalid schema for function 'x': tools[0].function.parameters.default is not supported"}}"#, None),
+            (r#"{"error":{"message":"tools[0].function.parameters: 'default' is not supported"}}"#, None),
+            (r#"{"error":{"message":"tool_choice 'required' is not supported"}}"#, Some("tool_choice")),
+            (r#"{"error":{"message":"thinking is not enabled for this account"}}"#, None),
             (r#"{"error":{"message":"No endpoints found that support image input"}}"#, Some("images")),
             (r#"{"error":{"message":"Unknown parameter: 'prompt_cache_key'.","param":"prompt_cache_key"}}"#, Some("prompt_cache_key")),
             (r#"{"error":{"message":"Failed to deserialize the JSON body into the target type: reasoning_effort: unknown variant `none`, expected one of `low`, `high`, `max`"}}"#, Some("reasoning_effort")),
@@ -1053,6 +1089,8 @@ mod tests {
         assert!(e.replay_rejected() && e.kind == BadRequest);
         let e = ProviderError::from_status(400, None, r#"{"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#);
         assert!(e.wants_reasoning() && e.refused_field().is_none() && !e.replay_rejected());
+        let e = ProviderError::from_status(400, None, r#"{"error":{"message":"The reasoning content in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#);
+        assert!(e.wants_reasoning() && e.refused_field().is_none() && e.kind == BadRequest);
         assert!(!ProviderError::from_status(400, None, r#"{"error":{"message":"property 'reasoning_content' is unsupported"}}"#).wants_reasoning());
     }
 

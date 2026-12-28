@@ -432,6 +432,49 @@ pub fn open(target: &str) {
     }
 }
 
+/// What "open" does with a file of a chat.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Opens {
+    /// The program Windows has for it shows it.
+    Shown,
+    /// Windows would run it, so it is opened as text.
+    AsText,
+}
+
+/// Files Windows runs, or takes into its settings, when they are opened. The
+/// list names what runs, not what is harmless: everything else goes on
+/// opening in its own program. What this PC runs by name (PATHEXT) counts too.
+const RUNS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "pif", "scr", "cpl", "msi", "msp", "msc", "js", "jse", "vbs", "vbe", "ws", "wsf", "wsh", "wsc", "sct", "hta", "ps1", "psm1", "sh", "bash", "py", "pyw", "pyc", "pyz", "rb", "pl", "ahk", "jar", "reg",
+    "inf", "lnk", "url", "application", "appref-ms",
+];
+
+pub fn how_to_open(path: &str) -> Opens {
+    // Windows leaves out dots and spaces at the end of a name.
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).trim_end_matches(['.', ' ']);
+    let Some((_, ext)) = name.rsplit_once('.') else { return Opens::Shown };
+    let runs = |e: &str| e.eq_ignore_ascii_case(ext);
+    let by_name = std::env::var("PATHEXT").unwrap_or_default();
+    if RUNS.iter().any(|e| runs(e)) || by_name.split(';').any(|e| runs(e.trim().trim_start_matches('.'))) {
+        Opens::AsText
+    } else {
+        Opens::Shown
+    }
+}
+
+/// Opens a file PUNI has written, for reading. A script is shown in Notepad:
+/// it may be a program nobody has looked at yet.
+pub fn open_file(path: &str) {
+    if how_to_open(path) == Opens::Shown {
+        return open(path);
+    }
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let notepad = std::path::Path::new(&windows).join("System32").join("notepad.exe");
+    if std::process::Command::new(notepad).arg(path).spawn().is_err() {
+        reveal(path);
+    }
+}
+
 /// Ctrl+V went down since the last call (`was` keeps the state between calls).
 /// egui hands over pasted text and pictures itself, but nothing at all when
 /// only files were copied in Explorer: the keys are read from Windows then.
@@ -654,6 +697,22 @@ pub fn release_foreign_children(hwnd: isize) {
 
 #[cfg(not(windows))]
 pub fn release_foreign_children(_hwnd: isize) {}
+
+#[cfg(test)]
+mod open_tests {
+    use super::{how_to_open, Opens};
+
+    /// "Open" on the card of an edited file is for reading it.
+    #[test]
+    fn a_script_is_opened_as_text() {
+        for path in [r"C:\a\don-dep.bat", "A.CMD", "web/app.js", "tool.py", "z.sh", "r.reg", "b.bat.", "b.bat ", "x.HTA", "a.b.vbs", r"C:\có dấu\cài đặt.ps1", "go.exe", "site.url"] {
+            assert_eq!(how_to_open(path), Opens::AsText, "{path}");
+        }
+        for path in ["page.html", "note.md", r"C:\x\table.xlsx", "ảnh.png", "Makefile", r"C:\my.bat\readme", "a.json", "main.rs", ""] {
+            assert_eq!(how_to_open(path), Opens::Shown, "{path}");
+        }
+    }
+}
 
 #[cfg(all(test, windows))]
 mod shortcut_tests {

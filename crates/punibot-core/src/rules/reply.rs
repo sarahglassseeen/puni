@@ -3,8 +3,8 @@
 //! What code can put right it puts right, without a word about it ([`mend`]):
 //! emoji, long dashes and Markdown go, a line every answer must hold is added,
 //! an empty apology is cut, the JSON is taken out of the words around it, and
-//! of an answer that is too long the last sentences go. What it cannot
-//! ([`broken`]: a forbidden phrase, the wrong language, code that is too long)
+//! of an answer that is too long the courtesies at its end go. What it cannot
+//! ([`judge`]: a forbidden phrase, the wrong language, more to say than fits)
 //! goes back to the model for a rewrite, and what is still wrong after that is
 //! forced ([`forced`]): what holds forbidden words is taken out, a text that is
 //! too long is cut. Mending leaves code, tables, figures and what a sentence
@@ -286,11 +286,20 @@ fn unit_name(unit: Unit) -> &'static str {
     }
 }
 
-/// `text` within the limits, with room for what is added to it later. Only
-/// plain sentences at its end go, unless it is `forced`: then also whole lists,
-/// tables and pieces of code, and somebody in a channel sees that something is
-/// missing.
-fn fitted(text: &str, list: &[Held], forced: bool, outside: bool) -> String {
+/// What may go of an answer that is too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Goes {
+    /// "Cần gì anh cứ nhắn em nhé.": nobody misses it.
+    Courtesy,
+    /// Any sentence at its end.
+    Sentences,
+    /// Whole lists, tables and pieces of code, too.
+    Anything,
+}
+
+/// `text` within the limits, with room for what is added to it later. Where more
+/// than courtesies go, somebody in a channel sees that something is missing.
+fn fitted(text: &str, list: &[Held], goes: Goes, outside: bool) -> String {
     let mut out = text.to_string();
     if wants_json(list) {
         return out;
@@ -303,12 +312,19 @@ fn fitted(text: &str, list: &[Held], forced: bool, outside: bool) -> String {
         let mut room = l.n;
         loop {
             let c = blocks::shorten(&out, room, l.unit, l.code);
-            if !c.plain && !forced {
+            // (Of plain sentences what is left is the beginning of the text.)
+            let light = c.plain && out.get(c.text.len()..).is_some_and(blocks::is_courtesy);
+            let may = match goes {
+                Goes::Courtesy => light,
+                Goes::Sentences => c.plain,
+                Goes::Anything => true,
+            };
+            if !may {
                 break;
             }
             // Behind a table or code on a line of its own.
             let more = match blocks::ends_in_words(&c.text) {
-                _ if !outside || c.plain || c.over || c.text.ends_with('…') => "",
+                _ if !outside || light || c.over || c.text.ends_with('…') => "",
                 true => " …",
                 false => "\n\n…",
             };
@@ -445,21 +461,24 @@ pub fn judge<'a>(text: &str, rules: &[Rule], asked: impl Into<Asked<'a>>, spot: 
     if list.is_empty() || text.trim().is_empty() {
         return Judged { text: text.to_string(), wrong: Vec::new() };
     }
-    let fit = fitted(&cleaned(text, &list), &list, false, asked.outside);
+    // (What failed often stands last: a sentence that says something is not cut
+    // without a word, the model says it shorter.)
+    let fit = fitted(&cleaned(text, &list), &list, Goes::Courtesy, asked.outside);
     let text = finished(&fit, &list);
     // Judged while its Markdown still tells code from words.
     let wrong = problems(&with_needed(&fit, &list), &list, &asked);
     Judged { text, wrong }
 }
 
-/// `text` with everything put right that code can put right.
+/// `text` with everything put right that code can put right, for a text nobody
+/// writes again: of one that is too long the last sentences go.
 pub fn mend<'a>(text: &str, rules: &[Rule], asked: impl Into<Asked<'a>>, spot: Spot) -> String {
     let asked = asked.into();
     let list = held(rules, &asked, Some(text), spot);
     if list.is_empty() || text.trim().is_empty() {
         return text.to_string();
     }
-    finished(&fitted(&cleaned(text, &list), &list, false, asked.outside), &list)
+    finished(&fitted(&cleaned(text, &list), &list, Goes::Sentences, asked.outside), &list)
 }
 
 // ------------------------------------------------------------------- judging
@@ -552,7 +571,7 @@ fn problems(text: &str, list: &[Held], asked: &Asked) -> Vec<Violation> {
                 let len = l.length(text);
                 if len > l.n {
                     let unit = unit_name(*unit);
-                    out.push(wrong(h, Kind::Long, "", format!("has {len} {unit}, more than the {n} this rule allows", n = l.n), format!("say it in at most {} {unit}, the most important first", l.n)));
+                    out.push(wrong(h, Kind::Long, "", format!("has {len} {unit}, more than the {n} this rule allows", n = l.n), format!("say it in at most {} {unit}, the most important first; what failed, what is missing and what is still to be done is part of that", l.n)));
                 }
             }
             Check::NoEmoji => {
@@ -652,7 +671,7 @@ pub fn forced<'a>(text: &str, rules: &[Rule], asked: impl Into<Asked<'a>>) -> Fo
     }
     // What is left may speak of something else.
     let list = held(rules, &asked, Some(&out), Spot::Answer);
-    let fit = fitted(&out, &list, true, asked.outside);
+    let fit = fitted(&out, &list, Goes::Anything, asked.outside);
     shortened |= fit.trim_end() != out.trim_end();
     let mut text = finished(&fit, &list);
     for (want, _) in needed(&list).filter(|(_, at)| *at == At::Any && !wants_json(&list)) {

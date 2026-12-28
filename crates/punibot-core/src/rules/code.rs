@@ -914,9 +914,15 @@ impl<'t> Reader<'t> {
         if !name.starts_with('.') {
             return self.var(of);
         }
-        // Back over `Path('a').parent`, `(BASE / 'x')`.
-        let mut from = i;
+        // Back over `Path('a').parent`, `(BASE / 'x')`. (Never over a chain of
+        // hundreds of calls, once for each of them: its value nobody knows.)
+        const LONGEST: usize = 30;
+        let (mut from, mut parts) = (i, 0);
         while from > 0 {
+            parts += 1;
+            if parts > LONGEST {
+                return None;
+            }
             match &self.toks[from - 1] {
                 Tok::Sign(')' | ']') => {
                     let mut depth = 0i32;
@@ -1391,6 +1397,18 @@ mod tests {
         assert!(begun.elapsed().as_secs() < 20, "{:?} for {} KB", begun.elapsed(), bundle.len() / 1000);
         // A name of a hundred thousand parts.
         read(&format!("a.b = 1\nx({})", vec!["a"; 100_000].join(".")), Lang::Js, None, None);
+    }
+
+    /// One call behind the other, thousands of them, as generated code has it: each
+    /// is read once, not once more for every one that follows.
+    #[test]
+    fn a_long_chain_of_calls_is_read_in_no_time() {
+        let chain: String = (0..6_000).map(|i| format!(".m{i}(b.c({i}),'q')")).collect();
+        let begun = std::time::Instant::now();
+        assert_eq!(files(Lang::Js, &format!("const x = a(1){chain};\nrequire('fs').rmSync('data');")), ["Deletes data"]);
+        assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+        // What people write is followed as before.
+        assert_eq!(files(Lang::Python, "from pathlib import Path\nPath('a').resolve().absolute().joinpath('b').joinpath('c.txt').unlink()"), ["Deletes a/b/c.txt"]);
     }
 
     #[test]

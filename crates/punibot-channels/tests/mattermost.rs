@@ -175,6 +175,10 @@ async fn fake_mattermost() -> FakeMm {
     fake
 }
 
+/// Who is approved stands in one file of the data folder: tests that change it
+/// take turns.
+static PAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn start(section: Value) -> (Arc<AppState>, FakeMm) {
     init_home();
     let fake = fake_mattermost().await;
@@ -234,12 +238,40 @@ async fn allowed_dm_gets_a_reply_and_reactions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_dm_sender_gets_a_pairing_code() {
+    let _turn = PAIRING.lock().await;
     let (_state, fake) = start(json!({ "allowFrom": ["u_ok"] })).await;
     fake.post("D", "dm2", "u_stranger", "p2", "hi there");
     let reply = wait_for("pairing reply", || fake.posts().into_iter().find(|p| p["channel_id"] == "dm2")).await;
     assert!(reply["message"].as_str().unwrap().contains("pairing code"), "{reply}");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(fake.posts().iter().filter(|p| p["channel_id"] == "dm2").count(), 1, "no agent answer for a stranger");
+}
+
+/// A channel on the allowlist is let in as a whole, a person by his username.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_person_the_owner_named_approves_codes() {
+    let _turn = PAIRING.lock().await;
+    punibot_core::island::set_lang("en");
+    init_home();
+    let code = punibot_core::pairing::generate_or_get_code("mattermost", "u_mate");
+    let approve = format!("/pairing approve {code}");
+    let (_state, fake) = start(json!({ "allowFrom": ["*", "@Boss"], "allowFromMatchMode": "username", "groupPolicy": "allowlist", "groupAllowFrom": ["team"] })).await;
+    let answer = |channel: &'static str| {
+        let fake = fake.clone();
+        move || fake.posts().into_iter().find(|p| p["channel_id"] == channel).map(|p| p["message"].as_str().unwrap_or("").to_string())
+    };
+
+    fake.post("O", "team", "u_mate", "p10", &approve);
+    let refused = wait_for("the answer in the channel", answer("team")).await;
+    assert!(refused.contains("PUNI app") && !refused.contains(&code), "{refused}");
+    // In private `*` lets him in, but that is no reason to trust him.
+    fake.post("D", "dm10", "u_mate", "p11", &approve);
+    assert_eq!(wait_for("the answer in private", answer("dm10")).await, refused);
+    assert!(!punibot_core::pairing::is_approved("mattermost", "u_mate"));
+
+    fake.post("D", "dm11", "u_boss", "p12", &approve);
+    assert!(wait_for("the approval", answer("dm11")).await.contains("approved"));
+    assert!(punibot_core::pairing::is_approved("mattermost", "u_mate"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

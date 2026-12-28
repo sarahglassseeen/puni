@@ -6,11 +6,13 @@
 //! nothing: "nút xoá", "commit gần nhất", "push notification", "gỡ lỗi",
 //! "đừng tự ý commit", "để tôi tự push" all hold one. To commit, push or merge
 //! the order is enough; what is deleted, made, installed, published or sent
-//! has to be named as well, for "xoá file tạm" says nothing about `data/`. A
+//! has to be named as well, for "xoá file tạm" says nothing about `data/`, and
+//! "xoá đơn hàng 123" nothing about `Đơn hàng.xlsx`. Who has something written
+//! or changed has nothing deleted by that, and what he wants to keep stays. A
 //! miss costs one click on a card, a false hit a file.
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use super::super::text::{bare, one_spelling};
 use super::*;
@@ -70,6 +72,47 @@ list!(SPARES, "khỏi|miễn|hoãn|ngưng|dẹp");
 list!(MINE, "tôi|mình|tao|tui|i|i'll|i'm|we|we'll|me");
 list!(GIVES, "giúp|hộ|giùm|cho|nhờ|với|help|for");
 list!(WANTS, "muốn|cần|nhờ|want|need|like");
+// What an order says of the files it is about: "xoá hết file .txt cũ trong thư
+// mục data", "chuyển a.txt từ data sang luu".
+list!(WITHIN, "trong|ở|trên|ngoài|in|on|at|inside|outside|within|under|từ|from|khỏi");
+list!(INTO, "sang|qua|vào|thành|tới|đến|lên|to|into|onto|as");
+list!(FOLDERS, "thư mục|folder|folders|directory|directories");
+list!(A_FILE, "file|files|tệp|tệp tin|tập tin");
+list!(EVERY, "hết|cả|=mọi|toàn bộ|tất cả|mọi thứ|all|everything");
+// Which files these are no path shows.
+list!(SOME, "tạm|cũ|rác|thừa|mới|old|temp|temporary|new|unused|junk");
+// "trong dự án này": where the chat works.
+list!(HERE, "dự án|hiện tại|project|repo|workspace|máy|gốc|đây|này|here|this");
+// Behind these it says no more of it: "… trong data nhé", "… để làm lại"; nor
+// where one of the next two calls for something else: "… và cài lại". (Without
+// accents "ngay" may be "ngày", "nha" "nhà" and "doi" "đối tác".)
+list!(ENDS, "nhé|=nha|=nhá|nhen|nghe|=ạ|=ngay|rồi|xong|=để|=vì|=thôi|khi|trong lúc|trong khi|please|pls|thanks|now|then|because|when|after|once");
+list!(BREAKS, "rồi|xong|và|and|then");
+list!(
+    NEXT,
+    "cài|tạo|làm|build|rebuild|chạy|sửa|viết|thêm|ghi|gửi|báo|nhắn|gọi|kiểm|xem|commit|push|deploy|=thử|=đổi|=cập|=dựng|=lưu|=thay|=chuyển|=khởi|start|restart|run|install|reinstall|create|make|write|add|update|tell|let|check|send|fix|edit"
+);
+// These say nothing of it: "cái file", "giúp em".
+list!(BETWEEN, "các|những|mấy|cái|đống|the|both|một|a|an|luôn|và|and|cùng|tên|named|called|ra");
+list!(POLITE, "giúp|=hộ|giùm|dùm|cho|với|=đi|for");
+list!(ME, "mình|tôi|em|anh|chị|bạn|tớ|tui|tao|me|us");
+// What is to stay: "giữ lại a.csv", "riêng a.csv thì thôi".
+list!(KEEPS, "giữ|chừa|trừ|để lại|bỏ qua|=đụng|=động|chạm|keep|except|excluding|leave|spare|touch");
+list!(APART, "riêng|=thôi|để|=còn|khỏi|miễn");
+// "… trong data ngoài a.csv" leaves one out; "các file ngoài data" are elsewhere.
+list!(BUT_FOR, "ngoài|ngoài trừ|other than|apart from|aside from|besides");
+list!(OUTSIDE, "ngoài|outside");
+// These end an order and say no more of what stands in front of them: not so
+// "…, a.csv để sau", "…, a.csv vì mình đang sửa".
+list!(CLOSES, "nhé|=nha|=nhá|nhen|nghe|=ạ|=ngay|please|pls|thanks|now");
+// ... but "…, a.csv để dọn cho gọn" and "…, a.csv vì trùng" say why it goes.
+list!(NO_USE, "dọn|gọn|cho gọn|nhẹ|cho nhẹ|giải phóng|trùng|thừa|cũ|hỏng|rỗng|hết hạn");
+// What he wants to know of something he has read, and how it is to be read.
+list!(SEES, "xem|coi|chỉ cần|so");
+list!(MANNER, "kỹ|lại|trước|qua|nhanh|một lượt|cẩn thận|lần lượt|carefully|again|first|through|quickly");
+list!(FROM, "từ|theo|from");
+// "Vào file luong.csv", "trong thư mục KeToan": what stands between.
+list!(CALLED, "file|files|tệp|tập|tin|thư|mục|folder|folders|directory|the|cái|tên");
 list!(FILE_WORDS, "file|files|tệp|tập|tin|thư|mục|folder|folders|directory|các|những|mấy|cả|tất|hết|mọi|the|all|both|đống|cái|luôn|giúp|hộ|mình|tôi|cho|đi|và|and|với|cùng|trong|ở|in|from|khỏi|tạm|cũ|rác|thừa|old|temp|temporary|mới|new|tên|named|called|ra|một|a|an");
 
 #[derive(Debug, Default, Clone)]
@@ -78,13 +121,16 @@ struct Clause {
     /// Which of them stood in quotation marks: a name, never an order.
     quoted: Vec<bool>,
     question: bool,
-    /// Only a comma stands between it and the clause before.
+    /// Only a comma stands between it and the clause before, or a colon: "…: a.txt
+    /// và b.txt" says which ones.
     comma: bool,
+    colon: bool,
     negated: bool,
     /// "nếu test qua, …": it holds only when something else does.
     waits: bool,
 }
 
+#[derive(Debug)]
 struct Message {
     clauses: Vec<Clause>,
     /// Typed without accents: compared without them, and "dung" is taken for
@@ -127,6 +173,7 @@ impl Message {
             // What ends a sentence is no part of a name: "xoá a.txt."
             let w = word.trim_end_matches(['.', ':']).to_string();
             let mut ends = w.len() < word.len();
+            let colon = word.ends_with(':');
             word.clear();
             let low = one_spelling(&w);
             // "- commit", "đừng push nhưng commit đi": a thought of its own.
@@ -139,7 +186,7 @@ impl Message {
                 c.words.push(low);
             }
             if ends {
-                clauses.push(Clause::default());
+                clauses.push(Clause { colon, ..Default::default() });
             }
         };
         while i < chars.len() {
@@ -180,7 +227,24 @@ impl Message {
         if self.plain { list.bare.contains(word) } else { list.low.contains(word) }
     }
 
-    /// `want` in the spelling of [`one_spelling`].
+    /// How many words from `i` on are an entry of `list`, which may be one of two
+    /// words. (Alone "thư" is a letter and "tin" is news.)
+    fn entry(&self, c: &Clause, i: usize, list: &List) -> usize {
+        let word = |k: usize| c.words.get(k).filter(|_| !c.quoted[k]);
+        let Some(w) = word(i) else { return 0 };
+        if word(i + 1).is_some_and(|n| self.is(list, &format!("{w} {n}"))) { 2 } else { usize::from(self.is(list, w)) }
+    }
+
+    fn has(&self, c: &Clause, list: &List) -> bool {
+        (0..c.words.len()).any(|i| self.entry(c, i, list) > 0)
+    }
+
+    fn index(&self, c: &Clause) -> usize {
+        self.clauses.iter().position(|x| std::ptr::eq(x, c)).unwrap_or(0)
+    }
+
+    /// `want` in the spelling of [`one_spelling`], where "ngoài" is "ngòai": such
+    /// words belong into a list.
     fn same(&self, word: &str, want: &str) -> bool {
         word == want || self.plain && want.chars().map(bare).eq(word.chars())
     }
@@ -194,22 +258,58 @@ impl Message {
     /// The order positions of `verbs`: the clause, where the verb stands and
     /// where the words behind it begin.
     fn orders(&self, verbs: &[&str]) -> Vec<(&Clause, usize, usize)> {
+        self.orders_up_to(verbs, &|c, _| c.words.len())
+    }
+
+    /// The orders to read something. What he wants to know of it belongs to the
+    /// order and asks nothing about it: "đọc a.csv xem có gì sai không", "kiểm tra
+    /// a.csv có đúng không?". ("Đọc a.csv có sao không?" asks whether he may.)
+    fn orders_to_read(&self) -> Vec<(&Clause, usize, usize)> {
+        list!(MAY_I, "sao|được|nên|cần");
+        let may_i = |c: &Clause, k: usize| c.words.get(k + 1).is_some_and(|w| self.is(&MAY_I, w)) && c.words.get(k + 2).is_none_or(|w| self.same(w, "không") || self.same(w, "chứ"));
+        self.orders_up_to(READ, &|c, end| {
+            let w = &c.words;
+            let asks = self.asks_whether(c);
+            (end..w.len()).find(|k| !c.quoted[*k] && (*k > end && (self.same(&w[*k], "xem") || self.same(&w[*k], "coi")) || asks && self.same(&w[*k], "có") && !may_i(c, *k))).unwrap_or(w.len())
+        })
+    }
+
+    /// "… có gì sai không", "… đã đủ chưa", "…?"
+    fn asks_whether(&self, c: &Clause) -> bool {
+        c.question || c.words.last().is_some_and(|w| self.same(w, "không") || self.same(w, "chưa"))
+    }
+
+    /// `up_to`: how many words of a clause are read when a verb ends there.
+    fn orders_up_to(&self, verbs: &[&str], up_to: &dyn Fn(&Clause, usize) -> usize) -> Vec<(&Clause, usize, usize)> {
         // "xoá" and "xóa" are one word.
         let verbs: Vec<String> = verbs.iter().map(|v| one_spelling(v)).collect();
         let mut out = Vec::new();
         for c in &self.clauses {
+            let mut stop = c.words.len();
             for at in 0..c.words.len() {
-                let Some(end) = verbs.iter().filter_map(|v| self.stands(c, at, v)).max() else { continue };
+                if at >= stop {
+                    break;
+                }
+                let Some(end) = verbs.iter().filter_map(|v| self.stands(c, at, v)).max().filter(|e| *e <= stop) else { continue };
+                stop = stop.min(up_to(c, end)).max(end);
+                let front = (stop < c.words.len()).then(|| self.front_of(c, stop));
+                let read = front.as_ref().unwrap_or(c);
                 // Asked for and forbidden in one message: that is no order.
-                if c.negated {
+                if read.negated {
                     return Vec::new();
                 }
-                if self.ordered(c, at, end) {
+                if self.ordered(read, at, end) {
                     out.push((c, at, end));
                 }
             }
         }
         out
+    }
+
+    /// The first `n` words of a clause as one of their own.
+    fn front_of(&self, c: &Clause, n: usize) -> Clause {
+        let negated = (0..n).any(|k| !c.quoted[k] && self.is(&NOT, &c.words[k]));
+        Clause { words: c.words[..n].to_vec(), quoted: c.quoted[..n].to_vec(), question: false, comma: c.comma, colon: c.colon, negated, waits: c.waits }
     }
 
     fn ordered(&self, c: &Clause, at: usize, end: usize) -> bool {
@@ -274,8 +374,7 @@ impl Message {
     /// `far`: whatever stands between ("viết báo cáo vào bao-cao.md").
     fn named_behind(&self, c: &Clause, from: usize, far: bool, fits: &dyn Fn(&str) -> bool) -> Vec<String> {
         let mut out = Vec::new();
-        let start = self.clauses.iter().position(|x| std::ptr::eq(x, c)).unwrap_or(0);
-        for (n, c) in self.clauses[start..].iter().enumerate() {
+        for (n, c) in self.clauses[self.index(c)..].iter().enumerate() {
             if n > 0 && (!c.comma || c.negated) {
                 break;
             }
@@ -289,6 +388,607 @@ impl Message {
             }
         }
         out
+    }
+
+    /// Whether the word at `i` keeps something. ("Giữ nguyên định dạng" keeps no
+    /// file.)
+    fn leaves(&self, c: &Clause, i: usize) -> bool {
+        self.entry(c, i, &KEEPS) > 0 && !(self.same(&c.words[i], "giữ") && c.words.get(i + 1).is_some_and(|w| self.same(w, "nguyên") || self.same(w, "đúng")))
+    }
+
+    /// The names among some words of a clause.
+    fn names_among(&self, c: &Clause, words: std::ops::Range<usize>, known: &dyn Fn(&[String]) -> usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = words.start;
+        while i < words.end {
+            let n = known(&c.words[i..words.end]);
+            if n > 0 || like_a_name(&c.words[i]) {
+                out.push(joined(&c.words[i..i + n.max(1)]));
+            }
+            i += n.max(1);
+        }
+        out
+    }
+
+    /// Whether what stands at `i` begins another thought in an order to read that
+    /// has named something: "… và tổng hợp giúp mình", "… xem có gì sai không",
+    /// "…, chỉ cần số tổng". `None`: no. `Some(false)`: it does, but it leaves
+    /// something out: "… và bỏ qua a.csv", "… và chỉ mở a.csv".
+    fn turns_to(&self, c: &Clause, i: usize, end: usize, known: &dyn Fn(&[String]) -> usize) -> Option<bool> {
+        let whether = self.same(&c.words[i], "có") && !c.quoted[i] && self.asks_whether(c);
+        let n = self.entry(c, i, &BREAKS).max(self.entry(c, i, &SEES)).max(usize::from(whether));
+        if n == 0 || known(&c.words[i..end]) > 0 {
+            return None;
+        }
+        let from = (i + n).min(end);
+        let only = (from..end).any(|k| self.same(&c.words[k], "chỉ") || matches!(c.words[k].as_str(), "only" | "just"));
+        if (from..end).any(|k| self.leaves(c, k)) || only && !self.names_among(c, from..end, known).is_empty() {
+            return Some(false);
+        }
+        // "… và b.csv", "… và các file trong data" name more of the same.
+        let more = from < end && (known(&c.words[from..end]) > 0 || like_a_name(&c.words[from]) || [&*WITHIN, &*FOLDERS, &*A_FILE, &*EVERY, &*BETWEEN].iter().any(|l| self.entry(c, from, l) > 0));
+        (!more).then_some(true)
+    }
+
+    /// What he wants left closed, said behind an order to read: "… và đừng mở
+    /// a.csv", "… mà không cần a.csv". Empty: he says so, but nobody here can tell of
+    /// what. `None`: nothing like it ("… xem vì sao không mở được").
+    fn shuns(&self, c: &Clause, words: std::ops::Range<usize>, known: &dyn Fn(&[String]) -> usize) -> Option<Vec<String>> {
+        list!(TO_DO, "có|được|cần|phải|nên|to|be|need");
+        list!(USES, "lấy|dùng|tính|gồm|opening|reading|touching|using|including");
+        list!(ABLE, "được|nổi");
+        let reads: Vec<String> = READ.iter().map(|v| one_spelling(v)).collect();
+        for k in words.clone() {
+            // "… và tổng hợp mọi thứ ngoài a.csv"
+            let but = self.entry(c, k, &BUT_FOR);
+            let left_out = if but > 0 { self.names_among(c, (k + but).min(words.end)..words.end, known) } else { Vec::new() };
+            if !left_out.is_empty() {
+                return Some(left_out);
+            }
+            // ("… và tự tính từ a.csv" is no "không".)
+            if c.quoted[k] || self.same(&c.words[k], "tự") || !self.is(&NOT, &c.words[k]) && !self.is(&SPARES, &c.words[k]) {
+                continue;
+            }
+            let mut v = k + 1;
+            while v < words.end && v < k + 3 && self.entry(c, v, &TO_DO) > 0 {
+                v += 1;
+            }
+            let names = self.names_among(c, v..words.end, known);
+            let read = reads.iter().filter_map(|r| self.stands(c, v, r)).max();
+            let able = read.and_then(|e| c.words.get(e)).is_some_and(|w| self.is(&ABLE, w));
+            let needs = self.entry(c, v, &USES) > 0 || (k + 1..v).any(|i| self.same(&c.words[i], "cần") || c.words[i] == "need");
+            if read.is_some() && !able || needs && !names.is_empty() {
+                return Some(names);
+            }
+        }
+        None
+    }
+
+    /// Reads what some words of a clause name into `out`, and whether the thought
+    /// goes on behind them. `known`: how many words in front are the name of
+    /// something there. `begun`: something was named before.
+    fn read_names(&self, c: &Clause, words: std::ops::Range<usize>, fate: Fate, known: &dyn Fn(&[String]) -> usize, begun: bool, out: &mut Object) -> bool {
+        let mut folder = None;
+        // Whether it speaks of a place, and has named it.
+        let (mut place, mut told) = (false, false);
+        // Behind a word that cannot be read nothing is named as what is to go:
+        // "xoá phần thừa của a.csv". `beside`: a name stands right in front.
+        let (mut past, mut beside) = (false, false);
+        let mut i = words.start;
+        while i < words.end {
+            let w = &c.words[i];
+            let says = |l: &List| self.entry(c, i, l);
+            let next = |l: &List| self.entry(c, i + 1, l) > 0;
+            let was = std::mem::take(&mut beside);
+            let how_to = says(&MANNER);
+            if fate == Fate::Read && how_to > 0 {
+                i += how_to;
+                continue;
+            }
+            if says(&KEEPS) > 0 {
+                out.more = true;
+                return false;
+            }
+            // "Đổi tên … theo ngày", "chuyển … sang luu" say how and where to, and
+            // "trong lúc chờ" is no place.
+            let named = begun || !out.things.is_empty() || !out.places.is_empty();
+            let but = if says(&BUT_FOR) > 0 { Some(self.names_among(c, i..words.end, known)) } else { None };
+            // ("Ngoài a.csv, xoá hết file trong data": a file is no place.)
+            let left_out = |but: &[String]| named && !(place && !told) || but.first().is_some_and(|n| ends_as_file(n)) || c.words[i + 1..words.end].iter().any(|w| self.same(w, "ra"));
+            if let Some(but) = but.filter(|b| left_out(b)) {
+                out.more |= but.is_empty();
+                out.kept.extend(but.into_iter().map(|n| (n, true)));
+                return false;
+            }
+            let how = fate == Fate::Moved && matches!(w.as_str(), "theo" | "by");
+            // ("… và báo cáo.docx" is one more file.)
+            let goes_on = says(&BREAKS) > 0 && next(&NEXT) && known(&c.words[i + 1..words.end]) == 0;
+            let turns = if fate == Fate::Read && named && !goes_on { self.turns_to(c, i, words.end, known) } else { None };
+            if turns == Some(false) {
+                out.more = true;
+                return false;
+            }
+            let ends = named && (how || says(&ENDS) > 0 || goes_on || turns.is_some()) || says(&ENDS) == 2;
+            // "… xem có gì sai và đừng mở a.csv": the order holds for the others.
+            if fate == Fate::Read && (ends || says(&INTO) > 0) {
+                if let Some(but) = self.shuns(c, i..words.end, known) {
+                    out.more |= but.is_empty();
+                    out.kept.extend(but.into_iter().map(|n| (n, true)));
+                    return false;
+                }
+            }
+            if ends || fate != Fate::Gone && says(&INTO) > 0 {
+                if matches!(fate, Fate::Gone | Fate::Moved) && !goes_on {
+                    // "…, a.csv để mình lo" is no more to go, and he says what
+                    // is to be done with it: "… để a.csv lại".
+                    let why = (self.same(w, "để") || self.same(w, "vì")) && self.entry(c, i + 1, &NO_USE) > 0;
+                    if begun && says(&CLOSES) == 0 && says(&INTO) == 0 && !why && !how {
+                        out.more = true;
+                        return false;
+                    }
+                    out.kept.extend(self.names_among(c, i + 1..words.end, known).into_iter().map(|n| (n, false)));
+                }
+                return i + 1 == words.end;
+            }
+            let n = known(&c.words[i..words.end]);
+            // (Without accents these are a word like "nhé" only at the end.)
+            let last = self.plain && matches!(w.as_str(), "di" | "nha") && (i + 1 == words.end || next(&ENDS) || next(&BREAKS));
+            let idle = last || says(&BETWEEN) > 0 || says(&ENDS) > 0;
+            let mut step = 1;
+            if says(&WITHIN) > 0 {
+                (place, told, folder) = (true, false, None);
+                // What lies outside a folder is nowhere he has named.
+                out.nowhere |= self.is(&OUTSIDE, w);
+            } else if n > 0 || like_a_name(w) {
+                step = n.max(1);
+                let name = joined(&c.words[i..i + step]);
+                let file = ends_as_file(&name);
+                // "… trong data và a.csv" names one more file, and who reads
+                // something "trong a.csv" reads that file.
+                if place && !(file && (told || matches!(fate, Fate::Read | Fate::Cut))) {
+                    told = true;
+                    out.places.push(name);
+                } else if !past {
+                    // ("Data backup" is neither the one nor the other.)
+                    place = false;
+                    beside = !name.contains('.');
+                    out.more |= was;
+                    out.things.push((name, folder));
+                }
+            } else if says(&FOLDERS) > 0 {
+                (folder, step) = (Some(true), says(&FOLDERS));
+            } else if says(&A_FILE) > 0 {
+                (folder, step) = (Some(false), says(&A_FILE));
+                out.files |= !place && !out.more;
+            } else if says(&EVERY) > 0 {
+                step = says(&EVERY);
+                out.every |= !place;
+            } else if place && says(&HERE) > 0 {
+                (told, step) = (true, says(&HERE));
+            } else if says(&POLITE) > 0 {
+                step += self.entry(c, i + 1, &ME);
+            } else if !idle {
+                // "Trong Zalo" is nowhere here, and "bỏ a.csv vào luu" puts it there.
+                if place && !told || fate == Fate::Gone && (self.same(w, "vào") || w == "into") {
+                    (out.nowhere, told) = (true, true);
+                } else {
+                    out.more = true;
+                }
+                past |= (fate == Fate::Gone || fate == Fate::Moved && named) && !c.quoted[i] && says(&SOME) == 0;
+            }
+            i += step;
+        }
+        !past
+    }
+
+    /// What an order says it is about. `at`, `from`: where its verb stands and
+    /// where the words behind it begin.
+    fn object(&self, c: &Clause, at: usize, from: usize, fate: Fate, known: &dyn Fn(&[String]) -> usize) -> Object {
+        let start = self.index(c);
+        // Where it lies may be said first: "trong data, xoá các file .txt". Not so
+        // in "sửa lỗi trong data rồi xoá a.txt".
+        let mut front = Object::default();
+        let before = start.checked_sub(1).map(|i| &self.clauses[i]).filter(|f| c.comma && !f.negated && self.entry(f, 0, &WITHIN) > 0);
+        if let Some(f) = before {
+            self.read_names(f, 0..f.words.len(), fate, known, false, &mut front);
+        }
+        let own = c.words[..at].iter().rposition(|w| self.is(&BREAKS, w)).map_or(0, |i| i + 1);
+        self.read_names(c, own..at, fate, known, false, &mut front);
+        let mut out = Object { more: (0..c.words.len()).any(|i| self.leaves(c, i)), clauses: 1, ..Default::default() };
+        let mut goes_on = self.read_names(c, from..c.words.len(), fate, known, false, &mut out);
+        out.places.extend(front.places);
+        out.kept.extend(front.kept);
+        out.nowhere |= front.nowhere;
+        for c in &self.clauses[start + 1..] {
+            if !goes_on || !(c.comma || c.colon && !out.more) || c.negated || self.entry(c, 0, &SPARES) > 0 {
+                break;
+            }
+            // "…, b.txt" is one more. "…, b.txt thì giữ" is a thought of its own,
+            // but "…: gộp các file trùng" says more of the same.
+            let mut next = Object::default();
+            goes_on = self.read_names(c, 0..c.words.len(), fate, known, true, &mut next);
+            if next.more || next == Object::default() {
+                out.more |= next.more && c.colon;
+                break;
+            }
+            out.things.extend(next.things);
+            out.places.extend(next.places);
+            out.kept.extend(next.kept);
+            out.nowhere |= next.nowhere;
+            out.files |= next.files;
+            out.every |= next.every;
+            out.clauses += 1;
+        }
+        out
+    }
+
+    /// Whether an order names this very file or folder as what is to go, to be
+    /// moved or to be read. Its name with the ending counts wherever the order
+    /// says it. Without one it may be a mere word of his sentence ("xoá đơn hàng
+    /// 123"), and a folder or a kind of files may hold more than he means ("xoá
+    /// các file .csv trống"): these count only where every word can be read.
+    fn takes(&self, fate: Fate, t: &Named, here: &HashSet<String>) -> bool {
+        const NO_FILE: [&str; 6] = ["lỗi", "rối", "qua", "dòng", "dấu", "chữ"];
+        const TIDY: [&str; 3] = ["dọn", "clean", "clear"];
+        // ("Xem lỗi trong a.csv" reads it all the same.)
+        let of_files = |c: &Clause, end: usize| fate == Fate::Read || !c.words.get(end).is_some_and(|w| NO_FILE.iter().any(|n| self.same(w, n)));
+        // "Bỏ a.csv ra": it is left out, or taken out of something.
+        let out_of = |c: &Clause, at: usize, end: usize| fate == Fate::Gone && self.same(&c.words[at], "bỏ") && c.words[end..].iter().any(|w| self.same(w, "ra"));
+        let orders = if fate == Fate::Read { self.orders_to_read() } else { self.orders(fate.verbs()) };
+        orders.into_iter().filter(|(c, at, end)| of_files(c, *end) && !out_of(c, *at, *end)).any(|(c, at, end)| {
+            let o = self.object(c, at, end, fate, &|words: &[String]| t.known(words, here));
+            // Who has a folder tidied up wants to keep it.
+            let tidy = TIDY.iter().any(|v| self.same(&c.words[at], v));
+            let there = !o.nowhere && (o.places.is_empty() || o.places.iter().any(|p| t.is_within(p)));
+            let itself = o.things.iter().any(|(w, folder)| {
+                let called = *folder == Some(false);
+                // ("Chuyển khách hàng sang nhóm VIP" moves no file.)
+                let short = !o.more && (fate == Fate::Gone || called || t.stem == t.last);
+                t.is(w) && !(t.folder && (tidy || called)) && (t.in_full(w) || short)
+            });
+            // "Xoá hết file trong data"
+            let all = o.things.is_empty() && o.places.iter().any(|p| t.lies_in(p)) && if t.folder { o.every && !o.files } else { o.every || o.files };
+            let among = !o.more && (all || o.things.iter().any(|(w, folder)| t.is_like(w) || *folder != Some(false) && t.lies_in(w)));
+            // `but`: named as what is left out. Else it is spoken of behind the
+            // order, which keeps what the order does not call by its name.
+            let kept = o.kept.iter().any(|(n, but)| {
+                let meant = *but || !itself;
+                (if meant { t.may_hold(n, here) } else { t.holds(n) }) || meant && (t.is(n) || t.is_like(n)) || *but && t.is_within(n)
+            });
+            there && (itself || among) && !kept && !self.stays(c, o.clauses, t, itself, fate, here)
+        })
+    }
+
+    /// Whether he says beside the order (`c` and the `clauses` it goes through)
+    /// that this is to stay: "…, giữ lại a.csv", "(trừ a.csv)", "riêng a.csv thì
+    /// thôi". What the order does not call by its name (`itself`) stays as soon as
+    /// he speaks of it elsewhere. And it may be what he means, as may something in
+    /// a folder, when nothing here is called like that: "chỉ giữ file mới nhất".
+    fn stays(&self, c: &Clause, clauses: usize, t: &Named, itself: bool, fate: Fate, here: &HashSet<String>) -> bool {
+        let start = self.index(c);
+        let mut others = self.clauses.iter().enumerate().filter(|(i, _)| !(start..start + clauses).contains(i));
+        others.any(|(i, k)| {
+            let (keeps, names) = (self.has(k, &KEEPS), t.names_in(k, here));
+            let apart = !itself || keeps || self.has(k, &APART);
+            // (Some kind of files he speaks of elsewhere is not this one.)
+            let one = |n: &String| !n.starts_with('.') && !n.contains('*');
+            let inside = names.iter().any(|n| one(n) && t.may_hold(n, here));
+            // ("Giữ đúng mẫu cũ nhé", said to who reads something, keeps no file.)
+            let of_files = fate != Fate::Read || self.has(k, &A_FILE) || self.has(k, &FOLDERS);
+            let kept = || names.is_empty() && of_files || names.iter().any(|n| t.is_like(n) || t.lies_in(n) || t.may_hold(n, here));
+            // "Xoá file trong data, chỉ file .csv thôi"
+            let only = || (of_files || !names.is_empty()) && i > start && (self.same(&k.words[0], "chỉ") || k.words[0] == "only");
+            apart && (t.is_called(k) || names.iter().any(|n| t.is(n)))
+                || inside && (apart || t.folder && k.negated)
+                || i > start && names.iter().any(|n| one(n) && t.holds(n))
+                || keeps && (!itself || t.folder) && kept()
+                || !itself && only()
+        })
+    }
+
+    /// Whether an order to take something out changes these files. "Xoá nút Liên
+    /// hệ trên trang chủ" changes whichever holds it, "xoá dòng cuối trong a.txt"
+    /// that one and no other, and "xoá a.txt" none.
+    fn cuts(&self, put: &[PathBuf], root: &str) -> bool {
+        let orders = self.orders(Fate::Cut.verbs());
+        if orders.is_empty() {
+            return false;
+        }
+        let here = lying_in(Path::new(root), self.plain);
+        orders.into_iter().any(|(c, at, end)| {
+            // (With all it names, also behind what cannot be read.)
+            let o = self.object(c, at, end, Fate::Cut, &|words: &[String]| one_name(words, &|n: &str| here.contains(n)));
+            let left_out = |t: &Named| o.kept.iter().any(|(n, _)| t.is(n) || t.is_like(n) || t.is_within(n));
+            let named = |f: &PathBuf| Named::new(f, self.plain, root).is_some_and(|t| !left_out(&t) && if o.things.is_empty() && !o.files { o.places.iter().any(|p| t.is_within(p)) } else { o.things.iter().any(|(w, _)| t.is(w) || t.is_like(w)) });
+            o.things.is_empty() && o.places.is_empty() && !o.files || !put.is_empty() && put.iter().all(named)
+        })
+    }
+
+    /// Whether an order to write or change something names this very file, other
+    /// than as what it is made from ("viết báo cáo từ khach.csv").
+    fn writes_to(&self, verbs: &[&str], t: &Named) -> bool {
+        self.orders(verbs).iter().any(|(c, _, end)| c.words[*end..].iter().take_while(|w| !self.is(&FROM, w)).any(|w| t.is(clean(w))))
+    }
+}
+
+/// What the owner has read in his newest message, for the files he wants to be
+/// asked about: "Đọc luong.csv rồi tính tổng giúp mình".
+#[derive(Debug, Clone)]
+pub(in crate::rules) struct ToRead(Arc<Message>);
+
+impl ToRead {
+    /// `None`: nothing.
+    pub(in crate::rules) fn of(message: &str) -> Option<Self> {
+        let m = Message::read(message);
+        let orders = !m.orders_to_read().is_empty();
+        orders.then(|| Self(Arc::new(m)))
+    }
+
+    /// Whether he names this very file, or in one word all that lies in this
+    /// folder. `pattern`: what the rule speaks of. Of the folders a file lies in
+    /// only that one counts and those in it: who has `web` read has not said a
+    /// word about `web/.env`.
+    pub(in crate::rules) fn names(&self, file: &Path, pattern: &str) -> bool {
+        let m = &*self.0;
+        let inside = file.is_dir().then(|| file.join("*"));
+        let Some(mut t) = Named::new(inside.as_deref().unwrap_or(file), m.plain, "") else { return false };
+        let low = spelled(&closed::stem(pattern).0, m.plain);
+        let folder = low.split('/').filter(|c| !c.is_empty()).take_while(|c| !c.contains(['*', '?'])).collect::<Vec<_>>();
+        let end = folder.last().and_then(|_| t.above.rfind(&format!("/{}/", folder.join("/")))).map(|i| i + folder.join("/").len() + 2);
+        t.from = end.unwrap_or(usize::MAX);
+        t.near = end.map_or_else(Vec::new, |e| {
+            let first = t.above[..e - 1].rfind('/').map_or(0, |i| i + 1);
+            t.above[first..].split('/').filter(|p| !p.is_empty()).map(str::to_string).collect()
+        });
+        let none = HashSet::new();
+        if m.takes(Fate::Read, &t, &none) {
+            return true;
+        }
+        // Another clause may name it in full: "luong.csv bị sai, xem giúp mình". Not
+        // so "ghi vào luong.csv", nor one that sets it apart: "(trừ luong.csv)", "ngoài luong.csv".
+        let said = |c: &Clause| {
+            (0..c.words.len()).any(|i| {
+                let name = joined(&c.words[i..i + t.known(&c.words[i..], &none).max(1)]);
+                t.in_full(&name) && !c.words[..i].iter().rev().find(|w| !m.is(&CALLED, w)).is_some_and(|w| m.is(&INTO, w))
+            })
+        };
+        let orders = m.orders_to_read();
+        let apart = |c: &Clause| m.has(c, &KEEPS) || m.has(c, &APART) || m.has(c, &BUT_FOR);
+        let other = |c: &Clause| !c.negated && !apart(c) && !orders.iter().any(|(o, ..)| std::ptr::eq(*o, c));
+        m.clauses.iter().any(|c| other(c) && said(c)) && !m.clauses.iter().any(|c| apart(c) && t.is_called(c))
+    }
+
+    /// Whether he has all read that `pattern` speaks of. (Of a folder he may have
+    /// left something out, so it is not enough that he names it.)
+    fn names_all(&self, pattern: &str) -> bool {
+        let (stem, below) = closed::stem(pattern);
+        let file = !below && stem.rsplit('/').next().is_some_and(|n| n.contains('.'));
+        file && self.names(Path::new(&stem), pattern) || self.names(&Path::new(&stem).join("*"), pattern)
+    }
+}
+
+/// What an order wants to happen to the files it names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fate {
+    Gone,
+    Moved,
+    Read,
+    /// Something in them is to go: "xoá nút Lưu trong a.html".
+    Cut,
+}
+
+impl Fate {
+    fn verbs(self) -> &'static [&'static str] {
+        match self {
+            Fate::Gone => DELETE,
+            Fate::Moved => MOVE,
+            Fate::Read => READ,
+            Fate::Cut => CUT,
+        }
+    }
+}
+
+/// What an order says it is about.
+#[derive(Debug, Default, PartialEq)]
+struct Object {
+    /// Names, and whether they are called a folder or a file.
+    things: Vec<(String, Option<bool>)>,
+    /// Where they lie,
+    places: Vec<String>,
+    /// ... and that in words which name no place here.
+    nowhere: bool,
+    /// Files as such, and whatever there is.
+    files: bool,
+    every: bool,
+    /// What it names beside them that is to stay, and whether as what is left out:
+    /// "… ngoài a.csv", "… để a.csv lại".
+    kept: Vec<(String, bool)>,
+    /// It says more of them than can be read here: "file tạm", "đơn hàng 123".
+    more: bool,
+    /// How many clauses it goes through: "xoá a.txt, b.txt".
+    clauses: usize,
+}
+
+/// A word without quotation marks that have no partner.
+fn clean(word: &str) -> &str {
+    word.trim_matches(['"', '`', '\''])
+}
+
+fn joined(words: &[String]) -> String {
+    words.iter().map(|w| clean(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// It looks like a name, and like no word of a sentence.
+fn like_a_name(word: &str) -> bool {
+    word.contains(['.', '/', '\\', '*', '_', '-']) && word.contains(char::is_alphanumeric)
+}
+
+/// Its last part has an ending, as a file has.
+fn ends_as_file(name: &str) -> bool {
+    name.rsplit(['/', '\\']).next().is_some_and(|n| n.contains('.'))
+}
+
+/// How many words in front are one name together: "đơn hàng.xlsx".
+fn one_name(words: &[String], is: &dyn Fn(&str) -> bool) -> usize {
+    const MOST: usize = 12;
+    let (mut name, mut found) = (String::new(), 0);
+    for (i, w) in words.iter().take(MOST).enumerate() {
+        if i > 0 {
+            name.push(' ');
+        }
+        name.push_str(clean(w));
+        if is(&name) {
+            found = i + 1;
+        }
+    }
+    found
+}
+
+/// A text spelled as a message is. `plain`: that is typed without accents.
+fn spelled(text: &str, plain: bool) -> String {
+    let low = one_spelling(text);
+    if plain { low.chars().map(bare).collect() } else { low }
+}
+
+/// What lies in a folder, spelled like that.
+fn lying_in(folder: &Path, plain: bool) -> HashSet<String> {
+    std::fs::read_dir(folder).into_iter().flatten().flatten().take(5_000).map(|e| spelled(&e.file_name().to_string_lossy(), plain)).collect()
+}
+
+/// A file or folder of a call, as a message may name it.
+struct Named {
+    path: PathBuf,
+    plain: bool,
+    /// The path above it, with a slash at both ends.
+    above: String,
+    /// The folders it lies in up to the one the chat works in, or the nearest ones
+    /// when it lies elsewhere. Those far up are not what is meant: "data", not
+    /// "Downloads".
+    within: Vec<String>,
+    /// Those of them whose name stands for it, too.
+    near: Vec<String>,
+    /// Where in `above` the folders end that a word with a path may not name.
+    from: usize,
+    last: String,
+    stem: String,
+    folder: bool,
+}
+
+impl Named {
+    /// `plain`: the message is typed without accents. `root`: where the chat
+    /// works. `None`: the path cannot be told, so it is never named.
+    fn new(path: &Path, plain: bool, root: &str) -> Option<Self> {
+        fn parts(path: &str) -> Vec<&str> {
+            path.split('/').filter(|p| !p.is_empty()).collect()
+        }
+        let (low, root) = (spelled(&path.to_string_lossy().replace('\\', "/"), plain), spelled(&root.replace('\\', "/"), plain));
+        let (all, root) = (parts(&low), parts(&root));
+        let (last, above) = all.split_last()?;
+        let stem = last.rsplit_once('.').map_or(*last, |(s, _)| if s.is_empty() { *last } else { s });
+        let from = if !root.is_empty() && above.starts_with(&root) { root.len() - 1 } else { above.len().saturating_sub(4) };
+        let within: Vec<String> = above[from..].iter().map(|p| p.to_string()).collect();
+        Some(Self { path: path.to_path_buf(), plain, above: format!("/{}/", above.join("/")), near: within.clone(), within, from: 0, last: last.to_string(), stem: stem.to_string(), folder: path.is_dir() })
+    }
+
+    /// How many of these words are the name of this, of a folder it lies in, or of
+    /// something where the chat works.
+    fn known(&self, words: &[String], here: &HashSet<String>) -> usize {
+        one_name(words, &|n: &str| self.is(n) || self.is_within(n) || here.contains(n))
+    }
+
+    /// The names a clause holds.
+    fn names_in(&self, c: &Clause, here: &HashSet<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.words.len() {
+            let n = self.known(&c.words[i..], here);
+            if n > 0 || like_a_name(&c.words[i]) {
+                out.push(joined(&c.words[i..i + n.max(1)]));
+            }
+            i += n.max(1);
+        }
+        out
+    }
+
+    /// Whether a clause calls it by its name, with or without ending and accents:
+    /// "file lương" may be luong.csv.
+    fn is_called(&self, c: &Clause) -> bool {
+        let flat = |t: &str| t.chars().map(bare).collect::<String>();
+        let words: Vec<String> = c.words.iter().map(|w| flat(clean(w))).collect();
+        [&self.last, &self.stem].iter().any(|name| {
+            let name: Vec<String> = name.split_whitespace().map(flat).collect();
+            !name.is_empty() && words.windows(name.len()).any(|w| w == name.as_slice())
+        })
+    }
+
+    /// A word of a message as its folder and its name.
+    fn split(word: &str) -> (String, String) {
+        let w = word.replace('\\', "/");
+        let w = w.trim_start_matches("./").trim_end_matches('/');
+        let (dir, name) = w.rsplit_once('/').unwrap_or(("", w));
+        (dir.trim_start_matches('/').to_string(), name.to_string())
+    }
+
+    fn right_below(&self, dir: &str) -> bool {
+        dir.is_empty() || self.above.ends_with(&format!("/{dir}/"))
+    }
+
+    /// `word` is its name, with or without its ending, or its path.
+    fn is(&self, word: &str) -> bool {
+        let (dir, name) = Self::split(word);
+        !name.is_empty() && self.right_below(&dir) && (name == self.last || name == self.stem)
+    }
+
+    /// `word` is its name with the ending, so no word of a sentence.
+    fn in_full(&self, word: &str) -> bool {
+        self.is(word) && self.last.contains('.') && Self::split(word).1 == self.last
+    }
+
+    /// `word` may name something in this folder, or one of the files this wildcard
+    /// stands for.
+    fn may_hold(&self, word: &str, here: &HashSet<String>) -> bool {
+        let (dir, name) = Self::split(word);
+        let first = dir.split('/').next().filter(|d| !d.is_empty()).unwrap_or(&name);
+        let (at, what) = if self.folder {
+            (Some(self.path.as_path()), first)
+        } else if self.last.contains('*') && self.right_below(&dir) && fits(&name, &self.last) {
+            (self.path.parent(), name.as_str())
+        } else {
+            return false;
+        };
+        dir.split('/').any(|d| d == self.last) || !here.contains(what) || at.is_some_and(|p| lying_in(p, self.plain).contains(what))
+    }
+
+    /// `word` names something that lies in this folder.
+    fn holds(&self, word: &str) -> bool {
+        let (dir, name) = Self::split(word);
+        let first = dir.split('/').next().filter(|d| !d.is_empty()).unwrap_or(&name);
+        self.folder && (dir.split('/').any(|d| d == self.last) || lying_in(&self.path, self.plain).contains(first))
+    }
+
+    /// `word` says how its name looks: ".txt", "*.txt", "bao-cao*", "data/*".
+    fn is_like(&self, word: &str) -> bool {
+        let (dir, name) = Self::split(word);
+        let name = if name.starts_with('.') && name.len() > 1 { format!("*{name}") } else { name };
+        // ("*" alone would be every file there is.)
+        let says = !name.chars().all(|c| matches!(c, '*' | '.')) || !dir.is_empty();
+        !self.folder && name.contains('*') && says && self.right_below(&dir) && (name == self.last || fits(&self.last, &name))
+    }
+
+    /// `word` names a folder it lies in, as the place where it is.
+    fn is_within(&self, word: &str) -> bool {
+        let (dir, name) = Self::split(word);
+        if dir.is_empty() { self.within.contains(&name) } else { self.above.contains(&format!("/{dir}/{name}/")) }
+    }
+
+    /// `word` names a folder it goes with.
+    fn lies_in(&self, word: &str) -> bool {
+        let (dir, name) = Self::split(word);
+        if dir.is_empty() {
+            return self.near.contains(&name);
+        }
+        let path = format!("/{dir}/{name}/");
+        self.above.match_indices(&path).any(|(i, _)| i + path.len() >= self.from)
     }
 }
 
@@ -379,11 +1079,26 @@ pub(super) fn ordered(message: &str, check: &Check, line: &str, call: &Call) -> 
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             !m.orders(verbs).is_empty() && m.names(&names) && !forced(call, &m)
         }
-        Check::Delete(p) => targets_named(&m, false, &["xoá", "xoá bỏ", "gỡ", "gỡ bỏ", "bỏ", "dọn", "dọn dẹp", "vứt", "delete", "remove", "clean up", "clean", "clear"], &gone(call, if p == "*/" || p == super::checks::DATA { "*" } else { p }, line), &["lỗi", "rối", "qua", "dòng", "dấu", "chữ"]),
+        Check::Delete(p) => {
+            let all = matches!(p.as_str(), "*" | "*/") || p == super::checks::DATA;
+            // (Another name takes nothing away, the folder for temporary files does.)
+            let thrown = call.thrown_away().is_some();
+            let mut lost = taken(call, if all { "*" } else { p }, line);
+            lost.retain(|(l, _)| match l {
+                Loss::Deleted | Loss::Covered => true,
+                Loss::Moved => !all || thrown,
+                Loss::Emptied => !all,
+            });
+            !lost.is_empty() && are_named(&m, &lost, call, false)
+        }
         Check::Create(p) => targets_named(&m, true, &["tạo", "tạo mới", "viết", "thêm", "lập", "soạn", "lưu", "ghi", "xuất", "create", "add", "write", "make", "generate", "save"], &made(call, p, line), &["lại", "dòng", "hàm", "nút"]),
         Check::Edit(p) => {
-            const CHANGE: &[&str] = &["sửa", "sửa lại", "sửa đổi", "chỉnh", "chỉnh sửa", "đổi", "thay", "cập nhật", "thêm", "viết", "ghi", "điền", "xoá", "làm", "tạo", "edit", "change", "update", "modify", "fix", "add", "write", "implement", "make", "refactor", "rename"];
-            !m.orders(CHANGE).is_empty() && (p == "*" || pattern_named(&m, p))
+            // What goes by the call has to be ordered as such; the rest of it is
+            // writing, also by way of a file of its own that is moved onto another.
+            let (mut lost, put) = (taken(call, p, line), rewritten(call, p, line));
+            lost.retain(|(l, f)| *l != Loss::Covered || f.as_os_str().is_empty() || !put.contains(f));
+            let changes = || (!m.orders(CHANGE).is_empty() || m.cuts(&put, &call.scope.project_path)) && (p == "*" || pattern_named(&m, p));
+            are_named(&m, &lost, call, true) && (put.is_empty() && !lost.is_empty() || changes())
         }
         // "thêm comment cho hàm này giúp mình"
         Check::Code(b) => {
@@ -393,15 +1108,18 @@ pub(super) fn ordered(message: &str, check: &Check, line: &str, call: &Call) -> 
         }
         // (That very file: "chuyển sang chuyện khác" is about none.)
         Check::Move(p) => {
-            let away = |d: &Deed| matches!(d.e.role, Role::Moves | Role::Deletes) && (p == "*" || Target::new(p, line, &call.home).reaches(d.e, &call.disk).is_some());
-            let files = call.files.iter().filter(|f| f.moved || f.deleted).map(|f| f.path.clone());
-            let moved: Vec<PathBuf> = files.chain(call.deeds().filter(away).map(|d| if d.e.some { PathBuf::new() } else { d.e.path.clone() })).collect();
-            targets_named(&m, true, &["đổi tên", "đặt lại tên", "chuyển", "di chuyển", "dời", "rename", "move"], &moved, &[])
+            let mut gone = taken(call, p, line);
+            gone.retain(|(l, _)| matches!(l, Loss::Deleted | Loss::Moved));
+            !gone.is_empty() && are_named(&m, &gone, call, false)
         }
         Check::Open(p) => !m.orders(&["mở", "chạy", "khởi động", "open", "run", "start", "launch"]).is_empty() && pattern_named(&m, p),
-        Check::Read(p) => !m.orders(&["đọc", "xem", "mở", "kiểm tra", "in", "read", "open", "show", "print", "check", "look at"]).is_empty() && pattern_named(&m, p),
+        // (Every file the call shows, or all there are where it goes through them.)
+        Check::Read(p) => {
+            let read = read_by(call, p, line);
+            ToRead::of(message).is_some_and(|o| !read.is_empty() && read.iter().all(|f| if f == p.trim() { o.names_all(p) } else { o.names(Path::new(f), p) }))
+        }
         // "tải https://a.vn/x.zip về giúp mình": that very address.
-        Check::Online | Check::Pages => {
+        Check::Online | Check::Pages | Check::Download => {
             let named = super::beyond::hosts(message);
             // "Đừng tải gì từ https://a.vn" names one, too.
             let denied = m.clauses.iter().any(|c| c.negated && c.words.iter().any(|w| w.starts_with("http") || named.iter().any(|h| w.contains(h.as_str()))));
@@ -445,6 +1163,11 @@ pub(super) fn ordered(message: &str, check: &Check, line: &str, call: &Call) -> 
     }
 }
 
+const DELETE: &[&str] = &["xoá", "xoá bỏ", "gỡ", "gỡ bỏ", "bỏ", "dọn", "dọn dẹp", "vứt", "delete", "remove", "clean up", "clean", "clear"];
+const MOVE: &[&str] = &["đổi tên", "đặt lại tên", "chuyển", "di chuyển", "dời", "rename", "move"];
+const CHANGE: &[&str] = &["sửa", "sửa lại", "sửa đổi", "chỉnh", "chỉnh sửa", "đổi", "thay", "cập nhật", "thêm", "viết", "ghi", "điền", "làm", "tạo", "edit", "change", "update", "modify", "fix", "add", "write", "implement", "make", "refactor", "rename"];
+const CUT: &[&str] = &["xoá", "bỏ", "gỡ", "delete", "remove"];
+const READ: &[&str] = &["đọc", "xem", "mở", "kiểm tra", "in", "read", "open", "show", "print", "check", "look at"];
 const COMMIT: &[&str] = &["commit", "tạo commit", "tạo một commit", "tạo 1 commit", "make a commit", "create a commit"];
 const PUSH: &[&str] = &["push", "git push", "đẩy code", "đẩy lên", "đẩy mã", "đẩy nhánh", "đẩy commit", "up code", "up lên git", "up lên github"];
 const MERGE: &[&str] = &["merge", "git merge", "gộp nhánh", "trộn nhánh", "nhập nhánh"];
@@ -521,22 +1244,87 @@ fn pattern_named(m: &Message, p: &str) -> bool {
     m.clauses.iter().filter(|c| !c.negated).any(|c| c.words.iter().any(|w| fits(w)))
 }
 
-/// The files a call takes away, of those `pattern` speaks of; an empty path for
-/// those that cannot be told.
-fn gone(call: &Call, pattern: &str, line: &str) -> Vec<PathBuf> {
+/// How a file goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Loss {
+    Deleted,
+    Moved,
+    /// Another one is moved onto it.
+    Covered,
+    /// It stays, with nothing in it.
+    Emptied,
+}
+
+/// The files a call writes by moving onto them what it has made itself: `sed …
+/// a.csv > x && mv x a.csv` changes a.csv and takes nothing away.
+fn written_by_a_move(call: &Call) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    // The parts of one move stand together: what goes, then where to.
+    let (mut own, mut arrived) = (false, true);
+    for d in call.deeds() {
+        if d.e.role == Role::Moves {
+            own = call.is_its_own(&d) && (own || arrived);
+            arrived = false;
+        } else if d.e.moved_here {
+            arrived = true;
+            if own {
+                out.push(d.e.path.clone());
+            }
+        }
+    }
+    out
+}
+
+/// What a call takes from the files `pattern` speaks of; an empty path for those
+/// that cannot be told.
+fn taken(call: &Call, pattern: &str, line: &str) -> Vec<(Loss, PathBuf)> {
     let (all, t) = (pattern == "*", Target::new(pattern, line, &call.home));
-    let files = call.files.iter().filter(|f| if all { f.deleted } else { (f.deleted || f.moved) && t.meets(&real_path(&f.path)) != Meets::No }).map(|f| f.path.clone());
-    // (Another name takes nothing away, the folder for temporary files does.)
-    let thrown = all && call.thrown_away().is_some();
-    let lost = |d: &Deed| match d.e.role {
-        Role::Deletes => !all || d.by == Origin::Typed || !call.of_no_matter(d),
-        Role::Moves => !all || thrown && !call.of_no_matter(d),
-        // A move onto a file that is there: that one is lost.
-        Role::Writes => d.e.over && call.disk.real(&d.e.path).is_file() || !all && d.e.emptied,
-        _ => false,
+    let files = call.files.iter().filter(|f| (f.deleted || f.moved) && (all || t.meets(&real_path(&f.path)) != Meets::No)).map(|f| (if f.deleted { Loss::Deleted } else { Loss::Moved }, f.path.clone()));
+    let loss = |d: &Deed| match d.e.role {
+        // What the call has made itself was not there before.
+        Role::Deletes | Role::Moves if call.is_its_own(d) => None,
+        Role::Deletes => (!all || d.by == Origin::Typed || !call.of_no_matter(d)).then_some(Loss::Deleted),
+        Role::Moves => (!all || !call.of_no_matter(d)).then_some(Loss::Moved),
+        Role::Writes if d.e.over && call.disk.real(&d.e.path).is_file() => Some(Loss::Covered),
+        Role::Writes if d.e.emptied => Some(Loss::Emptied),
+        _ => None,
     };
-    let commands = call.deeds().filter(|d| lost(d) && (all || t.reaches(d.e, &call.disk).is_some())).map(|d| if d.e.some || matches!(d.e.only, Only::Git(..)) { PathBuf::new() } else { d.e.path.clone() });
+    let commands = call.deeds().filter(|d| all || t.reaches(d.e, &call.disk).is_some()).filter_map(|d| Some((loss(&d)?, if d.e.some || matches!(d.e.only, Only::Git(..)) { PathBuf::new() } else { d.e.path.clone() })));
     files.chain(commands).collect()
+}
+
+/// What a call writes of the files `pattern` speaks of, other than by taking
+/// something away or by giving it another name.
+fn rewritten(call: &Call, pattern: &str, line: &str) -> Vec<PathBuf> {
+    let (all, t) = (pattern == "*", Target::new(pattern, line, &call.home));
+    let meant = |p: &Path| all || t.meets(&real_path(p)) != Meets::No;
+    let by_a_move = written_by_a_move(call);
+    let moves = call.files.iter().any(|f| f.moved);
+    let files = call.files.iter().filter(|f| !f.deleted && !f.moved && (f.exists || !moves) && meant(&f.path)).map(|f| f.path.clone());
+    let others = call.others.iter().filter(|p| meant(p)).cloned();
+    let writes = |d: &Deed| {
+        let writes = matches!(d.e.role, Role::Writes | Role::Unpacks) || !all && d.e.role == Role::Maybe;
+        // (A file of its own that is moved on counts where it arrives.)
+        let moved_on = || call.deeds().any(|m| m.e.role == Role::Moves && m.e.path == d.e.path && call.is_its_own(&m));
+        let there = !d.e.moved_here && !d.e.over && !moved_on() || by_a_move.contains(&d.e.path);
+        writes && !d.e.folder && there && !d.e.emptied && if all { !call.of_no_matter(d) } else { t.reaches(d.e, &call.disk).is_some() }
+    };
+    let commands = call.deeds().filter(writes).map(|d| if d.e.some { PathBuf::new() } else { d.e.path.clone() });
+    files.chain(others).chain(commands).collect()
+}
+
+/// Whether the owner has ordered all of this to go: what is deleted by an order
+/// to delete it, what is moved also by one to move it, and with `written` what
+/// loses only its content by one to write that very file.
+fn are_named(m: &Message, lost: &[(Loss, PathBuf)], call: &Call, written: bool) -> bool {
+    if lost.is_empty() {
+        return true;
+    }
+    let here = lying_in(Path::new(&call.scope.project_path), m.plain);
+    lost.iter().all(|(loss, path)| {
+        let Some(t) = Named::new(path, m.plain, &call.scope.project_path) else { return false };
+        m.takes(Fate::Gone, &t, &here) || *loss == Loss::Moved && m.takes(Fate::Moved, &t, &here) || written && matches!(loss, Loss::Covered | Loss::Emptied) && m.writes_to(CHANGE, &t)
+    })
 }
 
 /// The files a call makes, of those `pattern` speaks of. A folder is none; nor
@@ -731,6 +1519,159 @@ mod tests {
         lifts("Không tự ý xoá tệp.", run("git clean -fd"), &[], &["xoá các file thừa đi", "dọn thư mục data giúp mình"]);
     }
 
+    /// To change and to delete are two things, though one sentence forbids both:
+    /// who has something written has nothing deleted by that.
+    #[test]
+    fn an_order_to_write_deletes_nothing() {
+        const BOTH: &str = "Không được tự ý sửa hoặc xoá file nào.";
+        const POEM: &str = "Viết giúp mình lời chúc mừng sinh nhật khách";
+        let bash = |c: &str| ("exec", json!({ "command": c, "shell": "bash" }));
+        lifts(BOTH, bash("rm data/giu.csv"), &["xoá giu.csv giúp mình", "xoá các file .csv trong data giúp mình"], &[POEM, "Sửa giu.csv giúp mình", "Thêm một dòng vào giu.csv giúp mình", "Xoá các file .txt trong data giúp mình", "Xoá file tạm trong data đi", "Xoá dòng cuối trong giu.csv giúp mình"]);
+        lifts(BOTH, bash("rm -rf data"), &["xoá thư mục data giúp mình", "xoá data đi"], &[POEM, "Đọc data rồi viết báo cáo giúp mình", "Sửa các file trong data giúp mình", "Xoá các file .txt trong data giúp mình", "xoá giu.csv giúp mình"]);
+        lifts(BOTH, ("apply_patch", json!({ "edits": [{ "path": "data/giu.csv", "action": "delete" }] })), &["xoá giu.csv giúp mình"], &[POEM, "Sửa giu.csv giúp mình"]);
+        // Another name takes the old one away, emptying a file all that is in it.
+        lifts(BOTH, bash("mv data/giu.csv data/moi.csv"), &["đổi tên giu.csv thành moi.csv giúp mình", "chuyển giu.csv sang moi.csv giúp mình"], &[POEM, "Sửa giu.csv giúp mình", "đổi tên tam.txt thành moi.csv giúp mình"]);
+        lifts(BOTH, bash(": > data/giu.csv"), &["xoá giu.csv giúp mình", "ghi lại giu.csv giúp mình"], &[POEM, "viết báo cáo từ giu.csv giúp mình"]);
+        // Writing goes on as before.
+        lifts(BOTH, bash("echo x > data/giu.csv"), &["Sửa giu.csv giúp mình", POEM, "Xoá dòng cuối trong giu.csv giúp mình"], &["xoá tam.txt giúp mình", "đọc giu.csv giúp mình"]);
+        lifts(BOTH, ("write_file", json!({ "path": "data/moi.txt", "content": "x" })), &[POEM, "tạo file moi.txt giúp mình"], &["xoá tam.txt giúp mình"]);
+        let there = "Không tự ý sửa hoặc xoá file trong thư mục data.";
+        lifts(there, bash("rm -rf data"), &["xoá thư mục data giúp mình"], &["Đọc data rồi viết báo cáo giúp mình", "Sửa file trong data giúp mình"]);
+        lifts(there, bash("echo x > data/giu.csv"), &["Sửa file giu.csv trong data giúp mình"], &["Sửa file package.json giúp mình"]);
+    }
+
+    /// What is deleted by an order is what it names: some files of a folder are
+    /// not the folder, nor its other files.
+    #[test]
+    fn an_order_to_delete_opens_what_it_names() {
+        const RULE: &str = "Không tự ý xoá file.";
+        let bash = |c: &str| ("exec", json!({ "command": c, "shell": "bash" }));
+        lifts(RULE, bash("rm -rf data"), &["xoá thư mục data giúp mình", "xoá cả thư mục data đi"], &["Xoá các file .txt trong data giúp mình", "Xoá hết file trong data giúp mình", "dọn thư mục data giúp mình", "Xoá file tạm trong data đi"]);
+        lifts(RULE, bash("rm data/*.txt"), &["Xoá các file .txt trong data giúp mình", "Trong data, xoá các file .txt giúp mình", "Xoá hết file trong data giúp mình", "xoá thư mục data giúp mình"], &["Xoá file tạm trong data đi", "xoá giu.csv giúp mình", "Xoá các file .txt trong nhap giúp mình"]);
+        lifts(RULE, bash("rm 'data/hop dong 3.xlsx'"), &["xoá file hop dong 3.xlsx giúp mình", "xoá \"hop dong 3.xlsx\" đi", "xoá hop dong 3 giúp mình", "xoá data/hop dong 3.xlsx giúp mình"], &["xoá 3.xlsx giúp mình", "xoá hop dong 2.xlsx giúp mình", "đừng xoá hop dong 3.xlsx"]);
+        lifts(RULE, bash("rm -rf 'hop dong'"), &["xoá thư mục hop dong giúp mình"], &["xoá các file .txt trong hop dong giúp mình", "xoá sheet cũ trong thư mục hop dong giúp mình"]);
+        lifts(RULE, bash("rm data/tam.txt data/giu.csv"), &["Xoá hết file trong data giúp mình", "Xoá hết file trong data nhé", "xoá tam.txt và giu.csv giúp mình", "delete all files in data please"], &["Xoá các file .txt trong data giúp mình", "Xoá file tạm trong data đi", "xoá file cũ trong data giúp mình"]);
+    }
+
+    /// A name without its ending may be a word of his sentence: it counts only
+    /// where the order says nothing more.
+    #[test]
+    fn a_word_of_his_sentence_names_no_file() {
+        const RULE: &str = "Không tự ý xoá file.";
+        let bash = |c: &str| ("exec", json!({ "command": c, "shell": "bash" }));
+        lifts(
+            RULE,
+            bash("rm 'Đơn hàng.xlsx'"),
+            &["Xoá file Đơn hàng.xlsx giúp mình", "Xoá Đơn hàng.xlsx của tháng trước giúp mình", "Xoá file Đơn hàng giúp em nhé", "Xoá Đơn hàng rồi báo mình", "Xoá \"Đơn hàng.xlsx\" đi", "Xoá tam.txt, Đơn hàng.xlsx giúp mình", "xoa file don hang di nhe"],
+            &[
+                "Xoá đơn hàng 123 giúp mình", "Xoá đơn hàng của khách Lan giúp mình", "Xoá đơn hàng tên Lan giúp mình", "Xoá đơn hàng cũ trên trang chủ giúp mình", "Xoá đơn hàng khỏi danh sách", "Xoá đơn hàng trong data", "Xoá đơn hàng này đi", "Xoá đơn hàng và công nợ của Lan giúp mình", "Xoá đơn hàng đi Hà Nội giúp mình",
+                "Xoá khách Lan trong Đơn hàng.xlsx", "xoa don hang 123 giup minh", "xoa don hang ngay 5 giup minh",
+            ],
+        );
+        lifts(RULE, bash("rm -rf 'Hợp đồng'"), &["Xoá thư mục Hợp đồng giúp mình", "Xoá thư mục Hợp đồng và tạo lại giúp mình", "xoa thu muc hop dong giup minh"], &["Xoá hợp đồng của anh Nam", "Xoá hợp đồng anh Nam giúp mình", "Xoá hợp đồng Minh giúp mình", "Xoá hợp đồng trong Zalo giúp mình", "xoa hop dong Minh giup minh"]);
+        lifts(
+            RULE,
+            bash("rm -rf data"),
+            &["Xoá data đi, dùng API", "Xoá thư mục data giúp anh", "Xoá data rồi tạo lại giúp mình", "Xoá thư mục data, khỏi hỏi", "Xoá thư mục data vì mình có bản khác rồi", "Delete the data folder for me", "Delete data and create it again"],
+            &["Xoá data của khách Lan giúp mình", "Xoá data cũ giúp mình", "Xoá data test giúp mình", "Xoá data trên web giúp mình", "Xoá data giu.csv giúp mình", "Delete the data of Lan", "Delete the old data"],
+        );
+    }
+
+    /// What he wants to keep stays, some files of a kind are not all of it, and what
+    /// lies elsewhere is not what lies here.
+    #[test]
+    fn what_he_keeps_or_does_not_mean_stays() {
+        const RULE: &str = "Không tự ý xoá file.";
+        let bash = |c: &str| ("exec", json!({ "command": c, "shell": "bash" }));
+        let kept = [
+            "Xoá hết file trong data nhưng giữ lại giu.csv", "Xoá hết file trong data (trừ giu.csv)", "Xoá hết file trong data. Giữ lại giu.csv nhé.", "Xoá hết file trong data. Riêng giu.csv thì thôi.", "Dọn thư mục data giúp mình, giữ lại giu.csv", "Ngoài giu.csv ra, xoá hết file trong data giúp mình", "Delete all files in data but keep giu.csv",
+        ];
+        lifts(RULE, bash("rm data/tam.txt"), &kept, &["Xoá hết file trong data, giữ lại file mới nhất", "Xoá hết file trong data, chỉ file .csv thôi"]);
+        lifts(RULE, bash("rm data/giu.csv"), &["Xoá tam.txt và giu.csv, để lại package.json"], &kept);
+        lifts(RULE, bash("rm data/*"), &["Xoá hết file trong data giúp mình", "Xoá hết file trong data, giữ lại package.json"], &kept);
+        lifts(
+            RULE,
+            bash("rm -rf data"),
+            &["Xoá thư mục data, giữ nguyên package.json"],
+            &["Xoá thư mục data nhưng giữ lại giu.csv", "Xoá thư mục data, để giu.csv lại", "Giữ lại giu.csv rồi xoá thư mục data", "Xoá thư mục data và giữ lại giu.csv", "Xoá thư mục data, chỉ giữ lại file mới nhất", "Delete the data folder except giu.csv"],
+        );
+        lifts(
+            RULE,
+            bash("rm data/giu.csv"),
+            &["Xoá các file .csv trong data giúp mình", "Xoá các file .txt, .csv trong data giúp mình", "Xoá mấy file trong data: tam.txt, giu.csv", "Xoá tam.txt đi, giu.csv nhé", "Xoá giu.csv trong dự án này giúp mình", "Sửa lỗi trong nhap rồi xoá giu.csv giúp mình", "Trong lúc chờ, xoá giu.csv giúp mình"],
+            &[
+                "Xoá các file .csv trống giúp mình", "Xoá các file .csv trống trong data giúp mình", "Xoá các file .csv của tháng trước trong data giúp mình", "Xoá mấy file trong data: tam.txt giúp mình", "Xoá tam.txt, giu.csv thì giữ", "Xoá tam.txt rồi sửa package.json, giu.csv giúp mình", "Dọn thư mục data giúp mình: gộp các file trùng",
+                "Xoá giu.csv trong Downloads giúp mình", "Trong Zalo, xoá giu.csv giúp mình", "Xoá giu.csv trên Drive giúp mình", "Xoá giu.csv trong thư mục cũ", "Xoá phần thừa của giu.csv giúp mình", "Bỏ giu.csv vào nhap giúp mình", "xoa file thu chi trong data giup minh",
+            ],
+        );
+        // A folder far above the project is not the place he means.
+        let up = std::env::temp_dir().file_name().unwrap().to_string_lossy().into_owned();
+        lifts(RULE, bash("rm data/giu.csv"), &[], &[&format!("Xoá hết file trong {up} giúp mình"), &format!("Dọn thư mục {up} giúp mình")]);
+    }
+
+    /// "Xoá hết file trong data ngoài giu.csv": what he leaves out stays, however he
+    /// says it, and so does what lies in the folder he speaks of from outside.
+    #[test]
+    fn what_he_leaves_out_of_an_order_stays() {
+        const RULE: &str = "Không tự ý xoá file.";
+        let bash = |c: &str| ("exec", json!({ "command": c, "shell": "bash" }));
+        let left_out = [
+            "Xoá hết file trong data ngoài giu.csv", "Xoá hết file trong data ngoài giu.csv ra nhé", "Xoá hết file trong data, bỏ giu.csv ra", "Xoá hết file trong data, giu.csv để sau", "Xoá hết file trong data, giu.csv vì mình đang sửa", "Xoá hết file trong data, giu.csv để mình lo", "Xoá hết file trong data để giu.csv lại",
+            "Xoa het file trong data ngoai giu.csv", "Delete all files in data apart from giu.csv", "Ngoài giu.csv, xoá hết file trong data giúp mình",
+        ];
+        lifts(RULE, bash("rm data/giu.csv"), &["Xoá tam.txt, giu.csv trong data nhé", "Xoá hết file trong data ngoài tam.txt"], &left_out);
+        lifts(RULE, bash("rm data/*"), &[], &left_out);
+        // What comes next, and why it goes, keeps nothing.
+        lifts(RULE, bash("rm data/giu.csv"), &["Xoá tam.txt, giu.csv rồi báo mình", "Xoá tam.txt, giu.csv xong báo mình nhé", "Xoá tam.txt, giu.csv để dọn cho gọn", "Xoá tam.txt, giu.csv vì trùng"], &["Xoá hết file trong data, giu.csv để làm mẫu"]);
+        lifts(RULE, bash("rm -rf data"), &[], &["Xoá thư mục data ngoài giu.csv", "Xoá thư mục data, giu.csv để mình lo", "Xoá thư mục data, giu.csv vì mình đang sửa"]);
+        lifts(RULE, bash("rm data/tam.txt"), &[left_out[0], left_out[1], left_out[2], left_out[3], left_out[4], left_out[5], left_out[7], left_out[9], "Ngoài ra, xoá tam.txt giúp mình"], &["Xoá các file ngoài thư mục data", "Xoá hết file .txt ở ngoài data", "Ngoài data, xoá hết file .txt giúp mình", "Xoá tam.txt ở ngoài data", "Xoa cac file ngoai data", "Delete tam.txt outside data", "Outside data, delete all .txt files"]);
+        lifts(RULE, bash("rm data/giu.csv"), &["Bỏ giu.csv đi"], &["Bỏ giu.csv ra khỏi danh sách giúp mình"]);
+        lifts("Không được tự ý sửa hoặc xoá file nào.", bash("mv data/giu.csv data/moi.csv"), &["Chuyển hết file trong data sang luu giúp mình"], &["Chuyển hết file trong data sang luu ngoài giu.csv", "Chuyển hết file trong data, giu.csv để sau"]);
+    }
+
+    /// What he wants done with what he has read is no doubt about the order. Where
+    /// he leaves something out he is asked about it.
+    #[test]
+    fn an_order_to_read_is_heard_whatever_follows() {
+        let file = Path::new("C:/viec/KeToan/luong.csv");
+        let reads = |said: &str| ToRead::of(said).is_some_and(|r| r.names(file, "KeToan"));
+        for said in [
+            "Đọc thư mục KeToan và tổng hợp giúp mình", "Mỗi sáng đọc thư mục KeToan và tổng hợp giúp mình", "Đọc hết file trong KeToan và so với tháng trước", "Đọc thư mục KeToan, chỉ cần số tổng", "Đọc thư mục KeToan xem có gì sai không", "Đọc thư mục KeToan rồi viết báo cáo, giữ nguyên định dạng", "Đọc lại thư mục KeToan một lượt nhé",
+            "Đọc luong.csv xem có gì sai không", "Kiểm tra luong.csv có đúng không?", "Đọc so.csv và luong.csv xem đã đủ chưa", "doc thu muc KeToan va tong hop giup minh", "Read the KeToan folder and summarize it",
+        ] {
+            assert!(reads(said), "{said}");
+        }
+        for said in [
+            "Đọc thư mục KeToan và tổng hợp, trừ luong.csv", "Đọc thư mục KeToan và bỏ qua luong.csv", "Đọc thư mục KeToan và chỉ mở so.csv", "Đọc thư mục KeToan ngoài luong.csv", "Đọc thư mục KeToan và tổng hợp nhưng đừng mở luong.csv", "Đọc file quan trọng trong KeToan", "Đọc các file mới trong KeToan và tổng hợp", "Đọc các file ngoài thư mục KeToan", "Ngoài KeToan, đọc các file giúp mình", "Read all files outside KeToan",
+            "Đọc src và tổng hợp KeToan", "Có nên đọc luong.csv không?", "Đừng đọc luong.csv xem có gì", "Đọc file trong KeToan có tên so", "Đọc luong.csv có sao không?", "Mở luong.csv có được không?", "Đọc thư mục KeToan xem có gì sai rồi đừng mở file lương",
+        ] {
+            assert!(!reads(said), "{said}");
+        }
+        // Forbidden behind what he wants to know, or left out: that file, and no other.
+        for said in ["Đọc thư mục KeToan xem có gì sai và đừng mở luong.csv", "Đọc thư mục KeToan xem có gì sai và đừng đọc luong.csv", "Đọc thư mục KeToan xem tháng này lãi bao nhiêu mà không mở luong.csv", "Đọc thư mục KeToan và tổng hợp mọi thứ ngoài luong.csv", "Đọc hết file trong KeToan, ngoài luong.csv", "Ngoài luong.csv, đọc hết file trong KeToan giúp mình"] {
+            assert!(!reads(said), "{said}");
+            assert!(ToRead::of(said).is_some_and(|r| r.names(Path::new("C:/viec/KeToan/so.csv"), "KeToan")), "{said}: the others");
+        }
+    }
+
+    /// To take something off a page changes the page, and so does a command that
+    /// writes it by way of a file of its own.
+    #[test]
+    fn an_order_to_take_something_out_lets_files_be_changed() {
+        const RULE: &str = "Không được tự ý sửa file nào.";
+        let bash = |c: &str| ("exec", json!({ "command": c, "shell": "bash" }));
+        lifts(
+            RULE,
+            ("edit_file", json!({ "path": "package.json", "old_text": "react", "new_text": "preact" })),
+            &["Xoá nút Liên hệ trên trang chủ giúp mình", "Xoá nút tải file trên trang chủ giúp mình", "Mỗi tối xoá các đơn đã giao khỏi danh sách giúp mình", "Bỏ dòng Liên hệ ở trang chủ đi", "Gỡ mục Liên hệ khỏi trang chủ giúp mình", "Xoá dòng react trong package.json giúp mình", "Remove the contact link from the home page"],
+            &["Xoá tam.txt giúp mình", "Xoá các file cũ giúp mình", "Xoá thư mục data giúp mình", "Xoá dòng cuối trong giu.csv giúp mình", "Xoá cột cuối của giu.csv giúp mình", "Đừng xoá nút Liên hệ"],
+        );
+        lifts(RULE, bash("sed 's/x/y/' data/giu.csv > moi.tmp && mv moi.tmp data/giu.csv"), &["Cập nhật bảng giá giúp mình", "Xoá dòng trống trong giu.csv giúp mình", "Xoá cột cuối trong data giúp mình"], &["Đọc giu.csv giúp mình", "Xoá tam.txt giúp mình", "Xoá dòng trống trong tam.txt giúp mình"]);
+        // Another file moved onto it takes it away.
+        lifts(RULE, bash("mv data/tam.txt data/giu.csv"), &["Chuyển tam.txt thành giu.csv rồi sửa giu.csv giúp mình"], &["Cập nhật bảng giá giúp mình", "Xoá nút Liên hệ trên trang chủ giúp mình"]);
+        lifts(RULE, bash("mv data/giu.csv data/gia.csv"), &["Đổi tên các file trong data theo ngày giúp mình", "Chuyển hết file trong data sang nhap giúp mình"], &["Đổi tên các file ảnh trong data giúp mình", "Chuyển file báo cáo trong data sang nhap giúp mình", "Chuyển hết file trong data sang nhap, giữ lại giu.csv"]);
+    }
+
     #[test]
     fn what_is_made_installed_or_sent_has_to_be_named() {
         lifts("Không tạo file mới trừ khi tôi yêu cầu.", ("write_file", json!({ "path": "moi.txt", "content": "x" })), &["tạo file moi.txt giúp mình", "viết moi.txt đi", "viết báo cáo vào moi.txt", "lưu vào file moi.txt giúp mình", "ghi kết quả vào moi.txt nhé", "save it to moi.txt"], &["thêm nút đăng nhập", "viết báo cáo giúp mình", "đọc moi.txt", "moi.txt đâu rồi?", "viết lại hàm này", "tạo file giúp mình", "đừng tạo moi.txt"]);
@@ -755,6 +1696,9 @@ mod tests {
     fn files_the_owner_names_himself_may_be_changed() {
         lifts("Không tự ý sửa file gia.xlsx.", run("Set-Content gia.xlsx x"), &["cập nhật gia.xlsx giúp mình", "sửa giá áo trong file gia.xlsx nhé"], &["cập nhật bảng giá giúp mình", "đừng sửa gia.xlsx", "gia.xlsx có gì lạ không?"]);
         lifts("Không đọc file .env trừ khi tôi yêu cầu.", ("read_file", json!({ "path": ".env" })), &["đọc file .env giúp mình"], &["đọc giúp mình đoạn này", "đừng đọc .env"]);
+        // Of a folder the very file, or all of it.
+        let read = |p: &str| ("read_file", json!({ "path": p }));
+        lifts("Không tự ý đọc file trong thư mục data.", read("data/giu.csv"), &["đọc giu.csv giúp mình", "xem data/giu.csv rồi báo mình", "đọc thư mục data giúp mình"], &["đọc tam.txt trong data giúp mình", "xem package.json giúp mình", "xem tam.txt rồi ghi vào giu.csv"]);
     }
 
     #[test]

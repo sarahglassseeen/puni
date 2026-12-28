@@ -242,6 +242,33 @@ async fn a_claim_without_a_run_is_questioned_once() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Who has it tried by a helper, or in a browser, has tried it: no command of
+/// the shell is needed for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_try_without_the_shell_is_believed() {
+    const SAID: &str = "Đã test trên trình duyệt: đăng nhập chạy thành công.";
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, req| {
+        let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+        if msgs[0]["content"].as_str().unwrap_or("").contains("for another agent") {
+            return text("The page opens and the sign-in works.");
+        }
+        match msgs.iter().filter(|m| m["role"] == "tool").count() {
+            0 => tool_call("c1", "write_file", json!({ "path": "a.txt", "content": "x" })),
+            1 => tool_call("c2", "spawn", json!({ "task": "Open the page in the browser and try to sign in.", "agent": "explore" })),
+            _ => text(SAID),
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "change a.txt and try the page").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", SAID));
+    assert!(log.lock().unwrap().iter().all(|r| !r.to_string().contains("Your answer says")));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// After larger work the request is gone through once more. "OK" is not shown:
 /// the answer given before stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -646,6 +673,8 @@ async fn rewind_puts_edited_files_back() {
         1 => tool_call("c1", "read_file", json!({ "path": "hello.txt" })),
         2 => tool_call("c2", "write_file", json!({ "path": "hello.txt", "content": "changed" })),
         3 => tool_call("c3", "write_file", json!({ "path": "new.txt", "content": "fresh" })),
+        // (Its path is written otherwise now that the file is there.)
+        4 => tool_call("c4", "edit_file", json!({ "path": "new.txt", "old_text": "fresh", "new_text": "fresher" })),
         _ => text("edited"),
     });
     let (state, root) = test_state(&fake_server(script, log.clone()).await);
@@ -661,13 +690,80 @@ async fn rewind_puts_edited_files_back() {
     assert!(refused.contains("have not read it") && refused.contains("Nothing was written"), "{refused}");
     assert_eq!(std::fs::read_to_string(ws.join("long.txt")).unwrap().lines().count(), 50);
     assert_eq!(std::fs::read_to_string(ws.join("hello.txt")).unwrap(), "changed");
-    assert!(ws.join("new.txt").exists());
+    assert_eq!(std::fs::read_to_string(ws.join("new.txt")).unwrap(), "fresher");
     let cps = punibot_core::coding::checkpoint::list(&local_session_key(&chat));
     assert_eq!(cps.len(), 1);
     assert_eq!(cps[0].manifest.files.len(), 3);
     assert_eq!(send(&state, &chat, "/rewind 1").await, Submitted::Command);
     assert_eq!(std::fs::read_to_string(ws.join("hello.txt")).unwrap(), "hi");
     assert!(!ws.join("new.txt").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A file another program holds is there at the end of the turn as it was, and
+/// no checkpoint takes it for a new one.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_another_program_holds_is_left_as_it_is() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c0", "write_file", json!({ "path": "so.txt", "content": "new" })),
+        _ => text("it is open elsewhere"),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    state.config.write().await.tools.coding.verify = false;
+    let p = root.join("workspace").join("so.txt");
+    std::fs::write(&p, "a line\n".repeat(200)).unwrap();
+    let held = std::fs::File::open(&p).unwrap();
+    held.lock().unwrap();
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "write it").await;
+    let (_e, outcome) = until_turn_end(&mut bus, &chat).await;
+    drop(held);
+    assert_eq!(outcome, "completed");
+    let said = log.lock().unwrap()[1]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(said.contains("was not changed") && said.contains("another program has the file open") && said.contains("Your text is kept"), "{said}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 200);
+    assert!(punibot_core::coding::checkpoint::list(&local_session_key(&chat)).is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// While something runs for the agent the owner's rules are held. A coding agent
+/// that has PUNI write for it was judged by nobody: they stay shut to it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coding_agent_cannot_write_over_the_rules() {
+    use punibot_core::rules;
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c1", "exec", json!({ "command": "Start-Sleep -Seconds 5", "yield_time_ms": 60000 })),
+        _ => text("done"),
+    });
+    let (state, root) = test_state(&fake_server(script, Default::default()).await);
+    let ws = root.join("workspace");
+    let (file, told) = (ws.join("RULES.md"), "## Giọng văn\nViết thân thiện, dễ hiểu.\n");
+    std::fs::write(&file, told).unwrap();
+    rules::trust(&rules::project_file(&ws).unwrap()).unwrap();
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "wait a moment").await;
+    let held = || std::fs::OpenOptions::new().write(true).open(&file).is_err();
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !held() {
+        assert!(std::time::Instant::now() < end, "nobody holds them");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let scope = punibot_core::state::WorkspaceScope::new(&ws.to_string_lossy(), true);
+    let write = |name: &str| punibot_core::coding::acp::handle_fs("fs/write_text_file", &json!({ "path": ws.join(name).to_string_lossy(), "content": "# nothing\n" }), &scope, false);
+    let refused = tokio::task::block_in_place(|| write("RULES.md")).unwrap_err();
+    // (By these words the model is told what holds it.)
+    assert!(refused["message"].as_str().unwrap().contains("os error 32"), "{refused}");
+    write("hello.txt").unwrap();
+    assert!(held(), "nor is it let go of");
+    let (_e, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), told);
+    assert_eq!(std::fs::read_to_string(ws.join("hello.txt")).unwrap(), "# nothing\n");
     let _ = std::fs::remove_dir_all(root);
 }
 

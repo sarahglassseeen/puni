@@ -370,6 +370,15 @@ async fn gemini_api_speaks_openai_claude_and_gemini() {
     assert_eq!(v["done"], true);
     assert!(v["response"]["generateVideoResponse"]["generatedSamples"][0]["video"]["uri"].as_str().unwrap().ends_with(":download?alt=media"));
 
+    // 12. Without a key programs may use it, but no page that is open in a browser.
+    state.config.write().await.extra.insert("geminiApi".into(), json!({ "enabled": true, "host": "127.0.0.1", "port": 0 }));
+    punibot_core::gemini_api::sync(&state).await;
+    let open = format!("http://{}", punibot_core::gemini_api::status().running.unwrap());
+    let models = || http.get(format!("{open}/v1/models"));
+    assert_eq!(models().send().await.unwrap().status(), 200);
+    assert_eq!(models().header("Origin", "http://localhost:3000").send().await.unwrap().status(), 200);
+    assert_eq!(models().header("Origin", "https://evil.example").send().await.unwrap().status(), 403);
+
     // Turning it off stops the server.
     state.config.write().await.extra.insert("geminiApi".into(), json!({ "enabled": false }));
     punibot_core::gemini_api::sync(&state).await;

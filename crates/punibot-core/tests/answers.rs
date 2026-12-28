@@ -174,7 +174,7 @@ async fn what_code_settles_costs_no_request() {
         ("Không dùng emoji.", "| Gói | PDF |\n|---|---|\n| Free | ❌ |\n| Pro | ✅ |\n\n🎉 Xong".into(), "| Gói | PDF |\n|---|---|\n| Free | ✗ |\n| Pro | ✓ |\n\nXong".into()),
         ("Never use em dashes.", "- Cài đặt — bước 1\n  - Tải Node.js\n  - Chạy lại".into(), "- Cài đặt - bước 1\n  - Tải Node.js\n  - Chạy lại".into()),
         ("Không xin lỗi.", "Xin lỗi vì mình đã xoá nhầm tệp config.json lúc dọn thư mục. Mình đã khôi phục lại từ git.".into(), "Mình đã xoá nhầm tệp config.json lúc dọn thư mục. Mình đã khôi phục lại từ git.".into()),
-        ("Trả lời tối đa 2 câu.", "Dạ còn hàng ạ. Dạ giá 180.000 đ ạ. Dạ phí giao 20.000 đ ạ. Dạ 3 ngày nhận ạ.".into(), "Dạ còn hàng ạ. Dạ giá 180.000 đ ạ.".into()),
+        ("Trả lời tối đa 2 câu.", "Dạ còn hàng ạ. Dạ giá 180.000 đ ạ. Dạ em cảm ơn anh ạ. Cần gì thêm anh cứ nhắn em nhé.".into(), "Dạ còn hàng ạ. Dạ giá 180.000 đ ạ.".into()),
         ("Giảm giá tối đa 10%.", "Áo thun 100% cotton, đang giảm 10% ạ. Doanh thu tháng 11 giảm 23% so với tháng 10.".into(), "Áo thun 100% cotton, đang giảm 10% ạ. Doanh thu tháng 11 giảm 23% so với tháng 10.".into()),
     ] {
         let desk = Desk::new(&format!("## A\n{rule}"), move |_| text(&answer)).await;
@@ -219,7 +219,7 @@ async fn in_a_channel_nobody_reads_what_was_not_checked() {
     const RULES: &str = "## A\nLuôn trả lời bằng tiếng Việt.\nKhông dùng markdown.\nTrả lời tối đa 2 câu.\nLuôn mở đầu bằng \"Dạ\".";
     let script = |req: &Value| {
         if req["messages"].to_string().contains("\"tool\"") {
-            text("**Áo này** giá 180.000 đ ạ. Anh lấy size nào ạ? Shop giao trong 2 ngày.")
+            text("**Áo này** giá 180.000 đ ạ. Anh lấy size nào ạ? Cần gì thêm anh cứ nhắn shop nhé.")
         } else {
             says_and_calls("**Let me check the price list first.** I need to look at the file. Then I will answer the customer.", "read_file", json!({ "path": "a.txt" }))
         }

@@ -227,6 +227,12 @@ fn kept(text: &str) -> String {
 
 /// Runs a check command, guarded like a command of the model.
 pub(crate) async fn run_check(state: &AppState, cfg: &Config, scope: &WorkspaceScope, command: &str) -> Check {
+    check_and_tell(state, cfg, scope, command, &mut Vec::new()).await
+}
+
+/// ... `told`: what the owner has to hear of it, whatever it says: files his rules
+/// keep were changed meanwhile and put back.
+async fn check_and_tell(state: &AppState, cfg: &Config, scope: &WorkspaceScope, command: &str, told: &mut Vec<String>) -> Check {
     use crate::exec_sessions::{end_of, ExecSpec, Wait};
     let lasting = |why: String| Check::Failed { why, passing: false };
     if !cfg.tools.exec.enable {
@@ -272,9 +278,10 @@ pub(crate) async fn run_check(state: &AppState, cfg: &Config, scope: &WorkspaceS
         Err(why) => return Check::Failed { why, passing: true },
     };
     // What a rule stopped in it stops it the next time, too.
-    if let Some(v) = p.told.lines.first().filter(|_| !p.told.broke.is_empty()) {
+    if let Some(v) = p.told.lines.iter().find(|l| !l.starts_with('(')).or(p.told.lines.first()).filter(|_| !p.told.broke.is_empty()) {
         return lasting(v.clone());
     }
+    told.extend_from_slice(&p.told.notices);
     let text = p.output.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
     let text = match closed {
         Some(c) => c.screened(text, vec![project], false).await,
@@ -369,7 +376,12 @@ async fn attempt(state: &Arc<AppState>, cfg: &Config, s: &Start) -> (Outcome, Op
     let mut printed = None;
     if let Some(command) = &job.check {
         let scope = state.resolve_session_scope(&key, &chat_id).await;
-        let said = match run_check(state, cfg, &scope, command).await {
+        let mut told = Vec::new();
+        let check = check_and_tell(state, cfg, &scope, command, &mut told).await;
+        if !told.is_empty() {
+            tell(state, cfg, job, &told.join("\n\n")).await;
+        }
+        let said = match check {
             Check::Failed { why, passing } => return (Outcome::Failed { why, passing }, None),
             Check::Nothing(_) => String::new(),
             Check::Said(t) => t,

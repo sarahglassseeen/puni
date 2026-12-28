@@ -198,16 +198,16 @@ fn id_at(v: &Value, ptr: &str) -> Option<String> {
 
 /// The allowFrom entry that admits `user`: its id (also when approved by
 /// pairing), its username (with or without `@`), or the legacy `id|username`.
+/// An entry of his own comes before a `*` that lets him in as well: core asks
+/// for it when he wants to approve somebody.
 fn sender_auth(user: &Value, allow: &[String], allowed: &dyn Fn(&str) -> bool) -> Option<String> {
     let id = id_at(user, "/id")?;
-    if allowed(&id) {
-        return Some(id);
+    let by_name = str_at(user, "/username")
+        .and_then(|name| allow.iter().find(|a| a.trim_start_matches('@').eq_ignore_ascii_case(name) || **a == format!("{id}|{name}")));
+    if by_name.is_none() && !allowed(&id) {
+        return None;
     }
-    let name = str_at(user, "/username")?;
-    allow
-        .iter()
-        .find(|a| a.trim_start_matches('@').eq_ignore_ascii_case(name) || **a == format!("{id}|{name}"))
-        .cloned()
+    Some(by_name.cloned().unwrap_or(id))
 }
 
 const KNOWN_COMMANDS: &[&str] = &["/start", "/help", "/new", "/reset", "/stop", "/goal", "/cancel_goal", "/pairing"];
@@ -1234,6 +1234,9 @@ mod tests {
         assert_eq!(check(&dm, GroupPolicy::Mention, &["7"]), Gate::Accept("7".into()));
         assert_eq!(check(&dm, GroupPolicy::Mention, &["@bob"]), Gate::Accept("@bob".into()));
         assert_eq!(check(&dm, GroupPolicy::Mention, &["7|Bob"]), Gate::Accept("7|Bob".into()));
+        // His own entry, not the `*`: `/pairing` asks which of the two it was.
+        assert_eq!(check(&dm, GroupPolicy::Mention, &["*", "@bob"]), Gate::Accept("@bob".into()));
+        assert_eq!(check(&dm, GroupPolicy::Mention, &["*"]), Gate::Accept("7".into()));
         assert_eq!(check(&dm, GroupPolicy::Mention, &["8"]), Gate::Pair);
         let from_bot = json!({ "chat": { "id": 7, "type": "private" }, "from": { "id": 7, "is_bot": true }, "text": "hi" });
         assert_eq!(check(&from_bot, GroupPolicy::Open, &["*"]), Gate::Ignore);

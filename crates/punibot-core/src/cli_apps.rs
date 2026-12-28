@@ -3,12 +3,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::oneshot;
 
 use crate::config::data_dir;
 use crate::state::WorkspaceScope;
-use crate::workspaces::resolve_scoped_path;
+use crate::workspaces::{clean_win_path, resolve_command_folder};
 
 const REGISTRY_URLS: [(&str, &str); 3] = [
     ("harness", "https://hkuds.github.io/CLI-Anything/registry.json"),
@@ -66,20 +71,27 @@ fn write_cached_catalog(cache: &CatalogCache) {
     }
 }
 
+/// The program Windows starts for a name. `where` also lists what it cannot
+/// start, and first of all: npm lays a script for Unix shells beside its `.cmd`.
 fn command_on_path(cmd: &str) -> Option<String> {
     let clean = cmd.trim();
     if clean.is_empty() {
         return None;
     }
+    if let Some(p) = crate::coding::cli_agents::which(clean) {
+        return Some(p.to_string_lossy().to_string());
+    }
+    // One with its extension, or that was installed a moment ago.
     let out = crate::proc::hide_std(std::process::Command::new("where").arg(clean)).output().ok()?;
     if !out.status.success() {
         return None;
     }
+    let starts = |p: &str| [".exe", ".cmd", ".bat", ".com"].iter().any(|e| p.to_ascii_lowercase().ends_with(e));
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .next()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .find(|p| starts(p))
+        .map(str::to_string)
 }
 
 pub async fn refresh_catalog_if_needed(http: &reqwest::Client, ttl_seconds: u32, force: bool) -> Vec<Value> {
@@ -465,7 +477,8 @@ pub async fn run_installed_cli_app(
         .ok_or_else(|| format!("CLI app '{name}' has no entry point"))?;
 
     let cwd = if let Some(wd) = working_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        resolve_scoped_path(wd, scope).map_err(|(_, m)| m)?
+        // (cmd.exe does not take the long form of a path for its folder.)
+        PathBuf::from(clean_win_path(&resolve_command_folder(wd, scope).map_err(|(_, m)| m)?))
     } else {
         PathBuf::from(&scope.project_path)
     };
@@ -476,38 +489,93 @@ pub async fn run_installed_cli_app(
     }
     argv.extend(args.iter().cloned());
 
+    run_app(name, entry, &argv, &cwd, timeout_secs, warden).await
+}
+
+async fn run_app(
+    name: &str,
+    entry: &str,
+    argv: &[String],
+    cwd: &Path,
+    timeout_secs: u64,
+    warden: Option<std::sync::Arc<dyn crate::proc::Warden>>,
+) -> Result<String, String> {
     let resolved = command_on_path(entry).unwrap_or_else(|| entry.to_string());
-    let mut cmd = if resolved.to_ascii_lowercase().ends_with(".cmd") || resolved.to_ascii_lowercase().ends_with(".bat") {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(&resolved).args(&argv);
-        c
-    } else {
-        let mut c = Command::new(&resolved);
-        c.args(&argv);
-        c
-    };
-    cmd.current_dir(&cwd);
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(0x08000000);
+    // (A `.cmd` is started through cmd.exe by the standard library, with its
+    // arguments quoted so that a `&` in one of them starts nothing. A line break
+    // it refuses, in words that do not say so.)
+    let batch = [".cmd", ".bat"].iter().any(|e| resolved.to_lowercase().ends_with(e));
+    if batch && argv.iter().any(|a| a.contains(['\r', '\n'])) {
+        return Err(format!("CLI app '{name}' was not started: it is started through a .cmd file, which takes no line breaks in an argument. Put the text on one line, or hand it over in a file if the app can read one."));
     }
+    let prepare = |e: std::io::Error| format!("Failed preparing '{entry}': {e}");
+    let (out, says) = std::io::pipe().map_err(prepare)?;
+    let (err, complains) = std::io::pipe().map_err(prepare)?;
+    let mut cmd = Command::new(&resolved);
+    cmd.args(argv)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(says)
+        .stderr(complains)
+        .kill_on_drop(true);
+    // The job ends with this call, also when the user stops it: a program that
+    // went on unseen would do its work a second time when it is called again.
+    let (mut child, job) = crate::proc::start(&mut cmd, warden).map_err(|e| format!("Failed launching '{entry}': {e}"))?;
 
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs.clamp(1, 600)),
-        crate::proc::output(&mut cmd, warden),
-    )
-    .await
-    .map_err(|_| format!("CLI app '{name}' timed out"))?
-    .map_err(|e| format!("Failed launching '{entry}': {e}"))?;
+    // It holds our ends of the pipes for writing: nobody would see their end.
+    drop(cmd);
+    let (said, all_said) = listen(out).map_err(prepare)?;
+    let (complained, all_complained) = listen(err).map_err(prepare)?;
+    let limit = timeout_secs.clamp(1, 600);
+    let ended = tokio::time::timeout(Duration::from_secs(limit), child.wait()).await;
+    // A program it opened writes there, too, and may stay for hours. What the app
+    // itself has printed is here within moments.
+    let whole = ended.is_err() || tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(all_said, all_complained) }).await.is_ok();
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Ok(format!(
-        "CLI app '{name}' exited {}.\nSTDOUT:\n{}\nSTDERR:\n{}",
-        output.status.code().unwrap_or(-1),
-        stdout.trim(),
-        stderr.trim()
-    ))
+    let text = |of: &Mutex<Vec<u8>>| String::from_utf8_lossy(&of.lock().unwrap_or_else(|p| p.into_inner())).trim().to_string();
+    let mut printed = format!("STDOUT:\n{}\nSTDERR:\n{}", text(&said), text(&complained));
+    let Ok(status) = ended else {
+        return Err(format!("CLI app '{name}' was not done after {limit} s and has been ended. What it did until then is done: look before you call it again. (`timeout` gives it up to 600 s.)\n{printed}"));
+    };
+    // What it opened for somebody stays open.
+    if let Some(job) = job {
+        if !whole {
+            let left: Vec<String> = job.left().into_iter().take(4).map(|(pid, program)| format!("{program} (pid {pid})")).collect();
+            let left = if left.is_empty() { "a program it opened".to_string() } else { left.join(", ") };
+            printed.push_str(&format!("\nStill running on its own, outside PUNI: {left}. What that prints from now on is not told."));
+        }
+        job.release();
+    }
+    let status = status.map_err(|e| format!("Failed running '{entry}': {e}"))?;
+    Ok(format!("CLI app '{name}' exited {}.\n{printed}", status.code().unwrap_or(-1)))
+}
+
+/// What comes out of a pipe, and word of its end: when everybody who can write
+/// there is gone. On a thread of its own: a program that stays open may hold the
+/// pipe for days, and a blocking task would hold the runtime's end up.
+#[allow(clippy::type_complexity)]
+fn listen(mut pipe: std::io::PipeReader) -> std::io::Result<(Arc<Mutex<Vec<u8>>>, oneshot::Receiver<()>)> {
+    let text = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::downgrade(&text);
+    let (gone, end) = oneshot::channel();
+    std::thread::Builder::new().name("cli-app-output".into()).spawn(move || {
+        let mut piece = [0u8; 8192];
+        loop {
+            match pipe.read(&mut piece) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Ok(0) | Err(_) => break,
+                // Once the call is over nobody keeps it, but a program that is
+                // not listened to may stumble.
+                Ok(n) => {
+                    if let Some(into) = into.upgrade() {
+                        into.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&piece[..n]);
+                    }
+                }
+            }
+        }
+        let _ = gone.send(());
+    })?;
+    Ok((text, end))
 }
 
 #[cfg(test)]
@@ -526,6 +594,90 @@ mod tests {
         let pip = json!({ "install_cmd": "pip install x" });
         assert_eq!(action_command(&pip, "uninstall"), None);
         assert_eq!(action_command(&json!({ "install_cmd": "  " }), "install"), None);
+    }
+
+    #[cfg(windows)]
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("puni-cli-app-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_app_installed_with_npm_is_started_through_its_cmd() {
+        let dir = folder();
+        let name = format!("puni-app-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        fs::write(dir.join(&name), "#!/bin/sh\necho wrong\n").unwrap();
+        fs::write(dir.join(format!("{name}.cmd")), "@echo off\r\necho got %1\r\n").unwrap();
+        let mut path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        path.push(dir.clone());
+        std::env::set_var("PATH", std::env::join_paths(path).unwrap());
+        for entry in [name.clone(), format!("{name}.cmd")] {
+            let out = run_app("x", &entry, &["a & echo two".to_string()], &dir, 60, None).await.unwrap();
+            assert!(out.contains("exited 0") && out.contains("got \"a & echo two\"") && !out.contains("\ntwo"), "{out}");
+            // What cannot be handed over that way is told in words that help.
+            let e = run_app("x", &entry, &["one\ntwo".to_string()], &dir, 60, None).await.unwrap_err();
+            assert!(e.contains("line breaks") && e.contains("on one line"), "{e}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_app_that_takes_too_long_or_is_stopped_does_not_go_on_unseen() {
+        // Works on as soon as `go` is there.
+        let script = "@echo off\r\necho begun\r\necho x> \"%~dp0begun\"\r\n:again\r\nif exist \"%~dp0go\" goto done\r\nping -n 2 127.0.0.1 >nul\r\ngoto again\r\n:done\r\necho x> \"%~dp0late\"\r\n";
+        let app = || {
+            let dir = folder();
+            fs::write(dir.join("app.cmd"), script).unwrap();
+            let entry = dir.join("app.cmd").to_string_lossy().to_string();
+            (dir, entry)
+        };
+        let (slow, entry) = app();
+        let e = run_app("x", &entry, &[], &slow, 2, None).await.unwrap_err();
+        assert!(e.contains("has been ended"), "{e}");
+        assert!(!slow.join("begun").exists() || e.contains("STDOUT:\nbegun"), "what it printed is told: {e}");
+
+        let (stopped, entry) = app();
+        let cwd = stopped.clone();
+        let call = tokio::spawn(async move { run_app("x", &entry, &[], &cwd, 600, None).await });
+        while !stopped.join("begun").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        call.abort();
+        assert!(call.await.is_err());
+
+        for dir in [&slow, &stopped] {
+            fs::write(dir.join("go"), "").unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(!slow.join("late").exists() && !stopped.join("late").exists());
+        let _ = (fs::remove_dir_all(slow), fs::remove_dir_all(stopped));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn what_an_app_opened_stays_open_and_does_not_hold_the_call_up() {
+        // It has the pipes of the app, answers once it is asked, and gives up
+        // waiting for that after 40 s.
+        let opened = "Set f = CreateObject(\"Scripting.FileSystemObject\")\r\nhere = f.GetParentFolderName(WScript.ScriptFullName)\r\nFor i = 1 To 800\r\nWScript.Sleep 50\r\nIf f.FileExists(here & \"\\ask\") Then\r\nf.CreateTextFile(here & \"\\alive\").Close\r\nWScript.Quit\r\nEnd If\r\nNext\r\n";
+        let dir = folder();
+        fs::write(dir.join("opened.vbs"), opened).unwrap();
+        fs::write(dir.join("app.cmd"), "@echo off\r\necho opening\r\nstart \"\" wscript //B \"%~dp0opened.vbs\"\r\n").unwrap();
+        let entry = dir.join("app.cmd").to_string_lossy().to_string();
+        let out = run_app("x", &entry, &[], &dir, 120, None).await.unwrap();
+        assert!(out.contains("exited 0") && out.contains("STDOUT:\nopening") && out.contains("Still running"), "{out}");
+        assert!(out.to_lowercase().contains("wscript"), "{out}");
+        fs::write(dir.join("ask"), "").unwrap();
+        for _ in 0..200 {
+            if dir.join("alive").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(dir.join("alive").exists(), "it was ended with the call");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

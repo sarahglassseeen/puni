@@ -61,6 +61,14 @@ pub fn is_approved(channel: &str, sender_id: &str) -> bool {
         .is_some_and(|set| set.contains(sender_id))
 }
 
+/// How long a code waits for the owner, in seconds. In a chat the next message
+/// brings a new one. A stranger is not mailed again while his code is good (the
+/// email channel asks here), so that one has to last until the owner is back at
+/// the PC.
+pub fn lifetime(channel: &str) -> u64 {
+    if channel == "email" { 7 * 86_400 } else { 600 }
+}
+
 pub fn generate_or_get_code(channel: &str, sender_id: &str) -> String {
     let mut data = load_store();
     for (code, info) in &data.pending {
@@ -77,7 +85,7 @@ pub fn generate_or_get_code(channel: &str, sender_id: &str) -> String {
             channel: channel.to_string(),
             sender_id: sender_id.to_string(),
             created_at: t,
-            expires_at: t + 600.0,
+            expires_at: t + lifetime(channel) as f64,
         },
     );
     save_store(&data);
@@ -106,6 +114,12 @@ pub fn list_payload() -> Value {
             .total_cmp(&b.get("created_at").and_then(|v| v.as_f64()).unwrap_or(0.0))
     });
     json!({ "requests": requests })
+}
+
+/// Whether a waiting code was made for this very sender.
+pub fn is_for(code: &str, channel: &str, sender_id: &str) -> bool {
+    let clean = code.trim().to_uppercase();
+    load_store().pending.get(&clean).is_some_and(|p| p.channel == channel && p.sender_id == sender_id)
 }
 
 pub fn approve_code(code: &str) -> Result<Value, (u16, String)> {

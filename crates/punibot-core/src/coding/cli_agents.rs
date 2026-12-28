@@ -822,6 +822,26 @@ pub async fn run_task(
     Ok(out)
 }
 
+const CONTINUES: &str = "; resume=true continues this session";
+const BEGAN_ANEW: &str = "; there was no earlier session to resume, so it started fresh and knew nothing but this task";
+
+/// What the first line of a result says about the session of the CLI. `kept`:
+/// there is one to go on with; `anew`: there was none although `resume` was asked for.
+pub(crate) fn about_session(kept: bool, anew: bool) -> String {
+    format!("{}{}", if anew { BEGAN_ANEW } else { "" }, if kept { CONTINUES } else { "" })
+}
+
+/// Which CLI a stored call went to, and whether the session it left behind
+/// began there. `None` for the second: it left none (it was refused, or failed
+/// before that).
+pub(crate) fn session_of(args: &Value, result: Option<&str>) -> Option<(&'static str, Option<bool>)> {
+    let agent = find_agent(args.get("agent")?.as_str()?)?;
+    let head = result.and_then(|r| r.lines().next()).unwrap_or("");
+    // (Stored as the model wrote it.)
+    let resumed = args.get("resume").is_some_and(|r| *r == true || r.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("true")));
+    Some((agent.id, head.contains(CONTINUES).then_some(!resumed || head.contains(BEGAN_ANEW))))
+}
+
 /// The `coding_agent` tool.
 /// `closed`: files the owner's rules keep closed; the lines about its progress
 /// show nothing of them (its report goes through the same net afterwards).
@@ -874,9 +894,7 @@ pub async fn tool(state: &AppState, scope: &WorkspaceScope, session_key: &str, c
     if let Some(c) = outcome.cost_usd {
         head.push_str(&format!(", reported cost ${c:.2}"));
     }
-    if !outcome.session_id.is_empty() {
-        head.push_str("; resume=true continues this session");
-    }
+    head.push_str(&about_session(!outcome.session_id.is_empty(), resume_wanted && previous.is_none()));
     head.push(']');
     let steps = if outcome.steps.is_empty() {
         String::new()
@@ -943,5 +961,21 @@ mod tests {
         let (args, _) = command_for(find_agent("claude").unwrap(), Path::new("claude"), Path::new("."), true, false, None, Some("opus"), Path::new("t.md"));
         assert!(args.contains(&"bypassPermissions".to_string()) && args.ends_with(&["--model".to_string(), "opus".to_string()]));
         assert!(find_agent("Claude Code").is_some() && find_agent("nope").is_none());
+    }
+
+    #[test]
+    fn a_result_says_whose_session_goes_on() {
+        let of = |args: Value, kept: bool, anew: bool| session_of(&args, Some(&format!("[Claude Code finished in 3 s, 2 tool steps{}]\n\nDone.", about_session(kept, anew))));
+        assert_eq!(of(json!({ "agent": "claude", "task": "x" }), true, false), Some(("claude", Some(true))));
+        for yes in [json!(true), json!("True")] {
+            assert_eq!(of(json!({ "agent": "Claude Code", "task": "x", "resume": yes }), true, false), Some(("claude", Some(false))));
+        }
+        // Asked to go on, it had nothing to go on with.
+        assert_eq!(of(json!({ "agent": "claude", "resume": true }), true, true), Some(("claude", Some(true))));
+        assert!(about_session(true, true).contains("started fresh"));
+        // What the CLI itself writes is not the first line.
+        assert_eq!(session_of(&json!({ "agent": "codex" }), Some(&format!("The user refused this.\n{}", about_session(true, false)))), Some(("codex", None)));
+        assert_eq!(session_of(&json!({ "agent": "codex" }), None), Some(("codex", None)));
+        assert_eq!(session_of(&json!({ "agent": "nope" }), None), None);
     }
 }

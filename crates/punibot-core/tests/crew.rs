@@ -3,15 +3,15 @@
 use punibot_core::assets::BuiltinSkills;
 use punibot_core::config::Config;
 use punibot_core::crew::{
-    detect_clis, detect_runtime_from, ensure_aizen_registered_in, extract_zip_bytes, format_status,
-    is_ai_subcommand, is_read_only_tool_call, mission_prompt, parse_agent_list, parse_machine_list,
-    parse_sha256_sums, parse_status, recommend_for_blueprint, sha256_hex, short_version,
-    slash_command, status, tool_definition, verify_sha256, Blueprint, CliPresence, CrewStatus,
-    Settings, CREW_CLIS, ENGINE_VERSION, KEY,
+    candidate_dirs, detect_clis, detect_runtime_from, ensure_aizen_registered_in,
+    extract_zip_bytes, format_status, is_ai_subcommand, is_read_only_tool_call, mission_prompt,
+    parse_agent_list, parse_machine_list, parse_sha256_sums, parse_status, recommend_for_blueprint,
+    runtime_is_trusted, sha256_hex, short_version, slash_command, status, tool, tool_definition,
+    verify_sha256, Blueprint, CliPresence, CrewStatus, Settings, CREW_CLIS, ENGINE_VERSION, KEY,
 };
 use punibot_core::db::DbStore;
 use punibot_core::mcp::effective_servers;
-use punibot_core::state::AppState;
+use punibot_core::state::{AppState, WorkspaceScope};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -142,26 +142,100 @@ fn detect_runtime_respects_precedence_and_path_fallback() {
         (bundled.clone(), "bundled"),
         (managed.clone(), "managed"),
     ];
-    let info = detect_runtime_from(&dirs, |_| Some(p_path.clone()));
+    let info = detect_runtime_from(&dirs, |_| Some(p_path.clone()), |_, _| true);
     assert_eq!(info.binary, Some(p_custom));
     assert_eq!(info.source, "custom");
 
     let empty_dirs: Vec<(PathBuf, &'static str)> = vec![(root.join("missing"), "custom")];
-    let from_path = detect_runtime_from(&empty_dirs, |name| {
-        if name == "facade" {
-            Some(p_path.clone())
-        } else {
-            None
-        }
-    });
+    let from_path = detect_runtime_from(
+        &empty_dirs,
+        |name| {
+            if name == "facade" {
+                Some(p_path.clone())
+            } else {
+                None
+            }
+        },
+        |_, _| true,
+    );
     assert_eq!(from_path.binary, Some(p_path));
     assert_eq!(from_path.source, "path");
 
-    let none = detect_runtime_from(&empty_dirs, |_| None);
+    let none = detect_runtime_from(&empty_dirs, |_| None, |_, _| true);
     assert_eq!(none.binary, None);
     assert!(none.source.is_empty());
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_program_that_only_has_the_name_of_the_runtime_is_not_started() {
+    let root = temp_dir("trust");
+    let bundled = root.join("crew-runtime");
+    let managed = root.join("managed");
+    let p_bundled = make_exe(&bundled, "facade");
+    let p_managed = make_exe(&managed, "facade");
+    let find = |dirs: &[(PathBuf, &'static str)], on_path: Option<&PathBuf>| {
+        detect_runtime_from(dirs, |_| on_path.cloned(), runtime_is_trusted)
+    };
+
+    let info = find(&[(bundled.clone(), "bundled")], Some(&p_bundled));
+    assert_eq!(info.binary, None);
+    assert_eq!(info.refused, Some(p_bundled.clone()));
+    // It does not hide the one PUNI installed, nor the folder the user chose.
+    let info = find(&[(bundled.clone(), "bundled"), (managed.clone(), "managed")], None);
+    assert_eq!(info.binary, Some(p_managed.clone()));
+    assert_eq!(find(&[(bundled.clone(), "custom")], None).binary, Some(p_bundled));
+    // What PUNI installed has to stay what it was.
+    std::fs::write(managed.join("facade.sha256"), sha256_hex(b"stub")).unwrap();
+    assert!(find(&[(managed.clone(), "managed")], None).binary.is_some());
+    std::fs::write(&p_managed, b"something else").unwrap();
+    assert!(find(&[(managed.clone(), "managed")], None).binary.is_none());
+
+    // The folder PUNI.exe lies in may be Downloads.
+    let own = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    assert!(candidate_dirs(&Config::default()).iter().all(|(dir, _)| *dir != own));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn the_tool_obeys_the_switch_and_stays_in_the_folder_of_the_chat() {
+    let root = temp_dir("gate");
+    let mut cfg = Config::default();
+    let mut settings = Settings {
+        enabled: false,
+        home: root.join("home").to_string_lossy().to_string(),
+        custom_dir: root.join("nonexistent").to_string_lossy().to_string(),
+    };
+    settings.write(&mut cfg);
+    let (state, state_root) = temp_state(cfg.clone());
+    let inside = state_root.join("workspace");
+    let scope = WorkspaceScope::new(&inside.to_string_lossy(), true);
+
+    for args in [
+        json!({ "action": "start", "cli": "claude" }),
+        json!({ "action": "type", "target": "dev1", "text": "y" }),
+        json!({ "action": "list" }),
+    ] {
+        let e = tool(&state, &cfg, &scope, &args).await.unwrap_err();
+        assert!(e.contains("switched PUNI Crew off"), "{e}");
+    }
+    let st = tool(&state, &cfg, &scope, &json!({ "action": "status" })).await.unwrap();
+    assert!(st.contains("\"enabled\": false"), "{st}");
+
+    settings.enabled = true;
+    settings.write(&mut cfg);
+    // (The temp folder is open to every chat.)
+    let away = std::env::current_dir().unwrap().to_string_lossy().to_string();
+    let args = json!({ "action": "start", "cli": "claude", "workdir": away });
+    let e = tool(&state, &cfg, &scope, &args).await.unwrap_err();
+    assert!(e.contains("outside the workspace"), "{e}");
+    let args = json!({ "action": "start", "cli": "claude", "workdir": away, "machine": "nas" });
+    let e = tool(&state, &cfg, &scope, &args).await.unwrap_err();
+    assert!(e.contains("outside the workspace"), "{e}");
+
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(state_root);
 }
 
 #[test]
@@ -608,6 +682,7 @@ fn format_status_hides_paths_and_hash_unless_debug() {
         home: r"C:\Users\PC\.facade".into(),
         member_count: 2,
         raw: String::new(),
+        refused: None,
     };
     let clis = vec![
         CliPresence {
@@ -661,7 +736,7 @@ fn format_status_hides_paths_and_hash_unless_debug() {
     assert!(format_status(&st, &none_clis, false, true).contains("(0/2): chưa có"));
     assert!(format_status(&st, &none_clis, false, false).contains("(0/2): none"));
 
-    let missing = CrewStatus {
+    let mut missing = CrewStatus {
         installed: false,
         enabled: true,
         binary_path: None,
@@ -670,6 +745,7 @@ fn format_status_hides_paths_and_hash_unless_debug() {
         home: r"C:\Users\PC\.facade".into(),
         member_count: 0,
         raw: String::new(),
+        refused: None,
     };
     let missing_out = format_status(&missing, &none_clis, false, false);
     assert!(missing_out.contains("not installed") && missing_out.contains("`v0.1.1`"));
@@ -678,6 +754,14 @@ fn format_status_hides_paths_and_hash_unless_debug() {
 
     let missing_dbg = format_status(&missing, &none_clis, true, false);
     assert!(missing_dbg.contains("Binary:") && missing_dbg.contains("Home:"));
+
+    // Whoever has a runtime of his own hears why it is not used.
+    missing.refused = Some(PathBuf::from(r"D:\tools\facade.exe"));
+    for vi in [true, false] {
+        let out = format_status(&missing, &none_clis, false, vi);
+        assert!(out.contains(r"`D:\tools\facade.exe`") && out.contains("crew.customDir"), "{out}");
+        assert!(out.contains("/crew install runtime"), "{out}");
+    }
 }
 
 #[tokio::test]

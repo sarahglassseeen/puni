@@ -9,9 +9,11 @@
 //! dies unexpectedly, it is started again (at most 5 times in 10 minutes).
 //!
 //! - Daozai installs a bundled status-page plugin, "punibot", that reads
-//!   `http://127.0.0.1:<port>/island/status`, served here: punibot's state
+//!   `http://127.0.0.1:<port>/island/status?key=…`, served here: punibot's state
 //!   (working or not) and the island conversation's recent questions and
-//!   answers. Its Send button hands the question back as `ask`.
+//!   answers. Its Send button hands the question back as `ask`. The key is new
+//!   at every start and goes over stdin (`page_key`): other programs can read a
+//!   command line, and any web page can try the ports of this PC.
 //! - Each island conversation is a local chat (`websocket:island-…`, listed
 //!   in the sidebar); tool hints become the status label, the answer comes
 //!   back as an island notice and in the page.
@@ -236,8 +238,12 @@ pub fn chat_id() -> String {
     CHAT.lock().map(|c| c.clone()).unwrap_or_default()
 }
 
+/// One start at a time: a second one would end the first, and itself with it.
+static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Start or stop the island to match the config.
 pub async fn sync(state: &Arc<AppState>) {
+    let _one = STARTING.lock().await;
     let on = enabled(&*state.config.read().await);
     if on == is_running() {
         return;
@@ -270,6 +276,17 @@ fn view_json() -> Value {
     })
 }
 
+/// What the page's address answers: only who knows the key gets to read it.
+fn page(req: &http::Request, key: &str) -> http::Reply {
+    if req.method != "GET" || req.path != "/island/status" {
+        http::Reply::text(404, "not found")
+    } else if !req.query_param("key").is_some_and(|k| crate::gemini_api::constant_eq(&k, key)) {
+        http::Reply::text(403, "forbidden")
+    } else {
+        http::Reply::json(200, &view_json())
+    }
+}
+
 fn start(state: Arc<AppState>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
     Box::pin(start_inner(state))
 }
@@ -281,15 +298,15 @@ async fn start_inner(state: Arc<AppState>) -> Result<(), String> {
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (srv_stop_tx, srv_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let key: Arc<str> = crate::gemini_api::new_key().into();
+    let asked = key.clone();
     tokio::spawn(http::serve(
         listener,
         64 * 1024,
-        |req: http::Request| async move {
-            if req.method == "GET" && req.path == "/island/status" {
-                http::Reply::json(200, &view_json())
-            } else {
-                http::Reply::text(404, "not found")
-            }
+        false,
+        move |req: http::Request| {
+            let key = asked.clone();
+            async move { page(&req, &key) }
         },
         async {
             let _ = srv_stop_rx.await;
@@ -309,6 +326,8 @@ async fn start_inner(state: Arc<AppState>) -> Result<(), String> {
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    // First of all: the page is set up with it.
+    let _ = tx.send(json!({ "type": "page_key", "key": &*key }));
     *RUNNING.lock().map_err(|e| e.to_string())? = Some(Running { tx: tx.clone(), stop: stop_tx });
 
     // Writer: messages to the island.
@@ -354,7 +373,8 @@ async fn start_inner(state: Arc<AppState>) -> Result<(), String> {
         watcher.abort();
         let _ = srv_stop_tx.send(());
         let _ = child.wait().await;
-        if let Ok(mut g) = RUNNING.lock() {
+        // (Stopped, it has been taken out already, and may have a follower.)
+        if let Some(mut g) = RUNNING.lock().ok().filter(|_| !stopped) {
             *g = None;
         }
         drop(job);
@@ -367,6 +387,10 @@ async fn start_inner(state: Arc<AppState>) -> Result<(), String> {
             }).unwrap_or(false);
             if allowed {
                 tokio::time::sleep(std::time::Duration::from_millis(if restart { 300 } else { 2000 })).await;
+                let _one = STARTING.lock().await;
+                if is_running() || !enabled(&*state.config.read().await) {
+                    return;
+                }
                 let result = start(state.clone()).await;
                 if let Ok(mut e) = LAST_ERROR.lock() {
                     *e = result.err();
@@ -621,6 +645,22 @@ mod tests {
         assert!(enabled(&cfg));
         set_enabled(&mut cfg, false);
         assert!(!enabled(&cfg));
+    }
+
+    #[test]
+    fn the_page_is_read_only_with_its_key() {
+        let ask = |path: &str, query: &str| {
+            let req = http::Request { method: "GET".into(), path: path.into(), query: query.into(), ..Default::default() };
+            match page(&req, "pk-1") {
+                http::Reply::Full { status, .. } => status,
+                http::Reply::Stream { .. } => 0,
+            }
+        };
+        assert_eq!(ask("/island/status", "key=pk-1"), 200);
+        for query in ["", "key=", "key=pk-2", "k=pk-1"] {
+            assert_eq!(ask("/island/status", query), 403, "{query}");
+        }
+        assert_eq!(ask("/", "key=pk-1"), 404);
     }
 
     #[test]

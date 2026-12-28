@@ -3,6 +3,7 @@
 //! replies, messages sent mid-turn, sustained goals, and the end of a chat.
 
 use punibot_core::ask_user;
+use punibot_core::channels::{self, async_trait, Channel, ChannelContext, ChannelFactory, Outbound, SendError, Stop, Target};
 use punibot_core::coding::approval;
 use punibot_core::commands::{self, Submitted, UserInput};
 use punibot_core::config::{Config, ModelPresetConfig, ProviderConfig};
@@ -67,7 +68,8 @@ fn error(status: u16, retry_after: Option<&str>) -> Reply {
 
 type Script = Arc<dyn Fn(usize, &Value) -> Reply + Send + Sync>;
 
-/// Serves `/v1/chat/completions` from `script`; records every request body.
+/// Serves `/v1/chat/completions` from `script`; records every request body. A
+/// body that begins with "HOLD " is a stream that never ends.
 async fn fake_server(script: Script, log: Arc<Mutex<Vec<Value>>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -113,6 +115,12 @@ async fn fake_server(script: Script, log: Arc<Mutex<Vec<Value>>>) -> String {
                 let reply = script(idx, &req);
                 if reply.delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(reply.delay_ms)).await;
+                }
+                if let Some(begun) = reply.body.strip_prefix("HOLD ") {
+                    let _ = sock.write_all(format!("HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{begun}").as_bytes()).await;
+                    // Until the other side has had enough.
+                    while sock.read(&mut tmp).await.is_ok_and(|n| n > 0) {}
+                    return;
                 }
                 let mut head = format!("HTTP/1.1 {} X\r\ncontent-length: {}\r\nconnection: close\r\n", reply.status, reply.body.len());
                 for (k, v) in &reply.headers {
@@ -295,6 +303,71 @@ async fn a_call_in_the_text_is_made_only_when_it_is_the_models_own() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// `/model` in a chat that was given a model of its own once: this chat runs on
+/// the new one, and so does everything that goes by the main model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_model_command_changes_the_chat_it_is_typed_in() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, req| Reply { delay_ms: if last_text(req).contains("CHẬM") { 60_000 } else { 0 }, ..text("ok") });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    {
+        let mut cfg = state.config.write().await;
+        for name in ["a", "b"] {
+            cfg.agents.defaults.model_presets.insert(name.into(), ModelPresetConfig { model: format!("model-{name}"), provider: "custom".into(), max_tokens: 1024, context_window_tokens: 32_000, ..Default::default() });
+        }
+        assert!(punibot_core::config::set_main_model(&mut cfg, "a"));
+    }
+    let chat = sessions::new_chat(&state, None).await;
+    let key = local_session_key(&chat);
+    let say = async |words: &str, preset: Option<&str>| {
+        let mut bus = state.subscribe();
+        commands::submit(&state, UserInput { chat_id: chat.clone(), text: words.into(), attachments: vec![], model_preset: preset.map(str::to_string), voice: false }).await;
+        until_turn_end(&mut bus, &chat).await;
+        log.lock().unwrap().last().unwrap()["model"].as_str().unwrap().to_string()
+    };
+    assert_eq!(say("chào", Some("a")).await, "model-a");
+    let mut bus = state.subscribe();
+    assert_eq!(send(&state, &chat, "/model b").await, Submitted::Command);
+    // (The app sends its preset with every message: it has to hear of this.)
+    let mut told = false;
+    while let Ok(ev) = bus.try_recv() {
+        told |= matches!(ev.parsed(), AgentEvent::ChatModel { preset: Some(p) } if p == "b");
+    }
+    assert!(told && sessions::model_preset(&state, &key).as_deref() == Some("b"));
+    {
+        let d = &state.config.read().await.agents.defaults;
+        assert_eq!((d.model_preset.as_deref(), d.model.as_str()), (Some("b"), "model-b"));
+    }
+    assert_eq!(say("tiếp", None).await, "model-b");
+    // Chosen while a turn runs, by command or in the menu: a message that waits
+    // goes to that model, also when Stop makes a turn of its own of it.
+    for (chosen, from) in [("a", None), ("b", Some("b"))] {
+        let before = log.lock().unwrap().len();
+        let mut bus = state.subscribe();
+        send(&state, &chat, "CHẬM thôi").await;
+        soon(async || log.lock().unwrap().len() == before + 1).await;
+        if from.is_none() {
+            assert_eq!(send(&state, &chat, "/model a").await, Submitted::Command);
+        }
+        let waits = UserInput { chat_id: chat.clone(), text: "làm lại đi".into(), attachments: vec![], model_preset: from.map(str::to_string), voice: false };
+        assert_eq!(commands::submit(&state, waits).await, Submitted::Queued);
+        assert!(commands::stop_turn(&state, &chat).await);
+        assert_eq!(until_turn_end(&mut bus, &chat).await.1, "cancelled");
+        assert_eq!(until_turn_end(&mut bus, &chat).await.1, "completed");
+        assert_eq!(log.lock().unwrap().last().unwrap()["model"], format!("model-{chosen}"));
+        assert_eq!(sessions::model_preset(&state, &key).as_deref(), Some(chosen));
+    }
+    // Given to a chat before its first message, by the phone.
+    let chat = sessions::new_chat(&state, None).await;
+    punibot_core::chat_model::set(&state, &local_session_key(&chat), Some("a"));
+    turn(&state, &chat, "chào").await;
+    assert_eq!(log.lock().unwrap().last().unwrap()["model"], "model-a");
+    // Back to the main one: nothing of its own is left.
+    assert_eq!(send(&state, &chat, "/model default").await, Submitted::Command);
+    assert_eq!(sessions::model_preset(&state, &local_session_key(&chat)), None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Replies that were given up cost tokens too, and are booked once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_turn_books_what_it_cost() {
@@ -358,6 +431,77 @@ async fn message_sent_mid_turn_is_read_by_the_same_turn() {
     assert_eq!(users, 2);
     let roles: Vec<String> = sessions::messages(&state, &local_session_key(&chat)).await.into_iter().map(|m| m.role).collect();
     assert_eq!(roles, ["user", "assistant", "tool", "user", "assistant"]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The results of the tools in a request, in their order.
+fn tool_results(req: &Value) -> Vec<String> {
+    messages_of(req).iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or("").to_string()).collect()
+}
+
+/// The user writes while the model still thinks. The commands of its reply are
+/// waited for all the same, one after the other, and he is read behind them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_are_waited_for_although_the_user_has_written() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => Reply { delay_ms: 1_200, ..tool_calls(&[("a", "exec", json!({ "command": "echo mot > a.txt; echo xong" })), ("b", "exec", json!({ "command": "cat a.txt && echo hai" }))]) },
+        _ => text("Xong."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "ghi rồi đọc lại").await;
+    soon(async || !log.lock().unwrap().is_empty()).await;
+    assert_eq!(send(&state, &chat, "nhanh nhé").await, Submitted::Queued);
+    let (_, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    let log = log.lock().unwrap().clone();
+    let results = tool_results(&log[1]);
+    assert!(results[0].contains("xong") && results[0].contains("Exit code: 0"), "{results:?}");
+    assert!(results[1].contains("mot") && results[1].contains("hai") && results[1].contains("Exit code: 0"), "{results:?}");
+    assert!(last_text(&log[1]).contains("nhanh nhé"), "{}", last_text(&log[1]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A command that takes long goes on in the background once the user has
+/// written, but what stands behind it in the same reply does not run over it.
+/// (A file that had to wait is written later without being sent again.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_runs_over_a_command_the_user_has_interrupted() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => Reply {
+            delay_ms: 1_200,
+            ..tool_calls(&[
+                ("a", "exec", json!({ "command": "sleep 40; echo xong" })),
+                ("b", "write_file", json!({ "path": "b.txt", "content": "sau lệnh trên" })),
+                ("c", "read_file", json!({ "path": "hello.txt" })),
+                ("d", "exec", json!({ "command": "echo hai > d.txt" })),
+            ])
+        },
+        1 => tool_call("e", "write_file", json!({ "path": "b.txt", "confirm": true })),
+        _ => text("Mình đọc rồi."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "build rồi ghi b.txt").await;
+    soon(async || !log.lock().unwrap().is_empty()).await;
+    assert_eq!(send(&state, &chat, "khoan đã").await, Submitted::Queued);
+    let (_, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "completed");
+    let log = log.lock().unwrap().clone();
+    let results = tool_results(&log[1]);
+    assert!(results[0].contains("The user sent a message") && results[0].contains("session_id"), "{results:?}");
+    assert!(results[1].starts_with("Not run: the command before this call still runs") && results[1].contains("the user has written"), "{results:?}");
+    assert!(results[2].contains("hi"), "what only looks still runs: {results:?}");
+    assert!(results[3].starts_with("Not run: ") && !root.join("workspace").join("d.txt").exists());
+    assert!(last_text(&log[1]).contains("khoan đã"));
+    assert!(results[1].contains("Your text is kept"), "{results:?}");
+    assert_eq!(std::fs::read_to_string(root.join("workspace").join("b.txt")).unwrap(), "sau lệnh trên");
+    state.exec_sessions.set_report(&local_session_key(&chat), punibot_core::exec_sessions::Report::Drop).await;
+    state.exec_sessions.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -578,6 +722,90 @@ async fn scheduled_work_leaves_the_goal_alone() {
     punibot_core::agent::deliver_background(&state, &key, input).await;
     turn(&state, &chat, "thanks").await;
     only_grew(&log.lock().unwrap()[2..], 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `/goal` typed while PUNI works is a goal all the same: the turn that reads it
+/// is told to record one, and one that comes too late begins the next turn as
+/// it would have begun this one. The card where it waits shows what was typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_goal_given_while_a_turn_runs_is_recorded() {
+    use punibot_core::goals::read_goal;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, req| {
+        let last = last_text(req);
+        match i {
+            0 => Reply { delay_ms: 1_200, ..text("Chào bạn.") },
+            1 => {
+                assert!(last.starts_with("[PUNI] The user gave the message above with /goal") && last.contains("create_goal"), "{last}");
+                tool_call("g", "call_tool", json!({ "name": "create_goal", "arguments": { "objective": "viết notes.txt" } }))
+            }
+            _ => Reply { delay_ms: 60_000, ..text("Đang viết.") },
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    let key = local_session_key(&chat);
+    let mut bus = state.subscribe();
+    send(&state, &chat, "chào").await;
+    soon(async || !log.lock().unwrap().is_empty()).await;
+    assert_eq!(send(&state, &chat, "/goal viết notes.txt").await, Submitted::Queued);
+    let waits = state.pending.lock().unwrap()[&chat][0].as_typed();
+    assert_eq!(waits, "/goal viết notes.txt");
+    soon(async || log.lock().unwrap().len() >= 3).await;
+    assert!(read_goal(&state, &key).is_some_and(|g| g.is_active()));
+    // The next one is still in the queue when the turn is over.
+    assert_eq!(send(&state, &chat, "/goal viết tiếp").await, Submitted::Queued);
+    assert!(commands::stop_turn(&state, &chat).await);
+    until_turn_end(&mut bus, &chat).await;
+    soon(async || log.lock().unwrap().len() >= 4).await;
+    let asked = messages_of(&log.lock().unwrap()[3]);
+    assert!(asked[0]["content"].as_str().unwrap().contains("Record the sustained goal"), "the prompt of the turn it begins says so");
+    assert!(asked.last().unwrap()["content"].as_str().unwrap().contains("viết tiếp"), "and nothing has to say it again");
+    let shown = sessions::thread_events(&state, &key, 100).await;
+    assert!(shown.iter().any(|e| e["event"] == "user_message" && e["text"] == "viết notes.txt"));
+    commands::stop_turn(&state, &chat).await;
+    until_turn_end(&mut bus, &chat).await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Stop is meant for the goal as well: what is asked next is answered, and PUNI
+/// does not go back to the work it was stopped at. Stopping a scheduled run
+/// says nothing about the goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_puts_the_goal_on_hold() {
+    use punibot_core::agent::{deliver_background, InputOrigin, TurnInput};
+    use punibot_core::goals::{read_goal, write_goal, Goal};
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, req| match i {
+        0 => tool_call("g1", "create_goal", json!({ "objective": "viết notes.txt" })),
+        1 => Reply { delay_ms: 5_000, ..text("Mình đang viết.") },
+        _ if req["messages"].to_string().contains("Look for news") => Reply { delay_ms: 5_000, ..text("Nothing new.") },
+        _ => text("Bây giờ là 9 giờ."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    let key = local_session_key(&chat);
+    let mut bus = state.subscribe();
+    send(&state, &chat, "/goal viết notes.txt").await;
+    soon(async || log.lock().unwrap().len() >= 2).await;
+    assert!(read_goal(&state, &key).unwrap().is_active());
+    assert!(commands::stop_turn(&state, &chat).await);
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), read_goal(&state, &key).unwrap().status.as_str()), ("cancelled", "blocked"));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::GoalState { goal } if goal["status"] == "blocked")), "the bar above the composer says so");
+    let events = turn(&state, &chat, "mấy giờ rồi").await;
+    assert_eq!((answers(&events), log.lock().unwrap().len()), (vec!["Bây giờ là 9 giờ.".to_string()], 3));
+
+    write_goal(&state, &key, Some(&Goal { objective: "viết notes.txt".into(), status: "active".into(), ..Default::default() }));
+    let job = tokio::spawn({
+        let (state, key) = (state.clone(), key.clone());
+        async move { deliver_background(&state, &key, TurnInput::background(InputOrigin::Cron, "news".into(), "Look for news.".into())).await }
+    });
+    soon(async || log.lock().unwrap().len() >= 4).await;
+    assert!(commands::stop_turn(&state, &chat).await);
+    assert_eq!(job.await.unwrap().unwrap().outcome, "cancelled");
+    assert!(read_goal(&state, &key).unwrap().is_active());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -1024,6 +1252,292 @@ async fn a_quiet_run_takes_only_itself_back() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The user lets a permission run out. From then on nothing waits for him
+/// again, and the chat says so, once.
+#[tokio::test]
+async fn a_permission_nobody_gives_is_told_once() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let write = |path: &str| json!({ "path": path, "content": "x" });
+    let script: Script = Arc::new(move |i, _| match i {
+        0 => tool_calls(&[("a", "write_file", write("a.txt")), ("b", "write_file", write("b.txt"))]),
+        1 => tool_call("c", "write_file", write("c.txt")),
+        _ => text("Còn ba tệp chờ bạn cho phép."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    punibot_core::plan_mode::set_asking(&state, &local_session_key(&chat), true);
+    let mut bus = state.subscribe();
+    send(&state, &chat, "ghi ba tệp").await;
+    within(20, async || !approval::pending(&chat).is_empty()).await;
+    // He is away for longer than a card stands.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11 * 60)).await;
+    tokio::time::resume();
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), log.lock().unwrap().len(), approval::pending(&chat).len()), ("completed", 3, 0));
+    assert_eq!(notices(&events).iter().filter(|n| n.contains("does not ask again for now")).count(), 1, "{:?}", notices(&events));
+    assert!(["a.txt", "b.txt", "c.txt"].iter().all(|f| !root.join("workspace").join(f).exists()));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// --------------------------------------------- what goes on behind a Stop
+
+/// A command has ended and its report waits to be read when the user presses
+/// Stop: it is told with his next message, for it cannot be asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_that_waits_outlives_a_stop() {
+    use punibot_core::agent::InputOrigin;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c1", "exec", json!({ "command": "sleep 2; echo da-build-xong", "background": true, "yield_time_ms": 0 })),
+        1 => Reply { delay_ms: 60_000, ..text("Mình đang chờ.") },
+        _ => text("Build xong rồi."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    let mut bus = state.subscribe();
+    send(&state, &chat, "build giúp mình").await;
+    within(28, async || state.pending.lock().unwrap().get(&chat).is_some_and(|q| q.iter().any(|i| i.origin == InputOrigin::Command))).await;
+    assert!(commands::stop_turn(&state, &chat).await);
+    let (_, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), log.lock().unwrap().len()), ("cancelled", 2));
+    turn(&state, &chat, "kết quả sao rồi?").await;
+    let sent = messages_of(&log.lock().unwrap()[2]);
+    let report = sent.iter().position(|m| m["content"].as_str().is_some_and(|c| c.contains("Background command finished") && c.contains("da-build-xong") && c.contains("Exit code: 0")));
+    assert!(report.is_some_and(|i| i < sent.len() - 1), "in front of the new message: {sent:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A build goes on behind a Stop. Once the user has gone on it reports again,
+/// as the model was promised, and the model knows that it is still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_outlives_a_stop_reports_again() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, req| match i {
+        0 => tool_call("c1", "exec", json!({ "command": "sleep 5; echo da-build-xong", "background": true })),
+        1 => Reply { delay_ms: 60_000, ..text("Mình sửa thêm file kia.") },
+        _ => text(if last_text(req).contains("da-build-xong") { "Build xong rồi." } else { "ok" }),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    let mut bus = state.subscribe();
+    send(&state, &chat, "build giúp mình").await;
+    within(28, async || log.lock().unwrap().len() >= 2).await;
+    assert!(commands::stop_turn(&state, &chat).await);
+    until_turn_end(&mut bus, &chat).await;
+    turn(&state, &chat, "đừng sửa nữa, chờ build xong rồi báo mình").await;
+    let sent = messages_of(&log.lock().unwrap()[2]);
+    let [.., note, asked] = &sent[..] else { panic!("{sent:?}") };
+    let told = note["content"].as_str().unwrap();
+    assert!(told.starts_with("[PUNI] ") && told.contains("these commands went on") && told.contains("da-build-xong") && told.contains("(session_id exec-"), "{told}");
+    assert!(asked["content"].as_str().unwrap().contains("chờ build xong"));
+    // Nobody writes anything any more.
+    within(28, async || log.lock().unwrap().len() >= 4).await;
+    let last = last_text(&log.lock().unwrap()[3]);
+    assert!(last.contains("Background command finished") && last.contains("da-build-xong"), "{last}");
+    soon(async || !sessions::is_running(&state, &chat).await).await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The end of his own build goes on with the user's work: what he has to decide
+/// or wants to be asked about is asked there too. A scheduled run asks nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_his_own_build_has_started_asks_the_user() {
+    use punibot_core::agent::{deliver_background, InputOrigin, TurnInput};
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, req| {
+        let last = last_text(req);
+        if last.contains("build đi") {
+            tool_call("c1", "exec", json!({ "command": "sleep 4; echo xong", "background": true, "yield_time_ms": 0 }))
+        } else if last.contains("Background command finished") && req["messages"].to_string().contains("HỎI") {
+            question()
+        } else if last.contains("Background command finished") || last.contains("việc theo lịch") {
+            tool_call("w1", "write_file", json!({ "path": if last.contains("lịch") { "lich.txt" } else { "a.txt" }, "content": "x" }))
+        } else {
+            text("ok")
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let ws = root.join("workspace");
+    let chat = sessions::new_chat(&state, None).await;
+    turn(&state, &chat, "HỎI: build đi").await;
+    within(28, async || !ask_user::pending(&chat).is_empty()).await;
+    assert!(ask_user::answer(&ask_user::pending(&chat)[0].id, vec![ask_user::Picked { options: vec![0], own_words: String::new() }]));
+    soon(async || last_text(log.lock().unwrap().last().unwrap()).contains("The user answered")).await;
+
+    let chat = sessions::new_chat(&state, None).await;
+    turn(&state, &chat, "build đi rồi ghi a.txt").await;
+    punibot_core::plan_mode::set_asking(&state, &local_session_key(&chat), true);
+    within(28, async || !approval::pending(&chat).is_empty()).await;
+    assert_eq!((approval::pending(&chat).len(), ws.join("a.txt").exists()), (1, false));
+    assert!(approval::answer(&approval::pending(&chat)[0].id, approval::Answer::Once));
+    soon(async || ws.join("a.txt").exists() && !sessions::is_running(&state, &chat).await).await;
+
+    let job = TurnInput::background(InputOrigin::Cron, "lịch".into(), "việc theo lịch".into());
+    assert_eq!(deliver_background(&state, &local_session_key(&chat), job).await.unwrap().outcome, "completed");
+    assert!(ws.join("lich.txt").exists(), "nobody is there to ask");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A command that waits for a password at its hidden console never ends. The
+/// model, which was told to wait for its result, hears of it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_waits_at_the_keyboard_is_told_once() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c", "exec", json!({ "command": "[Console]::Write('Password:'); Start-Sleep -Seconds 90", "shell": "powershell", "yield_time_ms": 250 })),
+        1 => text("Đang tải lên."),
+        _ => text("Lệnh đang chờ mật khẩu."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    state.config.write().await.tools.exec.idle_timeout = 2;
+    let chat = sessions::new_chat(&state, None).await;
+    let events = turn(&state, &chat, "tải lên giúp mình").await;
+    assert_eq!(answers(&events), ["Đang tải lên."]);
+    within(28, async || log.lock().unwrap().len() >= 3).await;
+    let told = last_text(&log.lock().unwrap()[2]);
+    assert!(told.contains("[PUNI] A command in the background seems to wait for somebody at its keyboard") && told.contains("\"Password:\""), "{told}");
+    soon(async || !sessions::is_running(&state, &chat).await).await;
+    // Long enough for it to be told a second time.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(log.lock().unwrap().len(), 3);
+    state.exec_sessions.set_report(&local_session_key(&chat), punibot_core::exec_sessions::Report::Drop).await;
+    state.exec_sessions.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// -------------------------------------------- the check at the end of a turn
+
+/// The model has started the tests itself and they still run when it answers:
+/// the app's own check does not queue up behind them. It looks at the edits in
+/// the turn that hears how the tests went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_check_waits_for_a_test_run_of_the_models_own() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    // (`cargo test` as anybody reads it, but nothing is built.)
+    let tests = "function cargo { 'dat het' }; Start-Sleep -Seconds 6; cargo test";
+    let script: Script = Arc::new(move |i, _| match i {
+        0 => tool_call("w", "write_file", json!({ "path": "a.rs", "content": "fn main() {}\n" })),
+        1 => tool_call("t", "exec", json!({ "command": tests, "shell": "powershell", "yield_time_ms": 250 })),
+        2 => text("Test đang chạy, có kết quả mình báo."),
+        _ => text("Test chạy xong rồi."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let ran = root.join("workspace").join("ran.txt");
+    state.config.write().await.tools.coding.verify_command = "Add-Content ran.txt da-kiem-tra".into();
+    let chat = sessions::new_chat(&state, None).await;
+    turn(&state, &chat, "sửa a.rs rồi chạy test").await;
+    assert!(!ran.exists() && log.lock().unwrap().len() == 3, "nothing was checked beside the test run");
+    within(28, async || ran.exists() && !sessions::is_running(&state, &chat).await).await;
+    assert_eq!(std::fs::read_to_string(&ran).unwrap().matches("da-kiem-tra").count(), 1);
+    let log = log.lock().unwrap().clone();
+    assert!(log.len() == 4 && last_text(&log[3]).contains("dat het"), "{} requests", log.len());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A check that takes minutes does not keep the user waiting for an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_puts_the_check_off() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("w", "write_file", json!({ "path": "a.rs", "content": "fn main() {}\n" })),
+        1 => text("Xong."),
+        _ => text("9 giờ."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    state.config.write().await.tools.coding.verify_command = "Start-Sleep -Seconds 120".into();
+    let chat = sessions::new_chat(&state, None).await;
+    let mut bus = state.subscribe();
+    send(&state, &chat, "sửa a.rs").await;
+    let checks = async || state.exec_sessions.list(None).await["sessions"].as_array().unwrap().len();
+    within(20, async || checks().await == 1).await;
+    assert_eq!(send(&state, &chat, "mấy giờ rồi?").await, Submitted::Queued);
+    soon(async || log.lock().unwrap().len() == 3).await;
+    assert!(last_text(&log.lock().unwrap()[2]).contains("mấy giờ rồi?"));
+    // The edit is still open: it is checked behind the answer.
+    within(20, async || checks().await == 1).await;
+    assert!(commands::stop_turn(&state, &chat).await);
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), answers(&events)), ("cancelled", vec!["Xong.".to_string(), "9 giờ.".to_string()]));
+    assert_eq!(notices(&events).iter().filter(|n| n.contains("put off")).count(), 1, "{:?}", notices(&events));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// -------------------------------------------------- messages between chats
+
+/// Two chats that know each other as @alpha and @bravo.
+async fn two_chats(state: &Arc<AppState>) -> (String, String) {
+    let (a, b) = (sessions::new_chat(state, None).await, sessions::new_chat(state, None).await);
+    turn(state, &a, "CHAT-A chào").await;
+    turn(state, &b, "CHAT-B chào").await;
+    for (chat, handle) in [(&a, "alpha"), (&b, "bravo")] {
+        state.db.lock().unwrap().update_metadata(&local_session_key(chat), |m| _ = m.insert("session_handle".into(), json!(handle))).unwrap();
+    }
+    (a, b)
+}
+
+/// An answer that comes while the chat already reads "No reply" is read behind
+/// it: it breaks no turn off, and the chat goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_answer_of_another_chat_breaks_nothing_off() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, req| {
+        let last = last_text(req);
+        if req["messages"].to_string().contains("CHAT-B") {
+            return if last.contains("câu hỏi của A") { Reply { delay_ms: 7_000, ..tool_call("b1", "send_session_message", json!({ "to": "@alpha", "content": "đáp án là 42", "expect_reply": false })) } } else { text("ok") };
+        }
+        if last.contains("hỏi B giúp") {
+            tool_call("a1", "send_session_message", json!({ "to": "@bravo", "content": "câu hỏi của A", "expect_reply": true, "reply_timeout_seconds": 5 }))
+        } else if last.contains("No reply from @bravo") {
+            Reply { delay_ms: 4_000, ..text("Chưa thấy B trả lời.") }
+        } else {
+            text("ok")
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let (a, _) = two_chats(&state).await;
+    turn(&state, &a, "hỏi B giúp").await;
+    let of_a = |words: &str| log.lock().unwrap().iter().any(|r| r["messages"].to_string().contains("CHAT-A") && last_text(r).contains(words));
+    soon(async || of_a("No reply from @bravo")).await;
+    soon(async || of_a("đáp án là 42")).await;
+    soon(async || !sessions::is_running(&state, &a).await).await;
+    assert_eq!(answers(&turn(&state, &a, "còn đó không").await), ["ok"]);
+    let said: Vec<String> = sessions::messages(&state, &local_session_key(&a)).await.into_iter().map(|m| m.content).collect();
+    assert!(said.contains(&"Chưa thấy B trả lời.".to_string()), "that turn came to its end: {said:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Asking again in the very turn that heard "No reply" does not end that turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_may_ask_another_one_again() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, req| {
+        let last = last_text(req);
+        let heard = req["messages"].to_string().matches("No reply from @bravo").count();
+        if last.contains("hỏi B giúp") || last.contains("No reply from @bravo") && heard == 1 {
+            tool_call("a", "send_session_message", json!({ "to": "@bravo", "content": "bạn ơi", "expect_reply": true, "reply_timeout_seconds": 5 }))
+        } else {
+            text(if heard > 1 { "B không trả lời." } else { "ok" })
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let (a, _) = two_chats(&state).await;
+    turn(&state, &a, "hỏi B giúp").await;
+    let key = local_session_key(&a);
+    let mut stored = Vec::new();
+    for _ in 0..3_000 {
+        stored = sessions::messages(&state, &key).await;
+        if stored.last().is_some_and(|m| m.content == "B không trả lời.") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sent = stored.iter().filter(|m| m.role == "tool" && m.content.starts_with("Sent to @bravo")).count();
+    assert_eq!((sent, stored.last().unwrap().content.as_str()), (2, "B không trả lời."), "both calls have a result: {:?}", stored.iter().map(|m| &m.content).collect::<Vec<_>>());
+    soon(async || !sessions::is_running(&state, &a).await).await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
 // ------------------------------------------------------- the end of a chat
 
 fn question() -> Reply {
@@ -1032,8 +1546,14 @@ fn question() -> Reply {
 }
 
 /// Waits (briefly) until `done` holds.
-async fn soon(mut done: impl AsyncFnMut() -> bool) {
-    for _ in 0..1_000 {
+async fn soon(done: impl AsyncFnMut() -> bool) {
+    within(10, done).await;
+}
+
+/// Waits until `done` holds, `secs` seconds at most: programs start slowly on a
+/// busy PC.
+async fn within(secs: usize, mut done: impl AsyncFnMut() -> bool) {
+    for _ in 0..secs * 100 {
         if done().await {
             return;
         }
@@ -1067,6 +1587,44 @@ async fn nothing_of_the_old_conversation_reaches_the_new_one() {
         assert_eq!(outcome, "completed");
         assert!(sent.contains("hello there") && !sent.contains("The user stopped") && !sent.contains("set it up") && !sent.contains("database"), "{sent}");
     }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `/new` in a chat that came from another CLI empties it for good: what is said
+/// there later is not written into the new conversation. Whoever wants the old
+/// one back imports it again, as a chat of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_conversation_gets_nothing_more_of_an_imported_one() {
+    use punibot_core::coding::foreign::{self, ForeignSession};
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, _| text("Chào bạn."));
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let file = root.join("cuoc-tro-chuyen.jsonl");
+    let write = |turns: usize| {
+        let lines: Vec<String> = (0..turns)
+            .flat_map(|i| {
+                [
+                    json!({ "type": "user", "uuid": format!("u{i}"), "message": { "role": "user", "content": format!("câu {i}") } }).to_string(),
+                    json!({ "type": "assistant", "uuid": format!("a{i}"), "message": { "id": format!("m{i}"), "role": "assistant", "content": [{ "type": "text", "text": format!("đáp {i}") }] } }).to_string(),
+                ]
+            })
+            .collect();
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    };
+    let there = ForeignSession { source: "claude", path: file.clone(), id: file.to_string_lossy().into_owned(), cwd: String::new(), title: "t".into(), turns: 1, modified_ms: 0 };
+    write(1);
+    let chat = foreign::import(&state, &there).await.unwrap().chat_id;
+    let key = local_session_key(&chat);
+    assert_eq!(send(&state, &chat, "/new").await, Submitted::Command);
+    turn(&state, &chat, "chuyện khác").await;
+    write(2);
+    assert!(!foreign::is_imported(&state, &key) && foreign::sync_chat(&state, &key).await.is_err());
+    let said = async |key: &str| sessions::messages(&state, key).await.into_iter().map(|m| m.content).collect::<Vec<_>>();
+    assert_eq!(said(&key).await, ["chuyện khác", "Chào bạn."]);
+    let again = foreign::import(&state, &there).await.unwrap();
+    assert!(!again.existed && again.chat_id != chat);
+    assert_eq!(said(&local_session_key(&again.chat_id)).await, ["câu 0", "đáp 0", "câu 1", "đáp 1"]);
+    assert_eq!(said(&key).await.len(), 2);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -1859,6 +2417,50 @@ async fn a_face_without_words_is_asked_again() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A server that sends nothing at all has failed, and the turn with it. What the
+/// app says about that is no answer of the model: the next request has none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_without_any_reply_has_failed() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let nothing = || sse(&[json!({"choices": [{"delta": {"role": "assistant"}}]}), json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})]);
+    let script: Script = Arc::new(move |i, _| if i < 3 { nothing() } else { text("Chào bạn.") });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "hi").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "failed", "{events:?}");
+    let told = events.iter().any(|e| matches!(e, AgentEvent::Message { kind: None, text, .. } if text.contains("empty replies in a row")));
+    assert!(told, "{events:?}");
+    let kept = sessions::messages(&state, &local_session_key(&chat)).await;
+    assert!(!kept.iter().any(|m| m.role == "assistant"), "{kept:?}");
+
+    assert_eq!(answers(&turn(&state, &chat, "alo").await), ["Chào bạn."]);
+    let sent = log.lock().unwrap()[3]["messages"].to_string();
+    assert!(!sent.contains("empty replies in a row"), "{sent}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A model that thinks and never says a word, however often it is asked, has
+/// failed as well, and does not read later that it gave an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_that_only_thinks_has_failed() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| if i < 3 { sse(&[json!({"choices": [{"delta": {"reasoning_content": "Hmm."}}]}), json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})]) } else { text("Chào bạn.") });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "hi").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(outcome, "failed", "{events:?}");
+    let kept = sessions::messages(&state, &local_session_key(&chat)).await;
+    assert!(!kept.iter().any(|m| m.role == "assistant"), "{kept:?}");
+    assert_eq!(answers(&turn(&state, &chat, "alo").await), ["Chào bạn."]);
+    let sent = log.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(!sent.contains("gave no answer") && !sent.contains("không trả lời"), "{sent}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Six files that never change, read again and again in a window that cannot
 /// hold them: every cut makes them new, and still it is a circle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1878,6 +2480,40 @@ async fn a_circle_ends_in_a_small_window_too() {
     let n = log.lock().unwrap().len();
     assert!(n < 80, "{n} requests");
     assert!(notices(&events).iter().any(|t| t.contains("going in circles")), "{:?}", notices(&events));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The user sees that PUNI goes in circles and says what to try instead, in the
+/// very round that is one too many: that is carried out, not only answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hint_of_the_user_breaks_the_circle() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, req| {
+        let last = messages_of(req).last().cloned().unwrap_or_default();
+        if last_text(req).contains("thử cách khác") {
+            tool_call("w", "write_file", json!({ "path": "b.txt", "content": "x" }))
+        } else if req["tool_choice"] == "none" || last["role"] == "tool" && last_text(req).contains("b.txt") {
+            text("Xong.")
+        } else {
+            Reply { delay_ms: if i == 7 { 1_000 } else { 0 }, ..tool_call("l", "list_dir", json!({ "path": "docs" })) }
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    std::fs::create_dir_all(root.join("workspace").join("docs")).unwrap();
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "tìm giúp mình").await;
+    soon(async || log.lock().unwrap().len() >= 8).await;
+    assert_eq!(send(&state, &chat, "thử cách khác: tạo b.txt").await, Submitted::Queued);
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", "Xong."));
+    assert!(notices(&events).iter().any(|t| t.contains("going in circles")), "{:?}", notices(&events));
+    let asked = log.lock().unwrap()[8].clone();
+    let sent = messages_of(&asked);
+    let [.., found, hint] = &sent[..] else { panic!("{asked}") };
+    assert!(hint["content"].as_str().unwrap().contains("thử cách khác") && asked["tool_choice"] != "none", "{asked}");
+    assert!(found["content"].as_str().unwrap().starts_with("[PUNI] You called list_dir") && !asked["messages"].to_string().contains("Do not call tools any more"), "{found}");
+    assert!(root.join("workspace").join("b.txt").exists());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -2214,6 +2850,523 @@ async fn a_refusal_without_a_number_costs_half_and_is_remembered() {
         let next = log[refused[0] + 1..].iter().find(|r| !last_text(r).contains("Write a checkpoint")).unwrap();
         let (a, b) = (messages_of(&log[refused[0]]).len(), messages_of(next).len());
         assert!(b * 3 >= a, "of {a} messages {b} were left");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// The pencil: the new message stands where the old one stood, and what followed
+/// the old one is gone. What was read right before it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edited_message_takes_the_place_of_the_old_one() {
+    use punibot_core::sessions::Truncated;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => Reply { delay_ms: 500, ..text("Chào bạn.") },
+        1 => text("Here it is."),
+        _ => text("Đây ạ."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    let key = local_session_key(&chat);
+    let mut bus = state.subscribe();
+    send(&state, &chat, "chào").await;
+    // (Written earlier they would be read together with the first one.)
+    soon(async || !log.lock().unwrap().is_empty()).await;
+    for words in ["một câu thôi", "dịch câu này"] {
+        assert_eq!(send(&state, &chat, words).await, Submitted::Queued);
+    }
+    assert_eq!(sessions::truncate_from(&state, &key, 0, "chào").await, Truncated::Busy);
+    until_turn_end(&mut bus, &chat).await;
+    soon(async || !sessions::is_running(&state, &chat).await).await;
+
+    let events = sessions::thread_events(&state, &key, 50).await;
+    let stored = sessions::messages(&state, &key).await;
+    for e in events.iter().filter(|e| e["event"] == "user_message") {
+        assert!(stored.iter().any(|m| m.role == "user" && e["text"] == m.content && e["created_at_ms"] == m.created_at_ms), "{e}");
+    }
+    let at = events.iter().find(|e| e["event"] == "user_message" && e["text"] == "dịch câu này").and_then(|e| e["created_at_ms"].as_i64()).unwrap();
+    assert_eq!(sessions::truncate_from(&state, &key, at, "dịch câu này").await, Truncated::Done);
+    turn(&state, &chat, "dịch cả đoạn").await;
+    let said: Vec<String> = sessions::messages(&state, &key).await.into_iter().map(|m| m.content).collect();
+    assert_eq!(said, ["chào", "Chào bạn.", "một câu thôi", "dịch cả đoạn", "Đây ạ."]);
+    let sent = log.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(sent.contains("một câu thôi") && !sent.contains("dịch câu này") && !sent.contains("Here it is."), "{sent}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A build goes with the message that had it started: the turn it would begin
+/// speaks of work that is not in the chat any more. What an earlier message has
+/// started still reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_goes_with_the_message_that_asked_for_it() {
+    use punibot_core::sessions::Truncated;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, req| {
+        let last = last_text(req);
+        match ["build một", "build hai"].iter().position(|w| last.contains(w)) {
+            Some(i) => tool_call("c", "exec", json!({ "command": format!("sleep 5; echo xong-{i}"), "background": true, "yield_time_ms": 0 })),
+            None => text("ok"),
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    let key = local_session_key(&chat);
+    turn(&state, &chat, "build một").await;
+    turn(&state, &chat, "build hai").await;
+    let at = sessions::messages(&state, &key).await.iter().rev().find(|m| m.role == "user").unwrap().created_at_ms;
+    // (The end of a turn is told a moment before the chat is free.)
+    soon(async || !sessions::is_running(&state, &chat).await).await;
+    assert_eq!(sessions::truncate_from(&state, &key, at, "build hai").await, Truncated::Done);
+    turn(&state, &chat, "2+2?").await;
+    let heard = |words: &str| log.lock().unwrap().iter().any(|r| r["messages"].to_string().contains(words));
+    within(28, async || heard("\\nxong-0")).await;
+    soon(async || !sessions::is_running(&state, &chat).await && state.exec_sessions.list(None).await["sessions"].as_array().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!heard("\\nxong-1") && !sessions::is_running(&state, &chat).await);
+    assert!(state.take_notes(&key).is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ------------------------------------------------ an answer that breaks off
+
+fn says(words: &str) -> Value {
+    json!({ "choices": [{ "delta": { "content": words } }] })
+}
+
+fn thinks(words: &str) -> Value {
+    json!({ "choices": [{ "delta": { "reasoning_content": words } }] })
+}
+
+/// A reply that begins like this, and nothing more comes.
+fn begins(chunks: &[Value]) -> Reply {
+    let begun: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    Reply { body: format!("HOLD {begun}"), ..sse(&[]) }
+}
+
+/// A reply with an error behind its first words.
+fn breaks_off(words: &str, error: &str) -> Reply {
+    sse(&[says(words), json!({ "error": { "message": error } })])
+}
+
+/// A reply the output limit ends.
+fn at_limit(words: &str) -> Reply {
+    sse(&[says(words), json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] })])
+}
+
+/// Waits until these words of an answer or a thought are on the screen, and
+/// returns what has happened in the chat by then.
+async fn until_shown(bus: &mut broadcast::Receiver<BusEvent>, chat_id: &str, words: &str) -> Vec<AgentEvent> {
+    let (mut shown, mut seen) = (String::new(), Vec::new());
+    while !shown.contains(words) {
+        let ev = tokio::time::timeout(Duration::from_secs(20), bus.recv()).await.expect("the words did not come").unwrap();
+        if ev.chat_id.as_deref() != Some(chat_id) {
+            continue;
+        }
+        let parsed = ev.parsed();
+        if let AgentEvent::Delta { text, .. } | AgentEvent::ReasoningDelta { text, .. } = &parsed {
+            shown.push_str(text);
+        }
+        seen.push(parsed);
+    }
+    seen
+}
+
+/// The user stops an answer in the middle. What was on the screen stays in the
+/// chat and in the conversation, so that "viết tiếp đi" has something to go on
+/// from, and nobody takes it for a finished answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_answer_stays_and_can_be_gone_on_with() {
+    const PIECE: &str = "Chương một: Mưa rơi trên mái";
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        // (Half a mood is no word, and it is not shown either.)
+        0 => begins(&[thinks("Kể về mưa."), says("[mood: happy] Chương một: Mưa rơi "), says("trên mái [mood: sa")]),
+        _ => text("nhà cũ."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    // One that wants its thoughts back.
+    state.config.write().await.agents.defaults.model = "deepseek-v4-1-flash-1017".into();
+    for chat in [sessions::new_chat(&state, None).await, sessions::new_temporary_chat(&state).await] {
+        log.lock().unwrap().clear();
+        let mut bus = state.subscribe();
+        send(&state, &chat, "kể chuyện đi").await;
+        until_shown(&mut bus, &chat, "trên mái").await;
+        assert!(commands::stop_turn(&state, &chat).await);
+        let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+        assert_eq!((outcome.as_str(), answers(&events).len()), ("cancelled", 0));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::StreamEnd { text, cut: true, .. } if text == PIECE)), "{events:?}");
+        let stored = sessions::thread_events(&state, &local_session_key(&chat), 50).await;
+        assert!(stored.iter().any(|e| e["event"] == "stream_end" && e["cut"] == true && e["text"] == PIECE), "{stored:?}");
+
+        assert_eq!(answers(&turn(&state, &chat, "viết tiếp đi").await), ["nhà cũ."]);
+        let log = log.lock().unwrap().clone();
+        only_grew(&log, 1);
+        let sent = messages_of(&log[1]);
+        let [.., piece, note, asked] = &sent[..] else { panic!("{sent:?}") };
+        assert_eq!((&piece["role"], &piece["content"], &piece["reasoning_content"]), (&json!("assistant"), &json!(PIECE), &json!("Kể về mưa.")));
+        assert!(note["content"].as_str().unwrap().starts_with("[PUNI] The user stopped you here"), "{note}");
+        assert!(asked["content"].as_str().unwrap().contains("viết tiếp đi"));
+        assert!(!log[1]["messages"].to_string().contains("stopped the previous turn"), "that is told once");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The model says one sentence again and again, and the user stops it. The chat
+/// shows what was there; the model gets the answer without the repeats, or it
+/// would go on with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_that_was_stopped_is_not_gone_on_with() {
+    const GOOD: &str = "Có ba bước, bước một là mở máy: Mình cần kiểm tra lại đơn hàng này một lần nữa.";
+    let stuck = format!("{GOOD}{}", " Mình cần kiểm tra lại đơn hàng này một lần nữa.".repeat(40));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let words = stuck.clone();
+    let script: Script = Arc::new(move |i, _| if i == 0 { begins(&[says(&words)]) } else { text("Bước hai là in đơn.") });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    let mut bus = state.subscribe();
+    send(&state, &chat, "hướng dẫn mình").await;
+    until_shown(&mut bus, &chat, &stuck).await;
+    assert!(commands::stop_turn(&state, &chat).await);
+    let (events, _) = until_turn_end(&mut bus, &chat).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::StreamEnd { text, cut: true, .. } if *text == stuck)), "{events:?}");
+    turn(&state, &chat, "viết tiếp phần còn lại đi").await;
+    let sent = messages_of(&log.lock().unwrap()[1]);
+    let [.., piece, note, _] = &sent[..] else { panic!("{sent:?}") };
+    assert!(piece["content"] == GOOD && note["content"].as_str().unwrap().starts_with("[PUNI] The answer above got stuck"), "{sent:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The request breaks off in the middle of an answer. The words stay on the
+/// screen until others take their place; when none do, they are this turn's
+/// answer, with the error below it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_stay_until_others_take_their_place() {
+    const PIECE: &str = "Chương một: Mưa rơi";
+    for then in ["no more tries", "refused", "stopped", "mended, stopped", "a face, stopped", "answered", "answered the same"] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(move |i, _| match (i, then) {
+            (0, "no more tries") => breaks_off(PIECE, "Insufficient Balance"),
+            // The request is changed and goes out again at once, without a notice.
+            (0, "mended, stopped") => breaks_off(PIECE, "Unsupported parameter: 'temperature' is not supported with this model."),
+            (0, _) => breaks_off(PIECE, "Overloaded"),
+            (1, "refused") => error(402, None),
+            (1, "a face, stopped") => begins(&[thinks("Kể lại từ đầu."), says("[mood: sad] ")]),
+            (1, "stopped" | "mended, stopped") => begins(&[thinks("Kể lại từ đầu.")]),
+            (1, "answered") => text("Chương một: Nắng lên."),
+            (1, "answered the same") => text("Chương một: Mưa rơi trên mái."),
+            _ => text("trên mái nhà cũ."),
+        });
+        let (state, root) = test_state(&fake_server(script, log.clone()).await);
+        let mut bus = state.subscribe();
+        let chat = sessions::new_chat(&state, None).await;
+        send(&state, &chat, "kể chuyện đi").await;
+        let mut events = Vec::new();
+        let stopped = then.ends_with("stopped");
+        if stopped {
+            events = until_shown(&mut bus, &chat, "Kể lại từ đầu.").await;
+            while then == "a face, stopped" && !matches!(events.last(), Some(AgentEvent::Mood { .. })) {
+                events.push(tokio::time::timeout(Duration::from_secs(20), bus.recv()).await.expect("the face did not come").unwrap().parsed());
+            }
+            assert!(commands::stop_turn(&state, &chat).await);
+        }
+        let (rest, outcome) = until_turn_end(&mut bus, &chat).await;
+        events.extend(rest);
+        let taken_away = events.iter().position(|e| matches!(e, AgentEvent::StreamReset { .. }));
+        let kept: Vec<String> = sessions::messages(&state, &local_session_key(&chat)).await.into_iter().filter(|m| m.role == "assistant").map(|m| m.content).collect();
+        if then.starts_with("answered") {
+            let same = then == "answered the same";
+            let new = if same { "Chương một: Mưa rơi trên mái." } else { "Chương một: Nắng lên." }.to_string();
+            assert_eq!((outcome.as_str(), answers(&events), kept), ("completed", vec![new.clone()], vec![new]));
+            // Not when the pause began: when other words came. The same ones go
+            // on where they stand.
+            let paused = events.iter().position(|e| matches!(e, AgentEvent::Message { kind: Some(k), .. } if k == "notice"));
+            assert!(paused.is_some() && if same { taken_away.is_none() } else { paused < taken_away }, "{then}: {events:?}");
+            let _ = std::fs::remove_dir_all(root);
+            continue;
+        }
+        assert_eq!((outcome.as_str(), taken_away, kept), (if stopped { "cancelled" } else { "failed" }, None, vec![PIECE.to_string()]), "{then}: {events:?}");
+        let cut = events.iter().position(|e| matches!(e, AgentEvent::StreamEnd { text, cut: true, .. } if text == PIECE));
+        let told = events.iter().position(|e| matches!(e, AgentEvent::Message { kind: None, .. }));
+        assert!(cut.is_some(), "{then}: {events:?}");
+        assert!(if stopped { told.is_none() } else { cut < told }, "{then}: {events:?}");
+
+        turn(&state, &chat, "viết tiếp đi").await;
+        let log = log.lock().unwrap().clone();
+        only_grew(&log, 1);
+        let sent = messages_of(log.last().unwrap());
+        let [.., piece, note, _] = &sent[..] else { panic!("{sent:?}") };
+        let why = if stopped { "[PUNI] The user stopped you here" } else { "[PUNI] The request failed here" };
+        assert!(piece["content"] == PIECE && note["content"].as_str().unwrap().starts_with(why), "{then}: {sent:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// The rest of a long answer is asked for and never comes. All that was read
+/// stays, in the chat and in the conversation, and both hear that it breaks off
+/// there; the user also hears why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_whose_rest_never_comes_says_so() {
+    const FIRST: &str = "Chương một: Mưa rơi";
+    for then in ["breaks off", "refused", "refused when tried again", "stopped"] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(move |i, _| match (i, then) {
+            // The connection ends without a word about it.
+            (0, "refused") => Reply { body: format!("data: {}\n\n", says(FIRST)), ..sse(&[]) },
+            (0, _) => at_limit(FIRST),
+            (1, "breaks off") => breaks_off(" trên mái", "Insufficient Balance"),
+            (1, "refused") | (2, "refused when tried again") => error(402, None),
+            (1, _) => breaks_off(" trên mái", "Overloaded"),
+            (2, "stopped") => begins(&[thinks("Viết tiếp nào.")]),
+            _ => text("nhà cũ."),
+        });
+        let (state, root) = test_state(&fake_server(script, log.clone()).await);
+        let mut bus = state.subscribe();
+        let chat = sessions::new_chat(&state, None).await;
+        send(&state, &chat, "kể chuyện đi").await;
+        let mut events = Vec::new();
+        if then == "stopped" {
+            events = until_shown(&mut bus, &chat, "Viết tiếp nào.").await;
+            assert!(commands::stop_turn(&state, &chat).await);
+        }
+        let (rest, outcome) = until_turn_end(&mut bus, &chat).await;
+        events.extend(rest);
+        let read = if then == "refused" { FIRST.to_string() } else { format!("{FIRST} trên mái") };
+        let kept: Vec<String> = sessions::messages(&state, &local_session_key(&chat)).await.into_iter().filter(|m| m.role == "assistant").map(|m| m.content).collect();
+        let stopped = then == "stopped";
+        assert_eq!((outcome.as_str(), kept), (if stopped { "cancelled" } else { "failed" }, vec![read.clone()]), "{then}: {events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::StreamReset { .. })), "{then}: nothing was taken away: {events:?}");
+        let cut = events.iter().position(|e| matches!(e, AgentEvent::StreamEnd { text, cut: true, .. } if *text == read));
+        let says_so = events.iter().position(|e| matches!(e, AgentEvent::Message { kind: Some(k), text, .. } if k == "notice" && text.contains("breaks off here")));
+        let why = events.iter().position(|e| matches!(e, AgentEvent::Message { kind: None, .. }));
+        assert!(cut.is_some() && if stopped { (says_so, why) == (None, None) } else { cut < says_so && says_so < why }, "{then}: {events:?}");
+
+        turn(&state, &chat, "viết tiếp đi").await;
+        let log = log.lock().unwrap().clone();
+        only_grew(&[log[0].clone(), log.last().unwrap().clone()], 1);
+        let sent = messages_of(log.last().unwrap());
+        let [.., piece, note, _] = &sent[..] else { panic!("{sent:?}") };
+        let told = if stopped { "[PUNI] The user stopped you here" } else { "[PUNI] The request failed here" };
+        assert!(piece["content"] == json!(read) && note["content"].as_str().unwrap().starts_with(told), "{then}: {sent:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// Where nobody reads along the first part is handed over all the same: a
+/// helper's report says itself that it breaks off. A scheduled run has failed,
+/// so that it is tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_a_report_is_no_whole_one() {
+    use punibot_core::agent::{deliver_background, InputOrigin, TurnInput};
+    const FIRST: &str = "Có hai tệp: a.txt, b.txt";
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, req| {
+        let (msgs, last) = (messages_of(req), last_text(req));
+        let helper = msgs[0]["content"].as_str().unwrap_or("").contains("for another agent");
+        match msgs.last().map(|m| m["role"] == "tool") {
+            _ if last.contains("cut off by the output limit") => error(402, None),
+            _ if helper || last.contains("Scheduled") => at_limit(FIRST),
+            Some(true) => text("Hai tệp."),
+            _ => tool_call("s1", "spawn", json!({ "task": "Count the files in the working folder and name them.", "agent": "explore" })),
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    let events = turn(&state, &chat, "có mấy tệp?").await;
+    assert_eq!(final_text(&events), "Hai tệp.");
+    let report = last_text(log.lock().unwrap().last().unwrap());
+    assert!(report.contains(FIRST) && report.contains("The report breaks off here"), "{report}");
+
+    let mut bus = state.subscribe();
+    let job = TurnInput::background(InputOrigin::Cron, "Đếm tệp".into(), "[Scheduled task \"Đếm tệp\"]\nĐếm tệp.".into());
+    let r = deliver_background(&state, &local_session_key(&chat), job).await.unwrap();
+    assert!(r.outcome == "failed" && r.failure.is_some(), "{r:?}");
+    let (events, _) = until_turn_end(&mut bus, &chat).await;
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::StreamEnd { .. })), "{events:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The safety filter ends the report of a scheduled job, or it is longer than
+/// the model may write. That would be so every time: what there is of it is
+/// delivered, with the reason, and the job does not count as failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_that_never_gets_whole_is_delivered() {
+    const FIRST: &str = "Tin 1: trời mưa to. Tin 2: giá";
+    for (ends, reason) in [("content_filter", "safety filter"), ("length", "longer than fake-model may write")] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(move |i, _| sse(&[says(&if i == 0 { FIRST.to_string() } else { format!(" phần {i}") }), json!({ "choices": [{ "delta": {}, "finish_reason": ends }] })]));
+        let (state, root) = test_state(&fake_server(script, log.clone()).await);
+        let chat = sessions::new_chat(&state, None).await;
+        let key = local_session_key(&chat);
+        let cfg = state.config.read().await.clone();
+        punibot_core::cron_jobs::tool(&cfg, &json!({"action": "add", "message": "tóm tắt tin", "every_seconds": 3600}), Some(&key)).unwrap();
+        let mut bus = state.subscribe();
+        run_due(&state, chrono::Utc::now().timestamp_millis() + 3_601_000).await;
+        let job = punibot_core::cron_jobs::load_jobs(&cfg).pop().unwrap();
+        assert_eq!((job.last_status.as_deref(), job.failures, job.retries), (Some("ok"), 0, 0), "{ends}: {:?}", job.last_error);
+        let kept: Vec<String> = sessions::messages(&state, &key).await.into_iter().filter(|m| m.role == "assistant").map(|m| m.content).collect();
+        assert!(kept.len() == 1 && kept[0].starts_with(FIRST), "{ends}: {kept:?}");
+        let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+        let shown = events.iter().position(|e| matches!(e, AgentEvent::StreamEnd { text, .. } if *text == kept[0]));
+        let why = events.iter().position(|e| matches!(e, AgentEvent::Message { kind: None, text, .. } if text.contains(reason)));
+        assert!(outcome == "completed" && shown.is_some() && shown < why, "{ends}: {events:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// Thoughts are no answer, a call that was being written is none either, and
+/// what a rule held back is not kept for having been stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_words_that_were_shown_are_kept() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => begins(&[thinks("Để xem nào.")]),
+        1 => begins(&[says("Mình đọc tệp nhé.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">hel")]),
+        2 => begins(&[says("Shop có vải lụa, vải lanh và vải thô, giao trong ba ngày. Bên em còn có quà tặng, và "), says("cam kết lãi cho khách, ai mua cũng được.")]),
+        _ => text("Xong."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let chat = sessions::new_chat(&state, None).await;
+    let mut bus = state.subscribe();
+    for (shown, forbidden) in [("Để xem nào.", ""), ("Mình đọc tệp nhé.", "DSML"), ("Shop có vải lụa", "cam kết")] {
+        if forbidden == "cam kết" {
+            with_rules(&state, "## Lời\nCấm: \"cam kết lãi\"").await;
+        }
+        send(&state, &chat, "đọc hello.txt").await;
+        until_shown(&mut bus, &chat, shown).await;
+        assert!(commands::stop_turn(&state, &chat).await);
+        let (events, _) = until_turn_end(&mut bus, &chat).await;
+        let kept = events.iter().find_map(|e| if let AgentEvent::StreamEnd { text, .. } = e { Some(text.clone()) } else { None });
+        let last = sessions::messages(&state, &local_session_key(&chat)).await.pop().unwrap();
+        if forbidden.is_empty() {
+            assert_eq!((last.role.as_str(), kept), ("user", None));
+        } else {
+            assert_eq!((last.role.as_str(), Some(last.content.as_str())), ("assistant", kept.as_deref()));
+            assert!(last.content.starts_with(shown) && !last.content.contains(forbidden), "{last:?}");
+        }
+    }
+    turn(&state, &chat, "sao rồi?").await;
+    let sent = log.lock().unwrap()[3]["messages"].to_string();
+    assert!(sent.contains("The user stopped the previous turn") && sent.contains("The user stopped you here") && !sent.contains("DSML"), "{sent}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A chat platform with one line that writes down what it is given.
+struct Phone {
+    ctx: ChannelContext,
+    live: bool,
+    got: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Channel for Phone {
+    async fn run(self: Arc<Self>, mut stop: Stop) -> Result<(), String> {
+        self.ctx.set_connected(None);
+        stop.wait().await;
+        Ok(())
+    }
+    async fn send(&self, msg: &Outbound) -> Result<(), SendError> {
+        self.got.lock().unwrap().push(format!("sent: {}", msg.text));
+        Ok(())
+    }
+    fn streaming(&self) -> bool {
+        self.live
+    }
+    fn stream_interval(&self) -> Duration {
+        Duration::from_millis(10)
+    }
+    async fn stream_update(&self, _t: &Target, _sid: &str, text: &str, done: bool) -> Result<(), SendError> {
+        self.got.lock().unwrap().push(format!("{}: {text}", if done { "final" } else { "live" }));
+        Ok(())
+    }
+    async fn stream_discard(&self, _t: &Target, _sid: &str) {
+        self.got.lock().unwrap().push("taken away".into());
+    }
+}
+
+struct PhoneMaker(&'static str, Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl ChannelFactory for PhoneMaker {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn create(&self, ctx: ChannelContext) -> Result<Arc<dyn Channel>, String> {
+        Ok(Arc::new(Phone { live: ctx.bool("streaming", false), got: self.1.clone(), ctx }))
+    }
+    async fn verify(&self, _ctx: &ChannelContext) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+/// PUNI with that platform connected, and what the platform is given. `live`: it
+/// shows an answer as it comes. The drivers are shared by all tests of this
+/// program, so each one has a `name` of its own.
+async fn on_the_phone(name: &'static str, live: bool, script: Script) -> (Arc<AppState>, std::path::PathBuf, Arc<Mutex<Vec<String>>>) {
+    let (state, root) = test_state(&fake_server(script, Arc::default()).await);
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    channels::register_driver(Arc::new(PhoneMaker(name, got.clone())));
+    let cfg = {
+        let mut cfg = state.config.write().await;
+        cfg.channels.insert(name.into(), json!({ "enabled": true, "streaming": live }));
+        cfg.clone()
+    };
+    state.channels.sync_channel(&state, &cfg, name).await;
+    (state, root, got)
+}
+
+/// A channel that shows an answer as it comes has the stopped one already: it
+/// is not sent again, and the conversation has it too. One that sends whole
+/// answers has shown nothing, gets nothing, and nothing is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_gets_nothing_new_of_a_stopped_answer() {
+    use punibot_core::agent::{deliver_background, TurnInput};
+    const KEY: &str = "phone:7";
+    for live in [true, false] {
+        let (state, root, got) = on_the_phone("phone", live, Arc::new(|_, _| begins(&[says("Mưa rơi trên mái")]))).await;
+        let mut bus = state.subscribe();
+        let asked = tokio::spawn({
+            let state = state.clone();
+            async move { deliver_background(&state, KEY, TurnInput::user("kể chuyện".into(), vec![], vec![])).await }
+        });
+        until_shown(&mut bus, KEY, "trên mái").await;
+        if live {
+            soon(async || !got.lock().unwrap().is_empty()).await;
+        }
+        assert!(commands::stop_turn(&state, KEY).await);
+        assert_eq!(asked.await.unwrap().unwrap().outcome, "cancelled");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let last = sessions::messages(&state, KEY).await.pop().unwrap();
+        if live {
+            assert_eq!((got.lock().unwrap().clone(), last.role.as_str(), last.content.as_str()), (vec!["live: Mưa rơi trên mái".to_string()], "assistant", "Mưa rơi trên mái"));
+        } else {
+            assert_eq!((got.lock().unwrap().len(), last.role.as_str()), (0, "user"));
+        }
+        state.channels.stop_all().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// The rest of an answer never comes in a chat channel. One that shows it as it
+/// comes keeps all the words, in a finished message; one that sends whole
+/// answers gets the first part. Both hear why there is no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_gets_what_there_is_of_a_long_answer() {
+    use punibot_core::agent::{deliver_background, TurnInput};
+    const KEY: &str = "pager:7";
+    for live in [true, false] {
+        let script: Script = Arc::new(|i, _| if i == 0 { at_limit("Mưa rơi") } else { breaks_off(" trên mái", "Insufficient Balance") });
+        let (state, root, got) = on_the_phone("pager", live, script).await;
+        let r = deliver_background(&state, KEY, TurnInput::user("kể chuyện".into(), vec![], vec![])).await.unwrap();
+        assert_eq!(r.outcome, "failed");
+        soon(async || got.lock().unwrap().iter().any(|g| g.contains("Insufficient Balance"))).await;
+        let mut got = got.lock().unwrap().clone();
+        got.retain(|g| !g.starts_with("live"));
+        let (read, shown) = if live { ("Mưa rơi trên mái", "final") } else { ("Mưa rơi", "sent") };
+        assert!(got.len() == 2 && got[0] == format!("{shown}: {read}") && got[1].starts_with("sent: "), "{got:?}");
+        let last = sessions::messages(&state, KEY).await.pop().unwrap();
+        assert_eq!((last.role.as_str(), last.content.as_str()), ("assistant", read));
+        assert!(last.unseen.is_some_and(|u| u.notes.iter().any(|n| n.contains("The request failed here"))));
+        state.channels.stop_all().await;
         let _ = std::fs::remove_dir_all(root);
     }
 }

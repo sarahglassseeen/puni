@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use regex::Regex;
 
 use super::checks::{ext_of, SOURCES};
-use super::closed::{plain, Closed};
+use super::closed::{plain, tells_of_some, Closed};
 use super::Rule;
 use crate::tools::redact;
 use crate::workspaces::path_is_within;
@@ -535,7 +535,8 @@ impl Closed {
             return None;
         }
         let out = self.net(folders)?.screen(text, names)?;
-        Some(format!("{}\n(What comes from files the owner's rules keep closed is left out.)", out.trim_end()))
+        let ask = self.may_be_asked(folders).map(|t| format!("\n{t}")).unwrap_or_default();
+        Some(format!("{}\n(What comes from files the owner's rules keep closed is left out.){ask}", out.trim_end()))
     }
 
     /// The text of a file PUNI itself puts in front of the model (AGENTS.md, a
@@ -568,7 +569,14 @@ impl Closed {
         let me = self.clone();
         let done = tokio::task::spawn_blocking(move || {
             let list: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
-            me.without(&text, &list, !files).unwrap_or(text)
+            if let Some(out) = me.without(&text, &list, !files) {
+                return out;
+            }
+            // (A search has passed files over: it says how many.)
+            match tells_of_some(&text).then(|| me.may_be_asked(&list)).flatten() {
+                Some(ask) => format!("{text}\n{ask}"),
+                None => text,
+            }
         });
         // (Were it to fail, nothing is shown rather than too much.)
         done.await.unwrap_or_else(|_| "(The output could not be held against the owner's rules, so it is not shown.)".into())

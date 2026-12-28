@@ -12,12 +12,13 @@
 //! The rules grew out of those of Codex, Every Code, opencode and qwen-code
 //! (see NOTICE.md), with Windows in mind.
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use super::command_files;
 use super::command_runs::{powershell_takes_value, shell, Vars};
 use super::launchers;
-use crate::tools::shell_pick::as_run;
+use crate::tools::shell_pick::{as_run, calculation, is_cmdlet, joined, next_tick, HereDoc};
 
 pub use super::command_runs::{program_name, runs, Run};
 
@@ -129,7 +130,7 @@ pub struct Segment {
     /// Those blocks, outermost first: a number, and whether it is a shell of
     /// its own (POSIX `( )`, `cmd &`), whose `cd` does not count outside.
     pub within: Vec<(u32, bool)>,
-    /// The blocks that stand in it itself.
+    /// The blocks that stand in it itself, and the here-documents it begins.
     pub blocks: Vec<u32>,
     /// Started with the call operator: `& $tool`, `& 'C:\x.exe'`.
     pub called: bool,
@@ -148,6 +149,15 @@ struct Parser<'a> {
     /// See [`Segment::within`].
     within: Vec<(u32, bool)>,
     blocks: u32,
+    /// What closes the `$( )` and the text between backquotes around the place.
+    subs: Vec<char>,
+    /// Here-documents whose text comes below the line that is read: how many
+    /// `$( )` stand around each, and its number among [`Segment::blocks`].
+    docs: Vec<(usize, HereDoc, u32)>,
+    /// Calculations, the same with where they end.
+    sums: Vec<(usize, usize)>,
+    /// A here-document without a proper end was read.
+    endless: bool,
     _p: std::marker::PhantomData<&'a ()>,
 }
 
@@ -167,8 +177,12 @@ pub fn segments(cmd: &str, dialect: Dialect) -> (Vec<Segment>, bool) {
 /// [`segments`] of text a shell gets as it stands: typed into it, or the
 /// script of an inner shell.
 fn segments_of(cmd: &str, dialect: Dialect) -> (Vec<Segment>, bool) {
-    let mut p = Parser { chars: cmd.chars().collect(), posix: dialect == Dialect::Posix, cmd: dialect == Dialect::Cmd, ..Default::default() };
+    // (Bash joins its lines before it looks at anything in them.)
+    let posix = dialect == Dialect::Posix;
+    let cmd = if posix { joined(cmd) } else { Cow::Borrowed(cmd) };
+    let mut p = Parser { chars: cmd.chars().collect(), posix, cmd: dialect == Dialect::Cmd, ..Default::default() };
     p.commands(None, false);
+    p.unclear |= !p.docs.is_empty();
     (p.out, !p.unclear)
 }
 
@@ -187,10 +201,43 @@ impl Parser<'_> {
         self.within.pop();
     }
 
+    /// The commands in `$( … )` or between backquotes.
+    fn substituted(&mut self, close: char) {
+        /// Bash leaves this character out of a script.
+        const END: char = '\0';
+        if close != '`' {
+            self.subs.push(close);
+            self.commands(Some(close), false);
+            self.subs.pop();
+            return;
+        }
+        // It looks for the next backquote first, whatever stands before it,
+        // then takes one backslash off and reads that text by itself. (The line
+        // break ends a comment and a here-document in it.)
+        let end = next_tick(&self.chars, self.at);
+        self.unclear |= end.is_none();
+        let end = end.unwrap_or(self.chars.len());
+        let text = unescaped(&self.chars[self.at..end].iter().collect::<String>());
+        self.apart(text.chars().filter(|c| *c != END).chain(['\n', END]).collect(), |p| {
+            p.subs.push(END);
+            p.commands(Some(END), false);
+        });
+        self.at = (end + 1).min(self.chars.len());
+    }
+
+    /// Reads a text by itself: nothing around it goes on in there.
+    fn apart(&mut self, text: Vec<char>, read: impl FnOnce(&mut Self)) {
+        let (chars, at) = (std::mem::replace(&mut self.chars, text), std::mem::replace(&mut self.at, 0));
+        let (subs, docs, sums) = (std::mem::take(&mut self.subs), std::mem::take(&mut self.docs), std::mem::take(&mut self.sums));
+        read(self);
+        self.unclear |= !self.docs.is_empty();
+        (self.chars, self.at, self.subs, self.docs, self.sums) = (chars, at, subs, docs, sums);
+    }
+
     /// `$( … )` and its kind: the commands in it, and what they put into `word`.
     fn inserted(&mut self, close: char, word: &mut Word) {
         let from = self.out.len();
-        self.commands(Some(close), false);
+        self.substituted(close);
         let own = self.within.len() + 1;
         let here: Vec<&Segment> = self.out[from..].iter().filter(|s| s.within.len() == own).collect();
         let printed = if let [one] = here[..] { prints(&one.words, one.stdin.as_deref(), self.posix) } else { None };
@@ -207,22 +254,64 @@ impl Parser<'_> {
 
     /// Commands inside text a shell fills in itself (an unquoted heredoc).
     fn filled(&mut self, text: &str) {
-        let (chars, at) = (std::mem::replace(&mut self.chars, text.chars().collect()), std::mem::replace(&mut self.at, 0));
-        while let Some(c) = self.peek(0) {
-            match c {
-                '\\' => self.at += 2,
-                '$' if self.peek(1) == Some('(') && self.peek(2) != Some('(') => {
-                    self.at += 2;
-                    self.commands(Some(')'), false);
+        self.apart(text.chars().collect(), |p| {
+            while let Some(c) = p.peek(0) {
+                match c {
+                    '\\' => p.at += 2,
+                    '$' if p.peek(1) == Some('(') && calculation(&p.chars, p.at).is_none() => {
+                        p.at += 2;
+                        p.substituted(')');
+                    }
+                    '`' => {
+                        p.at += 1;
+                        p.substituted('`');
+                    }
+                    _ => p.at += 1,
                 }
-                '`' => {
-                    self.at += 1;
-                    self.commands(Some('`'), false);
+            }
+        });
+    }
+
+    /// Remembers the calculation that may begin here.
+    fn calculates(&mut self) {
+        let level = self.subs.len() + usize::from(self.peek(0) == Some('$') && self.peek(1) == Some('('));
+        let end = if self.posix { calculation(&self.chars, self.at) } else { None };
+        self.sums.extend(end.map(|end| (level, end)));
+    }
+
+    /// The texts of the here-documents that were begun in the line that ends
+    /// here; `last`: the segment that is still being read.
+    fn texts(&mut self, last: &mut Segment) {
+        let level = self.subs.len();
+        // (A line break inside of `$( )` ends no line around it.)
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.docs).into_iter().partition(|(l, ..)| *l >= level);
+        self.docs = later;
+        for (_, doc, id) in now {
+            let end = doc.end(&self.chars, self.at, self.subs.last().copied());
+            // When no line is the word alone, all that is left is text to Bash.
+            // It is read as commands as well: whoever wrote it may have meant
+            // them.
+            let endless = end.is_none_or(|e| e.loose);
+            let to = end.filter(|_| !endless).map_or(self.chars.len(), |e| e.text);
+            let mut text = doc.text(&self.chars[self.at..to]);
+            self.unclear |= end.is_none();
+            if !doc.literal {
+                // (Once: with every further one the time for it would double.)
+                if endless && self.endless {
+                    self.unclear = true;
+                } else {
+                    self.endless |= endless;
+                    self.filled(&text);
                 }
-                _ => self.at += 1,
+                text = unescaped(&text);
+            }
+            if let Some(e) = end {
+                self.at = e.next;
+            }
+            if let Some(s) = self.out.iter_mut().rev().chain([&mut *last]).find(|s| s.blocks.contains(&id)) {
+                s.stdin = Some(text);
             }
         }
-        (self.chars, self.at) = (chars, at);
     }
 
     /// `$(( … ))`: a number, no command. False when it is something else.
@@ -309,6 +398,9 @@ impl Parser<'_> {
                 end_segment!(false, false);
                 self.depth -= 1;
                 return;
+            }
+            if matches!(c, '$' | '(') {
+                self.calculates();
             }
             match c {
                 // cmd.exe escapes with ^, before a line break it joins the lines.
@@ -419,6 +511,7 @@ impl Parser<'_> {
                             }
                             Some('$') if self.posix && self.peek(1) == Some('(') && self.peek(2) == Some('(') && self.sum() => word.dynamic = true,
                             Some('$') if self.peek(1) == Some('(') && !self.cmd => {
+                                self.calculates();
                                 self.at += 2;
                                 seg.blocks.push(self.blocks + 1);
                                 self.inserted(')', &mut word);
@@ -523,7 +616,7 @@ impl Parser<'_> {
                     while let Some(x) = self.peek(0) {
                         if x == '$' && self.peek(1) == Some('(') && self.posix {
                             self.at += 2;
-                            self.commands(Some(')'), false);
+                            self.substituted(')');
                             continue;
                         }
                         word.text.push(x);
@@ -627,10 +720,14 @@ impl Parser<'_> {
                     }
                     if c == '\n' && (data || (!open && seg.words.is_empty())) {
                         self.at += 1;
+                        self.texts(&mut seg);
                         continue;
                     }
                     self.at += if double { 2 } else { 1 };
                     end_segment!(c == '|' && !double, c == '&');
+                    if c == '\n' {
+                        self.texts(&mut seg);
+                    }
                 }
                 // `cat <(cmd)`: its output as a file.
                 '>' | '<' if self.posix && self.peek(1) == Some('(') => {
@@ -653,16 +750,22 @@ impl Parser<'_> {
                     end_word!();
                     if c == '<' && self.peek(1) == Some('<') {
                         self.at += 2;
-                        let fed = if self.peek(0) == Some('<') {
+                        if self.peek(0) == Some('<') {
                             self.at += 1;
                             while matches!(self.peek(0), Some(' ' | '\t')) {
                                 self.at += 1;
                             }
-                            Some(self.bare_word().0)
+                            seg.stdin = Some(self.bare_word());
+                        } else if self.sums.iter().any(|(level, end)| *level == self.subs.len() && self.at <= *end) {
+                            // It moves bits.
+                        } else if let Some((doc, end)) = HereDoc::read(&self.chars, self.at) {
+                            self.at = end;
+                            self.blocks += 1;
+                            seg.blocks.push(self.blocks);
+                            self.docs.push((self.subs.len(), doc, self.blocks));
                         } else {
-                            self.heredoc()
-                        };
-                        seg.stdin = fed.or(seg.stdin.take());
+                            self.unclear = true;
+                        }
                         continue;
                     }
                     self.at += 1;
@@ -680,7 +783,7 @@ impl Parser<'_> {
                     while matches!(self.peek(0), Some(' ' | '\t')) {
                         self.at += 1;
                     }
-                    let target = self.bare_word().0;
+                    let target = self.bare_word();
                     let t = target.to_lowercase();
                     let nowhere = matches!(t.as_str(), "$null" | "nul" | "/dev/null" | "nul:" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "/dev/stdin" | "con" | "") || t.starts_with("/dev/fd/");
                     if !nowhere {
@@ -738,11 +841,10 @@ impl Parser<'_> {
         None
     }
 
-    /// A word after a redirect (quotes taken off), and whether it had quotes.
-    fn bare_word(&mut self) -> (String, bool) {
+    /// A word after a redirect (quotes taken off).
+    fn bare_word(&mut self) -> String {
         let mut out = String::new();
         let mut quote = None;
-        let mut quoted = false;
         while let Some(c) = self.peek(0) {
             match quote {
                 Some(q) if c == q => quote = None,
@@ -761,13 +863,9 @@ impl Parser<'_> {
                     continue;
                 }
                 Some(_) => out.push(c),
-                None if c == '"' || c == '\'' => {
-                    quote = Some(c);
-                    quoted = true;
-                }
+                None if c == '"' || c == '\'' => quote = Some(c),
                 None if c == '\\' && self.posix => {
                     self.at += 1;
-                    quoted = true;
                     out.extend(self.peek(0));
                 }
                 None if c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '}' | '>' | '<') => break,
@@ -775,53 +873,20 @@ impl Parser<'_> {
             }
             self.at += 1;
         }
-        (out, quoted)
+        out
     }
+}
 
-    /// The body of `<<WORD … WORD`: text for the command, no commands of this line.
-    fn heredoc(&mut self) -> Option<String> {
-        let tabs = self.peek(0) == Some('-');
-        if tabs {
-            self.at += 1;
-        }
-        while matches!(self.peek(0), Some(' ' | '\t')) {
-            self.at += 1;
-        }
-        let (tag, literal) = self.bare_word();
-        if tag.is_empty() {
-            self.unclear = true;
-            return None;
-        }
-        // The rest of this line is still command: the body starts after it.
-        let rest: String = self.chars[self.at..].iter().collect();
-        let Some(nl) = rest.find('\n') else {
-            self.unclear = true;
-            return None;
-        };
-        let mut end = None;
-        let mut pos = nl + 1;
-        let mut body = String::new();
-        for line in rest[nl + 1..].split_inclusive('\n') {
-            if line.trim() == tag {
-                end = Some(pos + line.len());
-                break;
-            }
-            body.push_str(if tabs { line.trim_start_matches('\t') } else { line });
-            pos += line.len();
-        }
-        let Some(end) = end else {
-            self.unclear = true;
-            return None;
-        };
-        let kept: Vec<char> = rest[..nl].chars().chain(['\n']).chain(rest[end..].chars()).collect();
-        self.chars.truncate(self.at);
-        self.chars.extend(kept);
-        if !literal {
-            self.filled(&body);
-            body = body.replace("\\$", "$").replace("\\`", "`").replace("\\\\", "\\");
-        }
-        Some(body)
+/// What Bash makes of `\$`, `` \` `` and `\\` in the text of a here-document and
+/// between backquotes.
+fn unescaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let plain = c == '\\' && matches!(chars.peek(), Some('$' | '`' | '\\'));
+        out.extend(if plain { chars.next() } else { Some(c) });
     }
+    out
 }
 
 /// What a command prints when that is plain to see: `echo x`, `printf 'x\n'`,
@@ -1303,34 +1368,66 @@ fn encoded(args: &[Word]) -> Option<String> {
     String::from_utf16(&units).ok().filter(|t| !t.trim().is_empty())
 }
 
-fn git_risk(args: &[Word]) -> Risk {
+/// Whether `git checkout` gets files back, so that what was changed in them is
+/// gone (`git checkout a.txt`, `git checkout HEAD a.txt`), instead of going to
+/// a branch. `base`: the folder Git looks from.
+fn checks_out_files(rest: &[Word], dialect: Dialect, base: Option<&Path>) -> bool {
+    let named: Vec<&Word> = rest.iter().filter(|w| !w.text.starts_with('-')).collect();
+    if flag(rest, &["--", "--force"]) || short(rest, 'f') || named.iter().any(|w| w.text == ".") || rest.iter().any(|w| w.text.starts_with("--pathspec-from-file")) {
+        return true;
+    }
+    // `git checkout -b new origin/main`, `git checkout --detach v1.0`
+    if ['b', 'B', 't', 'd'].iter().any(|c| bundled(rest, *c, "")) || rest.iter().any(|w| ["--orphan", "--track", "--detach"].iter().any(|f| w.text.starts_with(f))) {
+        return false;
+    }
+    // A branch has no wildcard in its name. (A network folder is not asked
+    // for: the answer can take long.)
+    let is_path = |w: &Word| w.text.contains(['*', '?', '[']) || w.text.starts_with(':') || folder(w, base, dialect).is_some_and(|p| !p.to_string_lossy().starts_with(r"\\") && p.exists());
+    match named[..] {
+        [] => false,
+        [one] => is_path(one),
+        _ => true,
+    }
+}
+
+fn git_risk(args: &[Word], dialect: Dialect, place: Option<&Place>) -> Risk {
+    let mut risk = Risk::ReadOnly;
+    let mut base = place.and_then(|p| p.cwd).map(Path::to_path_buf);
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
         match t {
-            // `git -c core.pager=prog` can run anything.
+            // `git -c core.pager=prog` can run anything, and what follows
+            // counts all the same.
             "-c" | "--config-env" | "--exec-path" => {
                 let harmless = args.get(i + 1).is_some_and(|v| ["core.quotepath=", "color.ui=", "core.autocrlf=", "core.pager=cat", "core.longpaths=", "user.name=", "user.email="].iter().any(|p| v.text.to_lowercase().starts_with(p)));
                 if !harmless {
-                    return Risk::Normal;
+                    risk = Risk::Normal;
                 }
+                // (`--exec-path` takes no word behind it.)
+                i += if t == "--exec-path" { 1 } else { 2 };
+            }
+            "-C" => {
+                base = args.get(i + 1).and_then(|w| folder(w, base.as_deref(), dialect));
                 i += 2;
             }
-            "-C" | "--git-dir" | "--work-tree" => i += 2,
+            "--git-dir" | "--work-tree" => i += 2,
             _ if t.starts_with('-') => i += 1,
             _ => break,
         }
     }
-    let Some(sub) = args.get(i).map(|w| w.text.to_lowercase()) else { return Risk::ReadOnly };
+    let Some(sub) = args.get(i).map(|w| w.text.to_lowercase()) else { return risk };
     let rest = &args[i + 1..];
     let positional: Vec<&Word> = rest.iter().filter(|w| !w.text.starts_with('-')).collect();
     let danger = |why: &str| Risk::Dangerous(why.to_string());
-    match sub.as_str() {
+    risk.worst(match sub.as_str() {
         "reset" if flag(rest, &["--hard", "--merge"]) => danger("throws away uncommitted changes (git reset --hard)"),
         "clean" if short(rest, 'f') || flag(rest, &["--force"]) => danger("deletes untracked files for good (git clean)"),
         "push" if flag(rest, &["--force", "--mirror"]) || bundled(rest, 'f', "o") || rest.iter().any(|w| w.text.starts_with("--force-with-lease") || w.text.starts_with('+')) => danger("overwrites the history on the server (git push --force)"),
         "push" if flag(rest, &["--delete", "-d"]) || positional.iter().any(|w| w.text.starts_with(':')) => danger("deletes a branch or tag on the server"),
-        "checkout" if flag(rest, &["--", "."]) || positional.iter().any(|w| w.text == ".") || short(rest, 'f') || flag(rest, &["--force"]) => danger("throws away uncommitted changes (git checkout)"),
+        "checkout" if checks_out_files(rest, dialect, base.as_deref()) => danger("throws away uncommitted changes (git checkout)"),
+        // (Without it Git keeps a file that was changed.)
+        "rm" if (short(rest, 'f') || flag(rest, &["--force"])) && !flag(rest, &["--cached", "--dry-run", "-n"]) => danger("deletes files with their uncommitted changes (git rm -f)"),
         "restore" if !flag(rest, &["--staged"]) || flag(rest, &["--worktree", "-W"]) => danger("throws away uncommitted changes (git restore)"),
         "switch" if flag(rest, &["--discard-changes", "-f", "--force"]) => danger("throws away uncommitted changes (git switch)"),
         "branch" if flag(rest, &["-D"]) => danger("deletes a branch even if it was never merged"),
@@ -1357,7 +1454,7 @@ fn git_risk(args: &[Word]) -> Risk {
         "reflog" => Risk::ReadOnly,
         "config" if flag(rest, &["--get", "--list", "-l", "--get-all", "--show-origin", "--get-regexp"]) => Risk::ReadOnly,
         _ => Risk::Normal,
-    }
+    })
 }
 
 /// `gh pr list` looks, `gh pr create --title "Fix the list"` does not: the
@@ -1446,6 +1543,48 @@ pub(super) fn behind_assignment(words: &[Word]) -> Option<(&[Word], bool)> {
     let sign = words.iter().position(|w| !w.quoted && w.text == "=").filter(|i| is_assigned(&words[..*i], None))?;
     let real = words[..sign].iter().any(|w| w.text.rsplit_once('.').is_some_and(|(_, p)| REAL.iter().any(|r| p.to_ascii_lowercase().starts_with(r))));
     Some((&words[sign + 1..], real))
+}
+
+/// The words of the program a PowerShell command starts; `None` for cmdlets,
+/// values and keywords.
+fn native(s: &Segment) -> Option<&[Word]> {
+    const KEYWORDS: &[&str] = &["if", "else", "elseif", "while", "do", "until", "switch", "try", "catch", "finally", "return", "begin", "process", "end", "break", "continue", "param", "for", "foreach", "in", "throw", "exit", "function", "filter", "trap"];
+    let assigned = if s.called { None } else { behind_assignment(&s.words) };
+    let words = assigned.map_or(&s.words[..], |(rest, _)| rest);
+    let first = words.first()?;
+    let t = first.text.as_str();
+    let value = first.quoted || t.starts_with(['$', '[', '-', '@']) || first.dynamic && t.starts_with('.') || is_number(t);
+    if t.is_empty() || s.method || !s.called && (value || KEYWORDS.iter().any(|k| t.eq_ignore_ascii_case(k))) {
+        return None;
+    }
+    let name = canonical(t, Dialect::PowerShell);
+    let cmdlet = is_cmdlet(t) || is_cmdlet(&name) || name.contains('-') && LOOKS.contains(&name.as_str());
+    (!cmdlet).then_some(words)
+}
+
+/// The programs of the last pipeline of a PowerShell line that has any, when
+/// `Select-Object -First` stands behind them: PowerShell ends them as soon as
+/// that has enough, and gives them the exit code -1.
+pub(crate) fn cut_by_select(cmd: &str) -> Option<Vec<Vec<String>>> {
+    let segs = segments(cmd, Dialect::PowerShell).0;
+    let last = segs.iter().rposition(|s| native(s).is_some())?;
+    // `exit -1` says it itself.
+    let says = |s: &Segment| s.words.first().is_some_and(|w| w.text.eq_ignore_ascii_case("exit") || w.text.eq_ignore_ascii_case("throw"));
+    if segs[last..].iter().any(says) {
+        return None;
+    }
+    let beside: Vec<usize> = (0..segs.len()).filter(|i| segs[*i].within == segs[last].within).collect();
+    let at = beside.iter().position(|i| *i == last)?;
+    let from = (0..=at).rev().find(|n| !segs[beside[*n]].piped)?;
+    let few = |s: &Segment| {
+        let name = |w: &Word| w.text.to_ascii_lowercase().split(':').next().unwrap_or("").to_string();
+        let first = |n: &str| n.len() > 1 && ("-first".starts_with(n) || n.len() > 3 && "-index".starts_with(n));
+        s.words.first().is_some_and(|w| canonical(&w.text, Dialect::PowerShell) == "select-object") && s.words[1..].iter().any(|w| !w.quoted && first(&name(w)))
+    };
+    if !beside[at + 1..].iter().take_while(|i| segs[**i].piped).any(|i| few(&segs[*i])) {
+        return None;
+    }
+    Some(beside[from..=at].iter().filter_map(|i| native(&segs[*i])).map(|words| words.iter().map(|w| w.text.clone()).collect()).collect())
 }
 
 /// The commands behind a word like `then`, `do` or cmd.exe's `if exist x` and
@@ -1644,7 +1783,7 @@ fn segment_risk(seg: &Segment, before: Option<&Segment>, dialect: Dialect, place
         "uniq" | "xxd" => if args.iter().filter(|w| w.text == "-" || !w.text.starts_with('-')).count() >= 2 { Risk::Normal } else { Risk::ReadOnly },
         "sed" => if bundled(args, 'i', "efl") || args.iter().any(|w| w.text.starts_with("--i")) || all.contains(" w ") || all.contains("/w ") { Risk::Normal } else { Risk::ReadOnly },
         "awk" | "gawk" => if all.contains("inplace") || all.contains("system(") || all.contains('>') || all.contains("| ") { Risk::Normal } else { Risk::ReadOnly },
-        "git" => git_risk(args),
+        "git" => git_risk(args, dialect, place),
         "gh" => gh_risk(args),
         "format" if args.iter().any(|w| w.text.len() == 2 && w.text.ends_with(':')) => Risk::Forbidden("would format a drive".into()),
         "format-volume" | "clear-disk" | "initialize-disk" | "remove-partition" | "diskpart" | "mkfs" => Risk::Forbidden("would erase a disk".into()),
@@ -2002,6 +2141,20 @@ pub fn touched_paths(cmd: &str, dialect: Dialect, cwd: Option<&Path>) -> Vec<Pat
     out
 }
 
+/// Whether a line for PowerShell writes text into a file whose name cannot be
+/// told here: `Set-Content $f`, `[IO.File]::WriteAllText("$dir\a.json", …)`.
+pub fn writes_unseen(cmd: &str, cwd: Option<&Path>) -> bool {
+    runs(cmd, Dialect::PowerShell, cwd).iter().any(|r| {
+        let method = r.method.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let by_method = ["file]::write", "file]::append", "streamwriter"].iter().any(|m| method.contains(m));
+        // `New-Object IO.StreamWriter $f, $false`: with a bracket behind its name
+        // it is a method.
+        let stream = r.program == "new-object" && r.args.len() > 1 && r.args.iter().any(|a| a.text.to_ascii_lowercase().contains("streamwriter"));
+        let writer = by_method || stream || matches!(r.program.as_str(), "set-content" | "add-content" | "out-file" | "tee-object");
+        command_files::effects(r, cwd).iter().filter(|e| e.role == command_files::Role::Writes).count() < r.writes.len() + usize::from(writer)
+    })
+}
+
 fn classify_at(cmd: &str, dialect: Dialect, place: Option<&Place>, level: usize) -> Risk {
     let low = cmd.to_lowercase();
     if low.replace(' ', "").contains(":(){:|:&};:") {
@@ -2206,6 +2359,31 @@ mod tests {
         assert_eq!(at("Remove-Item src -Recurse -WhatIf", Dialect::PowerShell), Risk::ReadOnly);
     }
 
+    #[test]
+    fn git_takes_no_file_back_without_a_question() {
+        let ws = std::env::temp_dir().join(format!("puni-risk-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join("a.js"), "x").unwrap();
+        std::fs::write(ws.join("sub").join("b.js"), "x").unwrap();
+        let place = Place { cwd: Some(&ws), workspace: &ws };
+        for d in [Dialect::Posix, Dialect::PowerShell] {
+            for c in [
+                "git checkout a.js", "git checkout ./a.js", "git checkout HEAD a.js", "git checkout main a.js weg.js", "git checkout HEAD~1 src/*.js", "git checkout '*.js'", "git checkout --theirs a.js", "git checkout -q sub", "git -C sub checkout b.js", "cd sub && git checkout b.js", "git checkout HEAD --pathspec-from-file=l.txt",
+                "git -c advice.detachedHead=false reset --hard", "git -c x=y checkout -- a.js", "git -c x=y -C sub checkout b.js", "git rm -f a.js", "git rm -rf sub", "git rm --force a.js",
+            ] {
+                assert!(matches!(classify(c, d, Some(&place)), Risk::Dangerous(_)), "{c}: {:?}", classify(c, d, Some(&place)));
+            }
+            for c in [
+                "git checkout main", "git checkout b.js", "git checkout -b neu origin/main", "git checkout -b a.js", "git checkout -qb neu main", "git checkout -B neu origin/main", "git checkout -t origin/x", "git checkout --track origin/x", "git checkout --orphan trang main", "git checkout --detach HEAD~1", "git checkout -",
+                "git checkout $b", "git -C sub checkout a.js", "git rm a.js", "git rm --cached a.js", "git rm -rf --cached .", "git -c advice.detachedHead=false checkout v1.0", "git -c core.pager=calc log",
+            ] {
+                assert_eq!(classify(c, d, Some(&place)), Risk::Normal, "{c}");
+            }
+            assert_eq!(classify("git -c color.ui=never log", d, Some(&place)), Risk::ReadOnly);
+        }
+        std::fs::remove_dir_all(&ws).unwrap();
+    }
+
     fn asks(c: &str, d: Dialect) {
         assert!(matches!(at(c, d), Risk::Dangerous(_)), "{c}: {:?}", at(c, d));
     }
@@ -2401,6 +2579,23 @@ mod tests {
     }
 
     #[test]
+    fn programs_that_select_object_cuts_off() {
+        let cut = |c: &str| cut_by_select(c).map(|all| all.iter().map(|w| w[0].clone()).collect::<Vec<_>>().join(" "));
+        for (c, programs) in [
+            ("npm --version | Select-Object -First 1", "npm"), ("git log -p | select -fi 2", "git"), ("$l = git log --oneline | Select-Object -First 1; Write-Output $l", "git"), ("git log | findstr x | Select-String y | select -Skip 2 -First 1", "git findstr"), ("(git log | Select-Object -First 1).Trim()", "git"),
+            ("foreach ($r in $all) { git -C $r log | Select-Object -Index 0 }", "git"), ("cd web; .\\gradlew.bat tasks | Select-Object -First:5 | Format-List", ".\\gradlew.bat"), ("& 'C:\\a b\\x.exe' | Select-Object -First 3", "C:\\a b\\x.exe"), ("node a.js; git log | select -First 1", "git"), ("7z l a.zip | select -First 9", "7z"),
+        ] {
+            assert_eq!(cut(c).as_deref(), Some(programs), "{c}");
+        }
+        for c in [
+            "cmd /c exit -1", "git log | Select-Object -Last 3", "git log | select -First 1; node a.js", "Get-ChildItem | Select-Object -First 1; x.exe", "Get-ChildItem | Select-Object -First 1", "git log | select -First 1; exit -1", "'a','b' | select -First 1", "1..9 | select -First 1", "x.exe; $a | select -First 1",
+            "Get-History | select -First 1", "ls | select -First 1",
+        ] {
+            assert_eq!(cut(c), None, "{c}");
+        }
+    }
+
+    #[test]
     fn approvals_are_remembered_by_what_the_command_is() {
         let r = |c: &str| remember_as(c, Dialect::PowerShell);
         assert_eq!(r("cargo test -p a --lib"), Some(vec!["cargo test".into()]));
@@ -2474,6 +2669,12 @@ mod tests {
         assert!(clear);
         assert_eq!(s.iter().map(|s| s.words[0].text.as_str()).collect::<Vec<_>>(), ["cat", "echo"]);
         assert_eq!(s[0].writes, ["a.txt"]);
+        // What the command gets of it, also where no line is the word alone.
+        for (c, text) in [("cat <<-EOF | sh\n\ta \\\n\tb\n\t\\$x \\\\\\$y \\n\n\tEOF\nls", "a \tb\n$x \\$y \\n\n"), ("cat <<'EOF'; ls\n\\$x \\\ny\nEOF", "\\$x \\\ny\n"), ("cat <<'EOF'\nx\n  EOF\nls", "x\n  EOF\nls")] {
+            let (s, clear) = segments(c, Dialect::Posix);
+            assert!(clear && s[0].stdin.as_deref() == Some(text) && s.iter().any(|s| s.words[0].text == "ls"), "{s:?}");
+        }
+        assert!(!segments("cat <<EOF\nls", Dialect::Posix).1 && !segments("cat <<EOF", Dialect::Posix).1);
         let (s, clear) = segments("$t = @'\nRemove-Item x\n'@\nSet-Content a.txt $t", Dialect::PowerShell);
         assert!(clear);
         assert!(s.iter().all(|s| s.words[0].text != "Remove-Item"), "{s:?}");

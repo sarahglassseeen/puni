@@ -4,8 +4,8 @@
 //! (`description: Use when: …`, `globs: *.ts`, `argument-hint: [pr] [text]`),
 //! and a skill must not disappear because of that. So this reads the part of
 //! YAML such files use (scalars, `|` and `>` blocks, `[…]` and `{…}`, lists,
-//! nested maps, comments), takes what is broken as plain text and skips what
-//! makes no sense. It never fails.
+//! nested maps, comments), indented with blanks of any kind, takes what is
+//! broken as plain text and skips what makes no sense. It never fails.
 
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -31,50 +31,129 @@ pub fn split(text: &str) -> (Map<String, Value>, &str) {
     loop {
         let Some(row) = rows.next() else { return (Map::new(), text) };
         at += row.len();
-        match row.trim_end() {
+        match mark(row) {
             "" => {}
             "---" => break,
             _ => return (Map::new(), text),
         }
     }
     let start = at;
-    let mut lines = Vec::new();
+    let mut lines: Vec<Line> = Vec::new();
     for row in rows {
         at += row.len();
         let raw = row.trim_end_matches(['\n', '\r']);
-        if matches!(raw.trim_end(), "---" | "...") {
+        if matches!(mark(raw), "---" | "...") {
             let empty = lines.iter().all(Line::is_idle);
-            let mut p = Parser { lines, at: 0 };
-            let indent = p.next().map(|(i, _)| i).unwrap_or(0);
-            let fields = p.map(indent, 0);
+            let fields = Parser { lines, at: 0 }.top();
             // Two rules with prose between them are not front matter.
             return if fields.is_empty() && !empty { (fields, text) } else { (fields, &text[at..]) };
         }
         if at - start > MAX_HEAD {
             break;
         }
-        lines.push(Line { raw, indent: raw.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count() });
+        lines.push(Line::new(raw));
     }
     (Map::new(), text)
+}
+
+// ----------------------------------------------------------------- blanks
+
+/// What nobody sees: a space without width, and the byte order mark, which
+/// stands in the middle of a file that was put together from two.
+fn is_unseen(c: char) -> bool {
+    matches!(c, '\u{feff}' | '\u{200b}')
+}
+
+/// Every kind of blank, not only those YAML knows: web pages, word processors
+/// and Chinese keyboards bring others.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace() || is_unseen(c)
+}
+
+/// A row as it is compared with `---`: blanks behind it do not count, nor what
+/// nobody sees in front of it.
+fn mark(row: &str) -> &str {
+    row.trim_start_matches(is_unseen).trim_end_matches(is_blank)
+}
+
+/// How far in a text stands. Blanks are one to three bytes long, so this never
+/// says where to cut a line: `Line::start` does.
+#[derive(Clone, Copy, Default)]
+struct Indent {
+    /// By looks: a full-width space takes two columns, a tab up to four.
+    column: usize,
+    /// By count: the blanks and dashes in front of it.
+    blanks: usize,
+}
+
+impl Indent {
+    /// Behind `lead`, the beginning of a line.
+    fn behind(lead: &str) -> Self {
+        lead.chars().fold(Self::default(), Self::step)
+    }
+
+    fn step(self, c: char) -> Self {
+        let width = match c {
+            c if is_unseen(c) => return self,
+            '\t' => 4 - self.column % 4,
+            '\u{2001}' | '\u{2003}' | '\u{3000}' => 2,
+            _ => 1,
+        };
+        Self { column: self.column + width, blanks: self.blanks + 1 }
+    }
+
+    /// Deeper than `other` by looks and by count. Behind a dash, tabs and wide
+    /// blanks seldom line up: the second key of an item then stands a little to
+    /// the right of the first, behind no more blanks, and is no part of its value.
+    fn beyond(self, other: Self) -> bool {
+        self.column > other.column && self.blanks > other.blanks
+    }
+}
+
+/// `raw` without the first `columns` of its indentation.
+fn dedent(raw: &str, columns: usize) -> &str {
+    let mut at = Indent::default();
+    for (i, c) in raw.char_indices() {
+        let next = at.step(c);
+        // (What nobody sees goes with the blanks before it.)
+        if !is_blank(c) || at.column >= columns && next.column > at.column {
+            return &raw[i..];
+        }
+        at = next;
+    }
+    ""
 }
 
 // ------------------------------------------------------------------ reading
 
 struct Line<'a> {
     raw: &'a str,
-    /// Where its text begins (bytes of white space before it).
-    indent: usize,
+    /// Where its text begins (bytes), and how far in that is.
+    start: usize,
+    indent: Indent,
 }
 
 impl<'a> Line<'a> {
+    fn new(raw: &'a str) -> Self {
+        let start = raw.len() - raw.trim_start_matches(is_blank).len();
+        Self { raw, start, indent: Indent::behind(&raw[..start]) }
+    }
+
     fn text(&self) -> &'a str {
-        self.raw[self.indent..].trim()
+        self.raw[self.start..].trim_end_matches(is_blank)
     }
 
     /// Blank, or only a comment.
     fn is_idle(&self) -> bool {
         let t = self.text();
         t.is_empty() || t.starts_with('#')
+    }
+
+    /// `key: …` with only wide or no-break blanks in front of it. Behind the value
+    /// of a key at the very left that is the next field: nobody indents one, but a
+    /// Chinese keyboard or a web page easily leaves such a blank.
+    fn has_slipped(&self) -> bool {
+        !self.raw[..self.start].contains([' ', '\t']) && key_of(self.text(), false).is_some()
     }
 }
 
@@ -84,7 +163,7 @@ struct Parser<'a> {
 }
 
 fn is_item(text: &str) -> bool {
-    text == "-" || text.starts_with("- ") || text.starts_with("-\t")
+    text.strip_prefix('-').is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
 }
 
 /// `# …` (but not `#123` or `#ff0000`, which people write as values).
@@ -110,19 +189,19 @@ fn key_of(text: &str, loose: bool) -> Option<(String, &str)> {
             return None;
         }
         let end = 1 + chars[..at].iter().map(|c| c.len_utf8()).sum::<usize>();
-        return Some((key, text[end..].trim_start().strip_prefix(':')?.trim_start()));
+        return Some((key, text[end..].trim_start().strip_prefix(':')?.trim_start_matches(is_blank)));
     }
     if loose {
         let (k, r) = text.split_once(':')?;
         if k.len() > 1 && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) && !r.starts_with("//") {
-            return Some((k.to_string(), r.trim_start()));
+            return Some((k.to_string(), r.trim_start_matches(is_blank)));
         }
     }
-    let colon = text.match_indices(':').map(|(i, _)| i).find(|i| text[i + 1..].is_empty() || text[i + 1..].starts_with([' ', '\t']))?;
+    let colon = text.match_indices(':').map(|(i, _)| i).find(|i| text[i + 1..].is_empty() || text[i + 1..].starts_with(char::is_whitespace))?;
     let key = text[..colon].trim_end();
     // A long run of words before a colon is prose.
     let ok = key.chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '<' | '*')) && key.len() <= 80 && key.split_whitespace().count() <= 3 && !key.contains(['"', '{', '[', '#', '`']);
-    ok.then(|| (key.to_string(), text[colon + 1..].trim_start()))
+    ok.then(|| (key.to_string(), text[colon + 1..].trim_start_matches(is_blank)))
 }
 
 /// A plain word as the value it stands for. Numbers with a point stay text
@@ -199,56 +278,83 @@ fn unquote(chars: &[char], at: &mut usize, q: char, out: &mut String) -> bool {
 
 impl<'a> Parser<'a> {
     /// The next line that says something: its indentation and text.
-    fn next(&mut self) -> Option<(usize, &'a str)> {
+    fn next(&mut self) -> Option<(Indent, &'a str)> {
         while self.lines.get(self.at).is_some_and(Line::is_idle) {
             self.at += 1;
         }
         self.lines.get(self.at).map(|l| (l.indent, l.text()))
     }
 
-    fn map(&mut self, indent: usize, depth: usize) -> Map<String, Value> {
+    /// The fields of the block. A blank in front of the first one is a slip, and
+    /// those below it count all the same; where it begins with indented prose,
+    /// nothing further left is taken for a field.
+    fn top(&mut self) -> Map<String, Value> {
+        let Some((i, text)) = self.next() else { return Map::new() };
+        let from = if key_of(text, true).is_some() { 0 } else { i.column };
+        self.map(from, i, 0)
+    }
+
+    /// The keys of a map whose first line stands at `indent`. Those below it may
+    /// stand a little further left (blanks of two kinds do not line up), as long
+    /// as they are right of what the map itself belongs to: from column `from` on.
+    fn map(&mut self, from: usize, indent: Indent, depth: usize) -> Map<String, Value> {
         let mut out = Map::new();
-        while let Some((i, text)) = self.next() {
-            if i < indent {
+        while let Some((mut i, text)) = self.next() {
+            if i.column < from {
                 break;
             }
+            let slipped = depth == 0 && i.beyond(indent) && self.lines[self.at].has_slipped();
             self.at += 1;
-            if let Some((key, rest)) = key_of(text, depth == 0).filter(|_| i == indent) {
-                let v = self.value(rest, indent, depth);
+            if let Some((key, rest)) = key_of(text, depth == 0).filter(|_| slipped || !i.beyond(indent)) {
+                // Only this line has slipped: what is below it goes by where the others stand.
+                if slipped && self.lines.get(self.at).is_some_and(|l| l.raw.starts_with([' ', '\t', '-'])) {
+                    i = indent;
+                }
+                let v = self.value(rest, i, depth);
                 out.insert(key, v);
             }
         }
         out
     }
 
-    fn list(&mut self, indent: usize, depth: usize) -> Vec<Value> {
+    /// The items of a list; `from` and `indent` as in [`Parser::map`].
+    fn list(&mut self, from: usize, indent: Indent, depth: usize) -> Vec<Value> {
         let mut out = Vec::new();
         while let Some((i, text)) = self.next() {
-            if i < indent || (i == indent && !is_item(text)) {
-                break;
-            }
-            if i > indent {
+            if i.beyond(indent) && !(indent.blanks == 0 && self.lines[self.at].has_slipped()) {
                 self.at += 1;
                 continue;
             }
-            let rest = text[1..].trim_start();
+            if i.column < from || !is_item(text) {
+                break;
+            }
+            let rest = text[1..].trim_start_matches(is_blank);
             if depth < MAX_DEPTH && (is_item(rest) || key_of(rest, false).is_some()) {
                 // "- name: x" opens a map whose first line starts behind the dash.
-                let inner = i + text.len() - rest.len();
-                self.lines[self.at].indent = inner;
-                out.push(if is_item(rest) { Value::Array(self.list(inner, depth + 1)) } else { Value::Object(self.map(inner, depth + 1)) });
+                let line = &mut self.lines[self.at];
+                line.start += text.len() - rest.len();
+                line.indent = Indent::behind(&line.raw[..line.start]);
+                let inner = line.indent;
+                out.push(if is_item(rest) { Value::Array(self.list(i.column + 1, inner, depth + 1)) } else { Value::Object(self.map(i.column + 1, inner, depth + 1)) });
             } else {
                 self.at += 1;
-                // A bare dash: the dash below it is the next item, not its value.
-                let none = rest.is_empty() && self.next().is_none_or(|(j, _)| j <= indent);
-                out.push(if none { Value::Null } else { self.value(rest, indent, depth) });
+                let bare = rest.is_empty() || is_comment(rest);
+                out.push(match bare.then(|| self.next()) {
+                    None => self.value(rest, i, depth),
+                    // The value of a bare dash stands right of it; the dash below it is
+                    // the next item, also behind a list that is its value.
+                    Some(Some((j, t))) if j.column > i.column => {
+                        if is_item(t) && depth < MAX_DEPTH { Value::Array(self.list(i.column + 1, j, depth + 1)) } else { self.below(i, depth) }
+                    }
+                    Some(_) => Value::Null,
+                });
             }
         }
         out
     }
 
     /// The value that starts with `rest` behind its key or dash.
-    fn value(&mut self, rest: &'a str, indent: usize, depth: usize) -> Value {
+    fn value(&mut self, rest: &'a str, indent: Indent, depth: usize) -> Value {
         if rest.is_empty() || is_comment(rest) {
             return self.below(indent, depth);
         }
@@ -264,26 +370,28 @@ impl<'a> Parser<'a> {
     }
 
     /// A value written on the lines below its key.
-    fn below(&mut self, indent: usize, depth: usize) -> Value {
+    fn below(&mut self, indent: Indent, depth: usize) -> Value {
         let Some((i, text)) = self.next() else { return Value::Null };
         if depth >= MAX_DEPTH {
             return Value::Null;
         }
-        if is_item(text) && i >= indent {
-            return Value::Array(self.list(i, depth + 1));
+        if is_item(text) && i.column >= indent.column {
+            return Value::Array(self.list(indent.column, i, depth + 1));
         }
-        if i <= indent {
+        if i.column <= indent.column {
             return Value::Null;
         }
         if key_of(text, false).is_some() {
-            return Value::Object(self.map(i, depth + 1));
+            return Value::Object(self.map(indent.column + 1, i, depth + 1));
         }
         self.at += 1;
         self.value(text, indent, depth)
     }
 
-    fn plain(&mut self, rest: &'a str, indent: usize) -> Value {
+    fn plain(&mut self, rest: &'a str, indent: Indent) -> Value {
         let (first, mut ended) = uncomment(rest);
+        // Whether it began on the line of a key or a dash at the very left.
+        let left = self.at.checked_sub(1).is_some_and(|i| self.lines[i].indent.blanks == 0);
         let mut out = first.to_string();
         let mut rows = 1;
         let mut blank = 0;
@@ -294,7 +402,7 @@ impl<'a> Parser<'a> {
                 self.at += 1;
                 continue;
             }
-            if l.indent <= indent || is_comment(t) {
+            if l.indent.column <= indent.column || is_comment(t) || !l.indent.beyond(indent) && key_of(t, false).is_some() || left && l.has_slipped() {
                 break;
             }
             let (t, cut) = uncomment(t);
@@ -312,7 +420,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn quoted(&mut self, rest: &'a str, indent: usize) -> Value {
+    fn quoted(&mut self, rest: &'a str, indent: Indent) -> Value {
         let start = self.at;
         let q = if rest.starts_with('"') { '"' } else { '\'' };
         let mut out = String::new();
@@ -361,18 +469,22 @@ impl<'a> Parser<'a> {
     }
 
     /// `|` keeps the line breaks, `>` joins lines into paragraphs.
-    fn block(&mut self, header: &str, indent: usize) -> Value {
+    fn block(&mut self, header: &str, indent: Indent) -> Value {
         let (folded, chomp, width) = block_header(header).unwrap_or((false, ' ', None));
-        let mut base = width.map(|w| indent + w);
+        let mut base = width.map(|w| indent.column + w);
         let mut rows: Vec<&str> = Vec::new();
+        // The row before is indented by common blanks: a field that has slipped is
+        // none of these rows then.
+        let mut common = false;
         while let Some(l) = self.lines.get(self.at) {
-            if l.raw.trim().is_empty() {
+            if l.text().is_empty() {
                 rows.push("");
             } else {
-                if l.indent <= indent {
+                if l.indent.column <= indent.column || common && l.has_slipped() {
                     break;
                 }
-                rows.push(&l.raw[l.indent.min(*base.get_or_insert(l.indent))..]);
+                common = l.raw.starts_with([' ', '\t']);
+                rows.push(dedent(l.raw, *base.get_or_insert(l.indent.column)));
             }
             self.at += 1;
         }
@@ -388,7 +500,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 // Lines indented deeper than the rest keep their breaks.
-                let deep = r.starts_with([' ', '\t']);
+                let deep = r.starts_with(is_blank);
                 let breaks = if i == blank { blank } else if deep || before_deep { blank + 1 } else { blank };
                 if breaks > 0 {
                     out.push_str(&"\n".repeat(breaks));
@@ -467,11 +579,11 @@ impl Flow<'_, '_> {
 
     fn space(&mut self) {
         while let Some(c) = self.peek() {
-            if c == '#' && (self.i == 0 || self.cur[self.i - 1].is_whitespace()) {
+            if c == '#' && (self.i == 0 || is_blank(self.cur[self.i - 1])) {
                 while self.peek().is_some_and(|c| c != '\n') {
                     self.step();
                 }
-            } else if !c.is_whitespace() {
+            } else if !is_blank(c) {
                 return;
             } else {
                 self.step();
@@ -558,7 +670,7 @@ impl Flow<'_, '_> {
             }
             out.truncate(out.trim_end().len());
             out.push(' ');
-            while self.peek().is_some_and(|c| c == ' ' || c == '\t') {
+            while self.peek().is_some_and(|c| c != '\n' && is_blank(c)) {
                 self.i += 1;
             }
         }
@@ -586,7 +698,7 @@ impl Flow<'_, '_> {
             out.push(c);
             self.step();
         }
-        let t = out.trim();
+        let t = out.trim_matches(is_blank);
         (!t.is_empty()).then(|| t.to_string())
     }
 }
@@ -801,6 +913,108 @@ mod tests {
         let whole = "---\nname: \"Tiếng\\u00e0 Việt\"\ndescription: >-\n  Đọc [tệp\ntags: ['ă', {ê: ô}]\n---\nXong";
         for i in (0..whole.len()).filter(|i| whole.is_char_boundary(*i)) {
             split(&whole[..i]);
+        }
+    }
+
+    /// As skills and rules come from a Chinese keyboard or a web page. These
+    /// files once ended the program at every message.
+    #[test]
+    fn wide_blanks_in_front_of_a_list() {
+        assert_eq!(fields("name: bao-cao\ndescription: Lập báo cáo tuần\nmetadata:\n\u{3000}- name: a"), json!({ "name": "bao-cao", "description": "Lập báo cáo tuần", "metadata": [{ "name": "a" }] }));
+        assert_eq!(fields("name: zhoubao\ndescription: 帮你写周报\nmetadata:\n\u{3000}\u{3000}- author: 小唐"), json!({ "name": "zhoubao", "description": "帮你写周报", "metadata": [{ "author": "小唐" }] }));
+        assert_eq!(fields("applyTo: \"**/*.py\"\ntags:\n\u{3000}- name: a"), json!({ "applyTo": "**/*.py", "tags": [{ "name": "a" }] }));
+        assert_eq!(fields("name: helper\ndescription: d\ntools:\n\u{2003}- name: a"), json!({ "name": "helper", "description": "d", "tools": [{ "name": "a" }] }));
+        assert_eq!(fields("in:\n\u{3000}- - deep\n\u{3000}- a\n\u{3000}\u{3000}b"), json!({ "in": [["deep"], "a b"] }));
+    }
+
+    #[test]
+    fn blanks_of_every_kind_indent() {
+        let plain = "metadata:\n  hermes:\n    tags: [a,b]\n  author: me\nsteps:\n- id: one\n  run: x\n-  id: two\n   run: y\nin:\n    - - deep\n    - z\nbare:\n-\n  - deep\n  - er\n- z";
+        let want = json!({ "metadata": { "hermes": { "tags": ["a", "b"] }, "author": "me" }, "steps": [{ "id": "one", "run": "x" }, { "id": "two", "run": "y" }], "in": [["deep"], "z"], "bare": [["deep", "er"], "z"] });
+        assert_eq!(fields(plain), want);
+        for blank in ["\u{3000}", "\u{a0}", "\u{2003}", "\t"] {
+            assert_eq!(fields(&plain.replace(' ', blank)), want, "{blank:?}");
+            let front: Vec<String> = plain.lines().map(|l| format!("{}{}", blank.repeat(l.len() - l.trim_start().len()), l.trim_start())).collect();
+            assert_eq!(fields(&front.join("\n")), want, "{blank:?} only in front");
+        }
+        // Two kinds in one header: what stands below what is seen.
+        assert_eq!(fields("metadata:\n\u{3000}author: me\n  hermes:\n\u{3000}\u{3000}os: win\n    n: 1\n\u{3000}v: 2"), json!({ "metadata": { "author": "me", "hermes": { "os": "win", "n": 1 }, "v": 2 } }));
+        assert_eq!(fields("metadata:\n  hermes:\n\ttags: [a]\n\u{a0} author: me"), json!({ "metadata": { "hermes": { "tags": ["a"] }, "author": "me" } }));
+        // What nobody sees takes no room and gets into no value.
+        assert_eq!(fields("\u{feff}name: x\nmetadata:\n\u{feff}  author: me\n  \u{200b}v: 2\ntags: [\n\u{feff}a,\n b]"), json!({ "name": "x", "metadata": { "author": "me", "v": 2 }, "tags": ["a", "b"] }));
+        let (m, body) = split("\u{feff}\u{feff}---\nname: x\n\u{feff}---\nBody");
+        assert_eq!((Value::Object(m), body), (json!({ "name": "x" }), "Body"));
+        // Text over several lines, and blanks inside a text, which are its own.
+        assert_eq!(
+            fields("a: |\n\u{3000}one\n\u{3000}\u{3000}two\n\n  three\nb: >\n\u{a0}\u{a0}long\n\u{a0}\u{a0}text\nc: goes\n\u{3000}on\nd: \"so\n\u{3000}does this\""),
+            json!({ "a": "one\n\u{3000}two\n\nthree\n", "b": "long text\n", "c": "goes on", "d": "so does this" })
+        );
+        assert_eq!(fields("description:\u{3000}日报\u{3000}周报\ntags:\n-\u{3000}周报\nmap:\n  k:\u{3000}v"), json!({ "description": "日报\u{3000}周报", "tags": ["周报"], "map": { "k": "v" } }));
+    }
+
+    #[test]
+    fn a_blank_before_the_first_field_loses_none() {
+        for blank in [" ", "\u{a0}", "\u{3000}"] {
+            assert_eq!(fields(&format!("{blank}name: x\ndescription: y\nmetadata:\n  v: 1")), json!({ "name": "x", "description": "y", "metadata": { "v": 1 } }), "{blank:?}");
+        }
+        // Prose between two rules, its first line indented.
+        let text = "---\n   A title\n\nAuthor: me\n---\nmore";
+        assert_eq!(split(text), (Map::new(), text));
+    }
+
+    #[test]
+    fn a_wide_blank_before_a_later_field_loses_none() {
+        for blank in ["\u{3000}", "\u{a0}"] {
+            assert_eq!(fields(&format!("name: bao-cao\n{blank}description: Lập báo cáo tuần")), json!({ "name": "bao-cao", "description": "Lập báo cáo tuần" }), "{blank:?}");
+            assert_eq!(fields(&format!("globs: *.ts\n{blank}alwaysApply: true")), json!({ "globs": "*.ts", "alwaysApply": true }), "{blank:?}");
+            // Behind quotes, lists and blocks, with something below it itself.
+            assert_eq!(
+                fields(&format!("name: \"x\"\n{blank}metadata:\n  v: 1\ntools:\n- Read\n{blank}tags:\n- a\n{blank}description: >-\n  Lập báo\n  cáo\n{blank}model: y")),
+                json!({ "name": "x", "metadata": { "v": 1 }, "tools": ["Read"], "tags": ["a"], "description": "Lập báo cáo", "model": "y" }),
+                "{blank:?}"
+            );
+            // All of them but the first stand further in.
+            assert_eq!(fields(&format!("name: x\n{blank}description: d\n{blank}metadata:\n{blank}{blank}v: 1\n{blank}model: y")), json!({ "name": "x", "description": "d", "metadata": { "v": 1 }, "model": "y" }), "{blank:?}");
+        }
+        // Below a key without a value it is a part of that, and so it is in a text
+        // whose own lines have such blanks. With a common blank a text goes on.
+        assert_eq!(fields("description:\n\u{3000}Lập báo cáo.\n\u{3000}Lưu ý: chỉ dùng nội bộ\nname: x\n y: z"), json!({ "description": "Lập báo cáo. Lưu ý: chỉ dùng nội bộ", "name": "x y: z" }));
+        assert_eq!(fields("a: |\n\u{3000}\u{3000}帮你写周报\n\u{3000}\u{3000}注意: 只写周报\nb: x"), json!({ "a": "帮你写周报\n注意: 只写周报\n", "b": "x" }));
+    }
+
+    /// Headers put together from blanks of every kind, beginnings without an end
+    /// and letters of several bytes, the same ones every time.
+    #[test]
+    fn no_header_makes_it_fail() {
+        const BLANKS: &[&str] = &[" ", "  ", "\t", "\u{3000}", "\u{a0}", "\u{2003}", "\u{feff}", "\u{200b}", "\u{85}", "\r"];
+        const PIECES: &[&str] = &[
+            "metadata:", "- ", "- name: a", "-\u{3000}", "- - ", "-", "k: v", "ten:\u{3000}x", "d: |", ">-", "|2", ":", "\"", "'", "[a, ", "]", "{b: ", "}", " # c", "#", "\\u12", "\\x4", "ế", "周报", "😀", "\u{301}", "---", "...",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut pick = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let mut head = String::from("---\nmetadata:\n");
+            for _ in 0..1 + pick(8) {
+                for _ in 0..pick(4) {
+                    head.push_str(BLANKS[pick(BLANKS.len())]);
+                }
+                for _ in 0..pick(4) {
+                    head.push_str(PIECES[pick(PIECES.len())]);
+                }
+                head.push('\n');
+            }
+            head.push_str("---\nBody");
+            let read = std::panic::catch_unwind(|| {
+                let (fields, body) = split(&head);
+                assert!(body == "Body" || head.ends_with(body));
+                fields.values().for_each(|v| drop((text(v), list(v), flag(v))));
+            });
+            assert!(read.is_ok(), "{head:?}");
         }
     }
 

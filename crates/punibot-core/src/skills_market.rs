@@ -307,6 +307,9 @@ pub async fn install_skill(
         if source.is_empty() {
             return Err((400, "Missing skill source repository".to_string()));
         }
+        if !is_plain(source) || !is_plain(skill_id) {
+            return Err((400, format!("'{skill_id}' from '{source}' was not installed: its name holds characters no skill needs")));
+        }
         let temp_root = std::env::temp_dir().join(format!("punibot-skill-{}", uuid::Uuid::new_v4().simple()));
         let _ = fs::create_dir_all(&temp_root);
         let output = crate::proc::hide(&mut Command::new("cmd"))
@@ -334,6 +337,12 @@ pub async fn install_skill(
     payload["installed"] = json!(true);
     payload["name"] = json!(skill_id);
     Ok(payload)
+}
+
+/// Whether a name out of the market can stand in a command line: cmd.exe reads
+/// `a&calc` as two commands, and a name that begins with a dash is an option.
+fn is_plain(name: &str) -> bool {
+    !name.starts_with('-') && name.chars().all(|c| c.is_alphanumeric() || "-_./@:#".contains(c))
 }
 
 /// Arguments of the `skills` CLI that installs a skills.sh skill.
@@ -410,4 +419,19 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_cannot_bring_a_command_along() {
+        for ok in ["anthropics/skills", "https://github.com/a/b.git", "pdf-tools", "kế-toán_2"] {
+            assert!(is_plain(ok), "{ok}");
+        }
+        for bad in ["a&calc", "a b", "a|b", "%PATH%", "a\"b", "--registry=x", "a^b", "a>b"] {
+            assert!(!is_plain(bad), "{bad}");
+        }
+    }
 }

@@ -3,18 +3,24 @@
 //! Arena / Consensus mode, remote SSH nodes, and `/crew` slash commands.
 
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{data_dir, save_config, Config};
-use crate::state::AppState;
+use crate::state::{AppState, WorkspaceScope};
 
 pub const KEY: &str = "crew";
 pub const ENGINE_VERSION: &str = "0.1.1";
+
+/// SHA-256 of the runtimes PUNI knows (0.1.1 for Windows x64, as it is shipped
+/// beside PUNI.exe). A program of this name that lies anywhere else than where
+/// PUNI or the user put it is started only when it is one of these.
+const KNOWN_RUNTIMES: &[&str] =
+    &["5032ba5500127a6ef9ece9ae7f2546d0117fda1ea2fa12a5b25304be52b65216"];
 
 const RELEASE_BASE_URL: &str =
     "https://github.com/y5ez3g/facadecode/releases/download/framework%2F0.1.1";
@@ -137,6 +143,9 @@ pub struct RuntimeInfo {
     pub binary: Option<PathBuf>,
     pub source: String,
     pub version: Option<String>,
+    /// A program of that name which was found, but is not started: PUNI does
+    /// not know it.
+    pub refused: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -157,6 +166,8 @@ pub struct CrewStatus {
     pub home: String,
     pub member_count: usize,
     pub raw: String,
+    /// See [`RuntimeInfo::refused`]; only while none is installed.
+    pub refused: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -214,9 +225,10 @@ pub fn candidate_dirs(cfg: &Config) -> Vec<(PathBuf, &'static str)> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
+            // (Never the folder itself: it may be Downloads, where any page can
+            // put a file.)
             dirs.push((parent.join("crew-runtime"), "bundled"));
             dirs.push((parent.join("facade"), "bundled"));
-            dirs.push((parent.to_path_buf(), "adjacent"));
         }
     }
     dirs.push((managed_runtime_dir(), "managed"));
@@ -229,32 +241,134 @@ pub fn candidate_dirs(cfg: &Config) -> Vec<(PathBuf, &'static str)> {
 }
 
 /// Pure helper allowing deterministic tests of runtime discovery precedence.
+/// What `trusted` turns down is passed over.
 pub fn detect_runtime_from(
     dirs: &[(PathBuf, &'static str)],
     path_lookup: impl Fn(&str) -> Option<PathBuf>,
+    trusted: impl Fn(&Path, &str) -> bool,
 ) -> RuntimeInfo {
-    for (dir, label) in dirs {
-        if let Some(p) = find_in_dir(dir, "facade") {
+    let mut refused = None;
+    let found = dirs
+        .iter()
+        .filter_map(|(dir, label)| Some((find_in_dir(dir, "facade")?, *label)));
+    let on_path = std::iter::once_with(|| path_lookup("facade")).flatten();
+    for (p, label) in found.chain(on_path.map(|p| (p, "path"))) {
+        if trusted(&p, label) {
             return RuntimeInfo {
                 binary: Some(p),
-                source: (*label).to_string(),
+                source: label.to_string(),
                 version: None,
+                refused: None,
             };
         }
+        refused = refused.or(Some(p));
     }
-    if let Some(p) = path_lookup("facade") {
-        return RuntimeInfo {
-            binary: Some(p),
-            source: "path".to_string(),
-            version: None,
-        };
+    RuntimeInfo {
+        refused,
+        ..Default::default()
     }
-    RuntimeInfo::default()
 }
 
+/// Where the hash of the runtime PUNI installed is kept, beside it.
+fn installed_hash_file(binary: &Path) -> PathBuf {
+    binary.with_file_name("facade.sha256")
+}
+
+/// Whether a runtime found in a folder of this kind may be started. A folder the
+/// user named is his choice. What PUNI installed has to be what it was then.
+/// Everything else has to be a runtime PUNI knows.
+pub fn runtime_is_trusted(binary: &Path, source: &str) -> bool {
+    match source {
+        "custom" => true,
+        "managed" => match std::fs::read_to_string(installed_hash_file(binary)) {
+            Ok(hash) => hash_of(binary).is_some_and(|h| h.eq_ignore_ascii_case(hash.trim())),
+            // Installed by a version that kept none.
+            Err(_) => true,
+        },
+        _ => hash_of(binary).is_some_and(|h| KNOWN_RUNTIMES.contains(&h.as_str())),
+    }
+}
+
+/// Why Crew does not run although there is a runtime at `found`, for whoever put
+/// it there.
+pub fn refused_text(found: &str, vi: bool) -> String {
+    if vi {
+        format!("Có một runtime ở {found}, nhưng PUNI không biết bản này nên không chạy nó. Hãy cài bản của PUNI; hoặc nếu bạn muốn dùng đúng bản đó, ghi thư mục của nó vào mục crew.customDir trong config.json rồi gõ /restart trong chat.")
+    } else {
+        format!("There is a runtime at {found}, but PUNI does not know this version, so it does not start it. Install PUNI's own; or, to use exactly that one, put its folder into crew.customDir in config.json and type /restart in a chat.")
+    }
+}
+
+/// SHA-256 of a file, read once for each size and time it has.
+fn hash_of(path: &Path) -> Option<String> {
+    type Known = HashMap<PathBuf, (u64, SystemTime, String)>;
+    static HASHES: Mutex<Option<Known>> = Mutex::new(None);
+    let meta = std::fs::metadata(path).ok()?;
+    let (len, at) = (meta.len(), meta.modified().ok()?);
+    let mut hashes = HASHES.lock().unwrap_or_else(|p| p.into_inner());
+    let hashes = hashes.get_or_insert_with(HashMap::new);
+    if let Some((_, _, h)) = hashes.get(path).filter(|(l, t, _)| (*l, *t) == (len, at)) {
+        return Some(h.clone());
+    }
+    let hash = sha256_hex(&std::fs::read(path).ok()?);
+    hashes.insert(path.to_path_buf(), (len, at, hash.clone()));
+    Some(hash)
+}
+
+/// Looks for the runtime. The first look may read its 24 MB, so async code
+/// takes [`runtime`].
 pub fn detect_runtime(cfg: &Config) -> RuntimeInfo {
     let dirs = candidate_dirs(cfg);
-    detect_runtime_from(&dirs, crate::coding::cli_agents::which)
+    detect_runtime_from(&dirs, crate::coding::cli_agents::which, runtime_is_trusted)
+}
+
+/// [`detect_runtime`] for async code.
+pub async fn runtime(cfg: &Config) -> RuntimeInfo {
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || detect_runtime(&cfg))
+        .await
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Whether anybody uses Crew
+
+/// When Crew was last used: a member started, its page open.
+static LAST_USE: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn use_mark() -> PathBuf {
+    data_dir().join("crew").join("used")
+}
+
+/// Somebody uses Crew now: its page is open, or a member is being started.
+pub fn note_use() {
+    let before = LAST_USE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .replace(Instant::now());
+    if before.is_none() && !use_mark().exists() {
+        let _ = std::fs::create_dir_all(data_dir().join("crew"));
+        let _ = std::fs::write(use_mark(), "");
+    }
+}
+
+/// Whether it is worth asking the runtime for running members, which starts a
+/// program. `last`: whether there were any the last time (`None`: not asked yet).
+pub fn worth_asking(last: Option<bool>) -> bool {
+    static BEFORE: OnceLock<bool> = OnceLock::new();
+    let used = LAST_USE.lock().unwrap_or_else(|p| p.into_inner()).map(|t| t.elapsed());
+    worth(last, used, || *BEFORE.get_or_init(|| use_mark().exists()))
+}
+
+/// Members go on without PUNI: whoever has used Crew before is asked once, and
+/// again as long as some are running. A new one shows within a moment.
+fn worth(last: Option<bool>, used: Option<Duration>, before: impl Fn() -> bool) -> bool {
+    match last {
+        Some(true) => true,
+        _ if used.is_some_and(|t| t < Duration::from_secs(60)) => true,
+        Some(false) => false,
+        None => before(),
+    }
 }
 
 fn aizen_fallback_paths() -> Vec<PathBuf> {
@@ -789,11 +903,21 @@ pub async fn install_runtime(http: &reqwest::Client) -> Result<RuntimeInfo, Stri
 
     let bin_dir = managed_runtime_dir();
     let zip_vec = zip_bytes.to_vec();
-    tokio::task::spawn_blocking(move || extract_zip_bytes(&zip_vec, &bin_dir))
-        .await
-        .map_err(|e| format!("PUNI Crew runtime install task failed: {e}"))??;
+    tokio::task::spawn_blocking(move || {
+        extract_zip_bytes(&zip_vec, &bin_dir)?;
+        // The archive was checked: this is what the program has to stay.
+        if let Some(exe) = find_in_dir(&bin_dir, "facade") {
+            let hash = hash_of(&exe).ok_or_else(|| "Failed reading the runtime".to_string())?;
+            std::fs::write(installed_hash_file(&exe), hash)
+                .map_err(|e| format!("Failed writing the runtime's checksum: {e}"))?;
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("PUNI Crew runtime install task failed: {e}"))??;
 
-    let mut info = detect_runtime_from(&[(managed_runtime_dir(), "managed")], |_| None);
+    let mut info =
+        detect_runtime_from(&[(managed_runtime_dir(), "managed")], |_| None, |_, _| true);
     if info.binary.is_none() {
         return Err(format!(
             "Extracted PUNI Crew runtime into {}, but the runtime executable was missing",
@@ -1097,10 +1221,15 @@ async fn run_runtime(
     timeout: Duration,
     cwd: Option<&Path>,
 ) -> Result<CmdOutput, String> {
-    let info = detect_runtime(cfg);
-    let exe = info
-        .binary
-        .ok_or_else(|| "PUNI Crew runtime is not installed".to_string())?;
+    let info = runtime(cfg).await;
+    let refused = info.refused;
+    let exe = info.binary.ok_or_else(|| match refused {
+        Some(p) => refused_text(&format!("`{}`", p.display()), crate::island::ui_vi()),
+        None => say!(
+            "PUNI Crew runtime is not installed (/crew install runtime gets it)",
+            "Chưa cài runtime của PUNI Crew (gõ /crew install runtime để tải)"
+        ),
+    })?;
     let settings = Settings::from_config(cfg);
 
     let mut cmd = tokio::process::Command::new(&exe);
@@ -1429,7 +1558,7 @@ fn non_empty_or(text: String, fallback: &str) -> String {
 pub async fn status(cfg: &Config) -> CrewStatus {
     let _ = ensure_aizen_registered(cfg);
     let settings = Settings::from_config(cfg);
-    let info = detect_runtime(cfg);
+    let info = runtime(cfg).await;
     let default_home = if settings.home.is_empty() {
         dirs::home_dir()
             .map(|h| h.join(".facade").to_string_lossy().to_string())
@@ -1448,6 +1577,7 @@ pub async fn status(cfg: &Config) -> CrewStatus {
             home: default_home,
             member_count: 0,
             raw: String::new(),
+            refused: info.refused,
         };
     };
 
@@ -1489,6 +1619,7 @@ pub async fn status(cfg: &Config) -> CrewStatus {
         },
         member_count,
         raw,
+        refused: None,
     }
 }
 
@@ -1517,6 +1648,7 @@ pub async fn start_member(
     if cli.is_empty() {
         return Err("Missing CLI name".into());
     }
+    note_use();
     if cli.eq_ignore_ascii_case("aizen") {
         ensure_aizen_registered(cfg)?;
     }
@@ -1568,6 +1700,7 @@ pub async fn stop_member(cfg: &Config, target: &str, all: bool) -> Result<String
 }
 
 pub async fn resume_member(cfg: &Config, target: &str) -> Result<String, String> {
+    note_use();
     let t = target.trim();
     if t.is_empty() {
         return Err("Missing crew member target".into());
@@ -1875,7 +2008,7 @@ pub fn is_read_only_tool_call(args: &Value) -> bool {
 pub async fn tool(
     _state: &Arc<AppState>,
     cfg: &Config,
-    workdir: &Path,
+    scope: &WorkspaceScope,
     args: &Value,
 ) -> Result<String, String> {
     let action = args
@@ -1889,9 +2022,21 @@ pub async fn tool(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
-    let effective_wd = str_opt("workdir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workdir.to_path_buf());
+    // The tool stays in the list (a list that changes costs the provider's
+    // cache), but it does nothing while the user has Crew switched off.
+    if action != "status" && !Settings::from_config(cfg).enabled {
+        return Err("the user has switched PUNI Crew off. Do the work without it, or ask them to switch it on (/crew on, or the Crew page)".into());
+    }
+    let effective_wd = match str_opt("workdir") {
+        // A folder of the other computer.
+        Some(dir) if str_opt("machine").is_some() && !scope.restrict_to_workspace => {
+            PathBuf::from(dir)
+        }
+        Some(dir) => crate::workspaces::resolve_scoped_path(dir, scope)
+            .map(|p| PathBuf::from(crate::workspaces::clean_win_path(&p)))
+            .map_err(|(_, why)| why)?,
+        None => PathBuf::from(&scope.project_path),
+    };
 
     match action.as_str() {
         "status" => {
@@ -2282,6 +2427,10 @@ pub fn format_status(st: &CrewStatus, clis: &[CliPresence], debug: bool, vi: boo
                 Ready CLIs ({ready}/{total}): {cli_text}"
             )
         };
+        if let Some(found) = &st.refused {
+            msg.push_str("  \n");
+            msg.push_str(&refused_text(&format!("`{}`", found.display()), vi));
+        }
         if debug {
             msg.push_str(&debug_line());
         }
@@ -2397,7 +2546,8 @@ pub async fn slash_command(
                 let _ = save_config(&w);
                 w.clone()
             };
-            let has_bin = detect_runtime(&updated).binary.is_some();
+            note_use();
+            let has_bin = runtime(&updated).await.binary.is_some();
             if vi {
                 if has_bin {
                     "Đã **bật** PUNI Crew.".into()
@@ -2792,5 +2942,20 @@ pub async fn slash_command(
             }
             help_text(vi)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_does_not_use_crew_has_no_program_started() {
+        let sec = Duration::from_secs;
+        assert!(!worth(None, None, || false), "never used");
+        assert!(worth(None, None, || true), "members of an earlier day may still run");
+        assert!(!worth(Some(false), None, || true), "asked once, nobody runs");
+        assert!(worth(Some(true), None, || true) && worth(Some(false), Some(sec(5)), || false));
+        assert!(!worth(Some(false), Some(sec(120)), || true));
     }
 }

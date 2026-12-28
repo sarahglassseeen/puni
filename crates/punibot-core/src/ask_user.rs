@@ -25,6 +25,8 @@ use crate::state::AppState;
 
 /// How long a question stands before the work goes on without the user.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(60 * 60);
+/// How the result begins then.
+pub(crate) const NOBODY_ANSWERED: &str = "Nobody answered within an hour";
 
 const MAX_QUESTIONS: usize = 4;
 const MAX_OPTIONS: usize = 4;
@@ -228,6 +230,11 @@ pub fn pending(chat_id: &str) -> Vec<Asked> {
     OPEN.of(chat_id)
 }
 
+/// Questions waiting across all chats as `(chat_id, asked)`, oldest first.
+pub fn all_pending() -> Vec<(String, Asked)> {
+    OPEN.all()
+}
+
 /// Answers a question, one [`Picked`] for each of its parts (missing ones count
 /// as skipped). Nothing picked at all closes it without an answer. False when
 /// the question is gone.
@@ -372,7 +379,7 @@ pub async fn run(state: &AppState, chat_id: &str, args: &Value, mut cancel: watc
             let text = told(&asked.questions, &r);
             (if text == CLOSED { "dismissed" } else { "answered" }, Some(r), Ok(text))
         }
-        End::TimedOut => ("timeout", None, Ok("Nobody answered within an hour; the user is probably away. Go on with the most sensible choice that can be undone and say which you took. Leave what cannot be undone, and list it at the end.".into())),
+        End::TimedOut => ("timeout", None, Ok(format!("{NOBODY_ANSWERED}; the user is probably away. Go on with the most sensible choice that can be undone and say which you took. Leave what cannot be undone, and list it at the end."))),
         End::Stopped => ("stopped", None, Err("The user stopped the turn while the question stood.".into())),
     };
     record(state, chat_id, resolved_event(&asked, outcome, reply.as_ref())).await;
@@ -482,6 +489,11 @@ impl<V: Clone, A> Waiting<V, A> {
     /// What waits in a chat, oldest first.
     pub fn of(&self, chat_id: &str) -> Vec<V> {
         self.lock().values().filter(|e| e.chat_id == chat_id).map(|e| e.view.clone()).collect()
+    }
+
+    /// What waits across all chats as `(chat_id, view)`, oldest first.
+    pub(crate) fn all(&self) -> Vec<(String, V)> {
+        self.lock().values().map(|e| (e.chat_id.clone(), e.view.clone())).collect()
     }
 }
 

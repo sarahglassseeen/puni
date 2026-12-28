@@ -10,12 +10,13 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{oneshot, Mutex, Notify};
 
-use crate::coding::command_risk::Dialect;
+use crate::coding::command_risk::{self, Dialect};
 use crate::rules::net::{Net, Told};
 use crate::tools::output;
 use crate::tools::shell_env::{self, decode_output};
@@ -40,6 +41,9 @@ const READS_WITHIN: Duration = Duration::from_secs(5);
 /// Git Bash silently cuts an argument after about 8,000 characters, runs what
 /// is left and says 0.
 const MAX_BASH_SCRIPT: usize = 6_000;
+/// Processor time between two looks (half a second) that counts as work: a
+/// program that waits uses none, or next to none.
+const BUSY_MS: u64 = 40;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ShellKind {
@@ -86,8 +90,27 @@ struct Output {
     pending: String,
     dropped: usize,
     last_output: Option<Instant>,
-    /// It has printed what servers print when they are up.
+    /// It printed what servers print once they are up. (Builds and tests that
+    /// name an address do so too: [`Watch::is_up`].)
     ready: bool,
+    /// ... or that it watches files for changes, and so never ends by itself.
+    watching: bool,
+    /// ... or that it waits for connections itself.
+    listens: bool,
+    /// The end of all it has printed; empty: nothing at all.
+    tail: String,
+    /// When its programs last did anything, as Windows counts it (`proc::Done`),
+    /// or were computing.
+    last_act: Option<Instant>,
+}
+
+impl Output {
+    /// What new text tells about the program.
+    fn learn(&mut self, text: &str) {
+        self.ready = self.ready || shell_pick::says_ready(text);
+        self.watching = self.watching || shell_pick::says_watching(text);
+        self.listens = self.listens || shell_pick::says_listening(text);
+    }
 }
 
 #[derive(Default, Clone)]
@@ -104,6 +127,8 @@ struct Session {
     owner: String,
     started: Instant,
     max_runtime: Option<Duration>,
+    /// The time limit does not count any more ([`ExecSessionManager::lift_limit`]).
+    lifted: Arc<AtomicBool>,
     idle_timeout: u64,
     out: Arc<std::sync::Mutex<Output>>,
     finish: Arc<std::sync::Mutex<Option<Finish>>>,
@@ -212,17 +237,31 @@ pub struct Watch {
     out: Arc<std::sync::Mutex<Output>>,
     finish: Arc<std::sync::Mutex<Option<Finish>>>,
     changed: Arc<Notify>,
+    started: Instant,
+    job: std::sync::Weak<crate::proc::Job>,
 }
 
 impl Session {
+    /// It still runs, and its end will be reported.
+    fn will_tell(&self) -> bool {
+        // (The model was told that it is a server, or it looks like one now.)
+        let stays = || self.lifted.load(Ordering::SeqCst) || shell_pick::is_server(&self.command) || self.watch().is_up() && !shell_pick::ends_by_itself(&self.command);
+        self.reported && self.report == Report::Wake && self.finish.lock().is_ok_and(|f| f.is_none()) && !stays()
+    }
+
     fn watch(&self) -> Watch {
-        Watch { out: self.out.clone(), finish: self.finish.clone(), changed: self.changed.clone() }
+        Watch { out: self.out.clone(), finish: self.finish.clone(), changed: self.changed.clone(), started: self.started, job: self.job.clone() }
     }
 }
 
 impl Watch {
     pub fn is_done(&self) -> bool {
         self.finish.lock().map(|f| f.is_some()).unwrap_or(true)
+    }
+
+    /// For how long the command has run.
+    pub fn age(&self) -> Duration {
+        self.started.elapsed()
     }
 
     /// Whether unread output satisfies `f`.
@@ -233,6 +272,38 @@ impl Watch {
     /// For how long it has printed nothing, once it printed that it is ready.
     pub fn quiet_since_ready(&self) -> Option<Duration> {
         self.out.lock().ok().filter(|o| o.ready).and_then(|o| o.last_output).map(|t| t.elapsed())
+    }
+
+    /// Whether it is a server that is up: it has said so, and one of its
+    /// programs does wait for connections. What only watches files has no port,
+    /// and that of others belongs to somebody else: to Windows itself
+    /// (`HttpListener`, IIS), to Docker, to WSL. There its own words count, once
+    /// nothing has followed them for a while.
+    pub fn is_up(&self) -> bool {
+        let Some(quiet) = self.quiet_since_ready() else { return false };
+        let (watching, listens) = self.out.lock().map_or((false, false), |o| (o.watching, o.listens));
+        watching && quiet >= Duration::from_secs(5) || listens && quiet >= Duration::from_secs(20) || self.serves()
+    }
+
+    pub fn serves(&self) -> bool {
+        self.job.upgrade().is_some_and(|j| j.listens())
+    }
+
+    /// For how long it has neither printed nor done anything. Nothing when that
+    /// cannot be told.
+    pub fn idle(&self) -> Duration {
+        self.out.lock().ok().and_then(|o| Some(o.last_output?.max(o.last_act?))).map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
+    /// The question its output ends with, as a program shows it that waits for
+    /// something to be typed; empty when it has printed nothing at all (it may
+    /// ask at the console alone, as `getpass` does). `None`: neither, or it is a
+    /// server.
+    pub fn asks(&self) -> Option<String> {
+        let o = self.out.lock().ok().filter(|o| !o.ready)?;
+        // (What asks leaves its line open.)
+        let line = o.tail.rsplit(['\n', '\r']).next().unwrap_or("").trim();
+        (o.tail.is_empty() || is_question(line)).then(|| line.to_string())
     }
 
     /// Waits for new output or the end, at most until `until`.
@@ -253,17 +324,40 @@ impl Watch {
     }
 }
 
+/// "Enter host password for user 'x':", "Continue? [y/N]".
+fn is_question(line: &str) -> bool {
+    let l = line.to_lowercase();
+    l.chars().count() < 200 && (l.ends_with([':', '?']) || ["[y/n]", "(y/n)", "[yes/no]", "(yes/no", "press any key", "press enter"].iter().any(|m| l.contains(m)))
+}
+
 /// Reports the true result of a PowerShell command. Left to itself, 5.1 says
 /// 0 for `cargo check; Write-Output done` on broken code, 1 for every failing
 /// program whatever its code, and 1 for a program that worked but wrote to
-/// stderr under `2>&1`. (`__t`: the state of a rewritten `&&` chain.)
-pub(crate) const POWERSHELL_END: &str = "$__q=$?; if($LASTEXITCODE){exit $LASTEXITCODE}; if($__t -eq $false){exit 1}; if(-not $__q -and -not ($null -ne $LASTEXITCODE -and $Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*')){exit 1}";
+/// stderr under `2>&1`. (`__t`: the state of a rewritten `&&` chain. In the
+/// strict mode of a script a variable that nobody has set is an error.)
+pub(crate) const POWERSHELL_END: &str = "$__q=$?; Set-StrictMode -Off; if($LASTEXITCODE){exit $LASTEXITCODE}; if($__t -eq $false){exit 1}; if(-not $__q -and -not ($null -ne $LASTEXITCODE -and $Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*')){exit 1}";
 pub(crate) const POWERSHELL_START: &str = "$OutputEncoding = [Console]::OutputEncoding = [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false; $ProgressPreference = 'SilentlyContinue'";
 /// 5.1 reads files in the PC's old code page and writes `>` in UTF-16, which
 /// ruins Vietnamese text and what other programs are to read. Its own UTF-8
 /// would begin with a BOM, on which Node and Python stumble: the encoding it
-/// takes for `utf8` is replaced by one without.
-const POWERSHELL_51_FILES: &str = "; $__f=[Text.Encoding].GetField('utf8Encoding',[Reflection.BindingFlags]'NonPublic,Static'); if($__f){$__f.SetValue($null,$OutputEncoding)}; foreach($__c in 'Out-File','Set-Content','Add-Content','Get-Content','Select-String','Import-Csv','Export-Csv'){$PSDefaultParameterValues[$__c+':Encoding']='utf8'}";
+/// takes for `utf8` is replaced by one without. But Excel reads a CSV without a
+/// BOM in that old code page: `Export-Csv -Encoding UTF8` gets 5.1's own one
+/// back. (What stands for a default value is asked each time a cmdlet begins,
+/// and gives no value here.)
+const POWERSHELL_51_FILES: &str = "; $__f=[Text.Encoding].GetField('utf8Encoding',[Reflection.BindingFlags]'NonPublic,Static'); $__m=[Text.Encoding]::UTF8; $__n=$OutputEncoding; if($__f){$__f.SetValue($null,$__n)}; foreach($__c in 'Out-File','Set-Content','Add-Content','Get-Content','Select-String','Import-Csv','Export-Csv'){$PSDefaultParameterValues[$__c+':Encoding']='utf8'}; if($__f){foreach($__c in 'Out-File','Set-Content','Add-Content'){$PSDefaultParameterValues[$__c+':OutBuffer']={$__f.SetValue($null,$__n)}}; $PSDefaultParameterValues['Export-Csv:OutBuffer']={$__a=$args[0]; $__f.SetValue($null,$(if($__a.BoundParameters -contains 'Encoding' -and $__a.BoundDefaultParameters -notcontains 'Encoding'){$__m}else{$__n}))}}";
+/// The BOM of 5.1 for all that the command writes in UTF-8, see [`only_csv`].
+const POWERSHELL_51_MARK: &str = "; $__n=$__m; if($__f){$__f.SetValue($null,$__n)}";
+
+/// Whether a PowerShell command writes nothing but CSV files, and asks for
+/// UTF-8 (`… | Set-Content a.csv -Encoding UTF8`): it is for Excel, then.
+fn only_csv(command: &str, cwd: &std::path::Path) -> bool {
+    let low = command.to_ascii_lowercase();
+    if !low.contains(".csv") || !low.contains("utf8") {
+        return false;
+    }
+    let written = command_risk::touched_paths(command, Dialect::PowerShell, Some(cwd));
+    !written.is_empty() && written.iter().all(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"))) && !command_risk::writes_unseen(command, Some(cwd))
+}
 
 /// Which npm is meant, for a PowerShell command that calls one. Windows'
 /// PowerShell takes any file of that name further up in the PATH, also one it
@@ -372,8 +466,17 @@ fn wrap_command(spec: &ExecSpec) -> std::io::Result<Start> {
                 _ => PathBuf::from("powershell.exe"),
             };
             let mut start = POWERSHELL_START.to_string();
+            let mut command = std::borrow::Cow::Borrowed(spec.command.as_str());
             if spec.shell == ShellKind::PowerShell {
                 start.push_str(POWERSHELL_51_FILES);
+                let low = command.to_ascii_lowercase();
+                if only_csv(&spec.command, &spec.cwd) {
+                    start.push_str(POWERSHELL_51_MARK);
+                } else if low.contains("export-csv") || low.contains("epcsv") {
+                    // (The BOM of its CSV stays until the next cmdlet that
+                    // writes; `[IO.File]::WriteAllText` is none.)
+                    command = shell_pick::without_mark(&spec.command);
+                }
             }
             start.push_str(&node_tools(&spec.command, shell_env::current_path));
             if spec.command.contains("python3") {
@@ -381,9 +484,9 @@ fn wrap_command(spec: &ExecSpec) -> std::io::Result<Start> {
                     start.push_str(&format!("; function python3{{ {python} @args }}"));
                 }
             }
-            let script = format!("{start}\n{}\n{POWERSHELL_END}", spec.command);
+            let script = format!("{start}\n{command}\n{POWERSHELL_END}");
             let script = if script.len() > MAX_COMMAND_LINE {
-                let file = script_file("ps1", &format!("\u{feff}{}", spec.command))?;
+                let file = script_file("ps1", &format!("\u{feff}{command}"))?;
                 format!("{start}\n. '{}'\n{POWERSHELL_END}", file.replace('\'', "''"))
             } else {
                 script
@@ -434,8 +537,16 @@ fn listen(mut pipe: std::io::PipeReader, out: Arc<std::sync::Mutex<Output>>, fin
             carry.extend_from_slice(&buf[..n]);
             let text = take_text(&mut carry, false);
             if let Ok(mut o) = out.lock() {
-                o.ready = o.ready || shell_pick::says_ready(&text);
+                o.learn(&text);
                 o.pending.push_str(&text);
+                o.tail.push_str(&text);
+                if o.tail.len() > 400 {
+                    let mut cut = o.tail.len() - 400;
+                    while !o.tail.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    o.tail.drain(..cut);
+                }
                 o.last_output = Some(Instant::now());
                 if o.pending.len() > MAX_PENDING_CHARS {
                     let mut cut = o.pending.len() - MAX_PENDING_CHARS;
@@ -498,6 +609,10 @@ impl ExecSessionManager {
     }
 
     pub async fn start(&self, spec: ExecSpec) -> Result<String, String> {
+        // It would only say so and run the command in C:\Windows.
+        if spec.shell == ShellKind::Cmd && crate::workspaces::in_network(&spec.cwd) {
+            return Err(format!("cmd.exe cannot work in {}, a folder of the network. Nothing was run. Use shell \"powershell\" or \"bash\", or name the folder by its drive letter if it has one", crate::workspaces::clean_win_path(&spec.cwd)));
+        }
         let Start { program, args, raw, file } = wrap_command(&spec).map_err(|e| format!("Could not prepare the command: {e}"))?;
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(&args);
@@ -528,6 +643,7 @@ impl ExecSessionManager {
         let job = job.map(Arc::new);
         if let Some(net) = &spec.net {
             net.started(&[]);
+            job.iter().for_each(|j| net.runs_in(j));
         }
         let net: NetOf = Arc::new(std::sync::Mutex::new(spec.net));
         let (its_net, its_job) = (net.clone(), job.as_ref().map(Arc::downgrade).unwrap_or_default());
@@ -536,11 +652,12 @@ impl ExecSessionManager {
         let finish = Arc::new(std::sync::Mutex::new(None::<Finish>));
         let changed = Arc::new(Notify::new());
         let kill = Arc::new(Notify::new());
+        let lifted = Arc::new(AtomicBool::new(false));
         let heard = listen(pipe, out.clone(), finish.clone(), changed.clone()).map_err(|e| format!("Could not listen to the command: {e}"))?;
 
         // Monitor: exit, terminate, hard runtime, idle.
         {
-            let (out, finish, changed, kill) = (out.clone(), finish.clone(), changed.clone(), kill.clone());
+            let (out, finish, changed, kill, lifted) = (out.clone(), finish.clone(), changed.clone(), kill.clone(), lifted.clone());
             let deadline = spec.max_runtime.map(|d| tokio::time::Instant::now() + d);
             let (idle, idle_terminate) = (spec.idle_timeout, spec.idle_terminate);
             tokio::spawn(async move {
@@ -553,16 +670,24 @@ impl ExecSessionManager {
                 let mut code = None;
                 // (For the rules, which may come later: who made a file?)
                 let mut diary = crate::proc::Diary::default();
+                let (mut acts, mut computed): (Option<u64>, u64) = (None, 0);
                 let mut note = |job: &Option<Arc<crate::proc::Job>>| {
                     if let Some(j) = job {
                         diary.note(j);
+                        let (now, ms) = (diary.total().acts, j.computed_ms());
+                        let busy = ms.saturating_sub(std::mem::replace(&mut computed, ms)) >= BUSY_MS;
+                        if acts.replace(now) != Some(now) || busy {
+                            if let Ok(mut o) = out.lock() {
+                                o.last_act = Some(Instant::now());
+                            }
+                        }
                     }
                 };
                 note(&job);
                 loop {
                     let tick = tokio::time::sleep(Duration::from_millis(500));
                     let runtime = async {
-                        match deadline {
+                        match deadline.filter(|_| !lifted.load(Ordering::SeqCst)) {
                             Some(d) => tokio::time::sleep_until(d).await,
                             None => std::future::pending::<()>().await,
                         }
@@ -641,6 +766,7 @@ impl ExecSessionManager {
                 owner: spec.owner,
                 started: Instant::now(),
                 max_runtime: spec.max_runtime,
+                lifted,
                 idle_timeout: spec.idle_timeout,
                 out,
                 finish,
@@ -678,6 +804,7 @@ impl ExecSessionManager {
             // ... but what was born under it a moment ago is.
             None => net.started(&[]),
         }
+        net.runs_in(&job);
         *s.net.lock().unwrap_or_else(|p| p.into_inner()) = Some(net.clone());
     }
 
@@ -805,11 +932,52 @@ impl ExecSessionManager {
         Some(Finished { command: s.command, owner: s.owner, report: s.report, poll })
     }
 
+    /// The command turned out to be a server: it runs until it is ended, not
+    /// until the limit for commands somebody waits for.
+    pub async fn lift_limit(&self, id: &str) {
+        if let Some(s) = self.sessions.lock().await.get(id) {
+            s.lifted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whose command this is, and what happens when it ends.
+    pub async fn whose(&self, id: &str) -> Option<(String, Report)> {
+        self.sessions.lock().await.get(id).map(|s| (s.owner.clone(), s.report))
+    }
+
     /// Changes what happens when the commands of a chat end.
     pub async fn set_report(&self, owner: &str, report: Report) {
         for s in self.sessions.lock().await.values_mut().filter(|s| s.owner == owner && s.report != Report::Drop) {
             s.report = report;
         }
+    }
+
+    /// The message that had them started is gone from the chat: commands begun
+    /// since then (ms since the epoch) say nothing there any more. Returns their
+    /// ids. What an earlier message has started reports as before.
+    pub async fn drop_since(&self, owner: &str, at_ms: i64) -> Vec<String> {
+        let ago = Duration::from_millis((chrono::Utc::now().timestamp_millis() - at_ms).max(0) as u64);
+        let mut sessions = self.sessions.lock().await;
+        let gone = sessions.iter_mut().filter(|(_, s)| s.owner == owner && s.started.elapsed() <= ago);
+        gone.map(|(id, s)| {
+            s.report = Report::Drop;
+            id.clone()
+        })
+        .collect()
+    }
+
+    /// The user goes on after a Stop: the commands whose reports were held tell
+    /// of their end again. Returns those that still run, with their ids.
+    pub async fn wake_held(&self, owner: &str) -> Vec<(String, String)> {
+        let mut running = Vec::new();
+        for (id, s) in self.sessions.lock().await.iter_mut().filter(|(_, s)| s.owner == owner && s.report == Report::Hold) {
+            s.report = Report::Wake;
+            if s.reported && s.finish.lock().is_ok_and(|f| f.is_none()) {
+                running.push((id.clone(), s.command.clone()));
+            }
+        }
+        running.sort();
+        running
     }
 
     /// Somebody tells the chat when this session ends.
@@ -822,14 +990,12 @@ impl ExecSessionManager {
     /// A command of this chat still runs whose end will be reported: not a
     /// server, which never ends by itself.
     pub async fn working_for(&self, owner: &str) -> bool {
-        self.sessions.lock().await.values().any(|s| {
-            s.owner == owner
-                && s.reported
-                && s.report == Report::Wake
-                && s.finish.lock().is_ok_and(|f| f.is_none())
-                && !shell_pick::is_server(&s.command)
-                && !s.out.lock().is_ok_and(|o| o.ready)
-        })
+        self.sessions.lock().await.values().any(|s| s.owner == owner && s.will_tell())
+    }
+
+    /// [`Self::working_for`] for one command.
+    pub async fn works(&self, id: &str) -> bool {
+        self.sessions.lock().await.get(id).is_some_and(Session::will_tell)
     }
 
     pub async fn terminate(&self, id: &str) -> Result<Poll, String> {
@@ -892,7 +1058,7 @@ fn poll_of(s: &Session) -> Result<Poll, String> {
         left: fin.as_ref().and_then(|f| f.left.clone()),
         reason: fin.map(|f| f.reason).unwrap_or_default(),
         elapsed_s: elapsed.as_secs_f64(),
-        remaining_s: s.max_runtime.map(|m| m.saturating_sub(elapsed).as_secs_f64()),
+        remaining_s: s.max_runtime.filter(|_| !s.lifted.load(Ordering::SeqCst)).map(|m| m.saturating_sub(elapsed).as_secs_f64()),
         idle_s,
         idle_timeout: s.idle_timeout,
         stdin_closed: s.stdin.try_lock().is_ok_and(|to| to.is_none()),
@@ -977,6 +1143,46 @@ mod tests {
         m.interact(&id, None, true, Wait::UntilExit(40_000)).await.unwrap()
     }
 
+    #[test]
+    fn a_line_that_asks_is_told_from_one_that_reports() {
+        for line in ["Enter host password for user 'abc':", "Password:", "Proceed (y/n)?", "Do you want to continue? [Y/n]", "Are you sure (yes/no/[fingerprint])?", "Press any key to continue . . .", "Mật khẩu:"] {
+            assert!(is_question(line), "{line}");
+        }
+        for line in ["", "Compiling punibot v0.7.0", "Downloading 45%", "12 passed", "http://localhost:3000/"] {
+            assert!(!is_question(line), "{line}");
+        }
+    }
+
+    /// Docker, WSL and Windows itself hold the port of a server that runs there.
+    #[test]
+    fn words_count_after_a_while_where_the_port_is_somebody_elses() {
+        let up = |text: &str, quiet: u64| {
+            let mut out = Output { last_output: Instant::now().checked_sub(Duration::from_secs(quiet)), ..Default::default() };
+            out.learn(text);
+            Watch { out: Arc::new(std::sync::Mutex::new(out)), finish: Default::default(), changed: Default::default(), started: Instant::now(), job: Default::default() }.is_up()
+        };
+        assert!(up("Listening on http://localhost:8080/", 21) && !up("Listening on http://localhost:8080/", 10));
+        assert!(up("Found 0 errors. Watching for file changes.", 6) && !up("Found 0 errors. Watching for file changes.", 1));
+        for text in ["Testing http://localhost:5432", "✓ Compiled successfully", "Watching for file changes with StatReloader\nPerforming system checks...", "12 passed"] {
+            assert!(!up(text, 60), "{text}");
+        }
+    }
+
+    /// The general limit is for commands somebody waits for, not for a server
+    /// nobody knew for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lifted_limit_ends_nothing() {
+        let m = ExecSessionManager::new();
+        let id = m.start(ExecSpec { max_runtime: Some(Duration::from_secs(2)), ..spec("Write-Output one; Start-Sleep -Seconds 60") }).await.unwrap();
+        m.lift_limit(&id).await;
+        let _ = m.interact(&id, None, false, Wait::For("one".into(), 20_000)).await.unwrap();
+        let p = m.interact(&id, None, false, Wait::UntilExit(3_000)).await.unwrap();
+        assert!(!p.done && p.remaining_s.is_none(), "{}", format_poll(&id, &p, 1_000));
+        // It has printed a whole line, and asks nothing.
+        assert_eq!(m.watch(&id).await.unwrap().asks(), None);
+        let _ = m.terminate(&id).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn yield_then_poll_and_terminate() {
         let m = ExecSessionManager::new();
@@ -1038,6 +1244,11 @@ mod tests {
             (chain("Get-Item C:\\nope && Write-Output no"), 1),
             (chain("cmd /c exit 2 && Write-Output no; Write-Output after"), 2),
             (chain("Get-Item C:\\nope -ErrorAction SilentlyContinue && Write-Output no; Write-Output after"), 0),
+            // Both would print for long, but nobody listens any more.
+            ("cmd /c 'for /l %i in (1,0,2) do @echo x' | Select-Object -First 1".into(), -1),
+            (chain("tree C:\\Windows | Select-Object -First 1 && Write-Output next"), 0),
+            ("Set-StrictMode -Version Latest; Write-Output hi".into(), 0),
+            ("Set-StrictMode -Version Latest; Get-Item C:\\nope".into(), 1),
         ];
         let runs = cases.iter().map(|(c, _)| run(&m, spec(c)));
         let got = futures_util::future::join_all(runs).await;
@@ -1045,6 +1256,7 @@ mod tests {
             assert_eq!(p.exit_code, Some(*want), "{c}\n{}", p.output);
         }
         assert!(got[10].output.contains("saved") && got[11].output.contains("next") && got[13].output.contains("after") && !got[13].output.contains("no\n"), "{}", got[13].output);
+        assert!(got[15].output.trim() == "x" && got[16].output.contains("next"), "{} {}", got[15].output, got[16].output);
         // A command longer than a command line.
         let long = format!("$t = @'\n{}\n'@\nWrite-Output $t.Length; cmd /c exit 6", "x".repeat(40_000));
         let p = run(&m, spec(&long)).await;
@@ -1161,6 +1373,36 @@ mod tests {
         }
     }
 
+    /// Where a here-document ends and a line goes on, Bash itself says: what it
+    /// runs is what is judged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bash_reads_its_lines_as_they_are_judged() {
+        use crate::coding::command_risk::{runs, Dialect};
+        let Some(bash) = shell_env::shells().bash else { return };
+        let m = ExecSessionManager::new();
+        let scripts = [
+            "cat <<EOF\na\n  EOF\nb\nEOF\ngit push", "cat <<-'EOF'\n\tit's\n\tEOF\ngit push", "cat <<EOF\nE\\\nOF\ngit push", "cat <<EOF\n$(git push)\nEOF", "cat <<EOF |\\\ncat\nit's\nEOF\ngit push", "((1 << 2)) && echo x\ngit push\n2", "git pu\\\nsh",
+            // Only text.
+            "cat <<'EOF'\ncat <<X\n  EOF\ngit push\nEOF", "cat <<'EOF'\nE\\\nOF\ngit push\nEOF", "cat <<EOF # it's\ngit push\nEOF", "cat <<EOF\n\\$(git push)\nEOF", "(cat <<EOF\nEOF)\ngit push\nEOF\n)",
+        ];
+        let got = futures_util::future::join_all(scripts.iter().map(|c| run(&m, with(&format!("git() {{ echo \"RAN $*\"; }}\n{c}"), ShellKind::Bash(bash.clone()))))).await;
+        for (c, p) in scripts.iter().zip(&got) {
+            let judged = runs(c, Dialect::Posix, None).iter().any(|r| r.words() == ["git", "push"]);
+            assert_eq!(p.output.contains("RAN push"), judged, "{c}\n{}", p.output);
+        }
+    }
+
+    /// In a folder of the network cmd.exe runs what it is given in C:\Windows.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cmd_does_not_run_in_a_folder_it_cannot_stand_in() {
+        let m = ExecSessionManager::new();
+        for cwd in [r"\\localhost\no-such-share\x", r"\\?\UNC\localhost\no-such-share\x"] {
+            let e = m.start(ExecSpec { cwd: PathBuf::from(cwd), ..with("cd", ShellKind::Cmd) }).await.unwrap_err();
+            assert!(e.contains(r"cannot work in \\localhost\no-such-share\x") && e.contains("Nothing was run"), "{e}");
+        }
+    }
+
     /// cmd.exe prints in the code page it began with.
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1239,6 +1481,20 @@ mod tests {
         let p = run(&m, at("Get-Content đọc.txt; (Get-Content đọc.txt) -replace 'x','y' | Set-Content b.txt; 'chào' > c.txt; Add-Content c.txt 'ế'; Set-Content d.json '{\"a\":1}'; (Get-ChildItem *.txt).Name; Set-Content env:ZZ 1; (Select-String 'Việt' đọc.txt).Line", ShellKind::PowerShell)).await;
         assert_eq!((p.output.as_str(), p.exit_code), ("tiếng Việt\nữ ơ\nb.txt\nc.txt\nđọc.txt\ntiếng Việt", Some(0)));
         assert_eq!((read("b.txt").as_str(), read("c.txt").as_str(), read("d.json").as_str()), ("tiếng Việt\nữ ơ", "chào\nế", "{\"a\":1}"));
+        // But for a CSV that is asked for in UTF-8: Excel needs one.
+        let made = "$x = [pscustomobject]@{ Ten = 'Áo' }; $x | Export-Csv ban.csv -NoTypeInformation -Encoding UTF8; [IO.File]::WriteAllText(\"$PWD\\trang.json\", '{}', [Text.Encoding]::UTF8); $x | Export-Csv may.csv -NoTypeInformation; $x | ConvertTo-Json | Set-Content ban.json -Encoding UTF8; 'ế' > ban.txt; $x | Export-Csv khong/x.csv -Encoding UTF8";
+        let (p, q) = tokio::join!(run(&m, at(made, ShellKind::PowerShell)), run(&m, at("\"Tên,Giá\" | Out-File bang.csv -Encoding utf8", ShellKind::PowerShell)));
+        assert_eq!((p.exit_code, q.exit_code), (Some(1), Some(0)), "a folder that is not there: {}", p.output);
+        assert_eq!((read("ban.csv").as_str(), read("bang.csv").as_str()), ("\u{feff}\"Ten\"\n\"Áo\"", "\u{feff}Tên,Giá"));
+        assert_eq!((read("may.csv").as_str(), read("ban.txt").as_str()), ("\"Ten\"\n\"Áo\"", "ế"));
+        assert!(read("ban.json").starts_with('{') && read("trang.json") == "{}");
+        let csv = |c: &str| only_csv(c, &dir);
+        assert!(csv("[IO.File]::WriteAllText('a.csv', $t, [Text.Encoding]::UTF8)") && csv("Import-Csv a.csv | Export-Csv b.csv -Encoding UTF8") && csv("$w = New-Object IO.StreamWriter('a.csv', $false, [Text.Encoding]::UTF8); $w.Write($t); $w.Close()"));
+        // What nobody can tell may be the data of a page.
+        for other in ["Set-Content \"$dir\\b.json\" $t -Encoding UTF8", "$t | Out-File (Join-Path $dir 'b.json') -Encoding utf8", "[IO.File]::WriteAllText($f, $t, [Text.Encoding]::UTF8)", "$w = New-Object IO.StreamWriter $f, $false, ([Text.Encoding]::UTF8)", "$t > $f"] {
+            assert!(!csv(&format!("$t | Set-Content a.csv -Encoding UTF8; {other}")), "{other}");
+        }
+        assert!(!csv("Import-Csv a.csv -Encoding UTF8 | ConvertTo-Json | Set-Content a.json") && !csv("Get-Content a.csv -Encoding UTF8") && !csv("$t | Set-Content a.csv") && !csv("$t | Set-Content a.csv -Encoding UTF8; Set-Content b.js 'x'"));
         let node = "node -e 'console.log(process.argv[1], require(\"fs\").readFileSync(\"đọc.txt\", \"utf8\").split(\"\\n\")[1])' \"ữ a\"";
         let has = |exe: &str| shell_env::current_path().split(';').any(|d| std::path::Path::new(d).join(exe).is_file() && !d.contains("WindowsApps"));
         if let Some(bash) = shell_env::shells().bash {
@@ -1272,7 +1528,8 @@ mod tests {
         let Some(bash) = shell_env::shells().bash else { return };
         let m = ExecSessionManager::new();
         let b = |c: &str| with(c, ShellKind::Bash(bash.clone()));
-        let (ended, stays) = tokio::join!(run(&m, b("ping -n 30 127.0.0.1 & echo hi")), run(&m, b("ping -n 8 127.0.0.1 > /dev/null 2>&1 & echo hi")));
+        // (On a busy PC the program behind `&` begins late.)
+        let (ended, stays) = tokio::join!(run(&m, b("ping -n 30 127.0.0.1 & echo hi")), run(&m, b("ping -n 15 127.0.0.1 > /dev/null 2>&1 & sleep 2; echo hi")));
         assert!(ended.exit_code == Some(0) && ended.output.contains("hi"), "{}", ended.output);
         let told = format_poll("x", &ended, 1_000);
         assert!(told.contains("ended together with this command: PING.EXE") && ended.elapsed_s < 10.0, "{told}");

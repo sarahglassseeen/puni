@@ -174,6 +174,24 @@ impl DbStore {
         f(&self.conn).or_else(|e| if self.drop_broken_index(&e) { f(&self.conn) } else { Err(e) })
     }
 
+    /// Runs `f` as one transaction (inside another one, too): a write that
+    /// fails half-way leaves everything as it was, and thousands of rows are
+    /// written in one go. One by one each is a flush of the disk.
+    pub(crate) fn atomically<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let indexed = self.indexed.get();
+        self.conn.execute_batch("SAVEPOINT all_of_it").map_err(|e| e.to_string())?;
+        let done = f().and_then(|v| self.conn.execute_batch("RELEASE all_of_it").map(|()| v).map_err(|e| e.to_string()));
+        if done.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK TO all_of_it; RELEASE all_of_it");
+            // A search index that was given up in between is there again, and
+            // as broken as before.
+            if indexed && !self.indexed.replace(true) {
+                self.drop_index();
+            }
+        }
+        done
+    }
+
     pub fn ensure_session(
         &self,
         key: &str,
@@ -356,6 +374,10 @@ impl DbStore {
         Ok(())
     }
 
+    pub fn count_messages(&self, key: &str) -> rusqlite::Result<usize> {
+        self.conn.query_row("SELECT COUNT(*) FROM rs_messages WHERE session_key = ?1", params![key], |r| r.get::<_, i64>(0)).map(|n| n as usize)
+    }
+
     /// Keeps a note of the app for the model behind the newest message.
     pub fn note_behind(&self, key: &str, text: &str) -> rusqlite::Result<()> {
         let row = self.conn.query_row("SELECT id, unseen FROM rs_messages WHERE session_key = ?1 ORDER BY id DESC LIMIT 1", params![key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)));
@@ -442,6 +464,14 @@ impl DbStore {
         Ok((events, completed_turns, format!("rev-{last_id}")))
     }
 
+    /// The task list as the chat has it on screen: the one its events show last.
+    pub fn last_todos(&self, key: &str) -> Option<Value> {
+        let sql = "SELECT event_json FROM rs_thread_events WHERE session_key = ?1 AND event_json LIKE '%\"event\":\"todos\"%' ORDER BY id DESC LIMIT 1";
+        let raw: String = self.conn.query_row(sql, params![key], |r| r.get(0)).optional().ok().flatten()?;
+        let mut ev: Value = serde_json::from_str(&raw).ok()?;
+        Some(ev.get_mut("todos")?.take()).filter(|list| list.as_array().is_some_and(|l| !l.is_empty()))
+    }
+
     /// What the user typed and the assistant's final answers after `after_ms`,
     /// oldest first, the newest `limit`. Read from the thread events: they have
     /// the user's own words without the notes added for the model, and tell a
@@ -505,13 +535,18 @@ impl DbStore {
         Ok((prompts, format!("rev-{last_id}")))
     }
 
+    /// Copies a chat into a new one, with its metadata: all of it, or only what
+    /// was created before `until_ms`.
     pub fn fork_session(
         &self,
         source_key: &str,
         target_key: &str,
-        before_user_index: usize,
+        until_ms: Option<i64>,
         title: Option<&str>,
     ) -> rusqlite::Result<bool> {
+        /// Events a copy gets, the newest.
+        const EVENTS: usize = 10_000;
+        let stays = |at_ms: i64| until_ms.is_none_or(|t| at_ms < t);
         if !self.session_exists(source_key) {
             return Ok(false);
         }
@@ -524,37 +559,23 @@ impl DbStore {
             params![target_key, now, meta.to_string(), fork_title],
         )?;
 
-        let msgs = self.get_messages(source_key)?;
-        let mut user_seen = 0usize;
-        for m in msgs {
-            if m.role == "user" {
-                if user_seen >= before_user_index && before_user_index > 0 {
-                    break;
-                }
-                user_seen += 1;
-            }
-            self.append_message(target_key, &m)?;
+        for m in self.get_messages(source_key)?.iter().filter(|m| stays(m.created_at_ms)) {
+            self.append_message(target_key, m)?;
         }
 
-        let (events, _, _) = self.get_thread_events(source_key, 10_000)?;
-        let mut ev_user_seen = 0usize;
-        for ev in events {
-            let is_user = ev.get("event").and_then(|v| v.as_str()) == Some("user_message");
-            if is_user {
-                if ev_user_seen >= before_user_index && before_user_index > 0 {
-                    break;
-                }
-                ev_user_seen += 1;
-            }
+        let created = |ev: &Value| ev.get("created_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let (mut events, _, _) = self.get_thread_events(source_key, 0)?;
+        events.retain(|ev| stays(created(ev)));
+        let older = events.len().saturating_sub(EVENTS);
+        for ev in &events[older..] {
             let tid = ev.get("turn_id").and_then(|v| v.as_str());
             let seq = ev.get("turn_seq").and_then(|v| v.as_i64()).unwrap_or(0);
-            let ts = ev.get("created_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
             let mut copy = ev.clone();
             if let Some(obj) = copy.as_object_mut() {
                 let chat_id = target_key.strip_prefix("websocket:").unwrap_or(target_key);
                 obj.insert("chat_id".to_string(), json!(chat_id));
             }
-            self.append_thread_event(target_key, tid, seq, &copy, ts)?;
+            self.append_thread_event(target_key, tid, seq, &copy, created(ev))?;
         }
         Ok(true)
     }
@@ -585,6 +606,55 @@ impl DbStore {
         self.conn.execute("DELETE FROM rs_thread_events WHERE session_key = ?1 AND created_at_ms >= ?2", params![key, ts_ms])?;
         self.change(|c| c.execute("DELETE FROM rs_messages WHERE session_key = ?1 AND created_at_ms >= ?2", params![key, ts_ms]))?;
         Ok(())
+    }
+
+    /// The stored event of a message in the chat, by when it was sent and what
+    /// it says. The time alone does not tell: a chat that is kept in sync with
+    /// another app may have something else at that moment by now.
+    fn message_event(&self, key: &str, at_ms: i64, text: &str) -> rusqlite::Result<Option<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, event_json, created_at_ms FROM rs_thread_events
+             WHERE session_key = ?1 AND event_json LIKE '%\"user_message\"%' ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+        for row in rows {
+            let (id, json, stored_at) = row?;
+            let Ok(ev) = serde_json::from_str::<Value>(&json) else { continue };
+            let sent = ev.get("created_at_ms").and_then(Value::as_i64).unwrap_or(stored_at);
+            if ev["event"] == "user_message" && sent == at_ms && ev["text"].as_str().unwrap_or("") == text {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the message `text` sent at `at_ms` is still in the chat. One that
+    /// cannot be looked for now has not gone.
+    pub fn has_message(&self, key: &str, at_ms: i64, text: &str) -> bool {
+        !matches!(self.message_event(key, at_ms, text), Ok(None))
+    }
+
+    /// Deletes the message `text` sent at `at_ms` and everything after it.
+    /// False, and nothing is touched, when it is not in the chat (any more).
+    /// Nothing is touched by an error either: the model would not know what the
+    /// chat still shows.
+    pub fn truncate_from_message(&self, key: &str, at_ms: i64, text: &str) -> rusqlite::Result<bool> {
+        let Some(event) = self.message_event(key, at_ms, text)? else { return Ok(false) };
+        // Not by the time alone: in an imported chat the turn before ends in the
+        // same millisecond, and two messages may have been read in the same one.
+        // (Older versions stored what the model gets a moment after the event.)
+        self.change(|c| {
+            let both = c.unchecked_transaction()?;
+            both.execute(
+                "DELETE FROM rs_messages WHERE session_key = ?1
+                 AND id >= (SELECT id FROM rs_messages WHERE session_key = ?1 AND role = 'user' AND created_at_ms >= ?2 ORDER BY created_at_ms, content <> ?3, id LIMIT 1)",
+                params![key, at_ms, text],
+            )?;
+            let events = both.execute("DELETE FROM rs_thread_events WHERE session_key = ?1 AND id >= ?2", params![key, event])?;
+            both.commit()?;
+            Ok(events)
+        })?;
+        Ok(true)
     }
 
     /// For a chat with several people in it: the chats of that same group (its

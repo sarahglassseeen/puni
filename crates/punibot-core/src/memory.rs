@@ -914,7 +914,7 @@ fn files_in_prompt(agent_ws: &Path, room: Option<usize>) -> String {
 pub fn tool_definition() -> Value {
     json!({ "type": "function", "function": {
         "name": "memory",
-        "description": "Keep, change or drop what is remembered: short entries that stand in every prompt (user, memory) or the vault, searched on demand. The operations of one call apply together or not at all; without operations user and memory return the whole file.",
+        "description": "Keep, change or drop what is remembered: short entries that stand in every prompt (user, memory) or the vault, searched on demand. The operations of one call apply together or not at all (in the vault each for itself); without operations user and memory return the whole file.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -964,8 +964,9 @@ static FAILED: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// Failures in one answer after which the model is told to leave it.
 const PATIENCE: u32 = 3;
 
-/// The `memory` tool. `turn` is the turn it is called in (or the chat).
-pub fn tool(workspace: &Path, turn: &str, args: &Value) -> Result<String, String> {
+/// The `memory` tool. `turn` is the turn it is called in (or the chat). Returns
+/// the answer, and whether something was changed: a call may also only look.
+pub fn tool(workspace: &Path, turn: &str, args: &Value) -> Result<(String, bool), String> {
     let fail = |text: String| {
         if count_failure(turn) > PATIENCE {
             Err("Error: memory could not be changed, again. Leave it as it is and go on with your answer to the user; it can be saved another time.".to_string())
@@ -996,12 +997,12 @@ pub fn tool(workspace: &Path, turn: &str, args: &Value) -> Result<String, String
     if ops.is_empty() {
         let asked = args.get("target").and_then(Value::as_str).and_then(Target::named);
         let shown: Result<Vec<String>, String> = Target::BOTH.into_iter().filter(|t| asked.is_none_or(|a| a == *t)).map(|t| show(&store, t)).collect();
-        return shown.map(|s| s.join("\n\n")).map_err(|e| format!("Error: {e}."));
+        return shown.map(|s| (s.join("\n\n"), false)).map_err(|e| format!("Error: {e}."));
     }
     match store.apply(&ops, true, "memory tool") {
         Ok(done) => {
             FAILED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(t, _)| t != turn);
-            Ok(report(&store, &done))
+            Ok((report(&store, &done), true))
         }
         Err(Refused::Because(e)) => fail(format!("Error: {e}")),
         Err(Refused::File(e)) => fail(format!("Error: {}. Nothing was changed.", e.model)),
@@ -1157,6 +1158,23 @@ mod tests {
             let e = ops_from(&bad).unwrap_err();
             assert!(e.contains(says), "{e}");
         }
+    }
+
+    fn tool(workspace: &Path, turn: &str, args: &Value) -> Result<String, String> {
+        super::tool(workspace, turn, args).map(|(text, _)| text)
+    }
+
+    #[test]
+    fn the_tool_tells_a_change_from_a_look() {
+        let w = ws();
+        let changed = |args: Value| super::tool(&w.0, &turn(), &args).unwrap().1;
+        assert!(changed(json!({ "target": "user", "operations": [{ "action": "add", "content": "Thích trà" }] })));
+        assert!(!changed(json!({ "target": "user" })));
+        let deal = json!({ "target": "vault", "action": "archive", "topic": "hợp đồng", "content": "Hợp đồng ABC giá 12 triệu" });
+        assert!(changed(deal.clone()) && changed(deal), "in the vault already is as good as saved");
+        assert!(!changed(json!({ "target": "vault", "query": "hợp đồng ABC" })) && !changed(json!({ "target": "vault", "action": "stats" })));
+        let id = vault::VaultStore::open(&w.0).unwrap().search("ABC", None, None, false, 5).remove(0).id;
+        assert!(changed(json!({ "target": "vault", "action": "supersede", "id": id, "content": "Hợp đồng ABC giá 15 triệu" })));
     }
 
     #[test]

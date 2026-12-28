@@ -66,8 +66,9 @@ const MAX_FILES: usize = 4_000;
 /// "You have read this already" is only said about the last so many calls:
 /// what lies further back is a long way to look for a model, too.
 const RECENT_CALLS: u64 = 30;
-/// Refused texts kept at a time.
-const MAX_REFUSED: usize = 8;
+/// Refused texts kept at a time (a whole small project in one reply, when it
+/// has to wait for a command).
+const MAX_REFUSED: usize = 40;
 
 fn with<R>(reader: &str, f: impl FnOnce(&mut Reader) -> R) -> R {
     let mut g = READERS.lock().unwrap_or_else(|p| p.into_inner());
@@ -146,12 +147,13 @@ fn seen(path: &Path, hash: u64, lines: Lines) -> Seen {
 
 /// The reader was shown the whole file.
 pub fn was_read(reader: &str, path: &Path, range: &str, content: u64) {
-    lines_read(reader, path, range, content, ALL);
+    lines_read(reader, path, range, content, vec![ALL]);
 }
 
-/// The reader was shown these lines of the file (1-based, first and last).
-pub fn lines_read(reader: &str, path: &Path, range: &str, content: u64, lines: (usize, usize)) {
-    let mut s = seen(path, content, vec![lines]);
+/// The reader was shown these lines of the file (1-based, first and last), as
+/// far as they were shown in full.
+pub fn lines_read(reader: &str, path: &Path, range: &str, content: u64, lines: Lines) {
+    let mut s = seen(path, content, lines);
     with(reader, |r| {
         if let Some(old) = r.files.get_mut(&key(path)).filter(|old| old.hash == content) {
             s.lines.append(&mut old.lines);
@@ -367,8 +369,8 @@ mod tests {
         let me = format!("l-{}", uuid::Uuid::new_v4());
         let p = Path::new(r"C:\x\Long.txt");
         let old: String = (1..=20).map(|i| format!("{i}\n")).collect();
-        lines_read(&me, p, "1|5", 1, (1, 5));
-        lines_read(&me, p, "9|2", 1, (9, 10));
+        lines_read(&me, p, "1|5", 1, vec![(1, 5)]);
+        lines_read(&me, p, "9|2", 1, vec![(9, 10)]);
         let lines = seen_lines(&me, p, 1).unwrap();
         assert!([1, 5, 9, 10].iter().all(|l| covers(&lines, *l)) && ![6, 8, 11].iter().any(|l| covers(&lines, *l)));
         assert_eq!(seen_lines(&me, p, 2), None, "other content");
@@ -377,7 +379,7 @@ mod tests {
         was_edited(&me, p, (&old, 1), (&new, 2));
         assert_eq!(seen_lines(&me, p, 2).unwrap(), [(1, 7), (11, 12), (17, 17)]);
         // Read, but cut before it arrived.
-        lines_read(&me, p, "1|2000", 3, ALL);
+        lines_read(&me, p, "1|2000", 3, vec![ALL]);
         not_shown(&me, p);
         assert!(!already_shown(&me, p, "1|2000", 3) && seen_lines(&me, p, 3).unwrap().is_empty());
         assert_eq!(known(&me, p, 3), Known::Current, "changes from outside are still noticed");

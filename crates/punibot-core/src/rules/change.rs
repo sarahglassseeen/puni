@@ -216,6 +216,9 @@ pub struct Renewed {
 pub fn renewed(cfg: &Config, old: Option<&Guard>, local: bool, project: &Path) -> Renewed {
     let s = Settings::load(cfg);
     let mut guard = s.guard_for(local, Some(project));
+    if let (Some(g), Some(old)) = (&mut guard, old) {
+        g.goes_on(old);
+    }
     let mut notices = Vec::new();
     if s.doubted {
         notices.extend(told(&global_file(), s.text.as_deref().unwrap_or(""), true));

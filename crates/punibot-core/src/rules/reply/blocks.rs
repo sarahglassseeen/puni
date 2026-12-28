@@ -241,6 +241,45 @@ pub(super) fn shorten(text: &str, n: usize, unit: Unit, code: bool) -> Cut {
     Cut { text: format!("{}…", out.trim_end()), plain: false, over: false }
 }
 
+/// Whether sentences at the end of an answer are courtesies and nothing else:
+/// "Cần gì anh cứ nhắn em nhé.", "Chúc anh một ngày vui." What names a figure, a
+/// fault or something to mind is none, however politely it begins.
+pub(super) fn is_courtesy(text: &str) -> bool {
+    const BEGIN: &[&str] = &[
+        "cảm ơn", "cám ơn", "xin cảm ơn", "em cảm ơn", "mình cảm ơn", "shop cảm ơn", "bên em cảm ơn", "chúc", "rất vui", "mình rất vui", "em rất vui", "rất hân hạnh", "hẹn gặp", "trân trọng", "thân mến", "hy vọng", "hi vọng", "thank", "thanks", "i hope", "hope this", "have a nice", "have a great", "best regards",
+        "kind regards", "sincerely", "good luck", "glad to",
+    ];
+    const OFFER: &[&str] = &["sẵn sàng hỗ trợ", "sẵn sàng giúp", "giúp gì thêm", "giúp thêm gì", "cần thêm gì", "cần gì thêm", "thêm gì không", "gì nữa không", "feel free", "happy to help", "just ask", "anything else"];
+    // These offer something only together with "whatever it is" ...
+    const CALL: &[&str] = &["cứ nhắn", "cứ hỏi", "cứ nói", "cứ bảo", "cứ báo", "cứ gọi", "nhắn em", "nhắn mình", "nhắn shop", "báo em", "báo mình", "nói mình", "hỏi mình", "hỏi em", "let me know"];
+    const WHATEVER: &[&str] = &["cần gì", "có gì", "gì thêm", "thêm gì", "gì nữa", "nếu cần", "khi cần", "lúc nào cần", "cần hỗ trợ", "cần giúp", "cần thêm", "thắc mắc", "câu hỏi", "bất cứ", "bất kỳ", "anything", "any questions", "any question", "need help", "need more"];
+    // ... and what asks for something is none: "Bạn gửi lại file rồi báo mình để
+    // mình làm tiếp nhé."
+    const ASKS: &[&str] = &[
+        "gửi", "tải", "đính kèm", "cung cấp", "xác nhận", "chọn", "điền", "đặt cọc", "chuyển khoản", "thanh toán", "cho em xin", "cho mình xin", "đăng nhập", "bấm", "mở", "chạy", "cài", "thử", "kiểm tra", "xem lại", "send", "upload", "attach", "confirm", "choose", "provide", "reply with", "run", "install", "sign", "pay",
+    ];
+    const FOR_US: &[&str] = &["để em", "để mình", "để shop", "để bên em", "để bên mình", "so i can", "so that i can"];
+    const HELPS: &[&str] = &["hỗ trợ", "giúp", "tư vấn", "giải đáp", "help"];
+    const WEIGHS: &[&str] = &[
+        "nhưng", "tuy nhiên", "riêng", "lưu ý", "chú ý", "trừ", "chưa", "lỗi", "hỏng", "trượt", "sai", "thiếu", "mất", "phải", "trước khi", "sau khi", "hạn", "đừng", "không được", "but", "however", "except", "unless", "yet", "failed", "fails", "error", "errors", "missing", "must", "before", "after", "note", "don't", "not",
+    ];
+    sentences(text).into_iter().all(|r| {
+        let s = &text[r];
+        let low = text::one_spelling(s.trim_start_matches(|c: char| !c.is_alphanumeric()));
+        let low = low.strip_prefix("dạ").map_or(low.as_str(), |t| t.trim_start_matches([',', ' ']));
+        let begins = |w: &&str| low.strip_prefix(&text::one_spelling(w)).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+        let holds = |list: &[&str]| list.iter().any(|w| text::mentions(s, w));
+        // "Nếu cần thì nhắn em địa chỉ": behind these stands what is wanted.
+        let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let wants = words.windows(3).any(|w| {
+            matches!(w[0], "nhắn" | "báo" | "nói" | "hỏi") && matches!(w[1], "em" | "mình" | "shop" | "tôi") && !matches!(w[2], "nhé" | "nha" | "nhá" | "ạ" | "để" | "bất" | "ngay" | "qua" | "lúc" | "khi" | "thêm" | "với" | "sớm" | "liền" | "hoặc" | "luôn" | "nếu" | "là" | "trực")
+        });
+        let asks = holds(ASKS) && !holds(&["đã gửi", "đã chọn", "đã cung cấp", "đã thanh toán"]) || holds(FOR_US) && !holds(HELPS) || wants;
+        let polite = BEGIN.iter().any(begins) || holds(OFFER) || holds(CALL) && holds(WHATEVER);
+        polite && !asks && s.split_whitespace().count() <= 25 && !s.contains(|c: char| c.is_ascii_digit()) && !WEIGHS.iter().any(|w| text::mentions(s, w))
+    })
+}
+
 /// Whether a sentence hangs on the one before it: without that one it says
 /// something else ("Đây là dấu hiệu lừa đảo.", "Trừ khi …", "But …").
 fn leans(sentence: &str) -> bool {

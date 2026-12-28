@@ -7,19 +7,22 @@
 //! through a net (`blanks.rs`), which takes out what stands in them. Programs may
 //! use the files all the same: `docker compose --env-file .env up`, `source
 //! .env && npm start`.
+//!
+//! A file the owner wants to be asked about first is closed in the same way
+//! until he has allowed it in this turn or ordered it himself ([`Asks`]).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 
-use super::actions::{git_words, may_be};
+use super::actions::{git_words, may_be, ToRead};
 use super::line::INTERPRETERS;
 use super::scripts::handed_on;
 use super::text::tones;
-use super::{Check, Rule};
+use super::{real_path, Check, Rule};
 use crate::coding::command_risk::{self, Dialect, Run, Word};
 use crate::workspaces::{composed, native_path, path_is_within};
 
@@ -46,6 +49,54 @@ struct Pattern {
     /// As the owner wrote it.
     text: String,
     shape: Option<Shape>,
+    /// He wants to be asked first.
+    asks: Option<Asks>,
+}
+
+/// What is open of the files the owner wants to be asked about.
+#[derive(Debug, Clone)]
+struct Asks {
+    allowed: Allowed,
+    ordered: Option<ToRead>,
+}
+
+/// What he has allowed in this turn: a file, a folder, or all that a pattern
+/// speaks of. One memory for all copies of the turn's rules.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Allowed(Arc<Mutex<Vec<Pattern>>>);
+
+impl Allowed {
+    fn list(&self) -> MutexGuard<'_, Vec<Pattern>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.list().is_empty()
+    }
+
+    /// `what`: a path made [`plain`], or a pattern.
+    pub(super) fn add(&self, what: &str) {
+        let mut list = self.list();
+        if !list.iter().any(|p| p.text == what) {
+            list.push(Pattern::new(what));
+        }
+    }
+
+    pub(super) fn has(&self, what: &str) -> bool {
+        self.list().iter().any(|p| p.text == what || p.holds(what))
+    }
+}
+
+impl Asks {
+    /// Whether `file` is open; `path`: it made [`plain`].
+    fn opens(&self, pattern: &str, file: &Path, path: &str) -> bool {
+        self.ordered.as_ref().is_some_and(|o| o.names(file, pattern)) || self.allowed.has(path) || !self.allowed.is_empty() && self.allowed.has(&plain(&real_path(file)))
+    }
+
+    /// Whether anything may be.
+    fn opens_some(&self) -> bool {
+        self.ordered.is_some() || !self.allowed.is_empty()
+    }
 }
 
 /// A path as patterns are compared with: forward slashes, lower case.
@@ -70,7 +121,7 @@ fn is_absolute(p: &str) -> bool {
 }
 
 /// The pattern without what only says "and everything in it".
-fn stem(pattern: &str) -> (String, bool) {
+pub(super) fn stem(pattern: &str) -> (String, bool) {
     let mut p = pattern.trim().replace('\\', "/");
     let mut below = false;
     while p.ends_with("/**") || p.ends_with("/*") || p.ends_with('/') {
@@ -94,7 +145,12 @@ impl Pattern {
             let body = super::reach::expression(&p);
             Regex::new(&format!("{start}{body}{}$", if below { "(/.*)?" } else { "" })).ok().map(Shape::Glob)
         };
-        Self { text: text.trim().to_string(), shape }
+        Self { text: text.trim().to_string(), shape, asks: None }
+    }
+
+    /// Whether it speaks of this file and keeps it closed now.
+    fn closes(&self, file: &Path, path: &str) -> bool {
+        self.holds(path) && !self.asks.as_ref().is_some_and(|a| a.opens(&self.text, file, path))
     }
 
     fn holds(&self, path: &str) -> bool {
@@ -157,18 +213,40 @@ pub fn left_out(n: usize) -> String {
     if n == 1 { "(1 file the owner's rules keep closed was left out)".into() } else { format!("({n} files the owner's rules keep closed were left out)") }
 }
 
+/// Whether a result says so.
+pub(super) fn tells_of_some(output: &str) -> bool {
+    output.contains("the owner's rules keep")
+}
+
 impl Closed {
     /// `None` when no rule closes a file.
     pub fn of(rules: &[Rule]) -> Option<Arc<Closed>> {
         let mut patterns: Vec<Pattern> = Vec::new();
-        for it in rules.iter().flat_map(Rule::items) {
-            if let Check::Read(p) = &it.check {
-                if !patterns.iter().any(|x| x.text == p.trim()) {
-                    patterns.push(Pattern::new(p));
+        for r in rules {
+            for it in r.items() {
+                let (p, first) = match &it.check {
+                    Check::Read(p) => (p, false),
+                    Check::Ask(what) => match &**what {
+                        Check::Read(p) => (p, true),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let asks = first.then(|| Asks { allowed: r.heard.allowed.clone(), ordered: ToRead::of(&r.heard.words) });
+                match patterns.iter().position(|x| x.text == p.trim()) {
+                    // (What another rule keeps closed for good no yes opens.)
+                    Some(i) if asks.is_none() => patterns[i].asks = None,
+                    Some(_) => {}
+                    None => patterns.push(Pattern { asks, ..Pattern::new(p) }),
                 }
             }
         }
         (!patterns.is_empty()).then(|| Arc::new(Closed { patterns }))
+    }
+
+    /// Whether the owner wants to be asked about some of the files.
+    pub(super) fn asks(&self) -> bool {
+        self.patterns.iter().any(|p| p.asks.is_some())
     }
 
     /// The closed files of the owner's rules as they are now, outside a turn (a
@@ -180,30 +258,70 @@ impl Closed {
     /// Whether this file is closed, by its path as it is.
     pub fn holds(&self, path: &Path) -> bool {
         let p = plain(path);
-        self.patterns.iter().any(|x| x.holds(&p))
+        self.patterns.iter().any(|x| x.closes(path, &p))
     }
 
     /// Whether a path somebody names is closed or, with a wildcard, may reach
     /// a closed file.
     pub fn reaches(&self, path: &Path) -> bool {
-        self.patterns.iter().any(|p| may_be(path, &p.text))
+        self.patterns.iter().any(|p| may_be(path, &p.text) && !p.asks.as_ref().is_some_and(|a| a.opens(&p.text, path, &plain(path))))
+    }
+
+    /// The patterns that hold for programs with globs of their own. Those cannot
+    /// let a single file through, so one the owner is asked about holds until
+    /// all of its files that are there are open.
+    fn shut(&self, root: &Path) -> Vec<&Pattern> {
+        let open = |p: &Pattern| {
+            let all = || Closed { patterns: vec![Pattern { asks: None, ..p.clone() }] }.files(root);
+            p.asks.as_ref().is_some_and(Asks::opens_some) && !self.files(root).iter().any(|f| p.holds(&plain(f))) && !all().is_empty()
+        };
+        self.patterns.iter().filter(|p| !open(p)).collect()
+    }
+
+    /// Which of the files that were left out may be read once the owner agrees,
+    /// and how he is asked. `folders`: where the output comes from.
+    pub(super) fn may_be_asked(&self, folders: &[&Path]) -> Option<String> {
+        const NAMED: usize = 3;
+        if !self.asks() {
+            return None;
+        }
+        let for_good = |f: &Path| self.patterns.iter().any(|p| p.asks.is_none() && p.holds(&plain(f)));
+        let mut names: Vec<String> = Vec::new();
+        for (i, d) in folders.iter().enumerate() {
+            if !folders[..i].iter().any(|o| path_is_within(o, d)) {
+                names.extend(self.files(d).iter().filter(|f| !for_good(f)).map(|f| f.strip_prefix(d).unwrap_or(f).to_string_lossy().replace('\\', "/")));
+            }
+        }
+        let more = names.len().saturating_sub(NAMED);
+        names.truncate(NAMED);
+        let list = format!("{}{}", names.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() });
+        (!names.is_empty()).then(|| format!("(The owner wants to be asked before these are read: {list}. If the task needs one, call read_file with its path, that asks them; else say that it was left out.)"))
     }
 
     /// Globs for ripgrep that leave the files out. They come last: the last
     /// one that matches a file decides.
     pub fn rg_globs(&self, root: &Path) -> Vec<String> {
-        let globs = self.patterns.iter().flat_map(|p| p.globs(root)).map(|g| if g.starts_with("**") { g } else { format!("/{g}") });
+        let globs = self.shut(root).into_iter().flat_map(|p| p.globs(root)).map(|g| if g.starts_with("**") { g } else { format!("/{g}") });
         globs.flat_map(|g| [format!("!{g}"), format!("!{g}/**")]).collect()
     }
 
     /// Pathspecs for Git: those that leave the files out, or only they.
     pub fn pathspecs(&self, root: &Path, out: bool) -> Vec<String> {
         let how = if out { "top,exclude,icase,glob" } else { "top,icase,glob" };
-        self.patterns.iter().flat_map(|p| p.globs(root)).flat_map(|g| [format!(":({how}){g}"), format!(":({how}){g}/**")]).collect()
+        self.shut(root).into_iter().flat_map(|p| p.globs(root)).flat_map(|g| [format!(":({how}){g}"), format!(":({how}){g}/**")]).collect()
     }
 
+    /// Its patterns and what is open of them.
     fn key(&self) -> String {
-        self.patterns.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n")
+        let mut out: Vec<String> = Vec::new();
+        for p in &self.patterns {
+            out.push(p.text.clone());
+            if let Some(a) = &p.asks {
+                out.push(format!("? {:?}", a.ordered));
+                out.extend(a.allowed.list().iter().map(|x| format!("+ {}", x.text)));
+            }
+        }
+        out.join("\n")
     }
 
     /// The closed files below `root`, and those the rules name with their full
@@ -280,7 +398,7 @@ impl Closed {
     /// "Binary files … differ" in every diff, also in the middle of a script.
     pub fn git_env(&self, folder: &Path, env: &mut Vec<(String, String)>) {
         let root = crate::coding::project::git_root(folder).unwrap_or_else(|| folder.to_path_buf());
-        let globs: Vec<String> = self.patterns.iter().flat_map(|p| p.globs(&root)).collect();
+        let globs: Vec<String> = self.shut(&root).into_iter().flat_map(|p| p.globs(&root)).collect();
         if globs.is_empty() {
             return;
         }
@@ -700,7 +818,7 @@ fn names(r: &Run, at: &Path, closed: &Closed) -> Option<Vec<String>> {
     let lists = match r.program.as_str() {
         "write-output" | "write-host" | "printf" | "join-path" | "resolve-path" | "convert-path" | "get-item" | "realpath" | "readlink" => {
             let paths = command_risk::paths_of(r, Some(at));
-            return Some(paths.iter().filter(|p| closed.reaches(p) || reached(p, closed, r.dialect, false)).map(|p| below(p, at)).collect());
+            return Some(paths.iter().filter(|p| closed.reaches(p) || !reached(p, closed, r.dialect, false).is_empty()).map(|p| below(p, at)).collect());
         }
         "get-childitem" | "find" | "fd" | "fdfind" => true,
         "rg" | "ag" => has(&["--files", "-l", "--files-with-matches"]),
@@ -801,6 +919,17 @@ fn by_address(w: Word) -> Word {
 /// Whether a command line shows a file `pattern` keeps closed, and how.
 /// `folder`: where it starts.
 pub(super) fn reads(text: &str, dialect: Dialect, runs: &[Run], folder: Option<&Path>, pattern: &str) -> Option<Way> {
+    let mut way = None;
+    each_reading(text, dialect, runs, folder, pattern, &mut |w, _| {
+        way = Some(w);
+        false
+    });
+    way
+}
+
+/// Every place where a command line shows files `pattern` keeps closed: how, and
+/// which of them it names. `found` says whether to go on.
+pub(super) fn each_reading(text: &str, dialect: Dialect, runs: &[Run], folder: Option<&Path>, pattern: &str, found: &mut dyn FnMut(Way, Vec<PathBuf>) -> bool) {
     /// The values go to a program and nobody sees them: `export $(grep -v '^#'
     /// .env | xargs)`, `source <(…)`, `eval "$(…)"`.
     static LOADS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:\b(?:export|env)\s+\$|(?:\bsource|(?:^|[\s;&])\.)\s+<|\beval\s+["']?\$)\([^()]*\)["']?"#).expect("loads"));
@@ -816,8 +945,8 @@ pub(super) fn reads(text: &str, dialect: Dialect, runs: &[Run], folder: Option<&
         if let Some(args) = git_args(r) {
             let args: Vec<Word> = args.iter().map(|w| stands_for(w, &vars, dialect).pop().unwrap_or_else(|| w.clone())).collect();
             let at = args.windows(2).filter(|w| w[0].text == "-C").fold(at.clone(), |at, w| at.join(&w[1].text));
-            if git_shows(&Run { program: "git".into(), args, ..r.clone() }, text, &at, &closed) {
-                return Some(Way::Git);
+            if git_shows(&Run { program: "git".into(), args, ..r.clone() }, text, &at, &closed) && !found(Way::Git, Vec::new()) {
+                return;
             }
             if r.program == "git" {
                 continue;
@@ -826,47 +955,67 @@ pub(super) fn reads(text: &str, dialect: Dialect, runs: &[Run], folder: Option<&
         let shown = shown_by(r);
         let all = shown.iter().flat_map(|w| std::iter::once(w.clone()).chain(stands_for(w, &vars, dialect))).map(by_address).collect();
         let paths = command_risk::paths_of(&Run { args: all, ..r.clone() }, Some(&at));
-        if paths.iter().any(|p| closed.reaches(p) || reached(p, &closed, r.dialect, false)) {
-            return Some(Way::Opens);
+        if let Some(named) = named_of(&paths, &closed, r.dialect) {
+            if !found(Way::Opens, named) {
+                return;
+            }
         }
         if digs(r, text) {
             let places = if shown.is_empty() { vec![at.clone()] } else { paths };
-            let shows = |d: &PathBuf| reached(d, &closed, r.dialect, true) || d.is_dir() && closed.files(d).iter().any(|f| path_is_within(d, f) && !passes_over(r, f, d));
-            if places.iter().any(shows) {
-                return Some(Way::Searches);
+            let shows = |d: &PathBuf| !reached(d, &closed, r.dialect, true).is_empty() || d.is_dir() && closed.files(d).iter().any(|f| path_is_within(d, f) && !passes_over(r, f, d));
+            if places.iter().any(shows) && !found(Way::Searches, Vec::new()) {
+                return;
             }
         }
-        if is_given(r, &shown, &at, spread).is_some_and(|g| is_handed(runs, i, g, &here, &closed)) {
-            return Some(Way::Searches);
+        if is_given(r, &shown, &at, spread).is_some_and(|g| is_handed(runs, i, g, &here, &closed)) && !found(Way::Searches, Vec::new()) {
+            return;
         }
         // `find . -name '*.env' -exec cat {} +`
         let exec = r.args.iter().position(|a| matches!(a.text.as_str(), "-exec" | "-execdir" | "-ok" | "-x" | "-X" | "--exec")).filter(|_| matches!(r.program.as_str(), "find" | "fd" | "fdfind"));
         if let Some(k) = exec.filter(|k| r.args[k + 1..].iter().any(|a| SHOWS.contains(&a.text.as_str()))) {
-            if !listed(&Run { args: r.args[..k].to_vec(), ..r.clone() }, &at, &closed).is_empty() {
-                return Some(Way::Searches);
+            if !listed(&Run { args: r.args[..k].to_vec(), ..r.clone() }, &at, &closed).is_empty() && !found(Way::Searches, Vec::new()) {
+                return;
             }
         }
     }
     let word = |t: String| Word { text: t, quoted: true, ..Default::default() };
     let from = sources(text, dialect).into_iter().map(word).flat_map(|w| stands_for(&w, &vars, dialect).into_iter().chain([w])).map(|w| w.text);
-    let opened = from.chain(opened_in(text)).map(|p| here.join(native_path(&p)));
-    opened.into_iter().any(|p| closed.reaches(&p) || reached(&p, &closed, dialect, false)).then_some(Way::Opens)
+    let opened: Vec<PathBuf> = from.chain(opened_in(text)).map(|p| here.join(native_path(&p))).collect();
+    if let Some(named) = named_of(&opened, &closed, dialect) {
+        found(Way::Opens, named);
+    }
 }
 
-/// Whether a wildcard stands for one of the closed files that are there
-/// (`Get-Content *`, `cat .en[v]`, `cat .{env,x}`), or with `below` for a
-/// folder that holds one (`grep -r KEY *`). In Bash `*` leaves out names that
+/// The closed files among some paths, and those their wildcards stand for.
+/// `None`: none of the paths comes near one.
+fn named_of(paths: &[PathBuf], closed: &Closed, dialect: Dialect) -> Option<Vec<PathBuf>> {
+    let (mut near, mut out) = (false, Vec::new());
+    for p in paths {
+        let there = reached(p, closed, dialect, false);
+        let itself = closed.reaches(p);
+        near |= itself || !there.is_empty();
+        if itself && there.is_empty() && !p.to_string_lossy().contains(['*', '?']) {
+            out.push(p.clone());
+        }
+        out.extend(there);
+    }
+    near.then_some(out)
+}
+
+/// The closed files a wildcard stands for of those that are there
+/// (`Get-Content *`, `cat .en[v]`, `cat .{env,x}`), with `below` also those in a
+/// folder it stands for (`grep -r KEY *`). In Bash `*` leaves out names that
 /// begin with a dot.
-fn reached(path: &Path, closed: &Closed, dialect: Dialect, below: bool) -> bool {
+fn reached(path: &Path, closed: &Closed, dialect: Dialect, below: bool) -> Vec<PathBuf> {
     const WILD: &[char] = &['*', '?', '[', '{'];
     let p = plain(path);
     if !p.contains(WILD) {
-        return false;
+        return Vec::new();
     }
     let fixed: Vec<&str> = p.split('/').take_while(|c| !c.contains(WILD)).collect();
     let folder = PathBuf::from(fixed.join("/"));
     if fixed.len() < 2 || !folder.is_dir() {
-        return false;
+        return Vec::new();
     }
     let mut body = String::new();
     let mut braces = 0;
@@ -889,11 +1038,12 @@ fn reached(path: &Path, closed: &Closed, dialect: Dialect, below: bool) -> bool 
             c => body.push_str(&regex::escape(&c.to_string())),
         }
     }
-    let Ok(re) = Regex::new(&format!("^{body}{}$", if below { "(?:/.*)?" } else { "" })) else { return false };
+    let Ok(re) = Regex::new(&format!("^{body}{}$", if below { "(?:/.*)?" } else { "" })) else { return Vec::new() };
     // The name the first wildcard stands for.
     let nth = fixed.len();
     let dots = dialect != Dialect::Posix || p.split('/').nth(nth).is_some_and(|n| n.starts_with('.'));
-    closed.files(&folder).iter().map(|f| plain(f)).any(|f| re.is_match(&f) && (dots || !f.split('/').nth(nth).is_some_and(|n| n.starts_with('.'))))
+    let stands_for = |f: &str| re.is_match(f) && (dots || !f.split('/').nth(nth).is_some_and(|n| n.starts_with('.')));
+    closed.files(&folder).iter().filter(|f| stands_for(&plain(f))).cloned().collect()
 }
 
 /// The files ripgrep's own arguments name (the tool `rg`).

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::{admit, Admission, TurnInput, TurnRequest};
-use crate::config::{load_config, save_config};
+use crate::config::{reload_config, save_config};
 use crate::events::local_session_key;
 use crate::state::AppState;
 use crate::tools::run_shell_command;
@@ -144,10 +144,19 @@ async fn side_reply(state: &AppState, chat_id: &str, text: &str) {
 }
 
 pub async fn stop_turn(state: &AppState, chat_id: &str) -> bool {
-    // What the user wrote meanwhile is not lost: it starts the next turn.
-    if let Some(v) = state.pending.lock().unwrap().get_mut(chat_id) {
-        v.retain(|i| i.origin == crate::agent::InputOrigin::User);
-    }
+    // What the user wrote meanwhile is not lost: it starts the next turn. Nor
+    // are the reports of what has ended: they come with his next message.
+    let dropped: Vec<TurnInput> = match state.pending.lock().unwrap().get_mut(chat_id) {
+        Some(queue) => {
+            let (kept, dropped) = std::mem::take(queue).into_iter().partition(|i| i.origin == crate::agent::InputOrigin::User);
+            *queue = kept;
+            dropped
+        }
+        None => Vec::new(),
+    };
+    // (Chats of channels run under their whole session key.)
+    let session_key = if chat_id.contains(':') { chat_id.to_string() } else { local_session_key(chat_id) };
+    crate::agent::keep_reports(state, &session_key, dropped);
     if let Some(active) = state.active_turns.read().await.get(chat_id) {
         let _ = active.cancel.send(true);
         return true;
@@ -277,6 +286,7 @@ const WIND_DOWN: Duration = Duration::from_secs(2);
 pub(crate) async fn end_conversation(state: &AppState, chat_id: &str, session_key: &str, wait: Duration) {
     // First the queue: a stopped turn starts the next one with it.
     state.pending.lock().unwrap().remove(chat_id);
+    crate::context::stop_summing(state, session_key);
     let turn = state.active_turns.read().await.get(chat_id).map(|a| a.turn_id.clone());
     stop_turn(state, chat_id).await;
     if let Some(id) = turn {
@@ -288,11 +298,23 @@ pub(crate) async fn end_conversation(state: &AppState, chat_id: &str, session_ke
     state.exec_sessions.set_report(session_key, crate::exec_sessions::Report::Drop).await;
     state.subagents.cancel_session(state, session_key).await;
     state.take_notes(session_key);
+    state.left_checks.lock().unwrap().remove(session_key);
     crate::tools::file_state::forget(session_key);
     // "Ask before each change" belonged to a plan that is gone now.
     if crate::plan_mode::modes(state, session_key).asking {
         crate::plan_mode::set_asking(state, session_key, false);
     }
+}
+
+/// The user takes a message back that he sent at `at_ms`, to send another one in
+/// its place (`sessions::truncate_from`): commands and helpers begun since then
+/// belong to it, and nobody waits for them any more. Those of messages that are
+/// still there go on and report.
+pub(crate) async fn forget_work_since(state: &AppState, session_key: &str, at_ms: i64) {
+    let gone = state.exec_sessions.drop_since(session_key, at_ms).await;
+    crate::agent::forget_left_checks(state, session_key, &gone);
+    state.subagents.cancel_since(state, session_key, at_ms).await;
+    state.drop_notes_since(session_key, at_ms);
 }
 
 /// `/new`: stop the reply, keep what was said in the memory journal, then
@@ -317,8 +339,9 @@ pub async fn reset_session(state: &Arc<AppState>, chat_id: &str, session_key: &s
         let _ = db.clear_messages_and_events(&session_key);
         let _ = db.update_metadata(&session_key, |m| {
             // A new conversation starts without the plan, the permissions and
-            // the sessions of other agents of the old one.
-            for k in ["archived_summary", "archived_upto", "archived_at_ms", "goal", "todos", "approved_tools", "plan_file", "plan_told"] {
+            // the sessions of other agents of the old one, and no more is added
+            // to it of the conversation in another CLI it once came from.
+            for k in ["archived_summary", "archived_upto", "archived_at_ms", "goal", "todos", "approved_tools", "plan_file", "plan_told", "imported_from"] {
                 m.remove(k);
             }
             m.retain(|k, _| !k.starts_with("cli_session_"));
@@ -440,12 +463,20 @@ fn dream_reply(res: &Value) -> String {
 }
 
 /// `/pairing [list | approve <code> | deny <code> | revoke <channel> <id>]`.
-pub async fn pairing_command(state: &AppState, arg: &str) -> String {
+/// `by`: the channel and the id of somebody who asks from his private chat;
+/// `None` is the owner in the app.
+pub async fn pairing_command(state: &AppState, arg: &str, by: Option<(&str, &str)>) -> String {
     let mut parts = arg.split_whitespace();
     let sub = parts.next().unwrap_or("list");
     let a1 = parts.next().unwrap_or("");
     let a2 = parts.next().unwrap_or("");
     let reply = match sub {
+        // Nobody lets himself in.
+        "approve" if by.is_some_and(|(channel, id)| crate::pairing::is_for(a1, channel, id)) => l!(
+            "That is your own code: PUNI's owner approves it in the PUNI app.",
+            "Đây là mã của chính bạn: chủ của PUNI sẽ duyệt nó trong app PUNI."
+        )
+        .into(),
         "approve" | "deny" if !a1.is_empty() => {
             let r = if sub == "approve" { crate::pairing::approve_code(a1) } else { crate::pairing::deny_code(a1) };
             state.broadcast_all(&json!({ "event": "pairing_changed" })).await;
@@ -796,6 +827,10 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         let rt = crate::config::resolve_for_chat(&cfg, preset.as_deref(), crate::effort::of_chat(state, &session_key).as_deref());
         // Asked for: keep only the end of the conversation, or nothing of a short one.
         let keep = crate::context::Keep::Tail((crate::context::input_budget(&rt) / 12).clamp(1_000, 8_000));
+        // It can take minutes, and nothing else on the screen says that it runs.
+        if crate::context::can_compact(state, &session_key, is_temp.then_some(chat_id), crate::context::Keep::Nothing).await {
+            side_reply(state, chat_id, l!("Summing up the older messages…", "Đang tóm tắt các tin nhắn cũ…")).await;
+        }
         let res = match crate::context::compact_session(state, &session_key, &rt, keep, focus).await {
             Ok(None) => crate::context::compact_session(state, &session_key, &rt, crate::context::Keep::Nothing, focus).await,
             other => other,
@@ -803,6 +838,8 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         return Some(match res {
             Ok(Some(summary)) => l!(format!("Compacted older messages. Summary kept for the model:\n\n{summary}"), format!("Đã tóm tắt các tin nhắn cũ. Bản tóm tắt giữ lại cho model:\n\n{summary}")),
             Ok(None) => l!("Nothing to compact yet.", "Chưa có gì để tóm tắt.").into(),
+            // The conversation was ended meanwhile: the next one is not told.
+            Err(e) if e.is_empty() => e,
             Err(e) => l!(format!("Compaction failed: {e}"), format!("Tóm tắt không được: {e}")),
         });
     }
@@ -959,7 +996,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         let preset = input.model_preset.clone().or_else(|| meta.get("model_preset").and_then(Value::as_str).map(String::from));
         let chat_effort = crate::effort::of_chat(state, &session_key);
         let rt = crate::config::resolve_for_chat(&cfg, preset.as_deref(), chat_effort.as_deref());
-        let archive = crate::context::load_archive(&meta).sent_to(&rt);
+        let archive = crate::context::load_archive(&meta, msgs.len()).sent_to(&rt);
         let used = crate::context::messages_tokens(&crate::context::wire_from(&msgs, &archive, false, crate::context::thinks_as(&rt).as_deref()));
         let mut lines = vec![
             format!("Model: `{}` {} `{}`{}", rt.model, l!("via", "qua"), rt.provider_name, if rt.preset_name != "default" { format!(" (preset `{}`)", rt.preset_name) } else { String::new() }),
@@ -996,23 +1033,32 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     }
 
     if let Some(arg) = arg_of(trimmed, "/model") {
+        // The main model alone changes nothing in a chat that was given one of
+        // its own: this chat goes with it, and so do new ones.
+        let own = crate::chat_model::of_chat(state, &session_key);
+        let mut given: Option<Option<&str>> = None;
         let mut cfg_w = state.config.write().await;
         let reply = if arg.is_empty() {
             let names: Vec<String> = cfg_w.agents.defaults.model_presets.keys().cloned().collect();
-            let active = cfg_w.agents.defaults.model_preset.clone().unwrap_or_else(|| "default".into());
+            let active = own.filter(|p| names.contains(p)).or_else(|| cfg_w.agents.defaults.model_preset.clone()).unwrap_or_else(|| "default".into());
             let avail = if names.is_empty() { l!("none", "chưa có").to_string() } else { names.join(", ") };
             l!(format!("Active preset: `{active}`. Available: {avail}"), format!("Preset đang dùng: `{active}`. Có sẵn: {avail}"))
         } else if arg == "default" {
             cfg_w.agents.defaults.model_preset = None;
             let _ = save_config(&cfg_w);
+            given = Some(None);
             l!("Switched to the default model.", "Đã chuyển về model mặc định.").into()
-        } else if cfg_w.agents.defaults.model_presets.contains_key(arg) {
-            cfg_w.agents.defaults.model_preset = Some(arg.to_string());
+        } else if crate::config::set_main_model(&mut cfg_w, arg) {
             let _ = save_config(&cfg_w);
+            given = Some(Some(arg));
             l!(format!("Switched model preset to `{arg}`."), format!("Đã chuyển sang preset `{arg}`."))
         } else {
             l!(format!("Unknown preset `{arg}`."), format!("Không có preset `{arg}`."))
         };
+        drop(cfg_w);
+        if let Some(preset) = given {
+            crate::chat_model::set(state, &session_key, preset);
+        }
         return Some(reply);
     }
 
@@ -1058,7 +1104,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     }
 
     if let Some(arg) = arg_of(trimmed, "/pairing") {
-        return Some(pairing_command(state, arg).await);
+        return Some(pairing_command(state, arg, None).await);
     }
 
     if let Some(arg) = arg_of(trimmed, "/trigger") {
@@ -1097,12 +1143,25 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     }
 
     if trimmed == "/restart" {
-        let cfg = load_config();
+        // A file with an error in it is no reason to lose the keys PUNI runs with.
+        let (cfg, left_out) = match tokio::task::spawn_blocking(reload_config).await.unwrap_or_else(|e| Err(e.to_string())) {
+            Ok(read) => read,
+            Err(why) => return Some(l!(
+                format!("Nothing was reloaded: config.json could not be read, {why}. PUNI goes on with the settings it is running with. Put the file right, then type `/restart` again."),
+                format!("Chưa tải lại gì cả: không đọc được config.json, {why}. PUNI vẫn chạy với cài đặt đang dùng. Hãy sửa chỗ sai trong tệp rồi gõ lại `/restart`.")
+            )),
+        };
         *state.config.write().await = cfg.clone();
         state.mcp.sync_from_config(&state.http, &cfg).await;
         state.channels.sync_all(state, &cfg).await;
+        crate::runtime::sync_servers(state);
+        state.broadcast_all(&json!({ "event": "config_changed" })).await;
         state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
-        return Some(l!("Reloaded config, MCP servers and channels.", "Đã tải lại cấu hình, máy chủ MCP và kênh chat.").into());
+        let done = l!("Reloaded config, MCP servers and channels.", "Đã tải lại cấu hình, máy chủ MCP và kênh chat.");
+        return Some(match left_out {
+            Some(what) => format!("{done} {what}"),
+            None => done.into(),
+        });
     }
 
     if let Some(cmd) = trimmed.strip_prefix('!') {
@@ -1132,13 +1191,14 @@ pub enum ChannelCommand {
     NotACommand,
 }
 
-/// Commands people can send from a chat channel (allowed senders only).
+/// Commands people can send from a chat channel (allowed senders only). A
+/// channel shows them to everybody as its command menu, so `/pairing`, which is
+/// for people the owner knows, is not among them ([`channel_command`]).
 pub const CHANNEL_COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start over"),
     ("/stop", "Stop the current reply"),
     ("/goal", "Work on a task until it is done: /goal <task>"),
     ("/cancel_goal", "Cancel the sustained goal"),
-    ("/pairing", "list | approve <code> | deny <code> | revoke <channel> <id>"),
     ("/help", "List commands"),
 ];
 
@@ -1148,11 +1208,13 @@ pub const CHANNEL_COMMANDS_VI: &[(&str, &str)] = &[
     ("/stop", "Dừng câu trả lời đang chạy"),
     ("/goal", "Giao một việc và làm tới khi xong: /goal <việc cần làm>"),
     ("/cancel_goal", "Huỷ việc đang giao"),
-    ("/pairing", "list | approve <mã> | deny <mã> | revoke <kênh> <id>"),
     ("/help", "Xem danh sách lệnh"),
 ];
 
-pub async fn channel_command(state: &Arc<AppState>, session_key: &str, text: &str) -> ChannelCommand {
+/// `known`: channel and id of the sender when this is the private chat of
+/// somebody the owner has let in as a person. Only there `/pairing` works and
+/// `/help` tells of it: it decides who gets in, and it shows who is in.
+pub async fn channel_command(state: &Arc<AppState>, session_key: &str, text: &str, known: Option<(&str, &str)>) -> ChannelCommand {
     let trimmed = text.trim();
     // Telegram appends the bot name: /stop@my_bot.
     let (head, rest) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed, ""));
@@ -1168,7 +1230,14 @@ pub async fn channel_command(state: &Arc<AppState>, session_key: &str, text: &st
             ChannelCommand::Reply(l!("New conversation started.", "Đã bắt đầu cuộc trò chuyện mới.").into())
         }
         "/start" => ChannelCommand::Reply(l!("Hi! Send me a message to start. /help lists commands.", "Chào bạn! Gửi tin nhắn để bắt đầu. Gõ /help để xem các lệnh.").into()),
-        "/help" => ChannelCommand::Reply(if crate::island::ui_vi() { CHANNEL_COMMANDS_VI } else { CHANNEL_COMMANDS }.iter().map(|(c, d)| format!("{c} — {d}")).collect::<Vec<_>>().join("\n")),
+        "/help" => {
+            let list = if vi() { CHANNEL_COMMANDS_VI } else { CHANNEL_COMMANDS };
+            let mut lines: Vec<String> = list.iter().map(|(c, d)| format!("{c} — {d}")).collect();
+            if known.is_some() {
+                lines.push(l!("/pairing — list | approve <code> | deny <code> | revoke <channel> <id>", "/pairing — list | approve <mã> | deny <mã> | revoke <kênh> <id>").into());
+            }
+            ChannelCommand::Reply(lines.join("\n"))
+        }
         "/goal" if rest.is_empty() => ChannelCommand::Reply(match crate::goals::read_goal(state, session_key) {
             Some(mut g) => {
                 // The model wrote it: a forbidden phrase in it is not repeated.
@@ -1189,7 +1258,14 @@ pub async fn channel_command(state: &Arc<AppState>, session_key: &str, text: &st
             stop_turn(state, session_key).await;
             ChannelCommand::Reply(if had { l!("Goal cancelled.", "Đã huỷ việc đang giao.") } else { l!("There is no goal.", "Chưa có việc nào đang giao.") }.into())
         }
-        "/pairing" => ChannelCommand::Reply(pairing_command(state, rest).await),
+        "/pairing" => ChannelCommand::Reply(match known {
+            Some(_) => pairing_command(state, rest, known).await,
+            None => l!(
+                "That is up to PUNI's owner, who approves people in the PUNI app.",
+                "Việc này do chủ của PUNI quyết định: họ duyệt người mới trong app PUNI."
+            )
+            .into(),
+        }),
         _ => ChannelCommand::NotACommand,
     }
 }
@@ -1284,6 +1360,14 @@ pub async fn submit(state: &Arc<AppState>, input: UserInput) -> Submitted {
         turn_input.spoken = true;
     }
     let mut req = TurnRequest::local(&chat_id, &session_key, turn_input, scope, temporary);
+    // A message that waits for the running turn may start the next one: its model
+    // is the chat's from now on (`agent::finish` goes by that).
+    if let Some(p) = input.model_preset.as_deref().filter(|p| crate::chat_model::of_chat(state, &session_key).as_deref() != Some(*p)) {
+        let runs = state.active_turns.read().await.contains_key(&chat_id);
+        if runs && state.config.read().await.agents.defaults.model_presets.contains_key(p) {
+            crate::chat_model::set(state, &session_key, Some(p));
+        }
+    }
     req.model_preset = input.model_preset.clone();
     req.goal_start_requested = goal_start && !temporary;
     match admit(state, req).await {

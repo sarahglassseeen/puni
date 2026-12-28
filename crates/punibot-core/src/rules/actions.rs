@@ -7,7 +7,7 @@
 //! ([`ask_first`]) go to the owner instead (`coding::approval`).
 
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use super::beyond;
@@ -782,7 +782,13 @@ fn by_words(text: &str, pattern: &str) -> bool {
 pub(super) fn may_be(path: &Path, pattern: &str) -> bool {
     let p = path.to_string_lossy();
     if !p.contains(['*', '?']) {
-        return path_matches(&real_path(path), pattern);
+        // (The folder it names may be a link: then the file lies elsewhere.)
+        let as_called = || {
+            let mut called = PathBuf::new();
+            path.components().for_each(|c| if c == Component::ParentDir { _ = called.pop() } else { called.push(c) });
+            called
+        };
+        return path_matches(&real_path(path), pattern) || path_matches(&as_called(), pattern);
     }
     let lit = norm_path(pattern.trim().split(['*', '?']).next().unwrap_or("")).trim_end_matches('/').to_string();
     let absolute = lit.starts_with('/') || lit.as_bytes().get(1) == Some(&b':');
@@ -1929,14 +1935,107 @@ fn changed(call: &Call, there: bool) -> Option<Hit> {
     hit(&path, "changes a file")
 }
 
+/// Whether a call is about what `item` speaks of. Under a topic what is sent
+/// or written has to be about it, and so has what is looked up. (Whether the
+/// newest messages are, the rule knows by then: [`Rule::items`].)
+fn on_topic(item: &Item, call: &Call) -> bool {
+    use super::text::{mentions, speaks_of};
+    let looked_up = || {
+        let said = comparable(&strings_except(&call.args, &[]));
+        item.when.iter().any(|w| speaks_of(&said, &comparable(w)))
+    };
+    let talks = |t: &str| item.when.iter().any(|w| mentions(t, w));
+    item.when.is_empty() || !item.check.is_said() && looked_up() || call.words.iter().any(|w| talks(w)) || call.files.iter().any(|f| talks(&f.new_text()))
+}
+
+/// The files and folders a tool that looks into them is given, as they stand in
+/// the call and as they are.
+fn looked_into(call: &Call) -> Vec<(String, PathBuf)> {
+    let looks = matches!(call.name.as_str(), "read_file" | "grep" | "rg" | "lsp" | "code_search" | "message" | "web_fetch" | "git") || call.name.starts_with("mcp_");
+    if !looks {
+        return Vec::new();
+    }
+    let list = |k: &str| call.args.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    let mut named: Vec<String> = ["path", "file_path", "filepath", "glob", "file", "filename", "source", "uri"].iter().map(|k| text_arg(&call.args, &[k])).filter(|t| !t.is_empty()).collect();
+    named.extend(["media", "paths", "files", "file_paths"].iter().flat_map(|k| list(k)));
+    // A browser may be sent to `file:///C:/x/.env`.
+    named.extend(["url", "target", "address"].iter().map(|k| text_arg(&call.args, &[k])).filter(|t| t.trim().to_ascii_lowercase().starts_with("file:")));
+    match call.name.as_str() {
+        "rg" => named.extend(closed::rg_paths(&list("args"))),
+        // `HEAD:.env`. A log or a status only names files.
+        "git" if matches!(text_arg(&call.args, &["action"]).as_str(), "show" | "blame" | "diff") => named.extend(text_arg(&call.args, &["rev"]).split_once(':').map(|(_, f)| f.to_string())),
+        "git" => named.clear(),
+        _ => {}
+    }
+    let there = |raw: String| {
+        let by_address = raw.trim().get(..7).filter(|t| t.eq_ignore_ascii_case("file://")).map(|_| crate::coding::lsp::uri_to_path(&format!("file://{}", &raw.trim()[7..])).to_string_lossy().into_owned());
+        let file = by_address.as_deref().unwrap_or(raw.trim());
+        let path = crate::workspaces::resolve_scoped_path(file, &WorkspaceScope { restrict_to_workspace: false, ..call.scope.clone() }).unwrap_or_else(|_| PathBuf::from(file));
+        (raw, path)
+    };
+    named.into_iter().map(there).collect()
+}
+
+/// Whether it shows what a file holds, or gives the file another name.
+fn shows(e: &Effect) -> bool {
+    matches!(e.role, Role::Reads | Role::Moves)
+}
+
+/// Whether what `c` shows counts. What the project does by itself may read its
+/// own settings: there only what plainly shows a closed file does. (What gets
+/// printed all the same is taken out of the output, `blanks`.)
+fn may_show(c: &Command, t: &Target, call: &Call) -> bool {
+    c.origin != Origin::Project || c.files.iter().any(|e| shows(e) && t.reaches(e, &call.disk).is_some())
+}
+
+/// What the text of a program given with the call shows: `python - <<EOF`.
+/// (What a script of the project runs that way is its own.)
+fn shown_by_given<'a>(call: &'a Call) -> Vec<&'a Effect> {
+    call.programs.iter().filter(|g| g.file.is_none() && !call.own(&g.from, g.by)).flat_map(|g| g.files.iter()).filter(|e| shows(e)).collect()
+}
+
+/// What a call reads of the files `pattern` speaks of: those it names, and the
+/// pattern itself where it goes through them.
+fn read_by(call: &Call, pattern: &str, line: &str) -> Vec<String> {
+    let t = Target::new(pattern, line, &call.home);
+    let mut out: Vec<String> = looked_into(call).into_iter().filter(|(_, path)| may_be(path, pattern)).map(|(_, path)| closed::plain(&path)).collect();
+    let mut all = false;
+    for c in call.commands.iter().filter(|c| may_show(c, &t, call)) {
+        closed::each_reading(&c.text, c.dialect, &c.runs, c.cwd.as_deref(), pattern, &mut |way, files| {
+            match way {
+                closed::Way::Opens => out.extend(files.iter().map(|f| closed::plain(f))),
+                closed::Way::Searches | closed::Way::Git => all = true,
+            }
+            true
+        });
+    }
+    for e in shown_by_given(call).into_iter().filter(|e| t.reaches(e, &call.disk).is_some()) {
+        if e.some { all = true } else { out.push(closed::plain(&e.path)) }
+    }
+    if all {
+        out.push(pattern.trim().to_string());
+    }
+    out
+}
+
+/// Notes what a call that runs reads of the files the owner wants to be asked
+/// about ([`Guard::runs`]).
+pub(super) fn note_read(rules: &[Rule], name: &str, args: &Value, scope: &WorkspaceScope) {
+    let mut call = None;
+    for r in rules {
+        for it in r.items() {
+            let Check::Ask(what) = &it.check else { continue };
+            let Check::Read(p) = &**what else { continue };
+            let call = call.get_or_insert_with(|| Call::new(name, args, scope));
+            read_by(call, p, &it.line).iter().for_each(|f| r.heard.allowed.add(f));
+        }
+    }
+}
+
 /// Whether `call` does what `item` speaks against.
 fn find(item: &Item, call: &Call) -> Option<Hit> {
-    if !item.when.is_empty() {
-        // A rule about a topic: what is sent has to be about it.
-        let talks = |t: &str| item.when.iter().any(|w| super::text::mentions(t, w));
-        if !call.words.iter().any(|w| talks(w)) && !call.files.iter().any(|f| talks(&f.new_text())) {
-            return None;
-        }
+    if !on_topic(item, call) {
+        return None;
     }
     let in_files = !matches!(item.place, Place::Answers | Place::Commits);
     let anywhere = item.place == Place::Anywhere && item.globs.is_empty();
@@ -2176,28 +2275,8 @@ fn find(item: &Item, call: &Call) -> Option<Hit> {
             hit(&call.told(&d.e.path.display().to_string(), &d), if d.e.role == Role::Unpacks { "unpacks new files" } else { "creates a new file" })
         }
         Check::Read(p) => {
-            let looks = matches!(call.name.as_str(), "read_file" | "grep" | "rg" | "lsp" | "code_search" | "message" | "web_fetch" | "git") || call.name.starts_with("mcp_");
-            if looks {
-                let list = |k: &str| call.args.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
-                let mut named: Vec<String> = ["path", "file_path", "filepath", "glob", "file", "filename", "source", "uri"].iter().map(|k| text_arg(&call.args, &[k])).filter(|t| !t.is_empty()).collect();
-                named.extend(["media", "paths", "files", "file_paths"].iter().flat_map(|k| list(k)));
-                // A browser may be sent to `file:///C:/x/.env`.
-                named.extend(["url", "target", "address"].iter().map(|k| text_arg(&call.args, &[k])).filter(|t| t.trim().to_ascii_lowercase().starts_with("file:")));
-                match call.name.as_str() {
-                    "rg" => named.extend(closed::rg_paths(&list("args"))),
-                    // `HEAD:.env`. A log or a status only names files.
-                    "git" if matches!(text_arg(&call.args, &["action"]).as_str(), "show" | "blame" | "diff") => named.extend(text_arg(&call.args, &["rev"]).split_once(':').map(|(_, f)| f.to_string())),
-                    "git" => named.clear(),
-                    _ => {}
-                }
-                for raw in named {
-                    let by_address = raw.trim().get(..7).filter(|t| t.eq_ignore_ascii_case("file://")).map(|_| crate::coding::lsp::uri_to_path(&format!("file://{}", &raw.trim()[7..])).to_string_lossy().into_owned());
-                    let file = by_address.as_deref().unwrap_or(raw.trim());
-                    let path = crate::workspaces::resolve_scoped_path(file, &WorkspaceScope { restrict_to_workspace: false, ..call.scope.clone() }).unwrap_or_else(|_| PathBuf::from(file));
-                    if may_be(&path, p) {
-                        return hit(&raw, "reads a file this rule keeps closed");
-                    }
-                }
+            if let Some((raw, _)) = looked_into(call).into_iter().find(|(_, path)| may_be(path, p)) {
+                return hit(&raw, "reads a file this rule keeps closed");
             }
             // Under another name it would be open.
             if let Some(f) = call.files.iter().find(|f| f.moved && may_be(&f.path, p)).filter(|_| call.files.iter().any(|t| !t.moved && !may_be(&t.path, p))) {
@@ -2214,12 +2293,7 @@ fn find(item: &Item, call: &Call) -> Option<Hit> {
                 return rewrite(&f.path.display().to_string(), "writes \"(left out: …)\" over a text that was held back when the file was read", "leave that line as it is and change the others with edit_file");
             }
             let t = target(p);
-            let shows = |e: &Effect| matches!(e.role, Role::Reads | Role::Moves);
-            // What the project does by itself may read its own settings: there
-            // only what plainly shows a closed file counts. (What gets printed
-            // all the same is taken out of the output, `blanks`.)
-            let plainly = |c: &Command| c.files.iter().any(|e| shows(e) && t.reaches(e, &call.disk).is_some());
-            let mut seen = call.commands.iter().filter(|c| c.origin != Origin::Project || plainly(c));
+            let mut seen = call.commands.iter().filter(|c| may_show(c, &t, call));
             if let Some((c, way)) = seen.find_map(|c| closed::reads(&c.text, c.dialect, &c.runs, c.cwd.as_deref(), p).map(|w| (c, w))) {
                 let quote = c.shown(None);
                 return match way {
@@ -2231,10 +2305,8 @@ fn find(item: &Item, call: &Call) -> Option<Hit> {
                     closed::Way::Git => rewrite(&quote, &format!("would show a file this rule keeps closed ({p})"), "leave that file out (git diff, show and log do so by themselves when you name no file; git grep with ':(exclude)…'), without --text and --binary"),
                 };
             }
-            // The text of a program given with the call: `python - <<EOF`.
-            // (What a script of the project runs that way is its own.)
-            let given = call.programs.iter().filter(|g| g.file.is_none() && !call.own(&g.from, g.by)).flat_map(|g| g.files.iter().map(move |e| Deed { e, by: Origin::Typed, name: "", file: None, from: None }));
-            let (f, d) = given.filter(|d| shows(d.e)).find_map(|d| t.reaches(d.e, &call.disk).map(|f| (f, d)))?;
+            let mut given = shown_by_given(call).into_iter().map(|e| Deed { e, by: Origin::Typed, name: "", file: None, from: None });
+            let (f, d) = given.find_map(|d| t.reaches(d.e, &call.disk).map(|f| (f, d)))?;
             hit(&call.told(&f.what, &d), "reads a file this rule keeps closed")
         }
         Check::Dependency => {
@@ -2274,6 +2346,13 @@ fn find(item: &Item, call: &Call) -> Option<Hit> {
             }
             let p = call.programs.iter().find(|p| beyond::text_goes_online(&call.at_once(p), p.file.is_none()))?;
             hit(&p.name, "goes online")
+        }
+        Check::Download => {
+            if let Some((c, r)) = call.commands.iter().find_map(|c| c.runs.iter().find(|r| beyond::downloads(r, c.folder(r))).map(|r| (c, r))) {
+                return rewrite(&c.shown(Some(r)), "downloads a file", "read what you need with web_fetch, or tell the user which file is missing and where it can be found");
+            }
+            let p = call.programs.iter().find(|p| !call.is_projects(p) && beyond::text_downloads(&p.text))?;
+            hit(&p.name, "downloads a file")
         }
         Check::Pages => {
             if let Some((c, r)) = call.commands.iter().find_map(|c| c.runs.iter().find(|r| beyond::fetches_page(r)).map(|r| (c, r))) {
@@ -2435,7 +2514,7 @@ pub fn veto(rules: &[Rule], name: &str, args: &Value, scope: &WorkspaceScope) ->
                 continue;
             }
             // A coding CLI runs commands and edits files nobody here sees.
-            if let Some(why) = over.filter(|_| item.check.binds_work()) {
+            if let Some(why) = over.filter(|_| item.check.binds_work() && on_topic(&item, &call)) {
                 let h = Hit {
                     quote: call.name.clone(),
                     problem: format!("{why}: a coding CLI whose own commands and edits this rule cannot check"),
@@ -2457,7 +2536,7 @@ pub fn veto(rules: &[Rule], name: &str, args: &Value, scope: &WorkspaceScope) ->
 
 #[path = "orders.rs"]
 mod orders;
-pub(super) use orders::wants;
+pub(super) use orders::{wants, ToRead};
 
 /// What the owner wants to be asked before: the rule, its words and what the
 /// call would do. "Không commit trừ khi tôi yêu cầu" asks nothing when the
@@ -2483,14 +2562,23 @@ pub(super) fn asks_left(rules: &[Rule], call: &Call) -> Vec<(usize, Item)> {
 }
 
 /// Whether the owner has just ordered what `item` of rule `r` wants him to be
-/// asked about.
+/// asked about, or has allowed these very files to be read before in this turn.
 fn lifted(r: &Rule, item: &Item, call: &Call) -> bool {
-    matches!(&item.check, Check::Ask(what) if item.spared && orders::ordered(&r.heard.words, what, &item.line, call))
+    let Check::Ask(what) = &item.check else { return false };
+    let allowed = || {
+        let Check::Read(p) = &**what else { return false };
+        let read = if r.heard.allowed.is_empty() { Vec::new() } else { read_by(call, p, &item.line) };
+        !read.is_empty() && read.iter().all(|f| r.heard.allowed.has(f))
+    };
+    item.spared && orders::ordered(&r.heard.words, what, &item.line, call) || allowed()
 }
 
-/// Tools the rules turn off altogether: they are not offered at all.
+/// Tools the rules turn off altogether: they are not offered at all. One that
+/// is only off under a topic is, whatever was said last: a list of tools that
+/// changes with the talk has the provider read the whole chat anew. It is
+/// refused when it is called ([`veto`]).
 pub fn tools_off(rules: &[Rule]) -> Vec<String> {
-    let mut out: Vec<String> = rules.iter().flat_map(Rule::items).filter_map(|it| if let Check::Tool(t) = it.check { Some(t) } else { None }).collect();
+    let mut out: Vec<String> = rules.iter().flat_map(Rule::with_topics).filter(|it| it.when.is_empty()).filter_map(|it| if let Check::Tool(t) = it.check { Some(t) } else { None }).collect();
     if out.iter().any(|t| t == "exec") {
         out.push("exec_session".into());
     }

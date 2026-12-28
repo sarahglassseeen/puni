@@ -2132,37 +2132,61 @@ fn format_theme_list(themes: &[ThemeSummary]) -> String {
     lines.join("\n")
 }
 
+/// Words behind `/theme` that do something at once.
+const LIST: &[&str] = &["list", "ls", "ds", "danh sách", "danh sach"];
+const RESET: &[&str] = &["reset", "default", "mặc định", "mac dinh"];
+const LIGHT: &[&str] = &["light", "sáng", "sang"];
+const DARK: &[&str] = &["dark", "tối", "toi"];
+const SYSTEM: &[&str] = &["system", "auto", "hệ thống", "he thong", "tự động", "tu dong"];
+/// These with a theme behind them.
+const USE: &[&str] = &["use", "apply", "dùng", "dung"];
+const DELETE: &[&str] = &["delete", "rm", "xoá", "xóa", "xoa"];
+
+fn typed(words: &str) -> String {
+    words.nfc().collect::<String>().to_lowercase()
+}
+
+/// Whether `/theme <arg>` is a message for the model ([`agent_prompt`]): it has
+/// no argument, or one that describes a look. The rest is done at once
+/// ([`slash_reply`]).
+pub fn is_request(arg: &str) -> bool {
+    let word = typed(arg.trim());
+    let first = arg.trim().split_once(char::is_whitespace).map(|(cmd, _)| typed(cmd));
+    let at_once = [LIST, RESET, LIGHT, DARK, SYSTEM].iter().any(|l| l.contains(&word.as_str())) || first.is_some_and(|f| [USE, DELETE].iter().any(|l| l.contains(&f.as_str())));
+    word.is_empty() || !at_once && !has_theme(&word)
+}
+
 /// Handles instant `/theme` subcommands. Returns `None` when the argument is empty
 /// or free-form text (so `commands.rs` routes it to [`agent_prompt`]).
 pub fn slash_reply(state: &AppState, arg: &str) -> Option<String> {
-    let trimmed = arg.trim();
-    if trimmed.is_empty() {
+    if is_request(arg) {
         return None;
     }
-    let lower: String = trimmed.nfc().collect::<String>().to_lowercase();
+    let trimmed = arg.trim();
+    let lower = typed(trimmed);
 
-    if matches!(lower.as_str(), "list" | "ls" | "ds" | "danh sách" | "danh sach") {
+    if LIST.contains(&lower.as_str()) {
         return Some(format_theme_list(&list_themes()));
     }
-    if matches!(lower.as_str(), "reset" | "default" | "mặc định" | "mac dinh") {
+    if RESET.contains(&lower.as_str()) {
         return Some(match reset(Some(state)) {
             Ok(()) => crate::say!("Reset theme to **default** (`system` mode).", "Đã đặt lại giao diện **mặc định** (chế độ `system`)."),
             Err(e) => format!("Error: {e}"),
         });
     }
-    if matches!(lower.as_str(), "light" | "sáng" | "sang") {
+    if LIGHT.contains(&lower.as_str()) {
         return Some(match set_mode(Some(state), "light") {
             Ok(_) => crate::say!("Switched to **light** mode.", "Đã chuyển sang chế độ **sáng**."),
             Err(e) => format!("Error: {e}"),
         });
     }
-    if matches!(lower.as_str(), "dark" | "tối" | "toi") {
+    if DARK.contains(&lower.as_str()) {
         return Some(match set_mode(Some(state), "dark") {
             Ok(_) => crate::say!("Switched to **dark** mode.", "Đã chuyển sang chế độ **tối**."),
             Err(e) => format!("Error: {e}"),
         });
     }
-    if matches!(lower.as_str(), "system" | "auto" | "hệ thống" | "he thong" | "tự động" | "tu dong") {
+    if SYSTEM.contains(&lower.as_str()) {
         return Some(match set_mode(Some(state), "system") {
             Ok(_) => crate::say!("Switched to **system** mode.", "Đã chuyển sang chế độ theo **hệ thống**."),
             Err(e) => format!("Error: {e}"),
@@ -2170,15 +2194,15 @@ pub fn slash_reply(state: &AppState, arg: &str) -> Option<String> {
     }
 
     if let Some((cmd, rest)) = trimmed.split_once(char::is_whitespace) {
-        let cmd_l: String = cmd.nfc().collect::<String>().to_lowercase();
+        let cmd = typed(cmd);
         let target = rest.trim();
-        if matches!(cmd_l.as_str(), "use" | "apply" | "dùng" | "dung") && !target.is_empty() {
+        if USE.contains(&cmd.as_str()) && !target.is_empty() {
             return Some(match apply_theme(Some(state), target, None) {
                 Ok(s) => crate::say!("Applied theme **{}** (`{}`).", "Đã áp dụng giao diện **{}** (`{}`).", s.label, s.id),
                 Err(e) => format!("Error: {e}"),
             });
         }
-        if matches!(cmd_l.as_str(), "delete" | "rm" | "xoá" | "xóa" | "xoa") && !target.is_empty() {
+        if DELETE.contains(&cmd.as_str()) && !target.is_empty() {
             return Some(match delete_theme(Some(state), target) {
                 Ok(()) => crate::say!("Deleted custom theme `{target}`.", "Đã xoá giao diện tự tạo `{target}`."),
                 Err(e) => format!("Error: {e}"),

@@ -20,7 +20,7 @@ Long-form subject docs can also live in `memory/wiki/` (listed in `memory/wiki/i
 
 - Zero API/embedding cost: indexed locally with SQLite FTS5/BM25 and Vietnamese accent-folding (diacritic-insensitive matching).
 - Bi-temporal versioning: use `supersede` when a fact changes so the old entry closes with `valid_until` and the new one opens with `valid_from`, preserving history instead of overwriting it.
-- Built-in hygiene: Jaccard deduplication skips near-duplicates, secret redaction strips credentials, and injection guards neutralize prompt-like content.
+- Built-in hygiene: the same words under the same topic and kind are stored once. A text that only reads alike becomes an entry of its own, and the answer names the older one: `supersede` that one when it was corrected, leave both when both are true. An entry holds 4,000 characters; split a longer text by steps or subject. Searches and recalls show a long entry by its beginning, action `search` with its id reads it whole, and give the time of entries that read alike: of two versions the later one counts. Secret redaction strips credentials, and injection guards neutralize prompt-like content.
 - Prompt-cache-safe auto-recall: relevant entries (`<= 600` chars) are appended only to the dynamic `wire` user message for that turn — never to the static system prompt and never saved into chat history.
 
 ## Save, change, forget

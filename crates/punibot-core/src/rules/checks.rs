@@ -72,6 +72,9 @@ pub enum Check {
     Send,
     /// No program fetches from a computer elsewhere or sends to one.
     Online,
+    /// No program puts a file from the web on this PC. Looking something up there
+    /// stays allowed.
+    Download,
     /// Nothing is deleted in a database, a volume or a store.
     Data,
     /// No program is set up on this PC.
@@ -146,7 +149,8 @@ pub struct Item {
     pub place: Place,
     /// Only files matching one of these; empty: all.
     pub globs: Vec<String>,
-    /// Only when one of these words is talked about; empty: always.
+    /// Only when one of these words is talked about; empty: always. (Where a
+    /// topic does not bound the check it is no more than where it stood.)
     pub when: Vec<String>,
     /// ... and only when the user's message holds it, not the answer.
     pub asked: bool,
@@ -173,9 +177,34 @@ impl Check {
     }
 
     /// It is about what is said, not about what is done: nobody is asked about
-    /// it first, and a topic (`Khi: thuế`) bounds it.
+    /// it first.
     pub fn is_said(&self) -> bool {
         matches!(self, Check::Phrase(_) | Check::Need { .. } | Check::NotAt { .. } | Check::Answer(_) | Check::NotIn(_) | Check::Max { .. } | Check::Percent { .. } | Check::NoEmoji | Check::NoMarkdown | Check::Format(_))
+    }
+
+    /// It shuts out all work with files or commands: "Không sửa file nào",
+    /// "Không chạy lệnh nào". Said of one case it cannot hold in every other. (A
+    /// question stops nothing: "Hỏi tôi trước khi tạo file mới".)
+    pub fn shuts_all(&self) -> bool {
+        match self {
+            Check::Edit(p) | Check::Create(p) => p == "*",
+            Check::Command { pattern, instead } => pattern == "*" && instead.is_empty(),
+            Check::Tool(t) => t == "exec",
+            _ => false,
+        }
+    }
+
+    /// A topic ("Khi nói về thuế", `Khi: thuế`) bounds it: what is said, looked
+    /// up or sent. Files are kept and commands stopped whatever is talked about,
+    /// unless that would leave nothing to work with ([`Self::shuts_all`]).
+    pub fn by_topic(&self) -> bool {
+        match self {
+            Check::Ask(c) => !c.shuts_all() && c.by_topic(),
+            c if c.shuts_all() => true,
+            Check::Tool(t) => matches!(t.as_str(), "web_search" | "web_fetch" | "message" | "send_session_message" | "generate_image" | "text_to_speech"),
+            Check::Pages | Check::Online | Check::Download | Check::Send => true,
+            c => c.is_said(),
+        }
     }
 
     /// It keeps commands from running or files from being touched: work handed
@@ -186,7 +215,7 @@ impl Check {
             Check::Ask(c) => c.binds_work(),
             // ("Không chạy lệnh nào.": a coding CLI would run its own.)
             Check::Tool(t) => t.trim_end_matches('*') == "exec",
-            Check::Command { .. } | Check::Edit(_) | Check::Delete(_) | Check::Create(_) | Check::Read(_) | Check::Move(_) | Check::Open(_) | Check::Pages | Check::Dependency | Check::Branch { .. } | Check::OnlyCommands(_) | Check::OnlyEdit(_) | Check::Online | Check::Data | Check::Software | Check::KeepOut(_) => true,
+            Check::Command { .. } | Check::Edit(_) | Check::Delete(_) | Check::Create(_) | Check::Read(_) | Check::Move(_) | Check::Open(_) | Check::Pages | Check::Dependency | Check::Branch { .. } | Check::OnlyCommands(_) | Check::OnlyEdit(_) | Check::Online | Check::Download | Check::Data | Check::Software | Check::KeepOut(_) => true,
             _ => false,
         }
     }
@@ -238,6 +267,7 @@ impl Check {
             Check::Tool(t) => pick(format!("tắt công cụ `{t}`"), format!("turns off the tool `{t}`")),
             Check::Send => pick("chặn gửi tin nhắn, email ra ngoài".into(), "stops sending messages and mail".into()),
             Check::Online => pick("chặn lệnh lên mạng (curl, git pull, tải gói…)".into(), "stops commands that go online (curl, git pull, downloads of packages …)".into()),
+            Check::Download => pick("chặn lệnh tải tệp từ mạng về máy (curl -o, wget…); tìm và đọc trang web vẫn được".into(), "stops commands that download a file (curl -o, wget …); searching and reading the web still works".into()),
             Check::Data => pick("chặn lệnh xoá dữ liệu trong cơ sở dữ liệu".into(), "stops commands that delete data in databases".into()),
             Check::Software => pick("chặn tệp cài đặt (setup.exe, .msi)".into(), "stops setup files (setup.exe, .msi)".into()),
             Check::KeepOut(p) if p == SECRETS => pick("chặn đưa vào Git tệp có khoá, mật khẩu".into(), "keeps files with keys and passwords out of Git".into()),
@@ -258,13 +288,14 @@ impl Check {
                     Check::Command { pattern, .. } if any(pattern) => pick("chạy lệnh làm thay đổi gì đó".into(), "running a command that changes something".into()),
                     Check::Tool(t) if t == "exec" => pick("chạy bất kỳ lệnh nào".into(), "running any command".into()),
                     Check::Online => pick("chạy lệnh lên mạng (curl, git pull, tải gói…)".into(), "running commands that go online (curl, git pull, downloads of packages …)".into()),
+                    Check::Download => pick("chạy lệnh tải tệp từ mạng về máy (curl -o, wget…)".into(), "running commands that download a file (curl -o, wget …)".into()),
                     Check::Data => pick("xoá dữ liệu trong cơ sở dữ liệu".into(), "deleting data in databases".into()),
                     Check::Software => pick("chạy tệp cài đặt (setup.exe, .msi)".into(), "running setup files (setup.exe, .msi)".into()),
                     Check::KeepOut(p) if p == SECRETS => pick("đưa vào Git tệp có khoá, mật khẩu".into(), "putting files with keys and passwords into Git".into()),
                     Check::KeepOut(p) => pick(format!("đưa `{p}` vào Git"), format!("putting `{p}` into Git")),
                     Check::Command { pattern, .. } => pick(format!("chạy `{pattern}`"), format!("running `{pattern}`")),
-                    Check::Edit(p) if any(p) => pick("sửa tệp".into(), "changing files".into()),
-                    Check::Edit(p) => pick(format!("sửa `{p}`"), format!("changing `{p}`")),
+                    Check::Edit(p) if any(p) => pick("sửa, chuyển, xoá tệp".into(), "changing, moving or deleting files".into()),
+                    Check::Edit(p) => pick(format!("sửa, chuyển, xoá `{p}`"), format!("changing, moving or deleting `{p}`")),
                     Check::Delete(p) if any(p) => pick("xoá tệp".into(), "deleting files".into()),
                     Check::Delete(p) if p == "*/" => pick("xoá thư mục".into(), "deleting folders".into()),
                     Check::Delete(p) if p == DATA => pick("xoá tệp, trừ thứ do build và công cụ tạo ra và script tạo chưa đầy một giờ".into(), "deleting files, but for what builds and tools make and scripts less than an hour old".into()),

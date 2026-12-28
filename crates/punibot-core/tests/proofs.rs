@@ -526,6 +526,42 @@ async fn a_rules_command_does_not_replace_the_apps_own_check() {
     assert!(w.log.lock().unwrap()[2]["messages"].to_string().contains("git grep tu-kiem"), "the model hears what failed");
 }
 
+/// The user writes while the second check runs. What the first one has found
+/// stands in front of his message: the next look would take the same errors for
+/// ones that were left although the model had been asked about them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_failed_is_told_although_a_message_puts_the_rest_off() {
+    let steps = vec![call("write_file", write("b.txt", "x").1), Step::Says("Xong."), Step::Says("9 giờ.")];
+    let w = World::with("## Kiểm tra\nTrước khi xong: `git grep khong-co-dau`", steps, |cfg| cfg.tools.coding.verify_command = "Start-Sleep -Seconds 120".into()).await;
+    let chat = w.chat().await;
+    let mut bus = w.state.subscribe();
+    let send = async |words: &str| {
+        commands::submit(&w.state, UserInput { chat_id: chat.clone(), text: words.into(), attachments: vec![], model_preset: None, voice: false }).await;
+    };
+    send("làm đi").await;
+    let mut second_runs = false;
+    for _ in 0..3_000 {
+        second_runs = w.state.exec_sessions.list(None).await.to_string().contains("Start-Sleep");
+        if second_runs {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(second_runs && w.requests() == 2);
+    send("mấy giờ rồi?").await;
+    for _ in 0..3_000 {
+        if w.requests() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let seen = w.log.lock().unwrap()[2]["messages"].to_string();
+    let (failed, asked) = (seen.find("Fix round 1 of 2"), seen.find("mấy giờ rồi?"));
+    assert!(seen.contains("`git grep khong-co-dau`") && failed.is_some() && failed < asked, "{seen}");
+    commands::stop_turn(&w.state, &chat).await;
+    until_turn_end(&mut bus, &chat).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_the_project_does_not_have_is_said_once() {
     // A price list in a folder without package.json.

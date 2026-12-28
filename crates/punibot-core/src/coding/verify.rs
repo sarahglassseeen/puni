@@ -111,6 +111,8 @@ pub struct CheckRun {
     pub code: Option<i32>,
     pub timed_out: bool,
     pub output: String,
+    /// For the owner: what it did to files his rules keep, and what became of them.
+    pub notices: Vec<String>,
 }
 
 /// What the gate needs from the turn it runs in.
@@ -131,7 +133,7 @@ pub trait GateHost: Send + Sync {
     /// A check failed when there was no round left to put it right: `output`
     /// tells the next turn what is open.
     async fn left(&self, _command: &str, _output: &str) {}
-    /// The user pressed Stop.
+    /// The user pressed Stop, or has written and waits for an answer.
     fn stopped(&self) -> bool;
 }
 
@@ -622,6 +624,18 @@ struct Back {
     keys: HashSet<String>,
 }
 
+impl Back {
+    /// Said also when the checks behind it were put off: later the same errors
+    /// would count as left although they were asked about.
+    fn message(self, edits: &mut EditLog) -> Option<String> {
+        if self.prompts.is_empty() {
+            return None;
+        }
+        edits.fix_rounds += u32::from(self.own);
+        Some(self.prompts.join("\n\n---\n\n"))
+    }
+}
+
 /// [`gate`] with what the owner's rules want: their commands run first, and
 /// what they have checked (`cargo clippy`, `pnpm test`) the app does not check
 /// again. Its own check and the tests of the edited files run beside them.
@@ -630,7 +644,7 @@ pub async fn gate_for(edits: &mut EditLog, wanted: &Wanted, cfg: &CodingToolsCon
     let mut back = Back::default();
     let first = allowed(edits.wanted(wanted), host).await;
     if !run_all(edits, &first, wanted, cfg, host, &mut until, &mut back).await {
-        return None;
+        return back.message(edits);
     }
     let mut asked: Vec<CodingToolsConfig> = Vec::new();
     if cfg.verify && !wanted.last {
@@ -656,18 +670,14 @@ pub async fn gate_for(edits: &mut EditLog, wanted: &Wanted, cfg: &CodingToolsCon
             }
             let before = back.prompts.len();
             if !run_all(edits, &checks, wanted, &cfg, host, &mut until, &mut back).await {
-                return None;
+                return back.message(edits);
             }
             if back.prompts.len() > before {
                 break;
             }
         }
     }
-    if back.prompts.is_empty() {
-        return None;
-    }
-    edits.fix_rounds += u32::from(back.own);
-    Some(back.prompts.join("\n\n---\n\n"))
+    back.message(edits)
 }
 
 /// What the owner's rules forbid never runs, a check neither.
@@ -679,9 +689,11 @@ async fn allowed(checks: Vec<PendingCheck>, host: &dyn GateHost) -> Vec<PendingC
     allowed
 }
 
-/// Runs checks one after the other. False when the user pressed Stop.
+/// Runs checks one after the other. False when the user pressed Stop or has
+/// written meanwhile: those that had ended by then count all the same.
 async fn run_all(edits: &mut EditLog, checks: &[PendingCheck], wanted: &Wanted, cfg: &CodingToolsConfig, host: &dyn GateHost, until: &mut Option<Instant>, back: &mut Back) -> bool {
     let mut settled: Vec<(&PendingCheck, bool)> = Vec::new();
+    let mut whole = true;
     for check in checks {
         let secs = if check.tests {
             until.get_or_insert_with(|| Instant::now() + Duration::from_secs(TEST_SECONDS)).saturating_duration_since(Instant::now()).as_secs().max(5)
@@ -690,9 +702,14 @@ async fn run_all(edits: &mut EditLog, checks: &[PendingCheck], wanted: &Wanted, 
         };
         host.step(&check.command, "running").await;
         let run = host.run(&check.kind.root, &check.command, secs).await;
+        // (Also of a check that passes: nobody else tells him.)
+        for n in &run.notices {
+            host.notice(n).await;
+        }
         if host.stopped() {
             host.step(&check.command, "error").await;
-            return false;
+            whole = false;
+            break;
         }
         // At the end of a turn nothing is sent back any more.
         let v = edits.judge(check, &run, secs, if wanted.last { 0 } else { cfg.verify_fix_rounds });
@@ -728,7 +745,7 @@ async fn run_all(edits: &mut EditLog, checks: &[PendingCheck], wanted: &Wanted, 
             edits.settle_by(&check.kind.root, &check.command);
         }
     }
-    true
+    whole
 }
 
 /// Runs a check for [`GateHost::run`]. Stop ends it at once, and everything it
@@ -773,6 +790,7 @@ pub async fn run_check(state: &AppState, cfg: &Config, root: &Path, command: &st
             code: p.exit_code,
             timed_out: p.reason == "max_runtime" || !p.done,
             output: [clip_output(&p.output, 200_000)].into_iter().chain(p.told.lines).collect::<Vec<_>>().join("\n\n"),
+            notices: p.told.notices,
         },
         Err(e) => failed(e),
     }
@@ -795,7 +813,7 @@ mod tests {
         steps: Mutex<Vec<String>>,
         notices: Mutex<Vec<String>>,
         may: AtomicBool,
-        stop: AtomicBool,
+        stop: std::sync::Arc<AtomicBool>,
     }
 
     #[async_trait]
@@ -822,7 +840,7 @@ mod tests {
         fn new(files: &[(&str, &str)], answer: impl Fn(&str) -> CheckRun + Send + 'static) -> Self {
             let root = std::env::temp_dir().join(format!("punibot-verify-{}", uuid::Uuid::new_v4().simple()));
             fs::create_dir_all(root.join(".git")).unwrap();
-            let b = Bench { root, answer: Mutex::new(Box::new(answer)), ran: Default::default(), steps: Default::default(), notices: Default::default(), may: AtomicBool::new(true), stop: AtomicBool::new(false) };
+            let b = Bench { root, answer: Mutex::new(Box::new(answer)), ran: Default::default(), steps: Default::default(), notices: Default::default(), may: AtomicBool::new(true), stop: Default::default() };
             for (f, t) in files {
                 b.put(f, t);
             }
@@ -903,6 +921,15 @@ mod tests {
         let cfg = CodingToolsConfig { verify_tests: "off".into(), ..Default::default() };
         assert_eq!(gate(&mut log, &cfg, &b.root, &b).await, None);
         assert_eq!(b.ran(), [CHECK]);
+    }
+
+    #[tokio::test]
+    async fn what_a_check_did_to_closed_files_is_told() {
+        let b = Bench::new(CRATE, |c| CheckRun { notices: if c == CHECK { vec!["docs/a.md was put back".to_string()] } else { Vec::new() }, ..passed() });
+        let mut log = EditLog::default();
+        b.edit(&mut log, "src/a.rs");
+        assert_eq!(b.gate(&mut log).await, None);
+        assert_eq!(b.notices(), ["docs/a.md was put back"], "though it passed");
     }
 
     #[tokio::test]
@@ -1081,6 +1108,42 @@ mod tests {
         b.edit(&mut log, "src/a.rs");
         assert_eq!(b.gate(&mut log).await, None);
         assert_eq!((b.ran().len(), log.fix_rounds), (1, 0));
+    }
+
+    /// The user writes while the second check runs, which puts it off.
+    #[tokio::test]
+    async fn what_had_ended_before_the_rest_was_put_off_counts() {
+        let b = Bench::new(CRATE, |_| passed());
+        b.put("tool.py", "");
+        b.put("pyproject.toml", "");
+        let writes_during_the_second = |first: fn() -> CheckRun| {
+            let stop = b.stop.clone();
+            b.answers(move |c| {
+                if c == CHECK {
+                    return first();
+                }
+                stop.store(true, Ordering::SeqCst);
+                CheckRun::default()
+            });
+        };
+        let mut log = EditLog::default();
+        b.edit(&mut log, "src/a.rs");
+        b.edit(&mut log, "tool.py");
+        writes_during_the_second(|| fails("error: x\n --> src\\a.rs:1:1\n"));
+        let p = b.gate(&mut log).await.expect("what failed is said");
+        assert!(p.contains("error: x") && p.contains("Fix round 1 of 2"), "{p}");
+        assert_eq!((b.ran().len(), log.fix_rounds), (2, 1));
+        // One that has passed does not run again behind the answer.
+        b.edit(&mut log, "src/b.rs");
+        writes_during_the_second(passed);
+        b.stop.store(false, Ordering::SeqCst);
+        assert_eq!(b.gate(&mut log).await, None);
+        assert_eq!(b.ran().len(), 2);
+        b.answers(|_| passed());
+        b.stop.store(false, Ordering::SeqCst);
+        assert_eq!(b.gate(&mut log).await, None);
+        let ran = b.ran();
+        assert!(ran.iter().any(|c| c.contains("compileall")) && !ran.contains(&CHECK.to_string()), "{ran:?}");
     }
 
     #[tokio::test]

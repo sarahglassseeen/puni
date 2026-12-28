@@ -21,6 +21,7 @@ mod model_menu;
 mod notify;
 mod platform;
 mod prefs;
+mod remote_page;
 mod rules_page;
 mod scroll_ux;
 mod settings;
@@ -71,7 +72,7 @@ fn run_trigger_cli(args: &[String]) -> i32 {
             s
         }
     };
-    let cfg = punibot_core::config::load_config();
+    let cfg = punibot_core::config::peek_config();
     let ws = std::path::PathBuf::from(&cfg.agents.defaults.workspace);
     match punibot_core::automation::enqueue_trigger(&ws, id, &message) {
         Ok(()) => {

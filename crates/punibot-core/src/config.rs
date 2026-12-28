@@ -2,9 +2,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::assets::BuiltinTemplates;
+use crate::tools::text_file;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -81,7 +84,12 @@ impl Default for DreamConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgentDefaults {
+    /// PUNI's own folder: memory, skills, scheduled jobs, plans. (nanobot has
+    /// the same key for the same thing.)
     pub workspace: String,
+    /// The folder new chats work in; empty: `workspace`
+    /// ([`crate::state::WorkspaceScope::from_default`]).
+    pub project_folder: String,
     pub model: String,
     pub provider: String,
     pub model_preset: Option<String>,
@@ -126,6 +134,7 @@ impl Default for AgentDefaults {
         Self {
             extra: Default::default(),
             workspace: default_workspace_dir().to_string_lossy().to_string(),
+            project_folder: String::new(),
             model: "gpt-4o-mini".to_string(),
             provider: "auto".to_string(),
             model_preset: None,
@@ -743,6 +752,10 @@ fn test_home() -> Option<PathBuf> {
     HOME.clone()
 }
 
+pub(crate) fn runs_as_app() -> bool {
+    std::env::current_exe().is_ok_and(|exe| is_app(&exe))
+}
+
 /// `PUNI.exe`; `PUNI-3f2a91c0.exe` is a test of its crate.
 fn is_app(exe: &Path) -> bool {
     exe.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("puni") || n.eq_ignore_ascii_case("punibot"))
@@ -803,35 +816,333 @@ pub fn ensure_bootstrap_files(workspace: &Path) {
     }
 }
 
+/// The settings PUNI starts with. When config.json cannot be used these are the
+/// last good ones, or the defaults, and [`trouble`] tells the user.
 pub fn load_config() -> Config {
+    let (found, trouble) = load_from(&config_path());
+    if let Some(t) = trouble {
+        eprintln!("config.json: {}", t.text());
+        troubles().push(t);
+    }
+    ready(found)
+}
+
+/// Reads config.json again, for `/restart`, with a word on what had to be left
+/// out of it. `Err`: nothing of it can be used, and why; the settings PUNI is
+/// running with stay.
+pub fn reload_config() -> Result<(Config, Option<String>), String> {
+    let (found, trouble) = reload_from(&config_path()).map_err(|why| why.text())?;
+    let left_out = trouble.map(|t| t.text()).or_else(|| found.left_out());
+    Ok((ready(found), left_out))
+}
+
+/// The settings for a program that only looks at them (`PUNI trigger`): it
+/// writes nothing, neither defaults nor copies.
+pub fn peek_config() -> Config {
     let path = config_path();
-    let mut cfg = if path.is_file() {
-        let raw = fs::read_to_string(&path).unwrap_or_default();
-        // Notepad and PowerShell may save UTF-8 with a byte order mark.
-        let parsed: Result<Value, _> = serde_json::from_str(raw.trim_start_matches('\u{feff}'));
-        let (cfg, dropped) = match parsed {
-            Ok(v) => config_from_value_lenient(v),
-            Err(_) => (Config::default(), vec!["(not valid JSON)".to_string()]),
-        };
-        if !dropped.is_empty() {
-            // Keep the original: saving Settings later would overwrite it.
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let _ = fs::copy(&path, path.with_file_name(format!("config.broken-{stamp}.json")));
-            eprintln!("config.json: ignored values that could not be read: {}", dropped.join(", "));
-            *LOAD_WARNINGS.lock().unwrap() = dropped;
+    let read = |path: &Path| read_settings(path).ok().flatten().map(|(_, found)| found.cfg);
+    let mut cfg = read(&path).or_else(|| read(&last_good(&path))).unwrap_or_default();
+    fill(&mut cfg);
+    cfg
+}
+
+/// What the text of a settings file says.
+#[derive(Default)]
+struct Found {
+    cfg: Config,
+    /// Values of the wrong type, by their dotted paths.
+    dropped: Vec<String>,
+    /// Not saved as UTF-8: letters with accents are wrong.
+    garbled: bool,
+}
+
+impl Found {
+    fn left_out(&self) -> Option<String> {
+        let list = self.dropped.join(", ");
+        let values = (!self.dropped.is_empty()).then(|| say!("Some values in it could not be read, so their defaults are used: {list}.", "Một số giá trị trong tệp không đọc được nên đang dùng mặc định: {list}."));
+        let letters = self.garbled.then(|| say!("It was not saved as UTF-8, so letters with accents in it may be wrong.", "Tệp không được lưu ở dạng UTF-8 nên chữ có dấu trong đó có thể bị sai."));
+        let both: Vec<String> = values.into_iter().chain(letters).collect();
+        (!both.is_empty()).then(|| both.join(" "))
+    }
+}
+
+/// Why nothing of a settings file can be used. The words are made when they are
+/// shown: at the start PUNI does not know yet which language the user reads.
+#[derive(Debug, Clone)]
+enum Unread {
+    /// There is no such file.
+    Gone,
+    Shut(Arc<std::io::Error>),
+    /// Empty, or nothing but zeros.
+    Blank,
+    Json(Arc<serde_json::Error>),
+    /// Something else than settings.
+    Other,
+}
+
+impl Unread {
+    fn text(&self) -> String {
+        match self {
+            Unread::Gone => say!("the file is not there", "tệp không còn ở đó"),
+            Unread::Shut(e) => say!("it cannot be opened: {}", "không mở được: {}", text_file::explain_to_user(e)),
+            Unread::Blank => say!("it is empty, maybe because the PC went off while it was being written", "tệp trống rỗng, có thể do máy tắt đột ngột lúc đang ghi"),
+            Unread::Json(e) => {
+                let (line, column, all) = (e.line(), e.column(), e.to_string());
+                let what = all.split(" at line ").next().unwrap_or("");
+                say!("the JSON is wrong near line {line}, column {column} ({what})", "JSON bị sai ở gần dòng {line}, cột {column} ({what})")
+            }
+            Unread::Other => say!("what it holds are no settings", "nội dung trong đó không phải là cài đặt"),
         }
-        cfg
+    }
+}
+
+fn blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace())
+}
+
+fn understand(bytes: &[u8]) -> Result<Found, Unread> {
+    if blank(bytes) {
+        return Err(Unread::Blank);
+    }
+    // Notepad and PowerShell may save UTF-8 with a byte order mark, UTF-16, or
+    // the old code page of the PC.
+    let (text, enc) = text_file::decode(bytes).map_err(|_| Unread::Other)?;
+    let v: Value = serde_json::from_str(text_file::readable(text).trim_start_matches('\u{feff}')).map_err(|e| Unread::Json(Arc::new(e)))?;
+    if !v.is_object() {
+        return Err(Unread::Other);
+    }
+    let (cfg, dropped) = config_from_value_lenient(v);
+    Ok(Found { cfg, dropped, garbled: matches!(enc, text_file::Encoding::Bytes | text_file::Encoding::Broken) })
+}
+
+/// Reads a settings file. `Ok(None)`: there is none. `Err`: it is there, but
+/// nothing of it can be used; with what it holds, when it could be opened.
+#[allow(clippy::type_complexity)]
+fn read_settings(path: &Path) -> Result<Option<(Vec<u8>, Found)>, (Option<Vec<u8>>, Unread)> {
+    match text_file::read_if_there(path) {
+        Ok(None) => Ok(None),
+        Ok(Some(bytes)) => match understand(&bytes) {
+            Ok(found) => Ok(Some((bytes, found))),
+            Err(why) => Err((Some(bytes), why)),
+        },
+        Err(e) => Err((None, Unread::Shut(Arc::new(e)))),
+    }
+}
+
+/// What the running settings were made from.
+enum Basis {
+    /// This text, or it was written from them: it may be written over.
+    Text(Vec<u8>),
+    /// Nothing of the file could be read, and they are the default ones.
+    Defaults,
+}
+
+/// By settings file. What lies in one beyond this was put there by somebody
+/// else. Held while a settings file is read or written.
+static BASIS: Mutex<BTreeMap<PathBuf, Basis>> = Mutex::new(BTreeMap::new());
+
+fn basis() -> MutexGuard<'static, BTreeMap<PathBuf, Basis>> {
+    BASIS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The newest settings that were read or written whole, kept beside the file.
+fn last_good(path: &Path) -> PathBuf {
+    path.with_file_name("config.last-good.json")
+}
+
+fn keep_good(path: &Path, bytes: &[u8]) {
+    let good = last_good(path);
+    if fs::read(&good).ok().as_deref() != Some(bytes) {
+        let _ = fs::write(&good, bytes);
+    }
+}
+
+/// Keeps what somebody wrote into the file as `config.<what>-<time>.json`, and
+/// makes sure that the copy holds it. The same text is kept once: the second
+/// value says whether this one is new.
+fn keep_copy(path: &Path, what: &str, bytes: &[u8]) -> std::io::Result<(PathBuf, bool)> {
+    let start = format!("config.{what}-");
+    let ours = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&start) && n.ends_with(".json"));
+    let holds = |p: &Path| fs::metadata(p).is_ok_and(|m| m.len() == bytes.len() as u64) && fs::read(p).is_ok_and(|b| b == bytes);
+    let beside = fs::read_dir(path.parent().unwrap_or(path)).into_iter().flatten().flatten().map(|e| e.path());
+    if let Some(copy) = beside.into_iter().find(|p| ours(p) && holds(p)) {
+        return Ok((copy, false));
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut copy = path.with_file_name(format!("{start}{stamp}.json"));
+    if copy.exists() {
+        copy = path.with_file_name(format!("{start}{stamp}-{}.json", &uuid::Uuid::new_v4().simple().to_string()[..6]));
+    }
+    fs::write(&copy, bytes)?;
+    if holds(&copy) { Ok((copy, true)) } else { Err(std::io::Error::other("the copy is not whole")) }
+}
+
+/// Goes by what the file says. What is not whole is copied before a save loses it.
+fn take(basis: &mut BTreeMap<PathBuf, Basis>, path: &Path, bytes: Vec<u8>, found: &Found) -> Option<PathBuf> {
+    let whole = found.dropped.is_empty() && !found.garbled;
+    if whole {
+        keep_good(path, &bytes);
+    }
+    let copy = if whole { None } else { keep_copy(path, "broken", &bytes).ok().map(|(copy, _)| copy) };
+    if whole || copy.is_some() {
+        basis.insert(path.to_path_buf(), Basis::Text(bytes));
     } else {
-        let def = Config::default();
-        let _ = save_config(&def);
-        def
-    };
-    adopt_auto_limits(&mut cfg);
+        basis.remove(path);
+    }
+    copy
+}
+
+fn load_from(path: &Path) -> (Found, Option<Trouble>) {
+    let mut basis = basis();
+    match read_settings(path) {
+        Ok(None) => {
+            drop(basis);
+            // Taken away, by hand or by an antivirus: what it held last goes on.
+            if let Ok(Some((bytes, found))) = read_settings(&last_good(path)) {
+                if found.left_out().is_some() {
+                    let _ = keep_copy(path, "backup", &bytes);
+                }
+                let _ = save_to(path, &found.cfg);
+                return (found, Some(Trouble::Gone));
+            }
+            let first = Found::default();
+            let _ = save_to(path, &first.cfg);
+            (first, None)
+        }
+        Ok(Some((bytes, found))) => {
+            let copy = take(&mut basis, path, bytes, &found);
+            let trouble = found.left_out().map(|_| Trouble::Partly { dropped: found.dropped.clone(), garbled: found.garbled, copy });
+            (found, trouble)
+        }
+        Err((bytes, why)) => {
+            let copy = bytes.filter(|b| !blank(b)).and_then(|b| keep_copy(path, "broken", &b).ok()).map(|(copy, _)| copy);
+            let good = read_settings(&last_good(path)).ok().flatten();
+            let trouble = Trouble::Unread { why, copy, last_good: good.is_some() };
+            let (from, found) = match good {
+                Some((bytes, found)) => (Basis::Text(bytes), found),
+                None => (Basis::Defaults, Found::default()),
+            };
+            basis.insert(path.to_path_buf(), from);
+            (found, Some(trouble))
+        }
+    }
+}
+
+fn reload_from(path: &Path) -> Result<(Found, Option<Trouble>), Unread> {
+    let mut basis = basis();
+    match read_settings(path) {
+        Ok(Some((bytes, found))) => {
+            take(&mut basis, path, bytes, &found);
+            Ok((found, None))
+        }
+        // The default settings are no answer to that: PUNI is running with others.
+        Ok(None) if !matches!(read_settings(&last_good(path)), Ok(Some(_))) => Err(Unread::Gone),
+        Ok(None) => {
+            drop(basis);
+            Ok(load_from(path))
+        }
+        Err((_, why)) => Err(why),
+    }
+}
+
+/// Settings that were read, with all that belongs to them in place.
+fn ready(found: Found) -> Config {
+    let Found { mut cfg, dropped, .. } = found;
+    *LOAD_WARNINGS.lock().unwrap_or_else(|p| p.into_inner()) = dropped;
+    fill(&mut cfg);
+    ensure_bootstrap_files(&PathBuf::from(&cfg.agents.defaults.workspace));
+    cfg
+}
+
+fn fill(cfg: &mut Config) {
+    adopt_auto_limits(cfg);
     if cfg.agents.defaults.workspace.trim().is_empty() {
         cfg.agents.defaults.workspace = default_workspace_dir().to_string_lossy().to_string();
     }
-    ensure_bootstrap_files(&PathBuf::from(&cfg.agents.defaults.workspace));
-    cfg
+}
+
+/// What went wrong with config.json.
+enum Trouble {
+    /// It was not there any more, and the last good settings were put back.
+    Gone,
+    /// PUNI started without it: with the last good settings, or the default ones.
+    Unread { why: Unread, copy: Option<PathBuf>, last_good: bool },
+    /// PUNI started with what could be read of it.
+    Partly { dropped: Vec<String>, garbled: bool, copy: Option<PathBuf> },
+    /// Somebody else had changed it since PUNI read it, and the settings were
+    /// saved over that; this is what he wrote.
+    Replaced(PathBuf),
+    Unsaved(String),
+    /// Changed while a command ran, and in part put back (`rules::net`).
+    PutBack(String),
+}
+
+impl Trouble {
+    fn text(&self) -> String {
+        let kept = |copy: &Option<PathBuf>| copy.as_ref().map(|c| say!("\n\nWhat the file held is kept as {}.", "\n\nNội dung của tệp đó được giữ ở {}.", c.display())).unwrap_or_default();
+        match self {
+            Trouble::Gone => say!(
+                "The settings file config.json was not there any more (an antivirus or a cleaning program may have taken it away), so PUNI has gone back to the last good settings: keys and models are still there. If you deleted it to start anew, quit PUNI and delete both config.json and config.last-good.json.",
+                "Tệp cài đặt config.json không còn ở đó nữa (có thể bị phần mềm diệt virus hoặc dọn máy lấy mất), nên PUNI dùng lại bản cài đặt tốt gần nhất: khoá API và model vẫn còn. Nếu bạn cố ý xoá để cài đặt lại từ đầu, hãy thoát PUNI rồi xoá cả config.json lẫn config.last-good.json."
+            ),
+            Trouble::Unread { why, copy, last_good } => {
+                let runs = if *last_good {
+                    say!("PUNI is running with the last good settings, so keys and models are still there.", "PUNI đang chạy với bản cài đặt tốt gần nhất, nên khoá API và model vẫn còn.")
+                } else {
+                    say!("PUNI is running with the default settings: your keys, models and switches are not in use now.", "PUNI đang chạy với cài đặt mặc định: khoá API, model và các công tắc của bạn hiện chưa được dùng.")
+                };
+                let (why, kept) = (why.text(), kept(copy));
+                say!("The settings file config.json could not be read: {why}.\n\n{runs} To use your file, put it right and type /restart in a chat.{kept}", "Không đọc được tệp cài đặt config.json: {why}.\n\n{runs} Muốn dùng lại tệp của bạn, hãy sửa chỗ sai rồi gõ /restart trong chat.{kept}")
+            }
+            Trouble::Partly { dropped, garbled, copy } => {
+                let what = Found { dropped: dropped.clone(), garbled: *garbled, ..Default::default() }.left_out().unwrap_or_default();
+                let kept = kept(copy);
+                say!("Not all of the settings file config.json could be read. {what}{kept}", "Tệp cài đặt config.json có chỗ không đọc được. {what}{kept}")
+            }
+            Trouble::Replaced(copy) => {
+                let copy = copy.display();
+                say!(
+                    "The settings file config.json had been changed outside PUNI, and PUNI has just saved its own settings over it. The changed file is kept as {copy}: copy what you need from it into config.json, then type /restart in a chat.",
+                    "Tệp cài đặt config.json đã bị sửa ở ngoài PUNI, và PUNI vừa lưu cài đặt của mình đè lên. Bản đã sửa được giữ ở {copy}: hãy chép phần cần dùng từ đó vào config.json rồi gõ /restart trong chat."
+                )
+            }
+            Trouble::Unsaved(why) => say!("The last change to the settings could not be saved: {why}", "Thay đổi vừa rồi trong cài đặt chưa lưu được: {why}"),
+            Trouble::PutBack(text) => text.clone(),
+        }
+    }
+}
+
+/// What the user has not read yet, oldest first.
+static TROUBLES: Mutex<Vec<Trouble>> = Mutex::new(Vec::new());
+
+fn troubles() -> MutexGuard<'static, Vec<Trouble>> {
+    TROUBLES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What is wrong with config.json, in words for the user, until
+/// [`trouble_read`]. Most who save settings have no place to say it.
+pub fn trouble() -> Option<String> {
+    troubles().first().map(Trouble::text)
+}
+
+/// Tells the user in the same way that `rules::net` has put back a part of
+/// config.json: nobody waits for the command that ran meanwhile.
+pub(crate) fn tell_put_back(text: String) {
+    troubles().push(Trouble::PutBack(text));
+}
+
+/// What config.json held before `rules::net` put a part of it back: it may be
+/// the user's own work.
+pub(crate) fn keep_edited(bytes: &[u8]) -> Option<PathBuf> {
+    if blank(bytes) { None } else { keep_copy(&config_path(), "edited", bytes).ok().map(|(copy, _)| copy) }
+}
+
+/// The user has read what [`trouble`] says.
+pub fn trouble_read() {
+    let mut all = troubles();
+    if !all.is_empty() {
+        all.remove(0);
+    }
 }
 
 /// Every file saved by an earlier version holds 8192 and 128000, the defaults
@@ -985,7 +1296,15 @@ pub fn import_from_nanobot(path: &Path, current: &Config, choice: ImportChoice) 
     }
     if choice.channels {
         for (k, v) in &n.channels {
-            out.channels.insert(k.clone(), v.clone());
+            let mut v = v.clone();
+            // nanobot writes its defaults down too, and with this one everybody
+            // in a Slack workspace gets in. Who wants that picks it in PUNI.
+            if k == "slack" && v["dm"]["policy"] == "open" {
+                if let Some(dm) = v["dm"].as_object_mut() {
+                    dm.remove("policy");
+                }
+            }
+            out.channels.insert(k.clone(), v);
         }
     }
     if choice.tools {
@@ -1021,26 +1340,99 @@ pub fn save_config_with_backup(cfg: &Config) -> std::io::Result<PathBuf> {
     Ok(backup)
 }
 
+/// Saves the settings. What somebody else has written into the file since PUNI
+/// read it is copied first; where that cannot be done nothing is saved.
+/// [`trouble`] tells the user of both.
 pub fn save_config(cfg: &Config) -> std::io::Result<()> {
-    let path = config_path();
+    let saved = save_to(&config_path(), cfg);
+    let mut troubles = troubles();
+    troubles.retain(|t| !matches!(t, Trouble::Unsaved(_)));
+    match saved {
+        Ok(replaced) => {
+            troubles.extend(replaced.map(Trouble::Replaced));
+            Ok(())
+        }
+        Err(e) => {
+            troubles.push(Trouble::Unsaved(e.to_string()));
+            Err(e)
+        }
+    }
+}
+
+/// Returns the copy that was made of what somebody else wrote there.
+fn save_to(path: &Path, cfg: &Config) -> std::io::Result<Option<PathBuf>> {
+    let mut basis = basis();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(cfg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let json = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
+    let there = text_file::read_if_there(path).map_err(|e| {
+        let why = text_file::explain_to_user(&e);
+        std::io::Error::new(e.kind(), say!("config.json cannot be opened: {why}", "không mở được config.json: {why}"))
+    })?;
+    let mut replaced = None;
+    if let Some(there) = there.filter(|t| !blank(t) && t.as_slice() != json.as_bytes()) {
+        let from = basis.get(path);
+        if !matches!(from, Some(Basis::Text(t)) if *t == there) {
+            let good = understand(&there).is_ok();
+            // Its keys and models are not in the running settings.
+            if good && matches!(from, Some(Basis::Defaults)) {
+                return Err(std::io::Error::other(say!(
+                    "PUNI could not read config.json when it started, but can now. Type /restart in a chat to use it, then make the change again",
+                    "lúc khởi động PUNI không đọc được config.json, giờ thì đọc được. Hãy gõ /restart trong chat để dùng lại tệp đó, rồi đổi cài đặt lại"
+                )));
+            }
+            let (copy, new) = keep_copy(path, if good { "edited" } else { "broken" }, &there)?;
+            replaced = new.then_some(copy);
+        }
+    }
     let tmp = path.with_extension("json.tmp");
-    *LAST_SAVE.lock().unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), json.clone()));
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        // Else a power cut can leave a file that is only zeros.
+        file.sync_all()
+    };
+    // Before it lies there: `rules::net` may look at this very moment.
+    let last = LAST_SAVE.lock().unwrap_or_else(|p| p.into_inner()).replace((path.to_path_buf(), std::time::Instant::now(), json.clone()));
+    if let Err(e) = write().and_then(|_| move_over(&tmp, path)) {
+        *LAST_SAVE.lock().unwrap_or_else(|p| p.into_inner()) = last;
+        let _ = fs::remove_file(&tmp);
+        // Most programs open a file so that others may read it, but not replace
+        // it: Windows calls that "access denied", too.
+        let why = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            say!("another program probably has it open (close it there), or it is read-only. Then make the change again", "có thể một chương trình khác đang mở tệp này (hãy đóng tệp ở đó), hoặc tệp đang bị đặt chỉ đọc. Sau đó đổi lại cài đặt một lần nữa")
+        } else {
+            text_file::explain_to_user(&e)
+        };
+        return Err(std::io::Error::new(e.kind(), say!("config.json could not be replaced: {why}", "không ghi đè được config.json: {why}")));
+    }
+    keep_good(path, json.as_bytes());
+    basis.insert(path.to_path_buf(), Basis::Text(json.into_bytes()));
+    Ok(replaced)
 }
 
-static LAST_SAVE: std::sync::Mutex<Option<(std::time::Instant, String)>> = std::sync::Mutex::new(None);
+pub(crate) fn move_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            // An antivirus or a backup holds the file for a moment.
+            Err(_) if tries < 8 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            done => return done,
+        }
+    }
+}
+
+static LAST_SAVE: Mutex<Option<(PathBuf, std::time::Instant, String)>> = Mutex::new(None);
 
 /// What PUNI itself wrote into config.json last, if it did so since `t`: a
 /// change that is not among it was the work of a command (`rules::net`).
 pub(crate) fn saved_since(t: std::time::Instant) -> Option<String> {
-    LAST_SAVE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(at, _)| *at > t).map(|(_, json)| json.clone())
+    let last = LAST_SAVE.lock().unwrap_or_else(|p| p.into_inner());
+    last.as_ref().filter(|(path, at, _)| *at > t && *path == config_path()).map(|(_, _, json)| json.clone())
 }
 
 pub use crate::registry::{find_provider_spec, ProviderSpec, PROVIDER_SPECS};
@@ -1879,6 +2271,176 @@ mod runtime_tests {
 }
 
 #[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    const MINE: &str = r#"{ "agents": { "defaults": { "autoLimits": true } }, "providers": { "openai": { "apiKey": "sk-mine" } } }"#;
+
+    fn folder(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("punibot-config-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn key(cfg: &Config) -> Option<&str> {
+        cfg.providers.get("openai").and_then(|p| p.api_key.as_deref())
+    }
+
+    /// The files beside config.json that begin so, with what they hold.
+    fn beside(dir: &Path, start: &str) -> Vec<Vec<u8>> {
+        fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(start)).map(|e| fs::read(e.path()).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_file_with_a_typing_error_is_copied_before_the_defaults_replace_it() {
+        let dir = folder("typo");
+        let path = dir.join("config.json");
+        let typo = MINE.replace("} }, \"providers\"", "} },\n, \"providers\"");
+        fs::write(&path, &typo).unwrap();
+        let (found, trouble) = load_from(&path);
+        let said = trouble.expect("the user hears of it").text();
+        assert!(said.contains("2") && said.contains("/restart") && said.contains("config.broken-"), "{said}");
+        assert_eq!(key(&found.cfg), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), typo, "nothing is written over by the start itself");
+        assert!(save_to(&path, &found.cfg).unwrap().is_none(), "the copy is there already");
+        assert_eq!(beside(&dir, "config.broken-"), [typo.as_bytes()]);
+        // `/restart` with such a file changes nothing, and says where the error is.
+        fs::write(&path, &typo).unwrap();
+        let why = reload_from(&path).err().unwrap().text();
+        assert!(why.contains("2"), "{why}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_last_good_settings_stand_in_for_a_file_that_is_broken() {
+        for (tag, broken) in [("comma", MINE.replace("{ \"openai\"", "{, \"openai\"").into_bytes()), ("zeros", vec![0; 200]), ("empty", Vec::new()), ("list", b"[1, 2]".to_vec())] {
+            let dir = folder(tag);
+            let path = dir.join("config.json");
+            fs::write(&path, MINE).unwrap();
+            let (found, trouble) = load_from(&path);
+            assert!(trouble.is_none() && key(&found.cfg) == Some("sk-mine"));
+            fs::write(&path, &broken).unwrap();
+            let (found, trouble) = load_from(&path);
+            assert!(trouble.is_some(), "{tag}");
+            assert_eq!(key(&found.cfg), Some("sk-mine"), "{tag}");
+            save_to(&path, &found.cfg).unwrap();
+            assert_eq!(key(&load_from(&path).0.cfg), Some("sk-mine"), "{tag}");
+            let copies = beside(&dir, "config.broken-");
+            assert_eq!(copies, if blank(&broken) { vec![] } else { vec![broken] }, "{tag}");
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_file_in_the_old_code_page_keeps_its_keys() {
+        let dir = folder("ansi");
+        let path = dir.join("config.json");
+        let mut ansi = MINE.replace("sk-mine\"", "sk-mine\", \"note\": \"ti@ng\"").into_bytes();
+        let at = ansi.iter().position(|b| *b == b'@').unwrap();
+        ansi[at] = 0xEA;
+        fs::write(&path, &ansi).unwrap();
+        let (found, trouble) = load_from(&path);
+        assert_eq!(key(&found.cfg), Some("sk-mine"));
+        assert!(trouble.unwrap().text().contains("UTF-8"));
+        assert_eq!(beside(&dir, "config.broken-"), [ansi]);
+        // As `>` writes it in PowerShell 5.1: all there.
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(MINE.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        fs::write(&path, utf16).unwrap();
+        let (found, trouble) = load_from(&path);
+        assert!(trouble.is_none() && key(&found.cfg) == Some("sk-mine"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_holds_is_never_replaced_by_the_defaults() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("held");
+        let path = dir.join("config.json");
+        fs::write(&path, MINE).unwrap();
+        let hold = || fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let held = hold();
+        let (found, trouble) = load_from(&path);
+        assert!(trouble.is_some() && key(&found.cfg).is_none());
+        assert!(save_to(&path, &found.cfg).is_err(), "still held");
+        drop(held);
+        // It can be read now, and what PUNI runs with knows nothing of it.
+        assert!(save_to(&path, &found.cfg).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), MINE);
+        let (found, _) = reload_from(&path).ok().unwrap();
+        assert_eq!(key(&found.cfg), Some("sk-mine"));
+        save_to(&path, &found.cfg).unwrap();
+        // The next time the last good settings stand in, and nothing gets lost.
+        let held = hold();
+        let (found, _) = load_from(&path);
+        assert_eq!(key(&found.cfg), Some("sk-mine"));
+        drop(held);
+        assert!(save_to(&path, &found.cfg).unwrap().is_none());
+        // Open as most programs open a file: it can be read, but not replaced.
+        let held = fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut other = found.cfg.clone();
+        other.agents.defaults.model = "m".into();
+        let why = save_to(&path, &other).unwrap_err().to_string();
+        assert!(why.contains("config.json") && !why.contains("os error"), "{why}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(held);
+        assert!(save_to(&path, &other).unwrap().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_was_changed_by_hand_is_kept_when_the_settings_are_saved_over_it() {
+        let dir = folder("hand");
+        let path = dir.join("config.json");
+        fs::write(&path, MINE).unwrap();
+        let (mut found, _) = load_from(&path);
+        let by_hand = MINE.replace("sk-mine", "sk-new");
+        fs::write(&path, &by_hand).unwrap();
+        found.cfg.agents.defaults.model = "m".into();
+        let copy = save_to(&path, &found.cfg).unwrap().expect("a copy of it");
+        assert_eq!(fs::read_to_string(copy).unwrap(), by_hand);
+        // PUNI's own saves make no copies.
+        found.cfg.agents.defaults.model = "n".into();
+        assert!(save_to(&path, &found.cfg).unwrap().is_none());
+        assert_eq!(beside(&dir, "config.edited-").len(), 1);
+        assert_eq!(load_from(&path).0.cfg.agents.defaults.model, "n");
+        assert_eq!(fs::read(last_good(&path)).unwrap(), fs::read(&path).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_file_is_a_first_start_only_when_nothing_is_known_of_it() {
+        let dir = folder("first");
+        let path = dir.join("config.json");
+        let (_, trouble) = load_from(&path);
+        assert!(trouble.is_none() && path.is_file());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "itself, and what stands in for it");
+        // Taken away by hand or by an antivirus: what it held last goes on, at a
+        // start and on `/restart`, and the user hears of it.
+        fs::write(&path, MINE).unwrap();
+        load_from(&path);
+        let ways: [fn(&Path) -> (Found, Option<Trouble>); 2] = [load_from, |path: &Path| reload_from(path).ok().unwrap()];
+        for read in ways {
+            fs::remove_file(&path).unwrap();
+            let (found, trouble) = read(&path);
+            assert_eq!(key(&found.cfg), Some("sk-mine"));
+            let said = trouble.expect("the user hears of it").text();
+            assert!(said.contains("config.json") && said.contains("config.last-good.json"), "{said}");
+            let (found, trouble) = load_from(&path);
+            assert!(trouble.is_none() && key(&found.cfg) == Some("sk-mine"), "it is back");
+            // Nobody else has written there: the next save makes no copy.
+            assert!(save_to(&path, &found.cfg).unwrap().is_none());
+        }
+        // `/restart` with neither of them does not take the default ones.
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(last_good(&path)).unwrap();
+        assert!(matches!(reload_from(&path), Err(Unread::Gone)) && !path.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
 mod compat_tests {
     use super::*;
     use serde_json::json;
@@ -1960,7 +2522,10 @@ mod compat_tests {
             json!({
                 "agents": { "defaults": { "model": "anthropic/claude", "provider": "anthropic", "workspace": "~/.nanobot/workspace" } },
                 "providers": { "anthropic": { "apiKey": "sk-x" }, "empty": {} },
-                "channels": { "telegram": { "enabled": true, "token": "t" }, "slack": { "enabled": false } },
+                "channels": {
+                    "telegram": { "enabled": true, "token": "t" },
+                    "slack": { "enabled": false, "groupPolicy": "mention", "dm": { "enabled": true, "policy": "open", "allowFrom": [] } }
+                },
                 "tools": { "mcpServers": { "fs": { "command": "npx" } }, "exec": { "enable": false } }
             })
             .to_string(),
@@ -1980,6 +2545,9 @@ mod compat_tests {
         assert_eq!(out.agents.defaults.workspace, "C:/pb/ws");
         assert!(out.tools.mcp_servers.contains_key("fs") && out.tools.mcp_servers.contains_key("mine"));
         assert!(out.tools.exec.enable, "tools not chosen, exec stays");
+        assert_eq!(out.channels["telegram"], json!({ "enabled": true, "token": "t" }));
+        let slack = json!({ "enabled": false, "groupPolicy": "mention", "dm": { "enabled": true, "allowFrom": [] } });
+        assert_eq!(out.channels["slack"], slack, "a default of nanobot opens no door");
         let ws = import_from_nanobot(&path, &current, ImportChoice { models: false, channels: false, mcp: false, tools: false, workspace: true }).unwrap();
         assert!(ws.agents.defaults.workspace.ends_with("workspace") && !ws.agents.defaults.workspace.starts_with('~'));
         let _ = std::fs::remove_dir_all(dir);

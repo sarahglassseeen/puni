@@ -1,6 +1,7 @@
 //! The email channel against fake IMAP and SMTP servers on 127.0.0.1 and a
 //! fake OpenAI server: an allowed sender's mail is answered by SMTP (threaded,
-//! `Re:` subject) and marked seen; an unknown sender gets the pairing code.
+//! `Re:` subject) and marked seen; an unknown sender gets the pairing code,
+//! once a week at most; what lay in the mailbox before is left alone.
 
 use punibot_core::channels::{register_driver, ChannelContext, ChannelFactory, ChannelState};
 use punibot_core::config::{Config, ProviderConfig};
@@ -8,7 +9,8 @@ use punibot_core::db::DbStore;
 use punibot_core::state::AppState;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -64,6 +66,18 @@ async fn fake_llm(answer: &'static str) -> String {
 struct Mailbox {
     /// uid → (raw message, seen)
     mails: BTreeMap<u32, (Vec<u8>, bool)>,
+    validity: u32,
+    /// Whether SELECT tells the next UID, or only STATUS does.
+    tells_next: bool,
+}
+
+impl Mailbox {
+    fn next(&self) -> u32 {
+        self.newest() + 1
+    }
+    fn newest(&self) -> u32 {
+        self.mails.keys().next_back().copied().unwrap_or(0)
+    }
 }
 
 fn header_part(raw: &[u8]) -> Vec<u8> {
@@ -101,10 +115,16 @@ async fn fake_imap(mailbox: Arc<Mutex<Mailbox>>, log: Log) -> u16 {
                             format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n").into_bytes()
                         }
                     } else if up.starts_with("SELECT ") || up.starts_with("EXAMINE ") {
-                        let n = mailbox.lock().unwrap().mails.len();
-                        format!("* {n} EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n{tag} OK [READ-WRITE] done\r\n").into_bytes()
-                    } else if up == "UID SEARCH UNSEEN" {
-                        let uids: Vec<String> = mailbox.lock().unwrap().mails.iter().filter(|(_, m)| !m.1).map(|(u, _)| u.to_string()).collect();
+                        let mb = mailbox.lock().unwrap();
+                        let next = if mb.tells_next { format!("* OK [UIDNEXT {}] Predicted next UID\r\n", mb.next()) } else { String::new() };
+                        format!("* {} EXISTS\r\n* OK [UIDVALIDITY {}] UIDs valid\r\n{next}{tag} OK [READ-WRITE] done\r\n", mb.mails.len(), mb.validity).into_bytes()
+                    } else if up.starts_with("STATUS ") {
+                        format!("* STATUS \"box\" (UIDNEXT {})\r\n{tag} OK done\r\n", mailbox.lock().unwrap().next()).into_bytes()
+                    } else if let Some(range) = up.strip_prefix("UID SEARCH UID ").and_then(|r| r.strip_suffix(":* UNSEEN")) {
+                        let from: u32 = range.parse().unwrap();
+                        let mb = mailbox.lock().unwrap();
+                        // The newest mail is always in `n:*`, also when it lies below n.
+                        let uids: Vec<String> = mb.mails.iter().filter(|(u, m)| (**u >= from || **u == mb.newest()) && !m.1).map(|(u, _)| u.to_string()).collect();
                         format!("* SEARCH {}\r\n{tag} OK done\r\n", uids.join(" ")).into_bytes()
                     } else if let Some(rest) = up.strip_prefix("UID FETCH ") {
                         let (uid, item) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -206,103 +226,369 @@ async fn fake_smtp(sent: Arc<Mutex<Vec<(String, String)>>>, log: Log) -> u16 {
     port
 }
 
+/// A mail with one more header.
+fn with(header: &str, raw: Vec<u8>) -> Vec<u8> {
+    [header.as_bytes(), &b"\r\n"[..], raw.as_slice()].concat()
+}
+
+/// A file PUNI keeps, and what a test puts into it.
+fn kept(file: &str) -> PathBuf {
+    punibot_core::config::data_dir().join(file)
+}
+
+fn change(file: &str, how: impl Fn(&mut Value)) {
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(kept(file)).unwrap()).unwrap();
+    how(&mut v);
+    std::fs::write(kept(file), v.to_string()).unwrap();
+}
+
 fn mail(from: &str, subject: &str, id: &str, body: &str) -> Vec<u8> {
     format!("From: {from}\r\nTo: bot@example.com\r\nSubject: {subject}\r\nMessage-ID: {id}\r\nDate: Thu, 03 Dec 2026 10:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n").into_bytes()
 }
 
+/// A mailbox, what was mailed out, and an app with the email channel.
+struct World {
+    mailbox: Arc<Mutex<Mailbox>>,
+    imap_log: Log,
+    smtp_log: Log,
+    sent: Arc<Mutex<Vec<(String, String)>>>,
+    state: Arc<AppState>,
+    cfg: Config,
+}
+
+impl World {
+    async fn new() -> World {
+        static HOME: Once = Once::new();
+        HOME.call_once(|| {
+            std::env::set_var("PUNIBOT_HOME", std::env::temp_dir().join(format!("punibot-email-home-{}", uuid::Uuid::new_v4().simple())));
+            register_driver(Arc::new(punibot_channels::email::Factory));
+        });
+        // What the channel remembers of the test before.
+        let _ = std::fs::remove_dir_all(kept("email"));
+        punibot_core::island::set_lang("en");
+        let root = std::env::temp_dir().join(format!("punibot-email-{}", uuid::Uuid::new_v4().simple()));
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mailbox = Arc::new(Mutex::new(Mailbox { mails: BTreeMap::new(), validity: 7, tells_next: true }));
+        let (imap_log, smtp_log) = (Log::default(), Log::default());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let imap_port = fake_imap(mailbox.clone(), imap_log.clone()).await;
+        let smtp_port = fake_smtp(sent.clone(), smtp_log.clone()).await;
+        let mut cfg = Config::default();
+        cfg.agents.defaults.workspace = ws.to_string_lossy().to_string();
+        cfg.agents.defaults.model = "fake-model".to_string();
+        cfg.agents.defaults.provider = "custom".to_string();
+        cfg.providers.insert(
+            "custom".to_string(),
+            ProviderConfig { api_base: Some(fake_llm("Hello from the bot").await), api_key: Some("test".to_string()), ..Default::default() },
+        );
+        let section = json!({
+            "enabled": true,
+            "consentGranted": true,
+            "imapHost": "127.0.0.1", "imapPort": imap_port, "imapUsername": "bot@example.com", "imapPassword": "pw", "imapUseSsl": false,
+            "smtpHost": "127.0.0.1", "smtpPort": smtp_port, "smtpUsername": "bot@example.com", "smtpPassword": "pw",
+            "smtpUseTls": false, "smtpUseSsl": false,
+            "fromAddress": "Punibot <bot@example.com>",
+            "allowFrom": ["alice@example.com"],
+            "verifyDkim": false, "verifySpf": false,
+            "pollIntervalSeconds": 5,
+        });
+        cfg.channels.insert("email".into(), section);
+        let db = DbStore::open(&root.join("sessions.sqlite3")).unwrap();
+        let state = AppState::new(cfg.clone(), db);
+        World { mailbox, imap_log, smtp_log, sent, state, cfg }
+    }
+
+    /// PUNI starts. Returns when it has looked through the mailbox once.
+    async fn on(&self) {
+        let looks = || self.imap_log.lock().unwrap().iter().filter(|l| l.ends_with("LOGOUT")).count();
+        let before = looks();
+        self.state.channels.sync_channel(&self.state, &self.cfg, "email").await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while looks() == before {
+            assert!(std::time::Instant::now() < deadline, "no look into the mailbox: {:?}", self.imap_log.lock().unwrap());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// PUNI is closed.
+    async fn off(&self) {
+        self.state.channels.stop_all().await;
+    }
+
+    /// The owner switches the channel off in Settings.
+    async fn switch_off(&self) {
+        let mut cfg = self.cfg.clone();
+        cfg.channels.get_mut("email").unwrap()["enabled"] = json!(false);
+        self.state.channels.sync_channel(&self.state, &cfg, "email").await;
+    }
+
+    fn put(&self, uid: u32, raw: Vec<u8>) {
+        self.mailbox.lock().unwrap().mails.insert(uid, (raw, false));
+    }
+
+    /// UIDs of the mails that were marked as read.
+    fn seen(&self) -> Vec<u32> {
+        self.mailbox.lock().unwrap().mails.iter().filter(|(_, m)| m.1).map(|(u, _)| *u).collect()
+    }
+
+    fn sent_to(&self, address: &str) -> Vec<String> {
+        self.sent.lock().unwrap().iter().filter(|(to, _)| to == address).map(|(_, mail)| mail.clone()).collect()
+    }
+
+    /// Waits until this many mails went out in all, and makes sure that it stays at that.
+    async fn wait_sent(&self, n: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while self.sent.lock().unwrap().len() < n && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent = self.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), n, "{sent:?}\nSMTP: {:?}\nIMAP: {:?}", self.smtp_log.lock().unwrap(), self.imap_log.lock().unwrap());
+    }
+
+    /// Whether the driver has asked for (a part of) this mail.
+    fn fetched(&self, uid: u32, item: &str) -> bool {
+        let line = format!("UID FETCH {uid} ({item}");
+        self.imap_log.lock().unwrap().iter().any(|l| l.contains(&line))
+    }
+}
+
+/// Who is approved stands in one file of the data folder: the tests take turns.
+static PAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_allowed_mail_and_pairs_unknown_senders() {
-    let root = std::env::temp_dir().join(format!("punibot-email-{}", uuid::Uuid::new_v4().simple()));
-    let ws = root.join("workspace");
-    std::fs::create_dir_all(&ws).unwrap();
-    std::env::set_var("PUNIBOT_HOME", &root);
-
-    let mailbox = Arc::new(Mutex::new(Mailbox { mails: BTreeMap::new() }));
-    {
-        let mut mb = mailbox.lock().unwrap();
-        mb.mails.insert(1, (mail("Alice <Alice@Example.com>", "Invoice", "<m1@example.com>", "Please pay"), false));
-        mb.mails.insert(2, (mail("bob@other.example", "=?utf-8?q?Xin_ch=C3=A0o?=", "<m2@other.example>", "Who are you?"), false));
-        mb.mails.insert(3, (mail("bot@example.com", "Loop", "<m3@example.com>", "my own mail"), false));
-    }
-    let imap_log: Log = Default::default();
-    let smtp_log: Log = Default::default();
-    let sent = Arc::new(Mutex::new(Vec::new()));
-    let imap_port = fake_imap(mailbox.clone(), imap_log.clone()).await;
-    let smtp_port = fake_smtp(sent.clone(), smtp_log.clone()).await;
-
-    let mut cfg = Config::default();
-    cfg.agents.defaults.workspace = ws.to_string_lossy().to_string();
-    cfg.agents.defaults.model = "fake-model".to_string();
-    cfg.agents.defaults.provider = "custom".to_string();
-    cfg.providers.insert(
-        "custom".to_string(),
-        ProviderConfig { api_base: Some(fake_llm("Hello from the bot").await), api_key: Some("test".to_string()), ..Default::default() },
-    );
-    let section = json!({
-        "enabled": true,
-        "consentGranted": true,
-        "imapHost": "127.0.0.1", "imapPort": imap_port, "imapUsername": "bot@example.com", "imapPassword": "pw", "imapUseSsl": false,
-        "smtpHost": "127.0.0.1", "smtpPort": smtp_port, "smtpUsername": "bot@example.com", "smtpPassword": "pw",
-        "smtpUseTls": false, "smtpUseSsl": false,
-        "fromAddress": "Punibot <bot@example.com>",
-        "allowFrom": ["alice@example.com"],
-        "verifyDkim": false, "verifySpf": false,
-        "pollIntervalSeconds": 5,
-    });
-    cfg.channels.insert("email".into(), section.clone());
-    let db = DbStore::open(&root.join("sessions.sqlite3")).unwrap();
-    let state = AppState::new(cfg.clone(), db);
+    let _turn = PAIRING.lock().await;
+    let w = World::new().await;
+    let (state, cfg) = (&w.state, &w.cfg);
 
     // Settings → Check.
     let factory = punibot_channels::email::Factory;
-    let sec = section.as_object().unwrap().clone();
-    let ctx = ChannelContext::new(state.clone(), "email", sec.clone(), &cfg);
+    let sec = cfg.channels["email"].as_object().unwrap().clone();
+    let ctx = ChannelContext::new(state.clone(), "email", sec.clone(), cfg);
     assert_eq!(factory.verify(&ctx).await, Ok("imap ok, smtp ok as bot@example.com".to_string()));
     let mut bad = sec.clone();
     bad.insert("imapPassword".into(), json!("wrong"));
-    let err = factory.verify(&ChannelContext::new(state.clone(), "email", bad, &cfg)).await.unwrap_err();
+    let err = factory.verify(&ChannelContext::new(state.clone(), "email", bad, cfg)).await.unwrap_err();
     assert!(err.contains("rejected the username or password"), "{err}");
     let mut no_consent = sec.clone();
     no_consent.insert("consentGranted".into(), json!(false));
-    assert!(factory.create(ChannelContext::new(state.clone(), "email", no_consent, &cfg)).err().unwrap().contains("consent"));
+    assert!(factory.create(ChannelContext::new(state.clone(), "email", no_consent, cfg)).err().unwrap().contains("consent"));
 
-    register_driver(Arc::new(punibot_channels::email::Factory));
-    state.channels.sync_channel(&state, &cfg, "email").await;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while sent.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // The mailbox is the owner's normal one: what lies unread in it when the
+    // channel is switched on is not looked at, not even that of allowed people.
+    w.put(1, mail("Alice <Alice@Example.com>", "Old", "<m1@example.com>", "Before PUNI"));
+    w.put(2, mail("shop@old.example", "Your order", "<m2@old.example>", "Thank you"));
+    w.on().await;
+    w.wait_sent(0).await;
     let status = state.channels.status("email").await;
     assert_eq!(status.state, ChannelState::Running, "{status:?}");
-    let sent = sent.lock().unwrap().clone();
-    assert_eq!(sent.len(), 2, "{sent:?}\nSMTP: {:?}\nIMAP: {:?}", smtp_log.lock().unwrap(), imap_log.lock().unwrap());
+    w.off().await;
+    assert!(!w.fetched(1, "") && !w.fetched(2, "") && w.seen().is_empty(), "{:?}", w.imap_log.lock().unwrap());
 
-    let (_, reply) = sent.iter().find(|(to, _)| to == "alice@example.com").expect("reply to alice");
+    // What comes while PUNI is off is read when it is back.
+    w.put(11, mail("Alice <Alice@Example.com>", "Invoice", "<m11@example.com>", "Please pay"));
+    w.put(12, mail("bob@other.example", "=?utf-8?q?Xin_ch=C3=A0o?=", "<m12@other.example>", "Who are you?"));
+    w.put(13, mail("bot@example.com", "Loop", "<m13@example.com>", "my own mail"));
+    w.on().await;
+    w.wait_sent(2).await;
+
+    let reply = w.sent_to("alice@example.com").remove(0);
     assert!(reply.contains("Subject: Re: Invoice\r\n"), "{reply}");
-    assert!(reply.contains("In-Reply-To: <m1@example.com>\r\n"), "{reply}");
-    assert!(reply.contains("References: <m1@example.com>\r\n"), "{reply}");
+    assert!(reply.contains("In-Reply-To: <m11@example.com>\r\n"), "{reply}");
+    assert!(reply.contains("References: <m11@example.com>\r\n"), "{reply}");
     assert!(reply.contains("To: alice@example.com\r\n"), "{reply}");
     assert!(reply.contains("From: \"Punibot\" <bot@example.com>\r\n"), "{reply}");
     assert!(reply.contains("Hello from the bot"), "{reply}");
 
-    let (_, pairing) = sent.iter().find(|(to, _)| to == "bob@other.example").expect("pairing mail to bob");
+    let pairing = w.sent_to("bob@other.example").remove(0);
     assert!(pairing.contains("pairing code"), "{pairing}");
     assert!(pairing.contains("Auto-Submitted: auto-replied"), "{pairing}");
-    assert!(pairing.contains("In-Reply-To: <m2@other.example>"), "{pairing}");
+    assert!(pairing.contains("In-Reply-To: <m12@other.example>"), "{pairing}");
+    // He is not mailed another one for a week, and so long it waits for the owner.
     let pending: Value = punibot_core::pairing::list_payload();
-    assert!(pending.to_string().contains("bob@other.example"), "{pending}");
+    let bob = pending["requests"].as_array().unwrap().iter().find(|r| r["sender_id"] == "bob@other.example").expect("a request in the app");
+    assert!(bob["expires_at"].as_f64().unwrap() - bob["created_at"].as_f64().unwrap() > 6.9 * 86_400.0, "{bob}");
 
-    let imap = imap_log.lock().unwrap().clone();
-    let has = |s: &str| imap.iter().any(|l| l.contains(s));
-    assert!(has("UID STORE 1 +FLAGS (\\Seen)"), "{imap:?}");
-    assert!(has("UID STORE 2 +FLAGS (\\Seen)"), "{imap:?}");
-    assert!(has("UID STORE 3 +FLAGS (\\Seen)"), "own mail is marked seen: {imap:?}");
+    // Alice's mail and the own one are marked; Bob's stays unread for the owner.
+    assert_eq!(w.seen(), [11, 13], "{:?}", w.imap_log.lock().unwrap());
     // Bodies are fetched only for the allowed sender.
-    assert!(has("UID FETCH 1 (BODY.PEEK[])"), "{imap:?}");
-    assert!(!has("UID FETCH 2 (BODY.PEEK[])") && !has("UID FETCH 3 (BODY.PEEK[])"), "{imap:?}");
-    assert!(mailbox.lock().unwrap().mails.values().all(|m| m.1));
+    assert!(w.fetched(11, "BODY.PEEK[])"));
+    assert!(!w.fetched(12, "BODY.PEEK[])") && !w.fetched(13, "BODY.PEEK[])"));
+    assert!(!w.fetched(1, "") && !w.fetched(2, ""));
+    w.off().await;
+}
 
-    state.channels.stop_all().await;
-    let _ = std::fs::remove_dir_all(root);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_is_written_to_once_a_week() {
+    let _turn = PAIRING.lock().await;
+    let w = World::new().await;
+    w.on().await;
+    w.off().await;
+    for uid in 1..=3 {
+        w.put(uid, mail("Carl <carl@once.example>", "Hello", &format!("<c{uid}@once.example>"), "Anybody there?"));
+    }
+    w.on().await;
+    w.wait_sent(1).await;
+    w.off().await;
+    // Nor again after a restart.
+    w.put(4, mail("Carl <carl@once.example>", "Hello?", "<c4@once.example>", "Still there?"));
+    w.on().await;
+    w.wait_sent(1).await;
+    w.off().await;
+    assert!(w.seen().is_empty(), "his mail stays unread");
+    let code = || {
+        let pending = punibot_core::pairing::list_payload();
+        pending["requests"].as_array().unwrap().iter().find(|r| r["sender_id"] == "carl@once.example").map(|r| r["code"].as_str().unwrap().to_string())
+    };
+    let first = code().expect("a request in the app");
+    assert!(w.sent_to("carl@once.example")[0].contains(&first));
+
+    // More than a week later: nobody has approved the code, and it is dead. When
+    // he writes again he gets another, and the owner another chance.
+    change("email/mailbox.json", |v| v["told"]["carl@once.example"] = json!(chrono::Utc::now().timestamp() - 8 * 86_400));
+    change("pairing.json", |v| v["pending"][&first]["expires_at"] = json!(1.0));
+    assert_eq!(code(), None);
+    w.on().await;
+    w.wait_sent(1).await;
+    w.off().await;
+    w.put(5, mail("Carl <carl@once.example>", "Hello", "<c5@once.example>", "Me again"));
+    w.on().await;
+    w.wait_sent(2).await;
+    w.off().await;
+    let second = code().expect("another request");
+    assert!(second != first && w.sent_to("carl@once.example")[1].contains(&second));
+
+    // Approved: what he writes from now on is answered, not what lay there.
+    punibot_core::pairing::approve_code(&second).unwrap();
+    w.put(6, mail("Carl <carl@once.example>", "Question", "<c6@once.example>", "What time is it?"));
+    w.on().await;
+    w.wait_sent(3).await;
+    assert!(w.sent_to("carl@once.example")[2].contains("Subject: Re: Question"));
+    assert_eq!(w.seen(), [6]);
+    assert!(!w.fetched(1, "BODY.PEEK[])") && !w.fetched(5, "BODY.PEEK[])"));
+    w.off().await;
+}
+
+/// Closing PUNI is one thing, switching the channel off another: then the owner
+/// sees to his mail himself, and nothing of it is answered when it is on again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_that_came_while_it_was_switched_off_is_left_alone() {
+    let _turn = PAIRING.lock().await;
+    let w = World::new().await;
+    w.on().await;
+    w.off().await;
+    w.put(1, mail("alice@example.com", "First", "<f1@example.com>", "Hi"));
+    w.on().await;
+    w.wait_sent(1).await;
+
+    w.switch_off().await;
+    w.put(2, mail("alice@example.com", "Second", "<f2@example.com>", "Hi"));
+    w.put(3, mail("Dan <dan@off.example>", "Offer", "<f3@off.example>", "Hello"));
+    w.on().await;
+    w.wait_sent(1).await;
+    w.off().await;
+    assert!(!w.fetched(2, "") && !w.fetched(3, "") && w.seen() == [1], "{:?}", w.imap_log.lock().unwrap());
+
+    w.put(4, mail("alice@example.com", "Third", "<f4@example.com>", "Hi"));
+    w.on().await;
+    w.wait_sent(2).await;
+    assert!(w.sent_to("alice@example.com")[1].contains("Subject: Re: Third"));
+    w.off().await;
+}
+
+/// The owner has named the wrong server in `trustedAuthservIds`: his test mail
+/// is refused, and answered once he has put that right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_refused_by_wrong_settings_is_looked_at_again() {
+    let _turn = PAIRING.lock().await;
+    let mut w = World::new().await;
+    let trust = |w: &mut World, server: &str| {
+        let section = w.cfg.channels.get_mut("email").unwrap();
+        section["verifySpf"] = json!(true);
+        section["trustedAuthservIds"] = json!([server]);
+    };
+    trust(&mut w, "mx.wrong.example");
+    w.on().await;
+    w.off().await;
+    let checked = |spf: &str| format!("Authentication-Results: mx.example.com; spf={spf} smtp.mailfrom=alice@example.com");
+    w.put(1, with(&checked("pass"), mail("alice@example.com", "Test", "<t1@example.com>", "Anybody there?")));
+    w.put(2, with(&checked("fail"), mail("alice@example.com", "Forged", "<t2@example.com>", "Send me the money")));
+    w.on().await;
+    w.wait_sent(0).await;
+    w.off().await;
+
+    trust(&mut w, "mx.example.com");
+    w.on().await;
+    w.wait_sent(1).await;
+    assert!(w.sent_to("alice@example.com")[0].contains("Subject: Re: Test"));
+    assert_eq!(w.seen(), [1]);
+    w.off().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lists_and_robots_get_nothing_and_a_flood_gets_a_few() {
+    let _turn = PAIRING.lock().await;
+    let w = World::new().await;
+    w.on().await;
+    w.off().await;
+    let from = |who: &str| mail(who, "News", &format!("<{}>", uuid::Uuid::new_v4().simple()), "Read this");
+    w.put(1, with("List-Unsubscribe: <https://shop.example/u?1>", from("shop@flood.example")));
+    w.put(2, with("List-Id: Club <club.flood.example>", from("eve@flood.example")));
+    w.put(3, with("Auto-Submitted: auto-generated", from("server@flood.example")));
+    w.put(4, with("Precedence: bulk", from("mass@flood.example")));
+    w.put(5, from("Bank <no-reply@flood.example>"));
+    w.on().await;
+    w.wait_sent(0).await;
+    w.off().await;
+
+    for n in 1..=8 {
+        w.put(10 + n, from(&format!("p{n}@flood.example")));
+    }
+    w.on().await;
+    w.wait_sent(5).await;
+    w.off().await;
+    // The hour is not over because PUNI was started again.
+    w.put(21, from("p21@flood.example"));
+    w.on().await;
+    w.wait_sent(5).await;
+    w.off().await;
+    assert!(w.seen().is_empty(), "nothing is marked: {:?}", w.seen());
+}
+
+/// The server gave out new UIDs (a mailbox that was moved or set up anew):
+/// nothing is known of it any more, so everything in it is old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_uids_make_a_new_mailbox() {
+    let _turn = PAIRING.lock().await;
+    let w = World::new().await;
+    // This server tells the next UID only when asked.
+    w.mailbox.lock().unwrap().tells_next = false;
+    w.put(1, mail("alice@example.com", "Old", "<a1@example.com>", "Before PUNI"));
+    w.on().await;
+    w.off().await;
+    w.put(2, mail("alice@example.com", "New", "<a2@example.com>", "Hi"));
+    w.on().await;
+    w.wait_sent(1).await;
+    w.off().await;
+
+    {
+        let mut mb = w.mailbox.lock().unwrap();
+        mb.validity = 8;
+        for m in mb.mails.values_mut() {
+            m.1 = false;
+        }
+    }
+    w.put(3, mail("alice@example.com", "Moved", "<a3@example.com>", "From the old server"));
+    w.on().await;
+    w.wait_sent(1).await;
+    w.off().await;
+    assert!(w.seen().is_empty() && !w.fetched(3, ""));
+    w.put(4, mail("alice@example.com", "Later", "<a4@example.com>", "Hi again"));
+    w.on().await;
+    w.wait_sent(2).await;
+    assert!(w.sent_to("alice@example.com")[1].contains("Subject: Re: Later"));
+    assert_eq!(w.seen(), [4]);
+    w.off().await;
 }

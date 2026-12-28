@@ -166,9 +166,11 @@ fn json_string(s: &str, out: &mut String) -> usize {
 }
 
 /// JSON with line breaks, in its own order and with its numbers as they are.
-/// What fits into one line stays in one. `None`: it is no JSON.
+/// What fits into one line stays in one. `None`: it is no JSON, or one that
+/// would only be blanks (every bracket inside brackets stands further in).
 pub fn pretty_json(raw: &str) -> Option<String> {
     const LINE: usize = 100;
+    const MOST: (usize, usize) = (60, 64 << 20);
     let raw = raw.trim();
     serde_json::from_str::<serde::de::IgnoredAny>(raw).ok()?;
     let b = raw.as_bytes();
@@ -202,6 +204,9 @@ pub fn pretty_json(raw: &str) -> Option<String> {
         (0..depth).for_each(|_| out.push_str("  "));
     };
     while i < b.len() {
+        if depth > MOST.0 || out.len() > MOST.1 {
+            return None;
+        }
         match b[i] {
             b'"' => {
                 i += json_string(&raw[i..], &mut out);
@@ -682,6 +687,9 @@ mod tests {
         assert_eq!(pretty_json("[1, 2]").as_deref(), Some("[1, 2]"));
         assert_eq!(pretty_json(" \"x\" ").as_deref(), Some("\"x\""));
         assert!(pretty_json("{\"a\":1} x").is_none() && pretty_json("<html>").is_none());
+        let nested = |deep: usize| format!("{}\"{}\"{}", "[".repeat(deep), "x".repeat(120), "]".repeat(deep));
+        assert!(pretty_json(&nested(30)).unwrap().contains(&format!("\n{}\"xxx", "  ".repeat(30))));
+        assert!(pretty_json(&nested(20_000)).is_none() && pretty_json(&"[".repeat(20_000)).is_none());
         // Half an escape at the end of a string is left alone.
         assert_eq!(pretty_json(r#"["\\u12","\ud83d"]"#).map(|p| p.contains("\\\\u12")), None.or(pretty_json(r#"["\\u12"]"#).map(|p| p.contains("\\\\u12"))));
     }

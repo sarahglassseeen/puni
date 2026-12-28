@@ -989,9 +989,20 @@ impl McpRuntimeManager {
     }
 
     async fn connect(self: &Arc<Self>, name: &str) {
-        let lock = self.lock_for(name);
-        let _g = lock.lock().await;
-        self.connect_locked(name).await;
+        let held = self.lock_for(name).lock_owned().await;
+        self.connect_held(name, held).await;
+    }
+
+    /// Connects in a task of its own. Who waits for it may go away (the user
+    /// presses Stop during a call that had to connect again), and a server left
+    /// half-way would stay "connecting" for good.
+    async fn connect_held(self: &Arc<Self>, name: &str, held: tokio::sync::OwnedMutexGuard<()>) {
+        let (me, name) = (self.clone(), name.to_string());
+        let task = tokio::spawn(async move {
+            let _held = held;
+            me.connect_locked(&name).await;
+        });
+        let _ = task.await;
     }
 
     async fn connect_locked(self: &Arc<Self>, name: &str) {
@@ -1183,8 +1194,7 @@ impl McpRuntimeManager {
     /// A usable client for `name`, reconnecting when the current one is
     /// closed or is the `stale` one a failed call just used.
     async fn ensure_client(self: &Arc<Self>, name: &str, stale: Option<&Arc<Client>>) -> Result<Arc<Client>, String> {
-        let lock = self.lock_for(name);
-        let _g = lock.lock().await;
+        let held = self.lock_for(name).lock_owned().await;
         {
             let guard = self.servers.read().await;
             let s = guard.get(name).ok_or_else(|| format!("MCP server '{name}' is not configured"))?;
@@ -1197,7 +1207,7 @@ impl McpRuntimeManager {
                 return Err(format!("MCP server '{name}' needs you to sign in (Settings → MCP)"));
             }
         }
-        self.connect_locked(name).await;
+        self.connect_held(name, held).await;
         let guard = self.servers.read().await;
         let s = guard.get(name).ok_or_else(|| format!("MCP server '{name}' is not configured"))?;
         match &s.client {

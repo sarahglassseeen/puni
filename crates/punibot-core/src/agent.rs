@@ -36,6 +36,14 @@ use crate::workspaces::remember_project;
 const SUBAGENT_WAIT: Duration = Duration::from_secs(300);
 /// Checkpoints that may fail in a row before the turn stops asking for them.
 const MAX_COMPACT_FAILURES: u32 = 3;
+/// What the next turn hears of one that was stopped.
+const STOPPED: &str = "The user stopped the previous turn before it was finished. Do not simply go on with it: see what they want now.";
+/// The same where an answer stands above that breaks off.
+const STOPPED_ANSWER: &str = "The user stopped you here: the answer above breaks off in the middle. Do not simply go on with it: see what they want now. When they ask for the rest, go on exactly where it breaks off, without saying again what is there.";
+/// ... because the request for it failed.
+const FAILED_ANSWER: &str = "The request failed here: the answer above breaks off in the middle. When the user asks for the rest, go on exactly where it breaks off, without saying again what is there.";
+/// ... which had got stuck.
+const STUCK_ANSWER: &str = "The answer above got stuck repeating its last passage and was broken off; the repeats are left out here. See what the user wants now. When they ask for the rest, go on with what comes next, without that passage.";
 
 /// Where an input came from. Only `User` inputs are drawn as user bubbles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +91,12 @@ pub struct TurnInput {
     /// Told how the turn that read this input ended. Dropped without a word
     /// when Stop throws the input away.
     pub ended: Option<mpsc::UnboundedSender<TurnResult>>,
+    /// The report of a command or a helper: when that began (ms since the
+    /// epoch, 0: not known).
+    pub began_ms: i64,
+    /// Given with `/goal` while a turn ran ([`register`] says so): the user
+    /// wants it recorded as a goal, and the text no longer shows it.
+    pub starts_goal: bool,
 }
 
 impl TurnInput {
@@ -97,6 +111,8 @@ impl TurnInput {
             owner: String::new(),
             spoken: false,
             ended: None,
+            began_ms: 0,
+            starts_goal: false,
         }
     }
 
@@ -111,7 +127,15 @@ impl TurnInput {
             owner: String::new(),
             spoken: false,
             ended: None,
+            began_ms: 0,
+            starts_goal: false,
         }
+    }
+
+    /// The message as the user typed it, to show it while it waits and to give
+    /// it back when he wants to change it.
+    pub fn as_typed(&self) -> String {
+        if self.starts_goal { format!("/goal {}", self.text) } else { self.text.clone() }
     }
 
     fn model_content(&self) -> String {
@@ -193,6 +217,7 @@ async fn register(state: &Arc<AppState>, req: &TurnRequest) -> Option<watch::Rec
     let mut active = state.active_turns.write().await;
     if active.contains_key(&req.chat_id) {
         if let Some(input) = &req.input {
+            let input = TurnInput { starts_goal: input.starts_goal || req.goal_start_requested, ..input.clone() };
             state.pending.lock().unwrap().entry(req.chat_id.clone()).or_default().push(input.clone());
             drop(active);
             state.pending_notify.notify_waiters();
@@ -200,7 +225,7 @@ async fn register(state: &Arc<AppState>, req: &TurnRequest) -> Option<watch::Rec
                 state
                     .send_to_chat(
                         &req.chat_id,
-                        &json!({ "event": "input_queued", "chat_id": req.chat_id, "input_id": input.input_id, "text": input.text }),
+                        &json!({ "event": "input_queued", "chat_id": req.chat_id, "input_id": input.input_id, "text": input.as_typed() }),
                     )
                     .await;
             }
@@ -263,9 +288,9 @@ fn take_waited(chat_id: &str) -> Duration {
 }
 
 /// Takes a message of the user back before the running turn has read it
-/// (to change it, or not to send it at all): its text, or `None` when the
-/// turn read it already.
-pub fn unqueue(state: &AppState, chat_id: &str, input_id: &str) -> Option<String> {
+/// (to change it, or not to send it at all). `None` when the turn read it
+/// already.
+pub fn unqueue(state: &AppState, chat_id: &str, input_id: &str) -> Option<TurnInput> {
     let mut pending = state.pending.lock().unwrap();
     let queue = pending.get_mut(chat_id)?;
     let at = queue.iter().position(|i| i.input_id == input_id && i.origin == InputOrigin::User)?;
@@ -273,11 +298,63 @@ pub fn unqueue(state: &AppState, chat_id: &str, input_id: &str) -> Option<String
     if queue.is_empty() {
         pending.remove(chat_id);
     }
-    Some(input.text)
+    Some(input)
 }
 
 fn take_pending(state: &AppState, chat_id: &str) -> Vec<TurnInput> {
     state.pending.lock().unwrap().remove(chat_id).unwrap_or_default()
+}
+
+/// Stop throws away what the queue holds besides the user's own messages. How a
+/// command or a helper has ended is told with his next message all the same:
+/// it was promised, and it cannot be asked for again.
+pub(crate) fn keep_reports(state: &AppState, session_key: &str, dropped: Vec<TurnInput>) {
+    for i in dropped.into_iter().filter(|i| matches!(i.origin, InputOrigin::Command | InputOrigin::Subagent)) {
+        state.add_note_of(session_key, i.model_text.unwrap_or(i.text), i.began_ms);
+    }
+}
+
+/// Edited files whose check waits for a command of the model's own that still
+/// runs in the background and looks at them ([`Turn::running_check`]).
+#[derive(Debug, Clone)]
+pub struct LeftCheck {
+    /// The session of the command.
+    id: String,
+    command: String,
+    cwd: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+/// Takes those of a chat for which `f` holds.
+fn take_left(state: &AppState, session_key: &str, f: impl Fn(&LeftCheck) -> bool) -> Vec<LeftCheck> {
+    let mut all = state.left_checks.lock().unwrap();
+    let Some(left) = all.get_mut(session_key) else { return Vec::new() };
+    let (taken, rest): (Vec<LeftCheck>, Vec<LeftCheck>) = std::mem::take(left).into_iter().partition(|l| f(l));
+    if rest.is_empty() {
+        all.remove(session_key);
+    } else {
+        *left = rest;
+    }
+    taken
+}
+
+/// ... and those whose command is over although nobody has read its report as
+/// a message.
+async fn take_left_over(state: &AppState, session_key: &str) -> Vec<LeftCheck> {
+    let ids: Vec<String> = state.left_checks.lock().unwrap().get(session_key).into_iter().flatten().map(|l| l.id.clone()).collect();
+    let mut over = Vec::new();
+    for id in ids {
+        if !state.exec_sessions.works(&id).await {
+            over.push(id);
+        }
+    }
+    if over.is_empty() { Vec::new() } else { take_left(state, session_key, |l| over.contains(&l.id)) }
+}
+
+/// The commands `ids` say nothing in this chat any more: nor is there anything
+/// to check behind them.
+pub(crate) fn forget_left_checks(state: &AppState, session_key: &str, ids: &[String]) {
+    take_left(state, session_key, |l| ids.contains(&l.id));
 }
 
 fn has_pending(state: &AppState, chat_id: &str) -> bool {
@@ -395,6 +472,11 @@ fn usage_json(u: &LlmUsage) -> Value {
     })
 }
 
+/// Said below an answer whose request failed in the middle of it.
+fn breaks_off_here() -> String {
+    say!("The answer breaks off here: the rest could not be fetched", "Câu trả lời bị cắt ngang ở đây: PUNI không lấy được phần còn lại")
+}
+
 /// Publishes streamed answer text, and the moods between it, in their order.
 async fn emit_pieces(em: &Emitter, stream_id: &str, pieces: Vec<crate::mood::Piece>) {
     use crate::mood::{Cue, Piece};
@@ -407,6 +489,61 @@ async fn emit_pieces(em: &Emitter, stream_id: &str, pieces: Vec<crate::mood::Pie
             Piece::Cue(Cue::Speak) => json!({ "event": "speak" }),
         };
         em.emit(ev, false).await;
+    }
+}
+
+/// What of a reply is on the screen while it arrives.
+#[derive(Default)]
+struct OnScreen {
+    text: String,
+    /// The thoughts of the try that runs.
+    thoughts: String,
+    /// The words are those of a try that was given up; this is what the next one
+    /// has said by now. They stay until it says something else than they do: when
+    /// it never does, they are all there is.
+    anew: Option<String>,
+}
+
+impl OnScreen {
+    async fn show(&mut self, em: &Emitter, stream_id: &str, pieces: Vec<crate::mood::Piece>) {
+        for p in pieces {
+            if let crate::mood::Piece::Text(t) = &p {
+                if let Some(new) = &mut self.anew {
+                    new.push_str(t);
+                    if !self.text.starts_with(new.as_str()) {
+                        self.replace_old(em, stream_id).await;
+                    }
+                    continue;
+                }
+                self.text.push_str(t);
+            }
+            emit_pieces(em, stream_id, vec![p]).await;
+        }
+    }
+
+    /// The words of the try that runs take the place of the old ones, or go on
+    /// behind them when they began the same.
+    async fn replace_old(&mut self, em: &Emitter, stream_id: &str) {
+        let Some(new) = self.anew.take() else { return };
+        let more = match new.strip_prefix(self.text.as_str()) {
+            Some(more) => more.to_string(),
+            None => {
+                em.emit(json!({ "event": "stream_reset", "stream_ids": [stream_id] }), false).await;
+                new.clone()
+            }
+        };
+        self.text = new;
+        if !more.is_empty() {
+            emit_pieces(em, stream_id, vec![crate::mood::Piece::Text(more)]).await;
+        }
+    }
+
+    /// The try is given up: its thoughts go now, its words when others come.
+    async fn give_up(&mut self, em: &Emitter, r_stream_id: &str) {
+        self.anew = (!self.text.is_empty()).then(String::new);
+        if !std::mem::take(&mut self.thoughts).is_empty() {
+            em.emit(json!({ "event": "stream_reset", "stream_ids": [r_stream_id] }), false).await;
+        }
     }
 }
 
@@ -470,7 +607,56 @@ pub fn run_turn(
     req: TurnRequest,
     cancel_rx: watch::Receiver<bool>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TurnResult> + Send>> {
-    Box::pin(run_turn_inner(state, req, cancel_rx))
+    let place = Place { state: state.clone(), chat_id: req.chat_id.clone(), turn_id: req.turn_id.clone(), given_back: false };
+    Box::pin(async move {
+        let result = run_turn_inner(state, req, cancel_rx).await;
+        place.given_back();
+        result
+    })
+}
+
+/// The chat of a turn, which `finish` gives free. A turn that is dropped before
+/// (whoever waited for it was ended) would leave the chat busy for good: every
+/// later message would only be queued.
+struct Place {
+    state: Arc<AppState>,
+    chat_id: String,
+    turn_id: String,
+    given_back: bool,
+}
+
+impl Place {
+    /// `finish` has run: there is nothing left to do.
+    fn given_back(mut self) {
+        self.given_back = true;
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if self.given_back {
+            return;
+        }
+        let (state, chat_id, turn_id) = (self.state.clone(), std::mem::take(&mut self.chat_id), std::mem::take(&mut self.turn_id));
+        let free = move |active: &mut std::collections::HashMap<String, ActiveTurn>| {
+            if active.get(&chat_id).is_some_and(|a| a.turn_id == turn_id) {
+                active.remove(&chat_id);
+                let idle = json!({ "event": "goal_status", "chat_id": chat_id, "turn_id": turn_id, "status": "idle" });
+                let _ = state.events.send(crate::events::BusEvent { chat_id: Some(chat_id.clone()), payload: idle });
+            }
+        };
+        if let Ok(mut active) = self.state.active_turns.try_write() {
+            free(&mut *active);
+            return;
+        }
+        let state = self.state.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let mut active = state.active_turns.write().await;
+                free(&mut *active);
+            });
+        }
+    }
 }
 
 /// What the owner himself said last in each chat, as far as this run of PUNI
@@ -527,6 +713,8 @@ struct Turn {
     face: bool,
     /// The user is there and can answer questions.
     can_ask: bool,
+    /// ... but has let one run out (`turn_tools::Host::is_away`).
+    away: bool,
     /// The user wrote during this turn, whoever started it.
     joined: bool,
     /// The newest message of the user was spoken.
@@ -580,10 +768,21 @@ struct Turn {
     rejected: Vec<String>,
     /// The words of a request that ended before its reply did, if some of them
     /// are on the screen.
-    unfinished: Option<String>,
+    unfinished: Option<Unfinished>,
+    /// The conversation says already where this turn was stopped.
+    stop_told: bool,
     /// Tools not offered with every request: found with `tool_search`, called
     /// by name or through `call_tool` (`tools::offer`).
     deferred: Vec<Value>,
+}
+
+/// Words whose reply never came to its end.
+struct Unfinished {
+    stream_id: String,
+    text: String,
+    /// The model that wrote them and its thoughts before them, where it wants
+    /// those back.
+    thoughts: Option<(String, String)>,
 }
 
 /// A question to the model that the user does not see. The answer may be "OK":
@@ -716,15 +915,33 @@ impl Turn {
         self.brief.is_none() && (self.state.subagents.running_for_session(&self.req.session_key).await > 0 || self.state.exec_sessions.working_for(&self.req.session_key).await)
     }
 
+    /// The user goes on after he has stopped a turn: the commands it left
+    /// running tell of their end again, as the model was promised. It hears
+    /// which ones there are, or the report of an old build would send it back
+    /// to the work he stopped.
+    async fn wake_held(&mut self) {
+        let held = self.state.exec_sessions.wake_held(&self.req.session_key).await;
+        if held.is_empty() {
+            return;
+        }
+        let list: Vec<String> = held.iter().map(|(id, c)| format!("- `{}` (session_id {id})", c.lines().next().unwrap_or("").chars().take(200).collect::<String>())).collect();
+        self.tell(&format!("When the user stopped you these commands went on, and they still run. You get a message when one ends. Whether it is still wanted depends on what the user says now; exec_session with terminate=true ends one.\n{}", list.join("\n"))).await;
+    }
+
     /// Records an input in the history and adds it to the request.
     async fn accept(&mut self, input: &TurnInput) {
         if input.origin == InputOrigin::User && self.brief.is_none() {
+            self.wake_held().await;
             self.joined = true;
+            self.away = false;
             self.spoken = input.spoken;
             self.can_ask = self.req.session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
         }
         self.waiting.extend(input.ended.clone());
         self.hear(input);
+        // The message and its event have the same time: by that the one is found
+        // for the other when the user writes it anew.
+        let at = now_ms();
         match input.origin {
             InputOrigin::User | InputOrigin::Cron | InputOrigin::Trigger | InputOrigin::Heartbeat | InputOrigin::Session => {
                 let last = std::mem::replace(&mut self.asked, input.text.clone());
@@ -738,6 +955,7 @@ impl Turn {
                     "turn_phase": "user",
                     "input_id": input.input_id,
                     "origin": input.origin.as_str(),
+                    "created_at_ms": at,
                 });
                 if !input.media_urls.is_empty() {
                     ev["media_urls"] = Value::Array(input.media_urls.clone());
@@ -746,12 +964,17 @@ impl Turn {
             }
             InputOrigin::Subagent | InputOrigin::Command => self.em.notice(&input.text).await,
         }
+        let matter = self.matter();
+        if let Some(g) = &mut self.guard {
+            g.asked(&matter);
+        }
         // A check that ended in the background has passed as well as any other.
         if let (InputOrigin::Command, Some(p)) = (input.origin, self.proofs()) {
             p.told(input.model_text.as_deref().unwrap_or(&input.text)).await;
         }
         crate::workspaces::allow_reading(&input.attachments);
         let mut msg = message("user", input.model_content());
+        msg.created_at_ms = at;
         msg.media = (!input.attachments.is_empty()).then(|| input.attachments.clone());
         // How to talk, and what the memory says about this: for the model, not
         // part of the chat. It stays behind this message in later turns.
@@ -766,6 +989,10 @@ impl Turn {
         msg.unseen = Some(unseen).filter(|u| !u.is_empty());
         self.wire.push(context::wire_message(&msg, self.face, true));
         self.em.store_message(msg).await;
+        if input.starts_goal && self.brief.is_none() && !self.req.temporary {
+            let active = goals::read_goal(&self.state, &self.req.session_key).is_some_and(|g| g.is_active());
+            self.tell(&goals::start_note(active)).await;
+        }
         self.tell_plan_mode().await;
         if is_scheduled(input.origin) && !self.joined && !self.req.temporary && goals::read_goal(&self.state, &self.req.session_key).is_some_and(|g| g.is_active() || g.status == "blocked") {
             self.tell(goals::NOT_HERE).await;
@@ -792,6 +1019,15 @@ impl Turn {
         }
     }
 
+    /// What the talk is about, for the rules that hold only under a topic: the
+    /// newest message, whoever wrote it, and the two before it ("Giá áo thun?",
+    /// then "Còn áo khoác?"). A helper goes by its task and by the talk of the
+    /// chat that asked for it.
+    fn matter(&self) -> String {
+        let chat = self.brief.as_ref().map(|b| b.matter.as_str());
+        std::iter::once(self.asked.as_str()).chain(chat).chain(self.asked_before.iter().take(2).map(String::as_str)).collect::<Vec<_>>().join("\n")
+    }
+
     /// Plan mode is the user's business: scheduled work in the chat goes on.
     fn plans(&self) -> bool {
         self.brief.is_none() && (self.joined || !self.req.input.as_ref().is_some_and(|i| is_scheduled(i.origin)))
@@ -811,10 +1047,12 @@ impl Turn {
     /// to have run, then the app's own check and the tests of the edited files.
     /// Returns what goes back to the model. `closing`: it has no rounds left, so
     /// only the rules' checks run, once, and the user hears how they went.
-    async fn last_checks(&self, edits: &mut crate::coding::verify::EditLog, record: &mut crate::coding::claims::Record, closing: bool) -> Option<String> {
+    /// `own`: the app's own check runs too (not while one of the model's own is
+    /// at it, [`Turn::running_check`]).
+    async fn last_checks(&self, edits: &mut crate::coding::verify::EditLog, record: &mut crate::coding::claims::Record, closing: bool, own: bool) -> Option<String> {
         use crate::coding::project_commands::{self, Belongs};
         use crate::coding::verify::{gate_for, Wanted, WantedCommand};
-        let coding = &self.cfg.tools.coding;
+        let coding = &crate::config::CodingToolsConfig { verify: self.cfg.tools.coding.verify && own, ..self.cfg.tools.coding.clone() };
         let project = PathBuf::from(&self.req.scope.project_path);
         let proofs = self.proofs();
         let open = match &proofs {
@@ -873,8 +1111,9 @@ impl Turn {
             wanted.commands.extend(around.into_iter().map(|(root, command)| WantedCommand { command, root, tests: true }));
         }
         if coding.verify && !closing && edits.has_edits() || wanted.tests || !wanted.commands.is_empty() {
-            let host = CheckHost { t: self, passed: Default::default(), row: Default::default() };
+            let host = CheckHost { t: self, passed: Default::default(), row: Default::default(), put_off: Default::default() };
             let back = gate_for(edits, &wanted, coding, &project, &host).await;
+            let put_off = host.put_off.load(Ordering::SeqCst);
             let passed = host.passed.into_inner().unwrap();
             for (c, _) in &passed {
                 record.built();
@@ -883,8 +1122,8 @@ impl Turn {
             if let Some(p) = &proofs {
                 p.ran(&passed).await;
             }
-            // Stopped, or sent back: the work is still open.
-            if self.stopped() || back.is_some() {
+            // Stopped, sent back, or put off: the work is still open.
+            if self.stopped() || back.is_some() || put_off {
                 return back;
             }
         }
@@ -894,15 +1133,34 @@ impl Turn {
         None
     }
 
-    /// Edits whose check had to wait because a helper still changes files: the
-    /// turn that gets its report checks both.
-    async fn leave_unchecked(&self, edits: &crate::coding::verify::EditLog) {
+    /// Edits whose check had to wait because a helper still changes files, or
+    /// because a check of the model's own (`by`) still runs: the turn that gets
+    /// the report goes on from there.
+    async fn leave_unchecked(&self, edits: &crate::coding::verify::EditLog, by: Option<&LeftCheck>) {
         if self.brief.is_none() && self.cfg.tools.coding.verify && edits.has_edits() {
             let files = edits.open_files(&self.cfg.tools.coding, Path::new(&self.req.scope.project_path));
-            if !files.is_empty() {
-                self.state.subagents.leave_edits(&self.req.session_key, files).await;
+            if files.is_empty() {
+                return;
+            }
+            match by {
+                Some(l) => self.state.left_checks.lock().unwrap().entry(self.req.session_key.clone()).or_default().push(LeftCheck { files, ..l.clone() }),
+                None => self.state.subagents.leave_edits(&self.req.session_key, files).await,
             }
         }
+    }
+
+    /// A check the model has started itself, of the files as they stand after
+    /// `changes`, that still runs in the background. The app's own one beside it
+    /// would mostly wait for it (Cargo lets one build in at a time), and the
+    /// whole turn with it; and how it ends is reported.
+    async fn running_check(&self, behind: &Behind, changes: u32) -> Option<LeftCheck> {
+        let project = Path::new(&self.req.scope.project_path);
+        for (id, (command, cwd, before)) in &behind.0 {
+            if *before == changes && crate::workspaces::path_is_within(project, cwd) && crate::coding::verify::is_check_command(command) && self.state.exec_sessions.works(id).await {
+                return Some(LeftCheck { id: id.clone(), command: command.clone(), cwd: cwd.clone(), files: Vec::new() });
+            }
+        }
+        None
     }
 
     /// What the model has to know about plan mode now and the conversation does
@@ -1012,11 +1270,17 @@ impl Turn {
     /// Lets the model replace the older part by a checkpoint.
     async fn compact(&mut self, rt: &ResolvedModelRuntime, input: usize, must: bool) {
         let keep = Keep::Tail(context::kept_tail(input));
-        if !context::can_compact(&self.state, &self.req.session_key, self.temporary_chat(), keep).await {
+        // `/compact` may have written one since this turn read the conversation:
+        // nobody has to pay for another.
+        let (_, stored) = context::load(&self.state, &self.req.session_key, self.temporary_chat()).await;
+        let newer = stored.upto > self.archive.upto;
+        if !newer && !context::can_compact(&self.state, &self.req.session_key, self.temporary_chat(), keep).await {
             self.compact_failures += 1;
             return;
         }
-        self.em.notice(&say!("Summing up the older part of the conversation", "Đang tóm tắt phần cũ của cuộc trò chuyện")).await;
+        if !newer {
+            self.em.notice(&say!("Summing up the older part of the conversation", "Đang tóm tắt phần cũ của cuộc trò chuyện")).await;
+        }
         let size = self.size();
         // By their words: condensing may have rewritten the messages around them.
         let kept: Vec<Value> = self
@@ -1030,19 +1294,19 @@ impl Turn {
             .collect();
         // As the requests before it had them: the provider has read all of it.
         let kept = self.sent(&kept);
-        let done = context::compact(
-            &self.state,
-            rt,
-            Compact {
+        let done = if newer {
+            Ok(Some(stored))
+        } else {
+            let c = Compact {
                 session_key: &self.req.session_key,
                 temporary: self.temporary_chat(),
                 keep,
                 live: (!must).then_some(Live { system: &self.system, tools: &self.tools, messages: &kept, size }),
                 focus: "",
                 cancel: self.cancel.clone(),
-            },
-        )
-        .await;
+            };
+            context::compact(&self.state, rt, c).await
+        };
         match done {
             Ok(Some(archive)) => {
                 let (history, _) = context::load(&self.state, &self.req.session_key, self.temporary_chat()).await;
@@ -1106,8 +1370,10 @@ impl Turn {
             self.em.notice(n).await;
         }
         self.guard = r.guard;
+        let matter = self.matter();
         if let Some(g) = &mut self.guard {
             g.hear(&self.owner);
+            g.asked(&matter);
         }
     }
 
@@ -1208,6 +1474,7 @@ impl Turn {
         let mut tries = 0;
         // The size a server refused without saying how much it takes, and whose it is.
         let mut refused: Option<(usize, usize)> = None;
+        let mut on_screen = OnScreen::default();
         let (res, saw_text, saw_reasoning, passed) = loop {
             let size = self.size();
             let mut chain = self.chain.clone();
@@ -1222,6 +1489,8 @@ impl Turn {
             // What the owner's rules let through while it is written; what it
             // holds back is shown when the answer is complete and right.
             let mut showing = self.showing();
+            let mut screen = std::mem::take(&mut on_screen);
+            let (ended, ended_well) = tokio::sync::oneshot::channel::<bool>();
             let fwd = tokio::spawn(async move {
                 let (mut saw_text, mut saw_reasoning) = (false, false);
                 let mut passed: Option<String> = matches!(showing, crate::rules::Show::Through(_)).then(String::new);
@@ -1229,13 +1498,21 @@ impl Turn {
                 // first word (or the end of the reply).
                 let (mut thought_from, mut thought_to) = (None::<Instant>, None::<Instant>);
                 let mut filter = crate::mood::Filter::default();
+                let mut reset = false;
                 while let Some(chunk) = chunk_rx.recv().await {
+                    let right_behind_reset = std::mem::take(&mut reset);
                     match chunk {
                         StreamChunk::Notice(t) => em.notice(&t).await,
                         _ if quiet => {}
                         StreamChunk::ReasoningDelta(t) => {
+                            if right_behind_reset {
+                                // Without a word about another try: what stood
+                                // there as text was a thought (`Sieve`).
+                                screen.replace_old(&em, &sid).await;
+                            }
                             saw_reasoning = true;
                             thought_from.get_or_insert_with(Instant::now);
+                            screen.thoughts.push_str(&t);
                             em.emit(json!({ "event": "reasoning_delta", "turn_phase": "reasoning", "stream_id": rsid, "text": t }), false).await;
                         }
                         StreamChunk::TextDelta(t) => {
@@ -1244,9 +1521,10 @@ impl Turn {
                             }
                             let pieces = through(&mut showing, filter.push(&t), &mut passed);
                             saw_text |= !pieces.is_empty();
-                            emit_pieces(&em, &sid, pieces).await;
+                            screen.show(&em, &sid, pieces).await;
                         }
                         StreamChunk::Reset => {
+                            reset = true;
                             // The thinking time starts again; whether a thought is
                             // kept is decided by the reply that comes through
                             // (Gemini Web resets at the end of every reply).
@@ -1256,26 +1534,32 @@ impl Turn {
                                 f.restart();
                                 p.clear();
                             }
-                            em.emit(json!({ "event": "stream_reset", "stream_ids": [sid, rsid] }), false).await;
+                            screen.give_up(&em, &rsid).await;
                         }
                     }
                 }
-                let mut rest = through(&mut showing, filter.finish(), &mut passed);
-                if let (crate::rules::Show::Through(f), Some(p)) = (&mut showing, &mut passed) {
-                    let end = f.finish();
-                    p.push_str(&end);
-                    if !end.is_empty() {
-                        rest.push(crate::mood::Piece::Text(end));
+                // What is held back of a reply that broke off stays back: half a
+                // mood, a sentence no rule has looked at.
+                if ended_well.await.unwrap_or(false) {
+                    let mut rest = through(&mut showing, filter.finish(), &mut passed);
+                    if let (crate::rules::Show::Through(f), Some(p)) = (&mut showing, &mut passed) {
+                        let end = f.finish();
+                        p.push_str(&end);
+                        if !end.is_empty() {
+                            rest.push(crate::mood::Piece::Text(end));
+                        }
+                        if f.is_broken() {
+                            // It stopped somewhere: that is not all there was.
+                            passed = None;
+                        }
                     }
-                    if f.is_broken() {
-                        // It stopped somewhere: that is not all there was.
-                        passed = None;
-                    }
+                    saw_text |= !rest.is_empty();
+                    screen.show(&em, &sid, rest).await;
+                    // It says less than what stands there, or nothing at all.
+                    screen.replace_old(&em, &sid).await;
                 }
-                saw_text |= !rest.is_empty();
-                emit_pieces(&em, &sid, rest).await;
                 let thought = thought_from.map(|from| thought_to.unwrap_or_else(Instant::now).duration_since(from));
-                (saw_text, saw_reasoning, thought, passed)
+                (saw_text, saw_reasoning, thought, passed, screen)
             });
             let res = call_with_recovery(
                 &self.state.http,
@@ -1290,7 +1574,9 @@ impl Turn {
                 self.cancel.clone(),
             )
             .await;
-            let (saw_text, saw_reasoning, thought, passed) = fwd.await.unwrap_or((false, false, None, None));
+            let _ = ended.send(matches!(&res, Ok((r, _)) if r.broke_off.is_none()));
+            let (saw_text, saw_reasoning, thought, passed, left) = fwd.await.unwrap_or_default();
+            on_screen = left;
             if let Some(d) = thought {
                 self.thought = d;
             }
@@ -1330,8 +1616,24 @@ impl Turn {
                 break (Err(err), saw_text, saw_reasoning, passed);
             }
             self.book_lost(&err, None);
+            on_screen.give_up(&self.em, &r_stream_id).await;
         };
         self.sequence += 1;
+        // The rest of a long answer never came. Where somebody has read along that
+        // is a request that failed: what stands on the screen stays. So it is for
+        // a scheduled run, which is tried again, unless it would end there again.
+        // Else nobody has a word of it yet, and what there is goes its way first
+        // (`work`).
+        let goes_out = self.unattended() && matches!(&res, Ok((r, _)) if r.broke_off.as_ref().is_some_and(ProviderError::ends_there));
+        let failed = !goes_out && (quiet || !on_screen.text.is_empty() && self.is_read_along().await);
+        let res = match res {
+            Ok((LlmResponse { broke_off: Some(mut e), usage, spent, others, .. }, _)) if failed => {
+                (e.spent, e.others) = (usage, others);
+                e.spent.add(&spent);
+                Err(e)
+            }
+            r => r,
+        };
         match res {
             Ok((resp, used)) => {
                 // Compared before the count becomes the new measure. Only with
@@ -1353,7 +1655,11 @@ impl Turn {
                     // shorter prompt when that is what stands in the way.
                     self.learn_refused_size(at, size);
                 }
-                self.unfinished = saw_text.then_some(stream_id);
+                let OnScreen { text, thoughts, anew } = on_screen;
+                if !text.is_empty() {
+                    let by = context::thinks_as(&self.chain[e.at.min(self.chain.len() - 1)]).filter(|_| anew.is_none() && !thoughts.is_empty());
+                    self.unfinished = Some(Unfinished { stream_id, text, thoughts: by.map(|by| (by, thoughts)) });
+                }
                 let phase = if e.kind == ErrorKind::Cancelled || self.stopped() { "cancelled" } else { "failed" };
                 self.em.emit(json!({ "event": "model_request", "turn_phase": "activity", "request_id": request_id, "run_id": self.run_id, "phase": phase }), false).await;
                 Err(e)
@@ -1382,10 +1688,13 @@ impl Turn {
         use crate::rules::{names, reply};
         let Some(g) = &self.guard else { return draft.to_string() };
         let asked = reply::Asked { now: &self.asked, before: &self.asked_before, outside: !crate::rules::in_app(&self.req.session_key) };
-        let wrong = names(&reply::judge(draft, &g.rules, asked, crate::rules::Spot::Answer).wrong);
+        let wrong = reply::judge(draft, &g.rules, asked, crate::rules::Spot::Answer).wrong;
+        let long = wrong.iter().all(|v| v.kind == crate::rules::Kind::Long);
+        let wrong = names(&wrong);
         let f = reply::forced(draft, &g.rules, asked);
         let told = match &f.text {
             None => say!("The answer broke a rule and was replaced ({wrong})", "Câu trả lời trái quy tắc nên đã được thay ({wrong})"),
+            Some(_) if f.shortened && long => say!("The answer was longer than a rule allows, so its end was left out ({wrong})", "Câu trả lời dài hơn mức quy tắc cho phép nên phần cuối đã bị lược bớt ({wrong})"),
             Some(_) if f.shortened => say!("What broke a rule was taken out of the answer ({wrong})", "Đã bỏ phần trái quy tắc khỏi câu trả lời ({wrong})"),
             Some(_) => say!("The answer is not quite as a rule wants it ({})", "Câu trả lời chưa đúng hẳn quy tắc ({})", names(&f.left)),
         };
@@ -1395,11 +1704,56 @@ impl Turn {
         f.text.unwrap_or_else(|| g.fallback_text())
     }
 
+    /// Whether somebody reads an answer of this turn while it is written: in the
+    /// app, or in a chat channel that shows it as it comes.
+    async fn is_read_along(&self) -> bool {
+        if self.brief.is_some() {
+            return false;
+        }
+        let channel = self.req.session_key.split(':').next().unwrap_or_default();
+        self.em.record || self.state.channels.get(channel).await.is_some_and(|(c, _)| c.streaming())
+    }
+
+    /// The request ended before its reply did: the user stopped it, or it
+    /// `failed`. What stands on the screen is this turn's answer then, there and
+    /// in the conversation, so that "viết tiếp đi" has something to go on from.
+    /// Returns it; `None` when nobody has read a word.
+    async fn keep_unfinished(&mut self, failed: bool) -> Option<String> {
+        let u = self.unfinished.take()?;
+        let text = u.text.trim_end().to_string();
+        if text.is_empty() || !self.is_read_along().await {
+            return None;
+        }
+        // A loop is a good reason to press Stop. It stands on the screen, but a
+        // model that reads it goes on with it.
+        let good = crate::stream_text::before_it_repeats(&text).trim_end();
+        let mut m = message("assistant", good.to_string());
+        m.unseen = u.thoughts.map(|t| crate::db::Unseen { thoughts: Some(t), ..Default::default() });
+        self.em.store_message(m).await;
+        self.tell(if good.len() < text.len() { STUCK_ANSWER } else if failed { FAILED_ANSWER } else { STOPPED_ANSWER }).await;
+        self.stop_told = !failed;
+        if self.em.record || failed {
+            // (A chat channel has the words already. After a Stop it gets nothing
+            // more; else this ends the message it has been writing on.)
+            self.em
+                .emit(json!({ "event": "stream_end", "turn_phase": "answer", "stream_id": u.stream_id, "text": text, "resuming": true, "cut": true }), true)
+                .await;
+        }
+        if failed {
+            self.em.notice(&breaks_off_here()).await;
+        }
+        if !self.req.temporary {
+            let preview: String = text.chars().take(120).collect();
+            let _ = self.state.db.lock().unwrap().set_title_and_preview(&self.req.session_key, None, Some(&preview), now_ms());
+        }
+        Some(text)
+    }
+
     /// An answer that went back and never came again (the request failed, or the
     /// user stopped it): it is shown without what was wrong in it, and kept.
     async fn show_draft(&mut self, draft: &str) -> String {
-        if let Some(id) = self.unfinished.take() {
-            self.em.emit(json!({ "event": "stream_reset", "stream_ids": [id] }), false).await;
+        if let Some(u) = self.unfinished.take() {
+            self.em.emit(json!({ "event": "stream_reset", "stream_ids": [u.stream_id] }), false).await;
         }
         let text = self.force(draft).await;
         let shown = if self.unattended() { crate::automation::report(&text).unwrap_or("") } else { &text };
@@ -1470,6 +1824,13 @@ impl Turn {
             return None;
         }
         Some(Quiet { note: note(&claims::step_question(&a, self.brief.is_some())), step: true })
+    }
+
+    /// An error as the user reads it.
+    fn why(&self, e: &ProviderError) -> String {
+        let rt = &self.chain[e.at.min(self.chain.len() - 1)];
+        let label = crate::registry::find_provider_spec(&rt.provider_name).map(|s| s.label.to_string()).unwrap_or_else(|| rt.provider_name.clone());
+        e.for_user(&label, &rt.model)
     }
 
     /// Books what a call used up that brought no reply. One that failed for good
@@ -1597,6 +1958,8 @@ struct TurnHost<'a> {
     hint_len: usize,
     brief: Option<&'a Brief>,
     can_ask: bool,
+    /// See [`Turn::away`].
+    away: std::sync::atomic::AtomicBool,
     /// The user talks: they look at no card, and the answer is the voice.
     spoken: bool,
     /// ... which also makes the sound they ask for (they want no file).
@@ -1622,6 +1985,8 @@ struct TurnHost<'a> {
     questions: std::sync::Mutex<Vec<(String, Question)>>,
     /// What the owner said last: a helper works under it too.
     owner: &'a str,
+    /// See [`Turn::matter`].
+    matter: String,
 }
 
 impl TurnHost<'_> {
@@ -1720,7 +2085,7 @@ impl Host for TurnHost<'_> {
                 }
                 Some(if is_error { ToolExecutionResult::error(out) } else { crate::tools::ok(out) })
             }
-            "ask_user" | "present_plan" if self.brief.is_none() && !self.can_ask => {
+            "ask_user" | "present_plan" if self.brief.is_none() && (!self.can_ask || name == "ask_user" && self.is_away()) => {
                 Some(crate::tools::err("Nobody sits in front of this chat now. Decide it yourself: take the sensible choice and say in your answer which one."))
             }
             "ask_user" if self.brief.is_none() && self.spoken => Some(crate::tools::err("The user is talking with you and looks at no card. Ask your question aloud: write it as your answer, in one sentence.")),
@@ -1728,10 +2093,13 @@ impl Host for TurnHost<'_> {
             "ask_user" | "present_plan" if self.brief.is_none() => {
                 let (state, chat, cancel) = (&self.em.state, &self.em.chat_id, self.cancel.clone());
                 let r = if name == "ask_user" { crate::ask_user::run(state, chat, args, cancel).await } else { crate::plan_mode::present(state, chat, args, cancel).await };
+                if r.as_ref().is_ok_and(|told| told.starts_with(crate::ask_user::NOBODY_ANSWERED)) {
+                    self.went_away();
+                }
                 Some(r.map_or_else(|e| crate::tools::err(&e), crate::tools::ok))
             }
             "spawn" if self.brief.is_none() => {
-                let c = Spawn { session_key: &self.em.session_key, chat_id: &self.em.chat_id, turn_id: &self.em.turn_id, scope: self.scope, can_ask: self.can_ask, planning: self.planning(), plans: self.plans, owner: self.owner, cancel: Some(self.cancel), args };
+                let c = Spawn { session_key: &self.em.session_key, chat_id: &self.em.chat_id, turn_id: &self.em.turn_id, scope: self.scope, can_ask: self.can_ask, planning: self.planning(), plans: self.plans, owner: self.owner, matter: &self.matter, cancel: Some(self.cancel), args };
                 Some(match self.em.state.subagents.spawn(&self.em.state, c).await {
                     Ok(report) => crate::tools::ok(report),
                     Err(e) if e.starts_with('[') => ToolExecutionResult::error(e),
@@ -1761,6 +2129,7 @@ impl Host for TurnHost<'_> {
             let mut g = r.guard;
             if let Some(g) = &mut g {
                 g.hear(self.owner);
+                g.asked(&self.matter);
             }
             *self.rules_now.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(g));
         }
@@ -1817,6 +2186,14 @@ impl Host for TurnHost<'_> {
             self.em.notice(&say!("A step was stopped because it breaks a rule ({})", "Đã chặn một bước vì trái quy tắc ({})", crate::rules::names(&blocked))).await;
         }
         found.iter_mut().map(|v| v.take().map(|v| crate::rules::refusal(&v))).collect()
+    }
+
+    fn is_away(&self) -> bool {
+        self.away.load(Ordering::SeqCst)
+    }
+
+    fn went_away(&self) {
+        self.away.store(true, Ordering::SeqCst);
     }
 
     fn screen(&self, name: &str, output: &str) -> Option<String> {
@@ -1943,6 +2320,7 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
         meter: Meter::new(&primary),
         wire,
         can_ask: brief.can_ask,
+        away: false,
         joined: false,
         spoken: false,
         waiting: Vec::new(),
@@ -1981,6 +2359,7 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
         asked_before: Vec::new(),
         rejected: Vec::new(),
         unfinished: None,
+        stop_told: false,
         // A helper's tools are few already: all of them are offered.
         deferred: Vec::new(),
         req,
@@ -2033,16 +2412,21 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     // Waits left over from a turn that ended some other way do not count here.
     let _ = take_waited(&req.chat_id);
     let cfg = state.config.read().await.clone();
-    let session_preset = if req.temporary {
-        None
-    } else {
+    let mut first_turn = false;
+    if !req.temporary {
         remember_project(&req.scope.project_path);
+        {
+            let db = state.db.lock().unwrap();
+            first_turn = !db.session_exists(&req.session_key);
+            let _ = db.ensure_session(&req.session_key, Some(&req.scope), req.model_preset.as_deref());
+        }
+        // (What was chosen before the chat had a row moves into it here.)
+        let stored = crate::chat_model::of_chat(&state, &req.session_key);
         let db = state.db.lock().unwrap();
-        let _ = db.ensure_session(&req.session_key, Some(&req.scope), req.model_preset.as_deref());
         // The model the user picked for this chat stays with it: its helpers,
         // titles and context view go by this.
         if let Some(p) = req.model_preset.as_deref().filter(|p| cfg.agents.defaults.model_presets.contains_key(*p)) {
-            if db.get_metadata(&req.session_key).get("model_preset").and_then(Value::as_str) != Some(p) {
+            if stored.as_deref() != Some(p) {
                 let _ = db.update_metadata(&req.session_key, |m| {
                     m.insert("model_preset".into(), json!(p));
                 });
@@ -2055,8 +2439,12 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
             let title = if has_title == Some(true) { None } else { Some(snippet.as_str()) };
             let _ = db.set_title_and_preview(&req.session_key, title, Some(&snippet), now_ms());
         }
-        db.get_metadata(&req.session_key).get("model_preset").and_then(Value::as_str).map(ToString::to_string)
-    };
+    }
+    let session_preset = crate::chat_model::of_chat(&state, &req.session_key);
+    // Whoever read the list of chats when the turn began did not find it there.
+    if first_turn {
+        state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
+    }
     // The chat's own thinking level (temporary chats too); read once per turn,
     // so a change counts from the next one.
     let chat_effort = crate::effort::of_chat(&state, &req.session_key);
@@ -2084,8 +2472,11 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         }
     }
 
-    // Rules for parts of the project are told again in every turn: notes are not kept.
-    crate::tools::file_state::new_turn(&req.session_key);
+    // A turn the end of a command has started goes on with the work: a file that
+    // had to wait for that command is still to be written.
+    if !req.input.as_ref().is_some_and(|i| matches!(i.origin, InputOrigin::Command | InputOrigin::Subagent)) {
+        crate::tools::file_state::new_turn(&req.session_key);
+    }
     let local = req.session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
     // The mascot's feelings come from the model, in local chats.
     let face = crate::mood::active() && local;
@@ -2093,7 +2484,10 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     let origin = req.input.as_ref().map_or(InputOrigin::User, |i| i.origin);
     // A plan can also be finished after a helper has reported, or be spoken about.
     let planning = local && matches!(origin, InputOrigin::User | InputOrigin::Subagent | InputOrigin::Command) && req.chat_id != crate::island::chat_id() && crate::plan_mode::is_on(&state, &req.session_key);
-    let can_ask = local && (origin == InputOrigin::User || planning);
+    // The report of a command or a helper goes on with the user's own work, and
+    // he may well sit there: what he wants to be asked about is asked. Not in
+    // scheduled work, nor for what another chat sends.
+    let can_ask = local && matches!(origin, InputOrigin::User | InputOrigin::Subagent | InputOrigin::Command);
     let temp = req.temporary.then_some(req.chat_id.as_str());
     let (history, archive) = context::load(&state, &req.session_key, temp).await;
     for m in &history {
@@ -2210,6 +2604,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         news,
         face,
         can_ask,
+        away: false,
         joined: false,
         spoken: false,
         waiting: Vec::new(),
@@ -2237,6 +2632,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         owner: if matches!(req.input.as_ref().map(|i| i.origin), None | Some(InputOrigin::Subagent | InputOrigin::Command)) { owner_said(&req.session_key) } else { String::new() },
         rejected: Vec::new(),
         unfinished: None,
+        stop_told: false,
         deferred: offer.deferred,
         req,
     }
@@ -2255,15 +2651,16 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     match t.req.input.clone() {
         Some(input) => {
             t.accept(&input).await;
-            if let Some(n) = t.news.take() {
-                t.tell(&n).await;
-            }
         }
         None => {
             t.em.notice(&say!("Resuming the interrupted turn", "Đang làm tiếp lượt bị ngắt")).await;
+            t.wake_held().await;
             t.tell("The previous turn was interrupted before it was finished. Go on from where it stopped; do not repeat what has succeeded already.").await;
             t.tell_plan_mode().await;
         }
+    }
+    if let Some(n) = t.news.take() {
+        t.tell(&n).await;
     }
     let prompt = t.req.input.as_ref().map(|i| i.text.clone()).unwrap_or_default();
 
@@ -2274,6 +2671,8 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     let coding = t.cfg.tools.coding.clone();
     let mut edits = crate::coding::verify::EditLog::default();
     let mut force_answer: Option<String> = None;
+    // What was found when the work went in circles, while that forces an answer.
+    let mut circling: Option<String> = None;
     let mut todos_written = false;
     let mut todo_poked = false;
     let mut record = crate::coding::claims::Record::default();
@@ -2298,6 +2697,11 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     let (mut rounds, mut file_changes) = (0u32, 0u32);
     let mut log = goals::WorkLog::default();
     let mut behind = Behind::default();
+    if let Some(input) = t.req.input.clone().filter(|i| i.origin == InputOrigin::Command) {
+        behind.heard(&t.state, &t.req.session_key, &input, 0, &mut record, &mut edits, &mut log);
+    }
+    // The model's own check that still runs over what it has edited.
+    let mut checked_by: Option<LeftCheck> = None;
     // What was asked for: behind a command stands a longer text than was typed.
     let request_text = t.req.input.as_ref().map(|i| i.model_text.clone().unwrap_or_else(|| i.text.clone())).unwrap_or_default();
     log.input(true, &request_text);
@@ -2328,12 +2732,18 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         for input in arrived {
             answered = false;
             worked &= input.origin != InputOrigin::User;
+            // The user says something new: the model may act on it, and knows what
+            // has led nowhere. (The report of a command does not lift that, or one
+            // that starts them again and again would never end.)
+            if input.origin == InputOrigin::User && force_answer.take().is_some() {
+                if let Some(found) = circling.take() {
+                    t.tell(crate::coding::progress::finding(&found)).await;
+                }
+            }
             t.accept(&input).await;
             log.input(input.origin == InputOrigin::User, &input.text);
             if input.origin == InputOrigin::Command {
-                let text = input.model_text.as_deref().unwrap_or("");
-                let id = text.split("\nsession_id: ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("");
-                behind.ended(id, text, file_changes, &mut record, &mut edits);
+                behind.heard(&t.state, &t.req.session_key, &input, file_changes, &mut record, &mut edits, &mut log);
             }
             ledger.new_input();
         }
@@ -2343,6 +2753,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         let again = std::mem::take(&mut closed);
         let closing = again || ledger.rounds_left() == 0 || force_answer.is_some();
         if closing && !again {
+            circling = None;
             let text = force_answer.take().unwrap_or_else(|| format!(
                 "You have used the {} tool rounds this request may have. Do not call tools any more. {}",
                 ledger.used(),
@@ -2363,26 +2774,30 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 // Who does not want to wait for the better one keeps this one.
                 if let Some(d) = draft.take() {
                     final_text = t.show_draft(&d).await;
+                } else if let Some(said) = t.keep_unfinished(false).await {
+                    final_text = said;
                 }
                 return ("cancelled", final_text, None);
             }
             Err(e) => {
-                let rt = t.chain[e.at.min(t.chain.len() - 1)].clone();
                 t.book_lost(&e, Some(asked.elapsed()));
                 if was_quiet.is_some() {
                     // It was only to make sure: the answer is there already.
-                    t.leave_unchecked(&edits).await;
+                    t.leave_unchecked(&edits, checked_by.as_ref()).await;
                     return ("completed", final_text, None);
                 }
-                let label = crate::registry::find_provider_spec(&rt.provider_name).map(|s| s.label.to_string()).unwrap_or_else(|| rt.provider_name.clone());
-                let text = e.for_user(&label, &rt.model);
+                let text = t.why(&e);
                 // The answer is there, only putting it right has failed: it is
                 // shown without what was wrong in it.
                 if let Some(d) = draft.take() {
                     t.em.notice(&text).await;
                     let text = t.show_draft(&d).await;
-                    t.leave_unchecked(&edits).await;
+                    t.leave_unchecked(&edits, checked_by.as_ref()).await;
                     return ("completed", text, None);
+                }
+                // Words that are there already stay, with the error below them.
+                if let Some(said) = t.keep_unfinished(true).await {
+                    final_text = said;
                 }
                 // A scheduled run is tried again; `cron_run` tells the user when that is no use.
                 if !t.unattended() {
@@ -2528,7 +2943,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 continue;
             }
             if sign || was_quiet.is_some_and(|q| !q.step) {
-                t.leave_unchecked(&edits).await;
+                t.leave_unchecked(&edits, checked_by.as_ref()).await;
                 return (if t.stopped() { "cancelled" } else { "completed" }, final_text, None);
             }
         }
@@ -2536,6 +2951,21 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         if !has_tools {
             // --- an answer --- (or the one before, which stands)
             let mut text = if stands { final_text.clone() } else { r.resp.content.clone() };
+            if text.trim().is_empty() && refusals.total < 3 && !closing {
+                // Asked several times, and never a word: the work is not done, it has
+                // failed. The model never reads what the app says about that, or it
+                // would take it for an answer of its own.
+                if t.stopped() {
+                    return ("cancelled", final_text, None);
+                }
+                let why = say!("The model gave no answer, although it was asked several times. Send the message again, or choose another model.", "Model không trả lời dù đã hỏi lại vài lần. Gửi lại tin nhắn, hoặc chọn model khác.");
+                t.drop_drafts(&mut drafts);
+                t.leave_unchecked(&edits, checked_by.as_ref()).await;
+                if !t.unattended() {
+                    t.em.emit(json!({ "event": "message", "turn_phase": "answer", "text": why, "render_as": "text" }), true).await;
+                }
+                return ("failed", final_text, Some(why));
+            }
             if text.trim().is_empty() {
                 // Stopped by the owner's rules: never invite "continue", which
                 // would only send the model after the forbidden step again.
@@ -2545,10 +2975,8 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                         "Việc này không được làm: quy tắc của chủ máy cấm, và {} lần thử đã bị chặn trước khi chạy. Không có gì trái quy tắc bị thay đổi.",
                         refusals.total
                     )
-                } else if closing {
-                    say!("I stopped after {} tool rounds before the task was finished. Write \"continue\" to let me go on.", "Tôi dừng sau {} lượt công cụ mà chưa xong việc. Nhắn \"làm tiếp\" để tôi làm tiếp.", ledger.used())
                 } else {
-                    say!("The model gave no answer, although it was asked several times. Send the message again, or choose another model.", "Model không trả lời dù đã hỏi lại vài lần. Gửi lại tin nhắn, hoặc chọn model khác.")
+                    say!("I stopped after {} tool rounds before the task was finished. Write \"continue\" to let me go on.", "Tôi dừng sau {} lượt công cụ mà chưa xong việc. Nhắn \"làm tiếp\" để tôi làm tiếp.", ledger.used())
                 };
                 t.em.emit(json!({ "event": "message", "turn_phase": "answer", "text": text }), true).await;
             }
@@ -2577,6 +3005,25 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             if t.stopped() {
                 return ("cancelled", final_text, None);
             }
+            // The rest of it never came (`Turn::ask`): that is said behind it. (Not
+            // when another answer stands here than this one.)
+            if let Some(e) = r.resp.broke_off.take().filter(|_| !stands && !last_try) {
+                let why = t.why(&e);
+                t.tell(FAILED_ANSWER).await;
+                if t.brief.is_some() {
+                    let report = format!("{final_text}\n\n[The report breaks off here, the rest could not be fetched: {why}]");
+                    return ("completed", whole_report(first_report, report), None);
+                }
+                t.em.notice(&breaks_off_here()).await;
+                t.em.emit(json!({ "event": "message", "turn_phase": "answer", "text": why, "render_as": "text" }), true).await;
+                if t.may_say_nothing() && e.ends_there() {
+                    // The report is there as far as it goes, and the next run would
+                    // get no further: this one has not failed.
+                    t.leave_unchecked(&edits, checked_by.as_ref()).await;
+                    return ("completed", final_text, None);
+                }
+                return ("failed", final_text, Some(why));
+            }
             // "Để mình sửa tiếp phần còn lại:" and no call: the work would end
             // there although the model means to go on. It is asked, unseen.
             if !stands && !closing && !asked_step && !has_pending(&t.state, &t.req.chat_id) {
@@ -2592,15 +3039,18 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             if t.brief.is_some() {
                 return ("completed", whole_report(first_report, final_text), None);
             }
-            for p in t.state.subagents.take_edits(&t.req.session_key).await {
+            let left = take_left_over(&t.state, &t.req.session_key).await.into_iter().flat_map(|l| l.files);
+            for p in t.state.subagents.take_edits(&t.req.session_key).await.into_iter().chain(left) {
                 edits.record_edit(&p, "");
                 log.edited(&p);
             }
             // Verify gate: the turn edited code; run the project's check and the
             // tests of those files before it ends.
             let writing = t.state.subagents.writing_for(&t.req.session_key).await;
-            if !writing {
-                let back = t.last_checks(&mut edits, &mut record, closing).await;
+            checked_by = if writing || !coding.verify || !edits.has_edits() { None } else { t.running_check(&behind, file_changes).await };
+            // (What waits to be read keeps the turn going: it checks at its end.)
+            if !writing && !has_pending(&t.state, &t.req.chat_id) {
+                let back = t.last_checks(&mut edits, &mut record, closing, checked_by.is_none()).await;
                 if t.stopped() {
                     return ("cancelled", final_text, None);
                 }
@@ -2636,7 +3086,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 continue;
             }
             let has_goal = !t.req.temporary && goals::read_goal(&t.state, &t.req.session_key).is_some_and(|g| g.is_active());
-            if coding.double_check && !asked_if_done && !closing && !writing && !has_goal && file_changes >= 3 && rounds >= 6 && !request_text.trim().is_empty() && edits.needs_second_look(&request_text) {
+            if coding.double_check && !asked_if_done && !closing && !writing && checked_by.is_none() && !has_goal && file_changes >= 3 && rounds >= 6 && !request_text.trim().is_empty() && edits.needs_second_look(&request_text) {
                 asked_if_done = true;
                 let request: String = request_text.chars().take(2_000).collect();
                 let q = note(&format!(
@@ -2686,7 +3136,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 // stays. When nothing runs any more there is no report to wait for.
                 let runs = t.state.subagents.running_for_session(&t.req.session_key).await > 0 || t.state.exec_sessions.working_for(&t.req.session_key).await;
                 if goal.is_some() && runs {
-                    t.leave_unchecked(&edits).await;
+                    t.leave_unchecked(&edits, checked_by.as_ref()).await;
                     return ("completed", final_text, None);
                 }
             }
@@ -2706,7 +3156,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                     continue;
                 }
             }
-            t.leave_unchecked(&edits).await;
+            t.leave_unchecked(&edits, checked_by.as_ref()).await;
             return ("completed", final_text, None);
         }
 
@@ -2721,11 +3171,17 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
 
         // The name each call has in the history (`call_tool` for a held-back tool).
         let wire_names: std::collections::HashMap<String, String> = r.resp.tool_calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
-        let host = TurnHost { em: &t.em, hint_len: t.cfg.agents.defaults.tool_hint_max_length as usize, brief: t.brief.as_ref(), can_ask: t.can_ask, spoken: t.spoken, aloud: t.spoken && crate::tts::can_speak(&t.cfg.tts) && !crate::tts::wants_file(&t.asked), plans: t.plans(), presents: t.presents(), scope: &t.req.scope, cancel: &t.cancel, deferred: &t.deferred, guard: t.guard.as_ref(), rules_local: t.rules_local, rules_seen: std::sync::Mutex::new(t.rules_seen.clone()), rules_now: Default::default(), proofs: t.proofs(), workspace: &t.cfg.agents.defaults.workspace, questions: Default::default(), owner: &t.owner };
+        let host = TurnHost { em: &t.em, hint_len: t.cfg.agents.defaults.tool_hint_max_length as usize, brief: t.brief.as_ref(), can_ask: t.can_ask, away: t.away.into(), spoken: t.spoken, aloud: t.spoken && crate::tts::can_speak(&t.cfg.tts) && !crate::tts::wants_file(&t.asked), plans: t.plans(), presents: t.presents(), scope: &t.req.scope, cancel: &t.cancel, deferred: &t.deferred, guard: t.guard.as_ref(), rules_local: t.rules_local, rules_seen: std::sync::Mutex::new(t.rules_seen.clone()), rules_now: Default::default(), proofs: t.proofs(), workspace: &t.cfg.agents.defaults.workspace, questions: Default::default(), owner: &t.owner, matter: t.matter() };
         let done = turn_tools::run_round(&t.worker(&prompt), &host, &r.resp.tool_calls, &prepared, &t.cancel).await;
         // (The model hears of new ones before its next step, `refresh_rules`.)
         let (now, seen) = (host.now(), host.rules_seen.lock().map(|s| s.clone()).unwrap_or_default());
+        let away = host.is_away();
         drop(host);
+        // (Else his permissions are refused at once, and nothing says why.)
+        if away && !t.away && t.brief.is_none() && !crate::tools::shell::user_waits(&t.state, &t.req.chat_id) {
+            t.em.notice(&say!("Nobody answered, so PUNI does not ask again for now: what needs your permission is left undone. Write a message, and it asks again.", "Bạn chưa trả lời nên PUNI tạm không hỏi nữa: việc nào cần bạn cho phép thì để lại. Nhắn một câu là PUNI hỏi lại.")).await;
+        }
+        t.away = away;
         if let Some(g) = now {
             (t.guard, t.rules_seen) = ((*g).clone(), seen);
         }
@@ -2753,6 +3209,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             edited.chain(d.touched.iter().cloned()).for_each(|p| record.edited_file(&p));
             if !d.is_error {
                 ran.insert(d.name.clone());
+                record.used(&d.name);
             }
             if let Some(well) = Some(d).filter(|d| d.name == "exec").and_then(|d| ended_well(&d.output)) {
                 record.ran(d.args.get("command").and_then(Value::as_str).unwrap_or(""), well);
@@ -2810,6 +3267,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         // Going in circles: say so, then make the model answer.
         let outcomes: Vec<CallOutcome> = done
             .iter()
+            .filter(|d| !turn_tools::waits(d))
             .map(|d| CallOutcome {
                 name: &d.name,
                 args: &d.args,
@@ -2824,6 +3282,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             Verdict::Nudge(text) => t.tell(&text).await,
             Verdict::Stop(text) => {
                 t.em.notice(&say!("The work was going in circles; asking for an answer now", "Công việc đang lặp lại mà không có gì mới; yêu cầu trả lời ngay")).await;
+                circling = Some(text.clone());
                 force_answer = Some(text);
             }
         }
@@ -2852,13 +3311,22 @@ fn whole_report(first: Option<String>, last: String) -> String {
 /// Events, bookkeeping and the next turn, if something is waiting.
 async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Option<String>) -> TurnResult {
     let quiet = t.unattended() && (failure.is_some() || crate::automation::report(&final_text).is_none());
-    let Turn { state, req, cfg, em, chain, started, total, round_usages, waiting, .. } = t;
+    // A scheduled run does not work on the goal, so stopping one says nothing about it.
+    let pauses_goal = outcome == "cancelled" && t.plans() && !t.req.temporary;
+    let Turn { state, req, cfg, em, chain, started, total, round_usages, waiting, stop_told, .. } = t;
     let chat_id = req.chat_id.clone();
     if outcome == "cancelled" {
         // Stop means stop: what still runs does not start a new turn.
         state.exec_sessions.set_report(&req.session_key, crate::exec_sessions::Report::Hold).await;
         state.subagents.cancel_session(&state, &req.session_key).await;
-        state.add_note(&req.session_key, "The user stopped the previous turn before it was finished. Do not simply go on with it: see what they want now.".into());
+        if pauses_goal {
+            goals::pause(&state, &chat_id, &req.session_key).await;
+        }
+        // It stands behind what there is of the turn, and goes with it when the
+        // user sends an earlier message anew.
+        if !stop_told {
+            em.keep_note(note(STOPPED)["content"].as_str().unwrap_or_default()).await;
+        }
     }
     // The chat gets a name of its own once it has an answer.
     if outcome == "completed" && !req.temporary {
@@ -2892,7 +3360,9 @@ async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Opt
 
     let leftover = {
         let mut active = state.active_turns.write().await;
-        let leftover = take_pending(&state, &chat_id);
+        // After Stop only what the user wrote starts a fresh turn.
+        let (leftover, dropped): (Vec<TurnInput>, Vec<TurnInput>) = take_pending(&state, &chat_id).into_iter().partition(|i| outcome != "cancelled" || i.origin == InputOrigin::User);
+        keep_reports(&state, &req.session_key, dropped);
         if active.get(&chat_id).is_some_and(|a| a.turn_id == req.turn_id) {
             active.remove(&chat_id);
         }
@@ -2901,14 +3371,17 @@ async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Opt
     state.send_to_chat(&chat_id, &json!({ "event": "goal_status", "chat_id": chat_id, "turn_id": req.turn_id, "status": "idle" })).await;
     state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
 
-    // Inputs that arrived after the last check start a fresh turn. After Stop
-    // only what the user wrote does.
-    let mut inputs = leftover.into_iter().filter(|i| outcome != "cancelled" || i.origin == InputOrigin::User);
-    if let Some(first) = inputs.next() {
+    // Inputs that arrived after the last check start a fresh turn.
+    let mut inputs = leftover.into_iter();
+    if let Some(mut first) = inputs.next() {
+        // (The prompt of a turn that begins with it says what a goal is.)
+        let starts_goal = std::mem::take(&mut first.starts_goal);
         let rest: Vec<TurnInput> = inputs.collect();
         if !rest.is_empty() {
             state.pending.lock().unwrap().insert(chat_id.clone(), rest);
         }
+        // The chat may have been given another model while this turn ran.
+        let chosen = crate::chat_model::of_chat(&state, &req.session_key);
         let next = TurnRequest {
             chat_id: chat_id.clone(),
             session_key: req.session_key.clone(),
@@ -2916,9 +3389,10 @@ async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Opt
             input: Some(first),
             scope: req.scope.clone(),
             temporary: req.temporary,
-            model_preset: req.model_preset.clone(),
+            // (Of a temporary chat the one it began with is not stored.)
+            model_preset: chosen.or_else(|| req.model_preset.clone().filter(|_| req.temporary)),
             record_events: req.record_events,
-            goal_start_requested: false,
+            goal_start_requested: starts_goal,
         };
         let st = state.clone();
         tokio::spawn(async move {
@@ -2945,6 +3419,24 @@ impl Behind {
             let command = d.args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
             self.0.insert(id.to_string(), (command, command_folder(d, scope), changes));
         }
+    }
+
+    /// The report of a command has come. What an earlier turn left to it is this
+    /// turn's now: it counts as checked when it went well and nothing was
+    /// changed since, else the end of this turn looks at it.
+    #[allow(clippy::too_many_arguments)]
+    fn heard(&mut self, state: &AppState, session_key: &str, input: &TurnInput, changes: u32, record: &mut crate::coding::claims::Record, edits: &mut crate::coding::verify::EditLog, log: &mut goals::WorkLog) {
+        let text = input.model_text.as_deref().unwrap_or("");
+        let id = text.split("\nsession_id: ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("");
+        for l in take_left(state, session_key, |l| l.id == id) {
+            for p in &l.files {
+                edits.record_edit(p, "");
+                record.edited_file(p);
+                log.edited(p);
+            }
+            self.0.insert(l.id, (l.command, l.cwd, 0));
+        }
+        self.ended(id, text, changes, record, edits);
     }
 
     fn ended(&mut self, id: &str, output: &str, changes: u32, record: &mut crate::coding::claims::Record, edits: &mut crate::coding::verify::EditLog) {
@@ -2992,12 +3484,46 @@ struct CheckHost<'a> {
     /// Commands that ended well, and where.
     passed: std::sync::Mutex<Vec<(String, PathBuf)>>,
     row: std::sync::Mutex<String>,
+    /// The user has written meanwhile: the check runs when he has been answered.
+    put_off: std::sync::atomic::AtomicBool,
+}
+
+impl CheckHost<'_> {
+    /// Waits until the user presses Stop or writes something.
+    async fn wanted_elsewhere(&self) {
+        let mut stop = self.t.cancel.clone();
+        while !self.t.stopped() {
+            if crate::tools::shell::user_waits(&self.t.state, &self.t.req.chat_id) {
+                self.put_off.store(true, Ordering::SeqCst);
+                return;
+            }
+            tokio::select! {
+                _ = self.t.state.pending_notify.notified() => {}
+                _ = crate::providers::stopped(&mut stop) => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl crate::coding::verify::GateHost for CheckHost<'_> {
     async fn run(&self, root: &Path, command: &str, secs: u64) -> crate::coding::verify::CheckRun {
-        let mut r = crate::coding::verify::run_check(&self.t.state, &self.t.cfg, root, command, secs, &self.t.cancel).await;
+        // A check can take minutes, and he would wait behind it for an answer: a
+        // message ends it as Stop does, and it runs again later.
+        let (end, ended) = watch::channel(false);
+        let early = async {
+            self.wanted_elsewhere().await;
+            let _ = end.send(true);
+            std::future::pending::<()>().await
+        };
+        let mut r = tokio::select! {
+            r = crate::coding::verify::run_check(&self.t.state, &self.t.cfg, root, command, secs, &ended) => r,
+            _ = early => Default::default(),
+        };
+        if self.put_off.load(Ordering::SeqCst) {
+            self.t.em.notice(&say!("The check of the code is put off: your message comes first", "Tạm gác việc kiểm tra code để trả lời bạn trước")).await;
+        }
         if r.code == Some(0) {
             self.passed.lock().unwrap().push((command.to_string(), root.to_path_buf()));
         }
@@ -3014,6 +3540,8 @@ impl crate::coding::verify::GateHost for CheckHost<'_> {
     }
 
     async fn step(&self, command: &str, status: &str) {
+        // (Nothing has failed.)
+        let status = if self.put_off.load(Ordering::SeqCst) && status == "error" { "done" } else { status };
         let id = {
             let mut row = self.row.lock().unwrap();
             if status == "running" {
@@ -3041,7 +3569,7 @@ impl crate::coding::verify::GateHost for CheckHost<'_> {
     }
 
     fn stopped(&self) -> bool {
-        self.t.stopped()
+        self.t.stopped() || self.put_off.load(Ordering::SeqCst)
     }
 }
 
@@ -3111,14 +3639,16 @@ mod queue_tests {
         let root = std::env::temp_dir().join(format!("puni-unqueue-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
         let state = AppState::new(Config::default(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
-        let mine = TurnInput::user("sửa lại câu này".into(), vec![], vec![]);
+        let mine = TurnInput::user("sửa lại câu này".into(), vec!["C:\\ảnh.png".into()], vec![]);
         let cron = TurnInput::background(InputOrigin::Cron, "nhắc việc".into(), "nhắc việc".into());
         let (mine_id, cron_id) = (mine.input_id.clone(), cron.input_id.clone());
         state.pending.lock().unwrap().insert("c".into(), vec![mine, cron]);
         // Not someone else's input, not twice.
-        assert_eq!(unqueue(&state, "c", &cron_id), None);
-        assert_eq!(unqueue(&state, "c", &mine_id).as_deref(), Some("sửa lại câu này"));
-        assert_eq!(unqueue(&state, "c", &mine_id), None);
+        assert!(unqueue(&state, "c", &cron_id).is_none());
+        // With all of it: the files are attached again when it is changed.
+        let back = unqueue(&state, "c", &mine_id).unwrap();
+        assert_eq!((back.text.as_str(), back.attachments), ("sửa lại câu này", vec!["C:\\ảnh.png".to_string()]));
+        assert!(unqueue(&state, "c", &mine_id).is_none());
         assert_eq!(state.pending.lock().unwrap().get("c").map(Vec::len), Some(1));
         let _ = std::fs::remove_dir_all(root);
     }

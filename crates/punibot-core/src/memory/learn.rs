@@ -29,7 +29,7 @@ use crate::config::{resolve_model_runtime, utility_runtime, Config, ResolvedMode
 use crate::db::Said;
 use crate::events::{chat_id_from_key, LOCAL_SESSION_PREFIX};
 use crate::state::AppState;
-use crate::tools::repair::{parse_args, Parsed};
+use crate::tools::repair::{parse_loosely, Parsed};
 use crate::utility::ask;
 
 const MINUTE: i64 = 60_000;
@@ -212,7 +212,7 @@ fn operations(text: &str) -> Result<(Vec<Op>, usize), String> {
         let low = text.trim().to_lowercase();
         return if low.len() < 60 && ["no_changes", "no changes", "nothing to"].iter().any(|p| low.contains(p)) { Ok((Vec::new(), 0)) } else { Err(none()) };
     };
-    let v = match parse_args(&text[from..]) {
+    let v = match parse_loosely(&text[from..]) {
         Parsed::Good(v) | Parsed::Mended(v) => v,
         Parsed::CutOff => return Err(say!("the model's answer was cut off", "câu trả lời của model bị cắt giữa chừng")),
         Parsed::Broken(_) => return Err(say!("the model's answer could not be read", "không đọc được câu trả lời của model")),
@@ -242,34 +242,66 @@ async fn apply(store: &MemoryStore, ops: Vec<Op>, reason: &'static str) -> Resul
     }
 }
 
+/// `text` in parts of at most `most` characters, cut between its lines. (A list
+/// may be too long for one entry of the vault; one line of it never is, since it
+/// was short enough for a file.)
+fn in_parts(text: &str, most: usize) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut room = 0;
+    for line in text.trim().lines() {
+        let n = line.chars().count() + 1;
+        match parts.last_mut() {
+            Some(part) if n <= room => {
+                part.push('\n');
+                part.push_str(line);
+                room -= n;
+            }
+            _ => {
+                parts.push(line.to_string());
+                room = (most + 1).saturating_sub(n);
+            }
+        }
+    }
+    parts
+}
+
 /// Archives operations that could not fit into Core `USER.md`/`MEMORY.md` into
-/// the Tier 1 Archival Vault at zero extra LLM cost.
+/// the Tier 1 Archival Vault at zero extra LLM cost. What the vault does not take
+/// (its file is damaged, the disk is full) goes into the journal, where Dream
+/// finds it again; what Dream itself brings came from there.
 async fn archive_overflow(workspace: std::path::PathBuf, ops: Vec<Op>, source_session: String) {
     if ops.is_empty() {
         return;
     }
     let _ = tokio::task::spawn_blocking(move || {
-        let Ok(vault) = super::vault::VaultStore::open(&workspace) else { return };
+        let vault = super::vault::VaultStore::open(&workspace).ok();
         for op in ops {
             if op.action == Action::Remove || op.content.trim().is_empty() {
                 continue;
             }
             let kind = if op.target == Target::User { "preference" } else { "fact" };
-            let _ = vault.save(kind, "overflow", op.target.name(), &op.content, 3, &source_session);
+            for part in in_parts(&op.content, super::vault::MAX_CONTENT_CHARS) {
+                let kept = vault.as_ref().is_some_and(|v| v.save(kind, "overflow", op.target.name(), &part, 3, &source_session).is_ok());
+                if !kept && source_session != "dream" {
+                    let _ = MemoryStore::new(&workspace).append_history(&source_session, &part);
+                }
+            }
         }
     })
     .await;
 }
 
-/// Filters `waiting` down to operations that were not already saved into Core
-/// by `make_room`, plus any fresh `no_room` overflow returned by `make_room`.
+/// Filters `waiting` down to operations that `make_room` has not saved into Core
+/// in their own words, plus any fresh `no_room` overflow returned by `make_room`.
+/// One it only saved in a shorter form is among them: the vault keeps the rest.
 fn unplaced_overflow(waiting: &[Op], more: &Outcome) -> Vec<Op> {
+    use super::vault::said;
     let placed: Vec<String> = more
         .changes
         .iter()
         .filter_map(|(_, c)| match c {
-            Change::Added(t) | Change::Same(t) => Some(super::vault::fold_vi(t)),
-            Change::Replaced { after, .. } => Some(super::vault::fold_vi(after)),
+            Change::Added(t) | Change::Same(t) => Some(said(t)),
+            Change::Replaced { after, .. } => Some(said(after)),
             Change::Removed(_) => None,
         })
         .collect();
@@ -278,8 +310,9 @@ fn unplaced_overflow(waiting: &[Op], more: &Outcome) -> Vec<Op> {
         if op.action == Action::Remove || op.content.trim().is_empty() {
             continue;
         }
-        let f = super::vault::fold_vi(&op.content);
-        if !placed.iter().filter(|p| !p.is_empty()).any(|p| p == &f || f.starts_with(p.as_str()) || p.starts_with(f.as_str())) {
+        let f = said(&op.content);
+        // (An entry may go on behind it.)
+        if !placed.iter().any(|p| p.strip_prefix(f.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))) {
             out.push(op.clone());
         }
     }
@@ -473,11 +506,25 @@ fn proven(quote: &str, said: &[Said]) -> bool {
         })
 }
 
+/// What the assistant has put into the vault in this chat: kept already, so the
+/// two files need no copy of it.
+fn in_vault(store: &MemoryStore, session_key: &str) -> String {
+    if !super::vault::vault_path(&store.workspace).is_file() {
+        return String::new();
+    }
+    let kept = super::vault::VaultStore::open(&store.workspace).map(|v| v.saved_in(session_key, 12)).unwrap_or_default();
+    if kept.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = kept.iter().map(|e| format!("- {}", clip(&e.content, 200))).collect();
+    format!("\n\n## VAULT (saved from this chat already, looked up when it is needed)\n\n{}", lines.join("\n"))
+}
+
 async fn learn_from(state: &Arc<AppState>, cfg: &Config, session_key: &str, preset: Option<&str>, said: &[Said]) -> Result<(), String> {
     let store = MemoryStore::new(&cfg.agents.defaults.workspace);
     let rt = utility_runtime(cfg, preset);
     let system = format!("{}\n\n{ANSWER}\n{PROOF}", crate::templates::render("agent/memory_review.md", json!({})));
-    let user = format!("{}\n\n# The chat, oldest message first\n\n{}", files_for(&store), transcript(said, REVIEW_CHARS));
+    let user = format!("{}{}\n\n# The chat, oldest message first\n\n{}", files_for(&store), in_vault(&store, session_key), transcript(said, REVIEW_CHARS));
     let answer = ask(state, &rt, "memory", &system, &user, Duration::from_secs(120)).await?;
     if answer.cut {
         return Err("the answer was cut off".into());
@@ -975,6 +1022,47 @@ mod tests {
         assert!(!t.contains("cũ") && !t.contains("code"));
         // The newest message is there even when it is longer than the room.
         assert!(transcript(&[said(true, &"x ".repeat(2_000))], 100).starts_with("USER: x x"));
+    }
+
+    fn op(content: &str) -> Op {
+        Op { target: Target::User, action: Action::Add, content: content.into(), old_text: String::new(), quote: String::new() }
+    }
+
+    /// What the vault does not get here is nowhere.
+    #[test]
+    fn only_what_stands_in_a_file_word_for_word_needs_no_place() {
+        let waiting = [op("An nợ Bình 50 triệu"), op("Thích bơ"), op("Thích trà, không đường"), op("Họp thứ sáu"), op("- Máy in ở tầng hai"), Op { action: Action::Remove, old_text: "x".into(), ..op("") }];
+        let added = |t: &str| (Target::User, Change::Added(t.into()));
+        let more = Outcome {
+            changes: vec![added("An nợ Bình 5"), added("Thích bò"), added("Thích trà"), added("họp thứ sáu, 9 giờ"), (Target::User, Change::Replaced { before: "Máy in".into(), after: "Máy in ở tầng hai.".into() })],
+            no_room: vec![op("Khác")],
+            ..Default::default()
+        };
+        let left: Vec<String> = unplaced_overflow(&waiting, &more).into_iter().map(|o| o.content).collect();
+        assert_eq!(left, ["An nợ Bình 50 triệu", "Thích bơ", "Thích trà, không đường", "Khác"]);
+    }
+
+    #[tokio::test]
+    async fn what_finds_no_room_is_kept_to_the_last_line() {
+        use crate::memory::vault::{vault_path, VaultStore, MAX_CONTENT_CHARS};
+        let dir = std::env::temp_dir().join(format!("puni-overflow-{}", uuid::Uuid::new_v4().simple()));
+        // A list that is longer than one entry may be; no line of it is.
+        let facts: Vec<String> = (1..=6).map(|n| format!("Khách số {n}: {}", "ghi chú dài ".repeat(75).trim_end())).collect();
+        let list = format!("Khách hàng:\n- {}", facts.join("\n- "));
+        assert!(list.chars().count() > MAX_CONTENT_CHARS && crate::memory::notes::MAX_ENTRY <= MAX_CONTENT_CHARS);
+        assert_eq!(in_parts(&list, MAX_CONTENT_CHARS).join("\n"), list);
+        archive_overflow(dir.clone(), vec![op(&list), op("An nợ Bình 5 triệu"), op("Bình nợ An 5 triệu")], "websocket:a".into()).await;
+        let kept: Vec<String> = VaultStore::open(&dir).unwrap().search("", None, None, false, 50).into_iter().map(|e| e.content).collect();
+        assert!(kept.len() == 4 && facts.iter().all(|f| kept.iter().any(|k| k.contains(f))), "{kept:?}");
+        // A damaged vault: the journal has it then, unless it came from there.
+        let bad = dir.join("bad");
+        fs::create_dir_all(bad.join("memory")).unwrap();
+        fs::write(vault_path(&bad), "no database").unwrap();
+        archive_overflow(bad.clone(), vec![op("Máy in ở tầng hai")], "websocket:a".into()).await;
+        archive_overflow(bad.clone(), vec![op("Wifi tên Nhà Quynh")], "dream".into()).await;
+        let journal: Vec<String> = MemoryStore::new(&bad).read_entries().into_iter().map(|e| e.summary).collect();
+        assert_eq!(journal, ["Máy in ở tầng hai"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

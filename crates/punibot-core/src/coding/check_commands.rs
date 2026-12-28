@@ -41,7 +41,7 @@ pub fn is_check_command(cmd: &str) -> bool {
 
 /// The checks of a command line that all passed when it ended with exit code 0.
 pub fn checks_in(cmd: &str) -> Vec<Check> {
-    let parts = chain(cmd);
+    let parts = chain(&crate::tools::shell_pick::joined(cmd));
     let mut out = Vec::new();
     let mut dir = PathBuf::new();
     for (i, (words, _)) in parts.iter().enumerate() {
@@ -228,7 +228,7 @@ fn values(args: &[String], flags: &[&str]) -> Vec<String> {
 }
 
 /// Whether one command, taken apart into its words, is a check.
-pub(super) fn is_check(words: &[String]) -> bool {
+pub(crate) fn is_check(words: &[String]) -> bool {
     !check(words).is_empty()
 }
 

@@ -17,6 +17,14 @@ use tokio::sync::{mpsc, oneshot};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const STDERR_LINES: usize = 40;
+/// The client ends every request after some minutes, with all it streams: an
+/// event stream has no end, and a call has the time the user gave the tool.
+const NO_END: Duration = Duration::from_secs(365 * 24 * 3600);
+/// An event stream that has been silent for so long is asked for a sign of life,
+/// and given up when none comes: a dead connection says nothing by itself. Not
+/// while an answer is awaited: a server that does one thing at a time says
+/// nothing until it is done, and each request ends by its own time.
+const SSE_SILENCE: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ErrKind {
@@ -118,6 +126,10 @@ impl Shared {
             Value::Array(batch) => batch.into_iter().filter_map(|m| self.dispatch(m)).collect(),
             other => self.dispatch(other).into_iter().collect(),
         }
+    }
+
+    fn is_awaited(&self) -> bool {
+        !self.pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
     }
 
     fn close(&self, reason: &str) {
@@ -371,16 +383,23 @@ impl Client {
 
     /// Legacy HTTP+SSE: open the event stream and wait for its `endpoint`.
     pub async fn connect_sse(opts: HttpOptions, events: mpsc::UnboundedSender<Notification>) -> Result<Client, RpcError> {
+        Self::open_sse(opts, events, SSE_SILENCE).await
+    }
+
+    async fn open_sse(opts: HttpOptions, events: mpsc::UnboundedSender<Notification>, silence: Duration) -> Result<Client, RpcError> {
         let shared = Shared::new(events);
-        let mut req = opts.client.get(&opts.url).header("Accept", "text/event-stream");
+        let mut req = opts.client.get(&opts.url).header("Accept", "text/event-stream").timeout(NO_END);
         req = with_headers(req, &opts).await;
-        let resp = req.send().await.map_err(|e| send_error(&e))?;
+        let resp = match tokio::time::timeout(Duration::from_secs(60), req.send()).await {
+            Ok(r) => r.map_err(|e| send_error(&e))?,
+            Err(_) => return Err(RpcError::closed(false, "MCP SSE server did not answer")),
+        };
         let status = resp.status().as_u16();
         if status == 401 {
             return Err(RpcError::new(ErrKind::AuthRequired, "MCP server requires authorization (HTTP 401)"));
         }
         if !(200..300).contains(&status) {
-            let body = resp.text().await.unwrap_or_default();
+            let body = tokio::time::timeout(Duration::from_secs(10), resp.text()).await.ok().and_then(Result::ok).unwrap_or_default();
             return Err(RpcError::new(ErrKind::Http(status), format!("HTTP {status}: {}", first_chars(&body, 300))));
         }
         let base = resp.url().clone();
@@ -392,8 +411,23 @@ impl Client {
             let mut post_url: Option<String> = None;
             let mut parser = SseParser::default();
             let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let Ok(bytes) = chunk else { break };
+            let mut asked = false;
+            loop {
+                let bytes = match tokio::time::timeout(silence, stream.next()).await {
+                    Ok(Some(Ok(bytes))) => bytes,
+                    Err(_) if !asked => {
+                        asked = true;
+                        if let Some(url) = &post_url {
+                            let ping = json!({ "jsonrpc": "2.0", "id": reader_shared.next_id.fetch_add(1, Ordering::Relaxed), "method": "ping" });
+                            let req = with_headers(reply_opts.client.post(url).header("Content-Type", "application/json"), &reply_opts).await;
+                            let _ = tokio::time::timeout(Duration::from_secs(30), req.body(ping.to_string()).send()).await;
+                        }
+                        continue;
+                    }
+                    Err(_) if reader_shared.is_awaited() => continue,
+                    _ => break,
+                };
+                asked = false;
                 for (event, data) in parser.push(&bytes) {
                     if event == "endpoint" {
                         let url = base.join(data.trim()).map(|u| u.to_string()).unwrap_or_else(|_| data.trim().to_string());
@@ -462,7 +496,34 @@ impl Client {
 
     pub async fn notify(&self, method: &str, params: Value) {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        let _ = self.send(&msg, None).await;
+        let _ = self.send(&msg, None, Duration::from_secs(60)).await;
+    }
+
+    /// Nobody waits for this request any more (the user pressed Stop): the server
+    /// is told, so that it does not work on for nobody.
+    fn abandon(&self, id: u64) {
+        if self.shared.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id).is_none() {
+            return;
+        }
+        let msg = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id, "reason": "stopped" } });
+        let (opts, url, sid) = match &self.wire {
+            Wire::Stdio { out, .. } => {
+                let _ = out.send(msg.to_string());
+                return;
+            }
+            Wire::Sse { opts, post_url, .. } => (opts.clone(), post_url.clone(), None),
+            Wire::Http { opts, session } => (opts.clone(), opts.url.clone(), session.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let req = opts.client.post(&url).header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream");
+        let mut req = self.http_headers(req);
+        if let Some(sid) = sid {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        runtime.spawn(async move {
+            let req = with_headers(req, &opts).await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), req.body(msg.to_string()).send()).await;
+        });
     }
 
     pub async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RpcError> {
@@ -473,20 +534,25 @@ impl Client {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.shared.pending.lock().unwrap().insert(id, tx);
+        // (A client may not take back `initialize`.)
+        let mut waits = Waits(self, (method != "initialize").then_some(id));
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let work = async {
-            self.send(&msg, Some(id)).await?;
+            // (`timeout` ends the call itself, and says so.)
+            self.send(&msg, Some(id), timeout.saturating_add(Duration::from_secs(10))).await?;
             match rx.await {
                 Ok(r) => r,
                 Err(_) => Err(RpcError::closed(true, "connection closed")),
             }
         };
-        let out = match tokio::time::timeout(timeout, work).await {
+        let out = tokio::time::timeout(timeout, work).await;
+        waits.1 = None;
+        let out = match out {
             Ok(r) => r,
             Err(_) => {
                 self.shared.pending.lock().unwrap().remove(&id);
                 let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id, "reason": "timeout" } });
-                let _ = tokio::time::timeout(Duration::from_secs(3), self.send(&cancel, None)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), self.send(&cancel, None, Duration::from_secs(3))).await;
                 return Err(RpcError::new(ErrKind::Timeout, format!("timed out after {}s", timeout.as_secs())));
             }
         };
@@ -496,11 +562,12 @@ impl Client {
         out
     }
 
-    async fn send(&self, msg: &Value, id: Option<u64>) -> Result<(), RpcError> {
+    /// `limit`: how long the server may take, with all it streams.
+    async fn send(&self, msg: &Value, id: Option<u64>, limit: Duration) -> Result<(), RpcError> {
         match &self.wire {
             Wire::Stdio { out, .. } => out.send(msg.to_string()).map_err(|_| RpcError::closed(false, "MCP server process is not running")),
             Wire::Sse { opts, post_url, .. } => {
-                let req = opts.client.post(post_url).header("Content-Type", "application/json");
+                let req = opts.client.post(post_url).header("Content-Type", "application/json").timeout(limit);
                 let req = self.http_headers(with_headers(req, opts).await);
                 let resp = req.body(msg.to_string()).send().await.map_err(|e| send_error(&e))?;
                 let status = resp.status().as_u16();
@@ -520,7 +587,8 @@ impl Client {
                         .client
                         .post(&opts.url)
                         .header("Content-Type", "application/json")
-                        .header("Accept", "application/json, text/event-stream");
+                        .header("Accept", "application/json, text/event-stream")
+                        .timeout(limit);
                     req = self.http_headers(with_headers(req, opts).await);
                     let sid = session.lock().unwrap().clone();
                     if let Some(sid) = &sid {
@@ -625,6 +693,18 @@ impl Client {
     }
 }
 
+/// Somebody waits for the answer to a request. Dropped before it is there, the
+/// request is taken back.
+struct Waits<'a>(&'a Client, Option<u64>);
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.1 {
+            self.0.abandon(id);
+        }
+    }
+}
+
 fn is_response_to(msg: &Value, id: u64) -> bool {
     msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(id)
 }
@@ -690,5 +770,45 @@ mod tests {
         shared.dispatch(json!({"jsonrpc": "2.0", "id": 8, "error": {"code": -32602, "message": "bad"}}));
         let e = erx.try_recv().unwrap().unwrap_err();
         assert_eq!(e.kind, ErrKind::Rpc(-32602));
+    }
+
+    #[tokio::test]
+    async fn a_silent_event_stream_is_kept_while_an_answer_is_awaited() {
+        use crate::gemini_api::http::{bind, serve, sse_event, Reply, Request};
+        const SILENCE: Duration = Duration::from_millis(100);
+        let listener = bind("127.0.0.1", 0).await.unwrap();
+        let url = format!("http://{}/sse", listener.local_addr().unwrap());
+        let out: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::default();
+        // It answers no ping, and its only tool works for six silences.
+        let server = move |req: Request| {
+            let out = out.clone();
+            async move {
+                if req.method == "GET" {
+                    let (reply, tx) = Reply::sse();
+                    let _ = tx.send(b"event: endpoint\ndata: /messages\n\n".to_vec()).await;
+                    *out.lock().unwrap() = Some(tx);
+                    return reply;
+                }
+                let msg = req.json().unwrap_or_default();
+                if msg["method"] == "work" {
+                    let tx = out.lock().unwrap().clone().unwrap();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(SILENCE * 6).await;
+                        let _ = tx.send(sse_event(None, &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": "done" }))).await;
+                    });
+                }
+                Reply::text(202, "")
+            }
+        };
+        tokio::spawn(serve(listener, 1 << 20, false, server, std::future::pending::<()>()));
+
+        let (events, mut heard) = mpsc::unbounded_channel();
+        let opts = HttpOptions { url, headers: Vec::new(), client: reqwest::Client::new(), oauth: None };
+        let client = Client::open_sse(opts, events, SILENCE).await.unwrap_or_else(|e| panic!("{e}"));
+        let said = client.request("work", json!({}), Duration::from_secs(60)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(said, "done");
+        // Nobody waits any more, and there is no sign of life.
+        let (what, _) = tokio::time::timeout(Duration::from_secs(60), heard.recv()).await.unwrap().unwrap();
+        assert!(what == "$/closed" && client.is_closed(), "{what}");
     }
 }

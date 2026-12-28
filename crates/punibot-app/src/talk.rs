@@ -233,6 +233,8 @@ struct Listening {
     last_quiet: Duration,
     /// Pieces in a row without a word in them.
     blanks: u8,
+    /// The newest piece could not be transcribed and is tried once more.
+    failed: bool,
     /// Send it now (the button, or the recording is full).
     now: bool,
 }
@@ -279,6 +281,7 @@ impl Listening {
             before,
             last_quiet: Duration::ZERO,
             blanks: 0,
+            failed: false,
             now: false,
         }
     }
@@ -295,6 +298,13 @@ impl Listening {
         }
     }
 
+    /// The words so far when the rest could not be understood. Talk that was no
+    /// call to PUNI is none of its business.
+    fn unsent(&self) -> Option<String> {
+        let to_puni = !self.called || talk_end::after_call(&talk_end::join(&self.parts)).is_some();
+        Some(self.text()).filter(|t| to_puni && t.chars().any(char::is_alphanumeric))
+    }
+
     /// One look at how it goes; `auto`: a pause may end it.
     fn step(&mut self, auto: bool, idle: Duration, habit: &mut Duration, transcribe: impl FnOnce(Vec<i16>) -> mpsc::Receiver<Result<String, String>>) -> Option<Said> {
         let quiet = self.recorder.quiet();
@@ -309,13 +319,21 @@ impl Listening {
             match p.rx.try_recv() {
                 Ok(Ok(text)) => {
                     (self.done, self.voiced_done) = (p.upto, p.voiced);
+                    self.recorder.understood(self.done);
                     self.piece = None;
+                    self.failed = false;
                     if text.trim().is_empty() {
                         self.blanks += 1;
                     } else {
                         self.blanks = 0;
                         self.parts.push(text);
                     }
+                }
+                // The connection may have dropped for a moment, and the sound is
+                // still there: once more, with what was said since.
+                Ok(Err(_)) if !self.failed => {
+                    self.failed = true;
+                    self.piece = None;
                 }
                 Ok(Err(e)) => return Some(Said::Failed(e)),
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -383,6 +401,8 @@ pub struct Talk {
     caption: Option<String>,
     /// The last problem, shown next to the microphone button until clicked.
     pub error: Option<String>,
+    /// What was understood of a message whose rest could not be ([`Talk::take_unsent`]).
+    unsent: Option<String>,
     reading: HashMap<String, Reading>,
     /// The moods of the answer being said; their marks count them.
     moods: Vec<MoodCue>,
@@ -394,6 +414,8 @@ pub struct Talk {
     reported: Option<String>,
     /// Hands-free: listen again after each answer.
     conversation: bool,
+    /// It began with "Hey PUNI", from wherever the user was.
+    by_call: bool,
     /// The chat whose answer the conversation waits for.
     conversation_chat: Option<String>,
     waiting_answer: bool,
@@ -448,6 +470,7 @@ impl Talk {
             prompts_made: false,
             caption: None,
             error: None,
+            unsent: None,
             reading: HashMap::new(),
             moods: Vec::new(),
             due: Vec::new(),
@@ -455,6 +478,7 @@ impl Talk {
             cfg,
             reported: None,
             conversation: false,
+            by_call: false,
             conversation_chat: None,
             waiting_answer: false,
             relisten: false,
@@ -510,6 +534,18 @@ impl Talk {
     /// A hands-free conversation is going on.
     pub fn in_conversation(&self) -> bool {
         self.conversation
+    }
+
+    /// The user talks after calling "Hey PUNI", not after a click on the
+    /// microphone button beside the composer.
+    pub fn was_called(&self) -> bool {
+        self.conversation && self.by_call
+    }
+
+    /// The words of a message that could not be understood to its end, once:
+    /// for the user to complete and send.
+    pub fn take_unsent(&mut self) -> Option<String> {
+        self.unsent.take()
     }
 
     fn recorder(&self) -> Option<&Recorder> {
@@ -729,6 +765,7 @@ impl Talk {
 
     fn begin_conversation(&mut self) {
         self.conversation = true;
+        self.by_call = false;
         self.conversation_chat = None;
         self.waiting_answer = false;
         self.relisten = false;
@@ -795,6 +832,7 @@ impl Talk {
                 self.hush();
                 self.error = None;
                 self.begin_conversation();
+                self.by_call = true;
                 self.called = true;
                 self.voice_db = Some(call.db);
                 let recorder = Recorder::start(mic, Some(call.start), self.voice_db);
@@ -859,6 +897,7 @@ impl Talk {
                     None => self.round = Round::Listening(l),
                     Some(Said::Failed(e)) => {
                         self.error = Some(e);
+                        self.unsent = l.unsent();
                         if self.conversation {
                             self.end_conversation();
                         }
@@ -1345,7 +1384,8 @@ mod tests {
             let said = self.l.step(true, CONVERSATION_IDLE, &mut self.habit, |samples| {
                 let (tx, rx) = mpsc::channel();
                 pieces.push(samples.len() / 16);
-                tx.send(Ok(answers.pop().expect("one transcript too many").to_string())).unwrap();
+                let answer = answers.pop().expect("one transcript too many");
+                tx.send(answer.strip_prefix("Err: ").map_or(Ok(answer.to_string()), |e| Err(e.to_string()))).unwrap();
                 rx
             });
             match said {
@@ -1389,6 +1429,30 @@ mod tests {
         let mut e = Ear::new(true, &["Hey Puni."]);
         assert_eq!(e.at(900, 700, 520), None);
         assert_eq!(e.at(60, 700, 580).as_deref(), Some(""));
+    }
+
+    /// The quota runs out, or the connection drops, in the middle of a request.
+    #[test]
+    fn what_was_understood_is_not_lost_with_the_rest() {
+        let fails = |called: bool, first: &'static str| {
+            let mut e = Ear::new(called, &[first, "Err: quota", "Err: quota"]);
+            assert_eq!(e.at(1200, 1000, 650), None);
+            assert_eq!(e.at(100, 1000, 700), None);
+            assert_eq!(e.at(900, 1800, 600), None);
+            // Tried once more, with all that was said since the last words.
+            assert_eq!(e.at(50, 1800, 650), None);
+            assert_eq!(e.at(50, 1800, 700).as_deref(), Some("quota"));
+            assert_eq!(e.pieces, [1200, 1000, 1050]);
+            e.l.unsent()
+        };
+        assert_eq!(fails(false, "Tìm giúp mình").as_deref(), Some("Tìm giúp mình"));
+        assert_eq!(fails(true, "Hey Puni, tìm giúp mình").as_deref(), Some("Tìm giúp mình"));
+        assert_eq!(fails(true, "Tối nay ăn gì"), None, "nobody spoke to PUNI");
+        // A short break in the connection is not noticed.
+        let mut e = Ear::new(false, &["Err: timeout", "Mấy giờ rồi?"]);
+        assert_eq!(e.at(1200, 1000, 650), None);
+        assert_eq!(e.at(50, 1000, 700), None);
+        assert_eq!(e.at(200, 1000, 900).as_deref(), Some("Mấy giờ rồi?"));
     }
 
     #[test]

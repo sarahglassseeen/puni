@@ -114,6 +114,9 @@ pub fn reason(status: u16) -> &'static str {
 const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS, PATCH\r\nAccess-Control-Allow-Headers: Origin, Content-Type, Accept, Authorization, X-Requested-With, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta\r\n";
 
 /// Read one request. `Err(status)` is the error to answer.
+///
+/// All numbers in it were chosen by the client: nothing is added to them before
+/// they have been compared.
 pub async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, max_body: usize) -> Result<Request, u16> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 16 * 1024];
@@ -153,6 +156,9 @@ pub async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, max_b
                 if let Some(p) = body.windows(2).position(|w| w == b"\r\n") {
                     break p;
                 }
+                if body.len() > MAX_HEAD {
+                    return Err(400);
+                }
                 let n = sock.read(&mut tmp).await.map_err(|_| 400u16)?;
                 if n == 0 {
                     return Err(400);
@@ -165,7 +171,7 @@ pub async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, max_b
             if size == 0 {
                 break;
             }
-            if out.len() + size > max_body {
+            if size > max_body.saturating_sub(out.len()) {
                 return Err(413);
             }
             while body.len() < size + 2 {
@@ -204,11 +210,17 @@ pub async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, max_b
 }
 
 /// Write a reply; streams use chunked encoding and end when the sender drops.
+/// No web page may read it (see [`serve`]).
 pub async fn write_reply<S: AsyncWrite + Unpin>(sock: &mut S, reply: Reply) {
+    write_with(sock, reply, "").await
+}
+
+/// `more`: headers of every reply, each with its line end.
+async fn write_with<S: AsyncWrite + Unpin>(sock: &mut S, reply: Reply, more: &str) {
     match reply {
         Reply::Full { status, content_type, body, headers } => {
             let mut head = format!(
-                "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{CORS}",
+                "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{more}",
                 reason(status),
                 body.len()
             );
@@ -221,7 +233,7 @@ pub async fn write_reply<S: AsyncWrite + Unpin>(sock: &mut S, reply: Reply) {
         }
         Reply::Stream { status, content_type, mut rx } => {
             let head = format!(
-                "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n{CORS}\r\n",
+                "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n{more}\r\n",
                 reason(status)
             );
             if sock.write_all(head.as_bytes()).await.is_err() {
@@ -251,8 +263,9 @@ pub async fn bind(host: &str, port: u16) -> Result<TcpListener, String> {
 }
 
 /// Accept connections until `shutdown` resolves; one task per connection.
-/// `OPTIONS` preflights are answered here.
-pub async fn serve<H, F>(listener: TcpListener, max_body: usize, handler: H, shutdown: impl Future<Output = ()>)
+/// `OPTIONS` preflights are answered here. `pages`: scripts of any web page may
+/// ask and read the answers, so the handler has to know who may.
+pub async fn serve<H, F>(listener: TcpListener, max_body: usize, pages: bool, handler: H, shutdown: impl Future<Output = ()>)
 where
     H: Fn(Request) -> F + Clone + Send + Sync + 'static,
     F: Future<Output = Reply> + Send + 'static,
@@ -273,7 +286,7 @@ where
                             Ok(Err(status)) => Reply::text(status, reason(status)),
                             Err(_) => Reply::text(408, "timeout"),
                         };
-                        write_reply(&mut sock, reply).await;
+                        write_with(&mut sock, reply, if pages { CORS } else { "" }).await;
                         let _ = sock.shutdown().await;
                     });
                 }
@@ -310,6 +323,12 @@ mod tests {
         let r = parse(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", 100).await.unwrap();
         assert_eq!(r.body, b"abcde");
         assert_eq!(parse(b"POST / HTTP/1.1\r\nContent-Length: 500\r\n\r\n", 100).await.unwrap_err(), 413);
+        // Sizes no body has: together with what is there they would begin at 0 again.
+        for size in ["ffffffffffffffff", "fffffffffffffffe", "fffffffffffffffd", "7fffffffffffffff", "62"] {
+            let raw = format!("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n{size}\r\nde\r\n0\r\n\r\n");
+            assert_eq!(parse(raw.as_bytes(), 100).await.unwrap_err(), 413, "{size}");
+        }
+        assert_eq!(parse(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1ffffffffffffffff\r\n", 100).await.unwrap_err(), 400);
         let r = parse(b"POST /v1beta/models/gemini-pro%3AgenerateContent HTTP/1.1\r\n\r\n", 100).await.unwrap();
         assert_eq!(r.path, "/v1beta/models/gemini-pro:generateContent");
     }
@@ -322,6 +341,7 @@ mod tests {
         let task = tokio::spawn(serve(
             listener,
             1024,
+            true,
             |_req: Request| async move {
                 let (reply, tx) = Reply::sse();
                 tokio::spawn(async move {
@@ -347,5 +367,20 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 204") && out.contains("Access-Control-Allow-Origin: *"), "{out}");
         let _ = stop_tx.send(());
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_page_reads_what_is_not_meant_for_pages() {
+        let listener = bind("127.0.0.1", 0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(serve(listener, 1024, false, |_req: Request| async { Reply::text(200, "mine") }, std::future::pending()));
+        for method in ["GET", "OPTIONS"] {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(format!("{method} / HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            assert!(out.starts_with("HTTP/1.1 20") && !out.contains("Access-Control"), "{out}");
+        }
+        task.abort();
     }
 }

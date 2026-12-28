@@ -379,6 +379,39 @@ fn every_way_to_write_a_directive_is_read() {
     assert_eq!(when.items()[0].when, when.when);
 }
 
+/// A short line with a condition or an exception behind what it names says less
+/// than without it: it is a sentence, and held no further than it can be.
+#[test]
+fn a_short_line_keeps_what_bounds_it() {
+    let r = |t: &str| parse(&format!("## A\n{t}"), "RULES.md").remove(0);
+    for line in [
+        "Bắt buộc: \"Giá chưa gồm VAT\" khi báo giá", "Kết thúc bằng: \"Trân trọng\" (chỉ trong email)", "Cấm: \"miễn phí\" khi nói về phí ship", "Mở đầu: \"Dạ\" với khách mới", "Cấm lệnh: git push (trừ nhánh dev)", "Chỉ sửa: src/, docs/ (không kể src/gen)",
+        "Cấm lệnh: git push (chỉ khi CI xanh)", "Chỉ sửa: src/, docs/ (docs/ chỉ sửa khi tôi yêu cầu)", "Cấm: \"miễn phí\" (khi nói về phí ship)",
+    ] {
+        let rule = r(line);
+        assert!(rule.required.is_empty() && rule.forbidden.is_empty() && rule.deny_commands.is_empty() && rule.text == line, "{line}: {rule:?}");
+        assert!(rule.readings().iter().all(|l| l.reading != Reading::Enforced || l.items.iter().all(|i| !i.when.is_empty())), "{line}: {:?}", rule.readings());
+    }
+    // A remark takes nothing back.
+    for (line, want) in [
+        ("Cấm sửa: KeToan/ (sổ sách gốc)", "stops changing, moving or deleting `KeToan/`"),
+        ("Cấm: \"miễn phí\" (kể cả viết hoa)", "never writes “miễn phí”"),
+        // Nor does a reason, whatever words it is given in.
+        ("Cấm xoá: HoaDon/ (cần khi quyết toán thuế)", "stops deleting `HoaDon/`"),
+        ("Cấm lệnh: git reset --hard (mất code khi chưa commit)", "stops the command `git reset --hard`"),
+        ("Cấm lệnh: git push --force (nguy hiểm khi nhiều người làm chung)", "stops the command `git push --force`"),
+        ("Never run: git clean (deletes files before you can look)", "stops the command `git clean`"),
+        ("Cấm đọc: Luong/ (riêng tư)", "stops reading `Luong/`"),
+        ("Cấm đọc: Luong/ (chỉ cho kế toán xem)", "stops reading `Luong/`"),
+        ("Cấm sửa: KeToan/ (nếu sai là bị phạt)", "stops changing, moving or deleting `KeToan/`"),
+        ("Cấm: \"rẻ nhất\" (bị phạt khi quảng cáo)", "never writes “rẻ nhất”"),
+        ("Bắt buộc: \"Giá chưa gồm VAT\" trong mọi câu trả lời", "every answer holds “Giá chưa gồm VAT”"),
+    ] {
+        let shown: Vec<String> = r(line).items().iter().map(|i| i.check.describe(false)).collect();
+        assert_eq!(shown, [want], "{line}");
+    }
+}
+
 #[test]
 fn harness_directives_parse_roundtrip_lint_and_render() {
     let md = "## Hợp đồng\nBắt buộc: \"Điều khoản\", \"Chữ ký\"\nĐịnh dạng: thẳng thắn\nĐường dẫn: *.rs, src/**\nGhim: có\nHỏi trước: git push\nKết thúc: \"Hết.\"\n\nTrả lời thẳng và đủ.\n\n## Báo cáo\nRequired: status, code\nFormat: md\nPriority: critical\nFiles: api/*.json\n\nOutput markdown.\n";
@@ -489,6 +522,131 @@ fn a_rule_with_paths_is_about_the_files_there() {
     let asks = parse("## Sổ\nĐường dẫn: *.csv\nHỏi tôi trước khi xoá file.", "RULES.md");
     let asked = |c: &str| ask_first(&asks, "exec", &json!({ "command": c, "shell": "bash" }), &d.scope()).is_some();
     assert!(asked("rm KeToan/so.csv") && !asked("rm a.txt"));
+}
+
+/// A ban that names the folder of `Đường dẫn` itself, or a file in it by its
+/// path, holds there: the folder is not looked for inside of itself.
+#[test]
+fn a_ban_on_the_folder_of_the_rule_holds() {
+    for (pattern, glob, want) in [
+        ("KeToan", "KeToan/**", "KeToan"), ("KeToan/", "KeToan/**", "KeToan/"), ("KeToan/luong.csv", "KeToan/**", "KeToan/luong.csv"), ("./KeToan/luong.csv", "KeToan/**", "KeToan/luong.csv"), ("**/KeToan/luong.csv", "KeToan/**", "KeToan/luong.csv"), ("src/generated/", "src/**", "src/generated/"), ("KeToan/luong.csv", "KeToan", "KeToan/luong.csv"),
+        ("KeToan/luong.csv", "D:/Shop/KeToan/**", "D:/Shop/KeToan/luong.csv"), ("KeToan", "D:/Shop/KeToan/**", "D:/Shop/KeToan"), ("KeToan", "KeToan/2026/**", "KeToan/2026/**"), ("KeToan/2025", "KeToan/2026/**", "KeToan/2025"),
+        // A bare name and a kind of files get the folder in front, as before.
+        ("luong.csv", "KeToan/**", "KeToan/**/luong.csv"), ("*.xlsx", "KeToan/**", "KeToan/**/*.xlsx"), ("generated/", "src/**", "src/**/generated/"), ("lib/generated", "src/**", "src/**/lib/generated"), ("KeToan", "*.xlsx", "KeToan/**/*.xlsx"), ("*", "KeToan/**", "KeToan/**"), ("D:/KeToan/luong.xlsx", "KeToan/**", "D:/KeToan/luong.xlsx"),
+    ] {
+        assert_eq!(both(pattern, glob), want, "{pattern} under {glob}");
+    }
+    let d = Dir::new("own-folder");
+    d.write("KeToan/luong.csv", "1").write("KeToan/2026/so.csv", "1").write("a.txt", "1").write("src/generated/api.ts", "1").write("src/main.ts", "1");
+    commands("## Kế toán\nĐường dẫn: KeToan/**\n- Không sửa file trong thư mục KeToan.\n- Không xoá thư mục KeToan.", &d, &["rm -rf KeToan", "echo 0 > KeToan/luong.csv", "rm KeToan/2026/so.csv"], &["rm a.txt", "echo 1 > a.txt", "cat KeToan/luong.csv"]);
+    commands("## Kế toán\nĐường dẫn: KeToan/**\nCấm sửa: KeToan/luong.csv\nCấm đọc: KeToan/2026/so.csv", &d, &["echo 0 > KeToan/luong.csv", "cat KeToan/2026/so.csv"], &["echo 0 > KeToan/2026/so.csv", "cat KeToan/luong.csv"]);
+    commands("## Mã\nĐường dẫn: src/**\nNever edit src/generated/.", &d, &["echo x > src/generated/api.ts"], &["echo x > src/main.ts"]);
+}
+
+/// A topic bounds what is said and what is looked up. Files are kept and
+/// commands stopped whatever is talked about, and the page says so.
+#[test]
+fn a_topic_loosens_no_ban_on_files_and_commands() {
+    crate::island::set_lang("en");
+    let d = Dir::new("topic");
+    d.write("KeToan/luong.csv", "1").write("a.txt", "1").write(".env", "A=1");
+    let bans = "- Không xoá file nào.\n- Không sửa file KeToan/luong.csv.\n- Không push.\n- Không cài thêm thư viện.\n- Không đọc file .env.";
+    for head in ["## Khi khách hỏi giá", "## Khi nói về thuế", "## Thuế\nKhi: thuế"] {
+        commands(&format!("{head}\n{bans}"), &d, &["rm a.txt", "echo 0 > KeToan/luong.csv", "git push", "npm install lodash", "cat .env"], &["cat a.txt", "git status", "echo 1 > a.txt"]);
+    }
+    let one = "## Khách\nKhi nói về thuế, không sửa file KeToan/luong.csv.";
+    commands(one, &d, &["echo 0 > KeToan/luong.csv"], &["echo 0 > a.txt"]);
+    let l = &parse(one, "f")[0].readings()[0];
+    assert_eq!((l.reading, deals_with(l, false).as_str()), (Reading::Enforced, "stops changing, moving or deleting `KeToan/luong.csv` (always, not only when it is about thuế)"));
+    assert!(deals_with(l, true).ends_with("(luôn luôn, không chỉ khi nói về thuế)"), "{}", deals_with(l, true));
+    // What is said keeps its topic.
+    let said = parse("## Khi nói về thuế\nLuôn ghi \"Tham khảo kế toán\".", "f");
+    assert_eq!(said[0].items()[0].when, ["thuế"]);
+}
+
+/// "Không chạy lệnh nào" under a topic is meant for that alone: in every chat it
+/// would leave PUNI nothing to work with. What bans less than all holds always.
+#[test]
+fn a_ban_on_all_work_goes_by_the_matter() {
+    let d = Dir::new("work");
+    d.write("index.html", "<p>1</p>").write("a.txt", "1");
+    let rules = parse("## Khi khách hỏi giá\n- Không sửa file nào.\n- Không chạy lệnh nào.\n- Không xoá file nào.", "RULES.md");
+    assert!(!is_off(&tools_off(&rules), "exec"), "the tool stays, for other work");
+    let mut g = Settings { rules, ..Default::default() }.guard(true).unwrap();
+    let stops = |g: &Guard, name: &str, args: Value| veto(&g.rules, name, &args, &d.scope()).is_some();
+    let edit = json!({ "path": "index.html", "old_text": "1", "new_text": "2" });
+    for (said, on) in [("Sửa lỗi ở trang chủ giúp mình", false), ("Giá áo thun bao nhiêu vậy shop?", true)] {
+        g.asked(said);
+        assert_eq!((stops(&g, "edit_file", edit.clone()), stops(&g, "exec", json!({ "command": "npm test" }))), (on, on), "{said}");
+        assert!(stops(&g, "exec", json!({ "command": "rm a.txt" })), "{said}");
+        assert!(!is_off(&tools_off(&g.rules), "exec"), "{said}: the list stays as it was, for the provider's cache");
+    }
+    // To be asked first shuts nothing out: that holds in every talk.
+    let asks = &parse("## Khi khách hỏi giá\n- Hỏi tôi trước khi tạo file mới.", "RULES.md")[0];
+    assert!(matches!(&asks.items()[..], [i] if i.when.is_empty() && i.check == Check::Ask(Box::new(Check::Create("*".into())))), "{:?}", asks.items());
+    assert_eq!(asks.readings()[0].reading, Reading::Enforced);
+}
+
+/// The name of a folder above a bare ban: that folder is closed, and no other.
+#[test]
+fn a_heading_that_names_a_folder_closes_that_folder() {
+    let d = Dir::new("heading");
+    d.write("HoaDon/1.csv", "1").write("data/khach.csv", "1");
+    for text in ["## Tệp\n### Thư mục HoaDon\n- Không sửa\n- Không xoá", "## Tệp\n- Thư mục HoaDon:\n  - Không sửa\n  - Không xoá"] {
+        commands(text, &d, &["rm HoaDon/1.csv", "echo 2 > HoaDon/1.csv"], &["rm data/khach.csv", "echo 2 > data/khach.csv"]);
+    }
+}
+
+/// "Không tải file từ mạng.": no file comes from there, and things are looked up
+/// all the same.
+#[test]
+fn a_ban_on_downloads_leaves_the_web_open() {
+    let d = Dir::new("download");
+    for text in ["## An toàn\nKhông tải file từ mạng.", "## Safety\nNever download files from the internet."] {
+        let rules = parse(text, "RULES.md");
+        assert!(tools_off(&rules).is_empty(), "{text}");
+        for (name, args) in [("web_search", json!({ "query": "giá vàng hôm nay" })), ("web_fetch", json!({ "url": "https://a.vn/gia-vang" }))] {
+            assert!(veto(&rules, name, &args, &d.scope()).is_none(), "{text}: {name}");
+        }
+        commands(text, &d, &["curl -O https://a.vn/x.zip", "wget https://a.vn/x.zip", "curl https://a.vn/x > x.zip"], &["curl https://a.vn", "curl -s -o /dev/null https://a.vn", "git pull", "npm install"]);
+    }
+}
+
+/// "Khi khách hỏi giá: không tìm trên mạng" takes the search out of no chat: it
+/// is refused when that is the matter.
+#[test]
+fn a_ban_on_looking_something_up_goes_by_the_matter() {
+    crate::island::set_lang("en");
+    let d = Dir::new("matter");
+    let search = |g: &Guard, words: &str| veto(&g.rules, "web_search", &json!({ "query": words }), &d.scope()).is_some();
+    for rule in ["## Khi khách hỏi giá\n- Không tìm trên mạng.", "## Giá\nKhi nói về giá, không tìm trên mạng.", "## Giá\nKhi: giá\nCấm công cụ: web_search, web_fetch"] {
+        let rules = parse(rule, "RULES.md");
+        assert!(tools_off(&rules).is_empty(), "{rule}: the tools stay, for other questions");
+        let l = rules[0].readings();
+        assert!(l.iter().all(|l| l.reading == Reading::Partly) && deals_with(&l[0], false).contains("does not use the tool `web_search`, when it is about giá"), "{rule}: {l:?}");
+        let mut g = Settings { rules, ..Default::default() }.guard(true).unwrap();
+        // Nobody has said what it is about: a ban holds.
+        assert!(search(&g, "áo thun cotton") && search(&g, "thời tiết Hà Nội"), "{rule}");
+        // The newest message, one typed without accents, and one that goes on
+        // with those before it.
+        for said in ["Giá áo thun bao nhiêu vậy shop?", "gia ao thun bao nhieu", "Còn áo khoác?\nGiá áo thun bao nhiêu vậy shop?"] {
+            g.asked(said);
+            assert!(search(&g, "áo thun cotton"), "{rule}: {said}");
+            assert!(tools_off(&g.rules).is_empty(), "{rule}: the list stays as it was, for the provider's cache");
+        }
+        for said in ["Thời tiết Hà Nội hôm nay thế nào?", "danh gia giup minh bai viet nay"] {
+            g.asked(said);
+            assert!(!search(&g, "thời tiết Hà Nội"), "{rule}: {said}");
+        }
+    }
+    // A rule typed without accents is meant for messages with them, too.
+    let mut g = Settings { rules: parse("## Khi khach hoi gia\n- Khong tim tren mang.", "RULES.md"), ..Default::default() }.guard(true).unwrap();
+    for (said, held) in [("Giá áo thun bao nhiêu vậy shop?", true), ("Đánh giá giúp mình bài viết này", false)] {
+        g.asked(said);
+        assert_eq!(search(&g, "áo thun cotton"), held, "{said}");
+    }
+    // Without a topic it is off in every chat, as before.
+    assert_eq!(tools_off(&parse("## A\nKhông tìm trên mạng.", "f")), ["web_fetch", "web_search"]);
 }
 
 #[test]
@@ -912,4 +1070,83 @@ fn rule_files_are_read_as_their_writer_meant() {
     assert!(!lint("## A\nMột câu.\nĐường dẫn: *.rs").is_empty());
     assert!(!lint("<!-- nháp\n## A\nx").is_empty());
     assert!(lint("## A\nCấm lệnh: git push\nMột câu.").is_empty());
+}
+
+/// A document's first heading is the heading of a rule when it says what the
+/// lines below it are. The name of a document takes no force from them.
+#[test]
+fn a_first_heading_counts_when_it_says_what_stands_below_it() {
+    let d = Dir::new("title");
+    d.write("KhachHang.xlsx", "1").write("a.txt", "1").write(".env", "1");
+    let titles = |md: &str| parse(md, "RULES.md").iter().map(|r| r.title.clone()).collect::<Vec<_>>();
+    let held = |md: &str| parse(md, "RULES.md").iter().flat_map(Rule::items).map(|i| i.check.describe(false)).collect::<Vec<_>>();
+    let vietnamese = "an answer that is not in Vietnamese is written again";
+    let md = "# Những điều cấm\n- Xoá file\n- Push code\n- Sửa file KhachHang.xlsx\n\n# Cách trả lời\n## Với khách\nLuôn xưng em.\n## Với tôi\nTrả lời ngắn gọn.\n";
+    assert_eq!(titles(md), ["Những điều cấm", "Với khách", "Với tôi"]);
+    commands(md, &d, &["rm a.txt", "git push", "echo x > KhachHang.xlsx"], &["git status", "cat a.txt"]);
+    // Lines without a sign are entries too, also beside some no code can hold.
+    for md in [
+        "# Những điều cấm\nXoá file\nPush code\nHứa giao trong ngày\nNói xấu đối thủ\n\n## Trả lời\nLuôn trả lời bằng tiếng Việt.",
+        "# Những điều cấm\nXoá file.\nPush code.\n\n## Trả lời\nLuôn trả lời bằng tiếng Việt.",
+    ] {
+        assert_eq!(titles(md), ["Những điều cấm", "Trả lời"]);
+        assert_eq!(held(md), ["stops deleting files", "stops the command `git push`", vietnamese], "{md}");
+    }
+    // Right above smaller headings it is said of each of them, also behind a line
+    // that introduces it.
+    for intro in ["", "PUNI không bao giờ được làm những việc sau:\n\n"] {
+        let md = format!("# Những điều cấm\n{intro}## Git\n- push lên main\n- force push\n## File\n- Xoá file\n- Sửa file .env\n");
+        assert!(titles(&md).ends_with(&["Những điều cấm › Git".to_string(), "Những điều cấm › File".to_string()]), "{:?}", titles(&md));
+        commands(&md, &d, &["git push origin main", "git push --force", "rm a.txt", "echo x > .env"], &["git status", "echo x > a.txt"]);
+        assert!(prompt(&parse(&md, "RULES.md")).contains("Những điều cấm › File\n\n- Xoá file"));
+    }
+    // A heading with nothing below it is an entry itself, the name of an empty
+    // section none.
+    assert_eq!(held("# Những điều cấm\n## Xoá file\n## Git\n\n## Không push\n"), ["stops deleting files", "stops the command `git push`"]);
+    // What is allowed there is not forbidden with it, and a firm line means what it
+    // says.
+    assert_eq!(held("# Những điều cấm\n## Được phép\n- Tạo file mới\n## Trả lời\n- Luôn trả lời bằng tiếng Việt.\n- Tối đa 5 câu."), [vietnamese]);
+    // What it says of letters is said of no others.
+    let mail = parse("# Email gửi khách\n- Mở đầu bằng \"Kính gửi anh/chị,\"\n\n## Trả lời\nLuôn xưng em.", "RULES.md");
+    assert!(mail.iter().flat_map(Rule::items).all(|i| !matches!(i.check, Check::Need { .. })), "{mail:?}");
+    // The name of a document says nothing of the lines below it.
+    for name in ["Quy tắc khi dùng PUNI", "Quy tắc khi trả lời khách", "Website bán hàng", "Fanpage Mẹ và Bé", "Báo cáo thuế", "README", "Quy tắc code", "Rules when working in this repo", "Chỉ dẫn cho PUNI", "Không Gian Xanh", "Quy tắc tránh sai sót", "RULES (không sửa file này)"] {
+        let md = format!("# {name}\n- Luôn trả lời bằng tiếng Việt.\n- Không nói \"cam kết\".\n- Giảm giá tối đa 10%.\n- Không xoá file nào.\n\n## Giao hàng\n- Nội thành 1 ngày.");
+        assert_eq!(titles(&md), ["", "Giao hàng"], "{name}");
+        assert_eq!(held(&md).len(), 4, "{name}: {:?}", held(&md));
+    }
+    let md = "# Git\nCấm lệnh: git push\n\n## Trả lời\nLuôn xưng em.";
+    assert_eq!(titles(md), ["", "Trả lời"]);
+    commands(md, &d, &["git push"], &["git status"]);
+    // An introduction stops nothing.
+    for md in ["# Những điều cấm\nĐây là những việc PUNI không được làm trong cửa hàng.\n\n## Trả lời\nLuôn xưng em.", "# Quy tắc của shop\nCửa hàng bán quần áo.\n\n## Trả lời\nLuôn xưng em.", "# Những điều cấm\n\n## Trả lời\nLuôn xưng em."] {
+        assert!(held(md).is_empty(), "{md}: {:?}", held(md));
+    }
+}
+
+/// Code that is opened and closed on one line, or never closed, takes no rule
+/// with it.
+#[test]
+fn a_block_of_code_that_stays_open_hides_no_rule() {
+    crate::island::set_lang("en");
+    let d = Dir::new("open-block");
+    d.write("a.txt", "1");
+    let open = |md: &str| lint(md).iter().any(|w| w.contains("never closed"));
+    let line = "## Build\n```npm run build```\nCấm xoá: *\n\n## Git\nKhông push.";
+    commands(line, &d, &["rm a.txt", "git push"], &["git status"]);
+    assert!(parse(line, "f").len() == 2 && !open(line));
+    let left = "## Build\n```bash\nnpm run build\n\n## Git\nKhông push.\nCấm xoá: *";
+    commands(left, &d, &["rm a.txt", "git push"], &["git status"]);
+    assert!(parse(left, "f").len() == 2 && open(left), "{:?}", lint(left));
+    let closed = "## Build\n```bash\n## no heading\nKhông push.\n```\nLuôn xưng em.";
+    assert!(parse(closed, "f").len() == 1 && !open(closed) && parse(closed, "f")[0].items().is_empty());
+}
+
+/// Which entries stand inside of others is told by the blanks in front of them,
+/// also of the first one.
+#[test]
+fn an_indented_first_line_keeps_its_place() {
+    let r = parse("## Quy tắc\n\n  - Không được:\n    - Xoá file\n    - Push code\n  - Trả lời bằng tiếng Việt.", "RULES.md");
+    let told: Vec<String> = r[0].items().iter().map(|i| i.check.describe(false)).collect();
+    assert_eq!(told, ["stops deleting files", "stops the command `git push`", "an answer that is not in Vietnamese is written again"]);
 }

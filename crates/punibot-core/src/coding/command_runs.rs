@@ -13,7 +13,7 @@ use regex::Regex;
 use super::command_files::{self, Lists};
 use super::command_risk::{behind_assignment, behind_keyword, canonical, folder, inner_command, is_slash, placed_of, prints, Dialect, Segment, Word};
 use super::launchers::{self, Place};
-use crate::tools::shell_pick::as_run;
+use crate::tools::shell_pick::{as_run, joined};
 
 /// A program's name as [`Run::program`] spells it.
 pub fn program_name(name: &str) -> String {
@@ -90,7 +90,7 @@ pub fn runs(cmd: &str, dialect: Dialect, cwd: Option<&Path>) -> Vec<Run> {
         r.line(&text, from);
     }
     // Typed into a running shell it stays as it is: `s\rc` is `src` there.
-    if dialect == Dialect::Posix && text != cmd {
+    if dialect == Dialect::Posix && text != joined(cmd) {
         r.line(cmd, from);
     }
     // `$env:HUSKY = 0; git commit`, `export SKIP=eslint; …`: it holds for all of them.
@@ -907,6 +907,37 @@ mod tests {
         }
         // What only names it runs something else.
         for c in ["echo 'git push'", "git commit -m 'git push'", "cat > a.md <<'EOF'\ngit push\nEOF", "git commit -F - <<'EOF'\ngit push\nEOF", "git commit -m \"$(cat <<'EOF'\ngit push\nEOF\n)\"", "x='git push'", "arr=(git push)", "python a.py <<'EOF'\ngit push\nEOF", "echo $((1 + 2))"] {
+            assert!(!inner(c, X).iter().any(|l| l.starts_with("git push")), "{c}: {:?}", inner(c, X));
+        }
+    }
+
+    /// Where a here-document ends and lines are joined, as Git Bash does it.
+    #[test]
+    fn nothing_hides_behind_a_here_document() {
+        for c in [
+            // The word alone in a line, and only that, is the end.
+            "cat <<EOF\na\n  EOF\nb\nEOF\ngit push", "cat <<-EOF\n\ta\n\tEOF\ngit push", "cat <<\\EOF\nit's\nEOF\ngit push", "cat <<\"my tag\"\nit's\nmy tag\ngit push", "cat <<''\nit's\n\ngit push", "cat <<'A' <<\"B\"\nit's\nA\nit's\nB\ngit push", "cat <<EOF\r\nit's\r\nEOF\r\ngit push",
+            // In a text Bash fills in, a backslash joins the lines.
+            "cat <<EOF\nabc\\\nEOF\nEOF\ngit push", "cat <<EOF\ntext\nE\\\nOF\ngit push\nEOF", "cat <<EOF\nabc\\\\\nEOF\ngit push", "cat <<EOF\n$\\\n(git push)\nEOF",
+            // Inside `$( )` and backquotes more than the word may stand there.
+            "x=$(cat <<EOF\na\nEOF)\ngit push\nEOF", "x=$(cat <<EOF\na\nEOF git push)", "x=`cat <<EOF\na\nEOF`\ngit push\nEOF", "x=`cat <<EOF\n\\$(git push)\nEOF`",
+            // Nothing reaches beyond the next backquote.
+            "x=`cat <<EOF\nabc\\\nEOF`\ngit push\nEOF", "echo `echo it's` a; git push", "ls `pwd # it's`; git push",
+            // The text begins below the whole line.
+            "cat <<EOF && git push\nit's\nEOF", "cat <<EOF - \"x\ny\" 2>/dev/null; git push\na\nEOF", "cat <<'EOF' > \"x\ny\"; git push\nEOF", "cat <<EOF # don't $(x\na\nEOF\ngit push", "cat <<A - <(cat <<B\nb)'\nB\n)\na\nA\ngit push", "cat <<EOF |\\\ntr a b\nit's\nEOF\ngit push",
+            // None begins in a calculation.
+            "((1 << 2)) && echo yes\ngit push\n2", "echo $[1<<2]\ngit push\n2]", "echo ${a[1<<1]}\ngit push\n1]}", "echo \"$((1 << 2)) $(($(echo 1) << 2))\"\ngit push\n2",
+            // A word goes on in the next line.
+            "git pu\\\nsh", "git \"pu\\\nsh\"", "echo \"$\\\n(git push)\"", "cat <<EO\\\nF\nit's\nEOF\ngit push", "cat <\\\n<EOF\nit's\nEOF\ngit push", "# note \\\ngit push",
+            // Without a proper end it is text to Bash, but may have been meant.
+            "cat <<EOF\nx\n  EOF\ngit push", "cat <<EOF\nx\ngit push", "cat <<EOF\nit's $(git push)",
+        ] {
+            assert!(inner(c, X).iter().any(|l| l == "git push"), "{c}: {:?}", inner(c, X));
+        }
+        for c in [
+            "cat > a.sh <<'EOF'\ncat <<X\n  EOF\ngit push\nEOF", "cat <<EOF\nEOF \ngit push\nEOF", "cat <<EOF\n\tEOF\ngit push\nEOF", "cat <<-EOF\n\t EOF\ngit push\n\tEOF", "(cat <<EOF\na\nEOF)\ngit push\nEOF\n)", "cat <<'EOF'\nE\\\nOF\ngit push\nEOF", "cat <<EOF\nabc\\\nEOF\ngit push\nEOF",
+            "cat <<EOF - $(echo a\necho b)\ngit push\nEOF", "cat <<EOF\n\\$(git push) \\`git push\\`\nEOF", "echo 'a\\\ngit push'",
+        ] {
             assert!(!inner(c, X).iter().any(|l| l.starts_with("git push")), "{c}: {:?}", inner(c, X));
         }
     }

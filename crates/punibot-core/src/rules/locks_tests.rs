@@ -33,9 +33,31 @@ impl Dir {
         Files::hold(closed(&parse(rules, "RULES.md"), &[]), &[], &self.0, &[], &self.0.join("no-workspace"), manner)
     }
 
+    /// Whether Git got to the end of it.
+    fn try_git(&self, args: &[&str]) -> Result<(), String> {
+        let mut git = Command::new("git");
+        let out = crate::proc::hide_std(&mut git).arg("-C").arg(&self.0).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false"]).args(args).output().unwrap();
+        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).into_owned()) }
+    }
+
+    #[track_caller]
     fn git(&self, args: &[&str]) {
-        let out = Command::new("git").arg("-C").arg(&self.0).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false"]).args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let done = self.try_git(args);
+        assert!(done.is_ok(), "{args:?}: {done:?}");
+    }
+
+    fn remove(&self, name: &str) {
+        fs::remove_file(self.0.join(name)).unwrap();
+    }
+
+    /// A repository with all that is there, whose line ends stay as they are:
+    /// PUNI's own calls of Git go by what the PC has set, too.
+    fn commit_all(&self) -> &Self {
+        self.git(&["init", "-q", "-b", "main"]);
+        self.git(&["config", "core.autocrlf", "false"]);
+        self.git(&["add", "."]);
+        self.git(&["commit", "-qm", "one"]);
+        self
     }
 }
 
@@ -43,6 +65,13 @@ impl Drop for Dir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// A build or a package manager, and nothing else.
+const BUILD: Manner = Manner { free: true, builds: true, git: false, own: false, looks: false, unstashes: None, stashes: 0 };
+
+fn problems(undone: &[Undone]) -> String {
+    undone.iter().map(|u| format!("{}\n", u.violation.problem)).collect()
 }
 
 fn names(files: &Files) -> Vec<&str> {
@@ -151,12 +180,37 @@ fn a_script_made_just_now_is_no_data() {
     assert!(d.0.join("thu.js").exists() && d.0.join("gia.csv").exists(), "here nothing at all may go");
 }
 
+/// What a command had written in all by each of these times (in milliseconds
+/// from now on), at work all the time.
+fn notes(steps: &[(u64, u64)]) -> Diary {
+    let (now, mut d) = (SystemTime::now(), Diary::default());
+    for (i, (ms, bytes)) in (0u64..).zip(steps) {
+        d.add(now + Duration::from_millis(*ms), Done { bytes: *bytes, writes: i, acts: 9 * i });
+    }
+    d
+}
+
 /// A command that has worked all the time and written so much.
 fn busy(bytes: u64) -> Diary {
-    let mut d = Diary::default();
-    d.add(SystemTime::now(), Done::default());
-    d.add(SystemTime::now() + Duration::from_secs(5), Done { bytes, writes: 1, acts: 9 });
-    d
+    notes(&[(0, 0), (5_000, bytes)])
+}
+
+/// What is undone of something that happens (`how`) while a command runs that
+/// has done this.
+fn beside(d: &Dir, rules: &str, diary: &dyn Fn() -> Diary, how: &dyn Fn()) -> Vec<Undone> {
+    std::thread::sleep(Duration::from_millis(100));
+    let mut files = d.hold_as(rules, BUILD);
+    files.diary = Some(diary());
+    std::thread::sleep(Duration::from_millis(50));
+    how();
+    files.after(true)
+}
+
+/// Where the notice says that a changed file lies now.
+fn version(u: &Undone, file: &str) -> Option<String> {
+    let place = u.violation.problem.split_once("lies in ").or(u.violation.problem.split_once("changed is in "))?.1.trim_end_matches(')');
+    assert!(u.notice.contains(place) && u.notice.contains(file), "{}", u.notice);
+    fs::read_to_string(Path::new(place).join(file)).ok()
 }
 
 /// A server that has written much and does nothing now: what comes into a
@@ -188,6 +242,276 @@ fn what_comes_while_a_command_rests_is_the_owners() {
     let there = |f: &str| d.0.join(f).exists();
     assert!(there("docs/gia.csv") && there("docs/moi.md"), "the owner's stay");
     assert!(undone == 2 && !there("docs/lenh.csv") && !there("docs/hai.md") && there("nhap/hai.md"), "{undone}");
+}
+
+/// A build that only waits, and the owner works meanwhile: what he saves stays
+/// as he saved it. When a file went nobody can tell: it comes back, he hears that
+/// it may have been he, and no rule counts as broken.
+#[test]
+fn what_the_owner_does_while_a_command_rests() {
+    let wait = || std::thread::sleep(Duration::from_millis(80));
+    let much = Done { bytes: 90_000, writes: 50, acts: 900 };
+    for rules in ["## A\nKhông sửa thư mục docs.", "## A\nChỉ sửa: src/**", "## A\nKhông xoá file."] {
+        let d = Dir::new();
+        for f in ["docs/ghi-chu.md", "docs/nhap/a.txt", "docs/gia.md", "docs/khac/b.txt"] {
+            d.write(f, "cu");
+        }
+        let mut files = d.hold_as(rules, BUILD);
+        let mut diary = Diary::default();
+        diary.add(SystemTime::now(), Done::default());
+        diary.add(SystemTime::now(), much);
+        wait();
+        d.write("docs/ghi-chu.md", "MOI").remove("docs/nhap/a.txt");
+        wait();
+        diary.add(SystemTime::now(), much);
+        // And now the command itself.
+        wait();
+        d.write("docs/gia.md", "HONG").remove("docs/khac/b.txt");
+        wait();
+        diary.add(SystemTime::now(), Done { bytes: 90_040, writes: 51, acts: 920 });
+        files.diary = Some(diary);
+        let undone = files.after(true);
+        let told = problems(&undone);
+        assert_eq!((d.read("docs/ghi-chu.md").as_deref(), d.read("docs/nhap/a.txt").as_deref(), d.read("docs/khac/b.txt").as_deref()), (Some("MOI"), Some("cu"), Some("cu")), "{rules}: {told}");
+        // (Where nothing is deleted a change is none.)
+        let (gia, n) = if rules.contains("xoá") { ("HONG", 2) } else { ("cu", 3) };
+        assert!(d.read("docs/gia.md").as_deref() == Some(gia) && undone.len() == n && !told.contains("ghi-chu"), "{rules}: {told}");
+        let maybe: Vec<&Undone> = undone.iter().filter(|u| !u.its).collect();
+        assert!(maybe.len() == 1 && maybe[0].violation.problem.starts_with("docs/nhap/a.txt was deleted while this ran") && maybe[0].notice.contains("docs/nhap/a.txt"), "{rules}: {told}");
+    }
+    // A script deletes a file, and while it rests the owner touches the folder.
+    let d = Dir::new();
+    d.write("docs/a.md", "a").write("docs/b.md", "b").write("docs/x.txt", "x");
+    let mut files = d.hold_as("## A\nKhông xoá file.", BUILD);
+    let mut diary = Diary::default();
+    diary.add(SystemTime::now(), Done::default());
+    d.remove("docs/a.md");
+    d.remove("docs/b.md");
+    diary.add(SystemTime::now() + Duration::from_millis(40), much);
+    std::thread::sleep(Duration::from_millis(120));
+    fs::rename(d.0.join("docs/x.txt"), d.0.join("docs/y.txt")).unwrap();
+    wait();
+    diary.add(SystemTime::now(), much);
+    files.diary = Some(diary);
+    let undone = files.after(true);
+    assert!(undone.len() == 1 && !undone[0].its && d.read("docs/a.md").as_deref() == Some("a") && d.read("docs/b.md").as_deref() == Some("b") && d.0.join("docs/y.txt").exists(), "{}", problems(&undone));
+    // A command that has done nothing at all took nothing away.
+    let mut files = d.hold_as("## A\nKhông xoá file.", BUILD);
+    let mut diary = Diary::default();
+    diary.add(SystemTime::now(), Done::default());
+    wait();
+    d.remove("docs/a.md");
+    wait();
+    diary.add(SystemTime::now(), Done::default());
+    files.diary = Some(diary);
+    assert!(files.after(true).is_empty() && d.read("docs/a.md").is_none());
+}
+
+/// The net may be closed while its command goes on. Of the moment since the last
+/// note nobody knows anything: then it was the command.
+#[test]
+fn a_command_that_goes_on_has_told_until_its_last_note() {
+    let d = Dir::new();
+    let wait = || std::thread::sleep(Duration::from_millis(80));
+    let much = Done { bytes: 90_000, writes: 50, acts: 900 };
+    for (noted, left) in [(true, (0, "MOI")), (false, (1, "cu"))] {
+        d.write("docs/a.md", "cu");
+        let mut files = d.hold_as("## A\nKhông sửa thư mục docs.", BUILD);
+        let mut diary = Diary::default();
+        diary.add(SystemTime::now(), much);
+        wait();
+        d.write("docs/a.md", "MOI");
+        wait();
+        if noted {
+            diary.add(SystemTime::now(), much);
+        }
+        files.diary = diary.told();
+        let undone = files.after(true).len();
+        assert_eq!((undone, d.read("docs/a.md").as_deref()), (left.0, Some(left.1)), "noted: {noted}");
+    }
+}
+
+const DOCS: &str = "## A\nKhông sửa thư mục docs.";
+
+/// The command was at work when a file was saved. Only what it cannot have
+/// written is let be; how much it wrote then tells how sure that is.
+#[test]
+fn what_was_written_tells_who_changed_a_file() {
+    let d = Dir::new();
+    let old = "dong cu\n".repeat(400);
+    let change = |diary: &dyn Fn() -> Diary, how: &dyn Fn()| {
+        d.write("docs/a.md", &old).write("nhap/moi.md", &"moi\n".repeat(900));
+        beside(&d, DOCS, diary, how)
+    };
+    let save = |t: &str| _ = d.write("docs/a.md", t);
+    let is = |t: &str| d.read("docs/a.md").as_deref() == Some(t);
+    // More is new in it than was written in all: somebody else saved it.
+    let new = "moi\n".repeat(900);
+    let undone = change(&|| busy(100), &|| save(&new));
+    assert!(undone.is_empty() && is(&new), "{}", problems(&undone));
+    let undone = change(&|| busy(5_000), &|| save(&new));
+    assert!(undone.len() == 1 && undone[0].its && is(&old) && version(&undone[0], "docs/a.md").as_ref() == Some(&new), "{}", problems(&undone));
+    // Enough for what is new, but not for the whole file, as nearly every program
+    // saves it: then it may have been the owner. The rule holds all the same, and
+    // he is told where his version is.
+    let new = old.replacen("cu", "CU", 1);
+    let undone = change(&|| busy(100), &|| save(&new));
+    assert!(undone.len() == 1 && !undone[0].its && is(&old) && version(&undone[0], "docs/a.md").as_ref() == Some(&new), "{}", problems(&undone));
+    // One that writes only what it adds.
+    let undone = change(&|| busy(100), &|| save(&format!("{old}them\n")));
+    assert!(undone.len() == 1 && undone[0].its && is(&old), "{}", problems(&undone));
+    // What is moved there takes no writing at all.
+    let undone = change(&|| busy(100), &|| fs::rename(d.0.join("nhap/moi.md"), d.0.join("docs/a.md")).unwrap());
+    assert!(undone.len() == 1 && !undone[0].its && is(&old), "{}", problems(&undone));
+}
+
+/// A file that is copied over another one brings its own times along. They tell
+/// nothing about when it came, nor does that something touches it later.
+#[test]
+fn what_is_copied_over_a_closed_file_is_undone() {
+    let d = Dir::new();
+    let env = || d.read(".env");
+    d.write(".env", "KEY=that").write(".env.example", "KEY=mau");
+    let copy = || _ = fs::copy(d.0.join(".env.example"), d.0.join(".env")).unwrap();
+    let rules = "## A\nKhông sửa file .env.";
+    let undone = beside(&d, rules, &|| busy(5_000), &copy);
+    assert!(undone.len() == 1 && undone[0].its && env().as_deref() == Some("KEY=that"), "{}", problems(&undone));
+    // The command rests, and a program that looks after the folder puts a mark on
+    // the file.
+    let rests = || {
+        let mut diary = notes(&[(0, 0), (1, 5_000)]);
+        diary.add(SystemTime::now() + Duration::from_secs(5), diary.total());
+        diary
+    };
+    let mark = || {
+        copy();
+        std::thread::sleep(Duration::from_millis(50));
+        let set = |on: bool| {
+            let mut rights = fs::metadata(d.0.join(".env")).unwrap().permissions();
+            rights.set_readonly(on);
+            fs::set_permissions(d.0.join(".env"), rights).unwrap();
+        };
+        set(true);
+        set(false);
+    };
+    let undone = beside(&d, rules, &rests, &mark);
+    assert!(undone.len() == 1 && env().as_deref() == Some("KEY=that"), "{}", problems(&undone));
+}
+
+/// A table written row by row for some seconds, a video that is pressed and put
+/// over the old one: its time is that of the last piece.
+#[test]
+fn what_is_written_for_a_while_is_undone() {
+    let d = Dir::new();
+    let (table, film) = ("SP;1000\n".repeat(400), large("a"));
+    d.write("docs/gia.csv", &table).write("docs/quay.mp4", &film);
+    // Nearly all of it was written before the last note.
+    let diary = |all: u64| move || notes(&[(0, 0), (1, all), (5_000, all + 100)]);
+    let undone = beside(&d, DOCS, &diary(5_000), &|| _ = d.write("docs/gia.csv", &"HONG\n".repeat(900)));
+    assert!(undone.len() == 1 && d.read("docs/gia.csv") == Some(table), "{}", problems(&undone));
+    let put = || {
+        d.write("src/tam.mp4", &large("b"));
+        fs::rename(d.0.join("src/tam.mp4"), d.0.join("docs/quay.mp4")).unwrap();
+    };
+    let undone = beside(&d, "## A\nChỉ sửa: src/**", &diary(3_000_000), &put);
+    assert!(undone.len() == 1 && d.read("docs/quay.mp4") == Some(film), "{}", problems(&undone));
+}
+
+/// A bundler that writes all the time is not let off for what it does besides.
+#[test]
+fn a_command_that_writes_all_the_time_is_undone_too() {
+    let d = Dir::new();
+    d.write("docs/a.md", "cu");
+    let steps: Vec<(u64, u64)> = (0..10).map(|i| (i, i * 50_000)).chain([(5_000, 500_000)]).collect();
+    let undone = beside(&d, DOCS, &|| notes(&steps), &|| _ = d.write("docs/a.md", "MOI").write("docs/b.md", "moi"));
+    assert!(undone.len() == 2 && undone.iter().all(|u| u.its) && d.read("docs/a.md").as_deref() == Some("cu") && d.read("docs/b.md").is_none(), "{}", problems(&undone));
+}
+
+/// What a daemon or a container does is not counted for the command that asked
+/// for it: that this one rested says nothing.
+#[test]
+fn work_done_elsewhere_is_undone() {
+    let d = Dir::new();
+    // (Whether the words of the command say so, or a program below it.)
+    for (command, elsewhere, n) in [("docker compose run web", false, 1), ("npm run gen", true, 1), ("npm run build", false, 0)] {
+        d.write("docs/a.md", "cu");
+        let mut files = Files { command: command.into(), ..d.hold_as(DOCS, BUILD) };
+        let mut diary = Diary::default();
+        diary.elsewhere = elsewhere;
+        diary.add(SystemTime::now() - Duration::from_secs(1), Done::default());
+        diary.add(SystemTime::now() + Duration::from_secs(5), Done::default());
+        files.diary = Some(diary);
+        std::thread::sleep(Duration::from_millis(30));
+        d.write("docs/a.md", "moi");
+        let undone = files.after(true);
+        assert!(undone.len() == n && !undone.iter().any(|u| u.its) && d.read("docs/a.md").as_deref() == Some(if n > 0 { "cu" } else { "moi" }), "{command}: {}", problems(&undone));
+    }
+}
+
+/// Two commands end within one second: each notice names its own file.
+#[test]
+fn what_is_put_aside_lies_where_the_notice_says() {
+    let d = Dir::new();
+    let places: Vec<String> = ["mot", "hai", "ba"]
+        .into_iter()
+        .map(|t| {
+            d.write("docs/a.md", "cu");
+            let mut files = d.hold_as(DOCS, BUILD);
+            d.write("docs/a.md", t).write("docs/moi.md", t);
+            let undone = files.after(true);
+            let made = undone.iter().find_map(|u| u.violation.problem.split_once("moved to ")).unwrap().1;
+            assert_eq!((version(undone.last().unwrap(), "docs/a.md").as_deref(), fs::read_to_string(Path::new(made).join("docs/moi.md")).ok().as_deref()), (Some(t), Some(t)), "{}", problems(&undone));
+            made.to_string()
+        })
+        .collect();
+    assert_eq!(places.iter().collect::<HashSet<_>>().len(), 3, "{places:?}");
+}
+
+/// Nothing holds config.json, for PUNI saves it all the time. Who wrote it is
+/// told by what the command did then, and in doubt nobody is blamed.
+#[test]
+fn who_wrote_a_file_nobody_holds() {
+    let d = Dir::new();
+    let (was, is) = ("{\"a\": 1}", "{\"b\": 2, \"hooks\": []}");
+    d.write("c.json", was);
+    let wait = || std::thread::sleep(Duration::from_millis(100));
+    let began = SystemTime::now();
+    wait();
+    d.write("c.json", is);
+    wait();
+    let of_a = |diary: Option<&Diary>, sure: bool| who_wrote(&d.0.join("c.json"), was.as_bytes(), Some(is.as_bytes()), began, diary, sure);
+    let of = |diary: Option<&Diary>| of_a(diary, false);
+    // What it had done when it began, and what until now.
+    let diary = |first: Done, last: Done| {
+        let mut diary = Diary::default();
+        diary.add(began, first);
+        diary.add(SystemTime::now(), last);
+        diary
+    };
+    let did = |bytes: u64| Done { bytes, writes: 5, acts: 90 };
+    let rests = diary(did(90_000), did(90_000));
+    assert_eq!(of(Some(&rests)), Whose::Others);
+    assert_eq!(of(Some(&diary(Done::default(), did(90_000)))), Whose::Its);
+    // More is new in it than was written in all, and as much, but not the whole.
+    assert_eq!(of(Some(&diary(Done::default(), did(3)))), Whose::Others);
+    let less = diary(Done::default(), did(is.len() as u64 - 1));
+    assert_eq!((of(Some(&less)), of_a(Some(&less), true)), (Whose::Either, Whose::Others));
+    assert_eq!(of_a(Some(&diary(Done::default(), did(is.len() as u64))), true), Whose::Its);
+    // He takes out what he had written too much: to save that is no less work.
+    let more = format!("{is},");
+    assert_eq!(who_wrote(&d.0.join("c.json"), more.as_bytes(), Some(is.as_bytes()), began, Some(&diary(Done::default(), did(20))), true), Whose::Others);
+    // A server waits for somebody: it stirs, but writes nothing.
+    assert_eq!(of(Some(&diary(did(90_000), Done { bytes: 90_500, writes: 5, acts: 200 }))), Whose::Others);
+    assert_eq!(of(None), Whose::Either);
+    let mut elsewhere = rests.clone();
+    elsewhere.elsewhere = true;
+    assert_eq!(of(Some(&elsewhere)), Whose::Either);
+}
+
+#[test]
+fn what_a_change_takes_to_write() {
+    let of = |was: &str, is: &str| takes(was.as_bytes(), is.as_bytes());
+    assert_eq!((of("abcdef", "abXdef"), of("abc", "abcdef"), of("abcdef", "abc"), of("", "abc"), of("abc", "xabc")), ((1, 6), (3, 3), (0, 0), (3, 3), (4, 4)));
 }
 
 /// Nothing of the owner's is ever taken away: neither what gets another name,
@@ -250,20 +574,100 @@ fn what_lies_in_an_ignored_folder_counts_when_it_is_kept_there() {
 }
 
 /// `uv version --bump`, `next build`: a tool may write what it writes, but not
-/// a file the rule calls by its name.
+/// a file the rule calls by its name or by its kind.
 #[test]
 fn a_file_named_in_a_rule_is_kept_from_tools_too() {
     let d = Dir::new();
-    let free = Manner { free: true, builds: true, ..Default::default() };
     d.write("pyproject.toml", "version = 1").write("package-lock.json", "{}").write("src/a.py", "1").write("test/run.js", "1").write("dist/a.js", "1");
-    let mut files = d.hold_as("## A\nKhông sửa file pyproject.toml.\n\n## B\nKhông sửa file package-lock.json.\n\n## C\nCấm sửa: *.py\n\n## D\nKhông sửa thư mục test.\n\n## E\nKhông sửa thư mục dist.", free);
+    let mut files = d.hold_as("## A\nKhông sửa file pyproject.toml.\n\n## B\nKhông sửa file package-lock.json.\n\n## C\nCấm sửa: *.py\n\n## D\nKhông sửa thư mục test.\n\n## E\nKhông sửa thư mục dist.", BUILD);
     d.write("pyproject.toml", "version = 2").write("package-lock.json", "{ }").write("src/a.py", "22").write("test/run.js", "22").write("dist/a.js", "22");
     let undone = files.after(false);
-    assert!(undone.len() == 2 && d.read("pyproject.toml").as_deref() == Some("version = 1"), "{}", undone.len());
+    assert!(undone.len() == 3 && d.read("pyproject.toml").as_deref() == Some("version = 1"), "{}", problems(&undone));
     assert_eq!(d.read("test/run.js").as_deref(), Some("1"), "nor is a folder it calls by its name");
     assert_eq!(d.read("dist/a.js").as_deref(), Some("22"), "that is what a build is for");
     assert_eq!(d.read("package-lock.json").as_deref(), Some("{ }"), "that is what npm is for");
-    assert_eq!(d.read("src/a.py").as_deref(), Some("22"), "what a tool writes among many is its work");
+    assert_eq!(d.read("src/a.py").as_deref(), Some("1"), "nor files of a kind it names");
+    // Also when they look like what a tool makes: the words in the page are his.
+    let page = |v: &str, words: &str| format!("<script src=\"/assets/index-{v}.js\"></script>{words}");
+    let small = |v: &str| format!("var v='{v}';{}", "a();".repeat(600));
+    for rules in ["## A\nKhông sửa file docs/index.html.\n\n## B\nKhông sửa file js/app.min.js.", "## A\nKhông sửa thư mục docs.\n\n## B\nKhông sửa thư mục js."] {
+        d.write("docs/index.html", &page("DhkP3kqa", "cua toi")).write("js/app.min.js", &small("1"));
+        let mut files = d.hold_as(rules, BUILD);
+        d.write("docs/index.html", &page("Cx81Kq9wa", "")).write("js/app.min.js", &small("22"));
+        let undone = files.after(false);
+        assert!(undone.len() == 2 && d.read("docs/index.html") == Some(page("DhkP3kqa", "cua toi")) && d.read("js/app.min.js") == Some(small("1")), "{rules}: {}", problems(&undone));
+    }
+    // `git lfs pull` only puts the file in the place of its note.
+    d.write("media/a.png", "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a\nsize 5\n");
+    let mut files = d.hold_as("## A\nKhông sửa thư mục media.", BUILD);
+    d.write("media/a.png", "hinh");
+    assert!(files.after(false).is_empty() && d.read("media/a.png").as_deref() == Some("hinh"));
+}
+
+/// `Expand-Archive -Force` over a workbook, a bundler that empties `docs/`
+/// before it writes there: the owner's files come back, the tool's own do not.
+#[test]
+fn what_a_tool_does_by_itself_spares_the_owners_files() {
+    for rules in ["## A\nKhông sửa file Excel.", "## A\nCấm sửa: *.xlsx, *.csv"] {
+        let d = Dir::new();
+        d.write("BangGia.xlsx", "cua toi").write("package.json", "{}");
+        let mut files = d.hold_as(rules, BUILD);
+        d.write("BangGia.xlsx", "tu tep zip").write("package.json", "{ }");
+        let undone = files.after(false);
+        assert!(undone.len() == 1 && d.read("BangGia.xlsx").as_deref() == Some("cua toi") && d.read("package.json").as_deref() == Some("{ }"), "{rules}: {}", problems(&undone));
+        let place = undone[0].violation.problem.split("changed is in ").nth(1).unwrap().trim_end_matches(')');
+        assert_eq!(fs::read_to_string(Path::new(place).join("BangGia.xlsx")).unwrap(), "tu tep zip", "nothing is lost");
+    }
+    let mine = ["docs/CNAME", "docs/huong-dan.md", "docs/gia.xlsx", "docs/anh/z5012345678901_9f3a8b7c6d5e4f3a2b1c0d9e8f7a6b5c.jpg"];
+    let its = ["docs/index.html", "docs/assets/index-DhkP3kqa.js", "docs/assets/Trang-Bq71xZ0k.js", "docs/assets/index-B_x-1Kq9.css"];
+    for rules in ["## A\nKhông xoá file trong thư mục docs.", "## A\nKhông xoá file.", "## A\nChỉ sửa: src/**"] {
+        let d = Dir::new();
+        // (Reports and copied libraries are cleared away by tools as well.)
+        d.write(".gitignore", "local/\n").write(".git/HEAD", "").write("local/ra.html", "x").write("test-results/a.xml", "x").write("vendor/lib/a.go", "x");
+        mine.iter().chain(&its).for_each(|f| _ = d.write(f, "cu"));
+        let mut files = d.hold_as(rules, BUILD);
+        for dir in ["docs", "local", "test-results", "vendor"] {
+            fs::remove_dir_all(d.0.join(dir)).unwrap();
+        }
+        d.write("docs/index.html", "moi").write("docs/assets/index-Cx81Kq9w.js", "moi").write("docs/assets/index-Aa7Zk20b.css", "moi");
+        let undone = files.after(false);
+        let told = problems(&undone);
+        assert!(undone.len() == 1 && mine.iter().all(|f| d.read(f).as_deref() == Some("cu") && told.contains(f)), "{rules}: {told}");
+        assert!(d.read("docs/index.html").as_deref() == Some("moi") && !its[1..].iter().any(|f| d.0.join(f).exists()), "{rules}: {told}");
+        assert!(!["local", "test-results", "vendor"].iter().any(|f| d.0.join(f).exists()), "{rules}: {told}");
+    }
+    // A rule about a kind of file: what a tool makes of that kind is its own, a
+    // file somebody wrote is not.
+    let d = Dir::new();
+    let small = |v: &str| format!("var v='{v}';{}", "a();".repeat(600));
+    let made = |v: &str| format!("// Code generated by protoc-gen-go. DO NOT EDIT.\n// {v}\n");
+    let page = |v: &str| format!("<script src=\"/assets/index-{v}.js\"></script>");
+    d.write("docs/app.min.js", &small("1")).write("docs/index.html", &page("DhkP3kqa")).write("docs/ve.html", &page("DhkP3kqa")).write("api/a.pb.go", &made("1")).write("src/app.js", "let a = 1\n");
+    let mut files = d.hold_as("## A\nCấm sửa: *.js, *.html, *.go", BUILD);
+    d.write("docs/app.min.js", &small("22")).write("docs/index.html", &page("Cx81Kq9wa")).write("docs/ve.html", &format!("{}\n", page("DhkP3kqa"))).write("api/a.pb.go", &made("22")).write("src/app.js", "let a = 1;\n");
+    let undone = files.after(false);
+    let told = problems(&undone);
+    assert!(told.contains("src/app.js") && told.contains("docs/ve.html") && !told.contains("min.js") && !told.contains("index.html") && !told.contains("a.pb.go"), "{told}");
+    assert_eq!((d.read("src/app.js").as_deref(), d.read("docs/app.min.js"), d.read("api/a.pb.go")), (Some("let a = 1\n"), Some(small("22")), Some(made("22"))));
+}
+
+#[test]
+fn names_a_tool_makes_out_of_what_a_file_holds() {
+    for (a, b) in [
+        ("index-DhkP3kqa.js", "index-Cx81Kq9w.js"), ("index-a1b2c3.js", "main-d4e5f6.js"), ("main.8f3a2c1b.chunk.js", "main.91bd04ce.chunk.js"), ("index-B_x-1Kq9.css", "index-DhkP3kqa.css"), ("index-bgfwqaKe.js", "index-DhkP3kqa.js"),
+        // Neither of them looks like one by itself.
+        ("About-kQwertyu.js", "About-pLmnoabc.js"), ("index-kQwertyu.js.map", "index-pLmnoabc.js.map"), ("inter-B_xaaaaQ.woff2", "inter-zzzzzz9z.woff2"), ("main.kQwertyu.chunk.js", "main.pLmnoabc.chunk.js"), ("logo-B_x-1Kq9.png", "logo-DhkP3kqa.png"),
+    ] {
+        assert!(are_of_one_tool(a, b) && are_of_one_tool(b, a), "{a} {b}");
+    }
+    for (a, b) in [
+        ("bao-cao-2024T1.html", "bao-cao-2024T2.html"), ("index.html", "main.html"), ("anh-1.png", "anh-2.png"), ("IMG_20241224_101530.jpg", "IMG_20241225_101530.jpg"), ("index-DhkP3kqa.js", "index-Cx81Kq9w.css"),
+        ("z5012345678901_9f3a8b7c6d5e4f3a2b1c0d9e8f7a6b5c.jpg", "logo-DhkP3kqa.jpg"), ("CNAME", "index-DhkP3kqa.js"), ("huong-dan.html", "index-DhkP3kqa.html"), ("index-old-2024.html", "index-DhkP3kqa.html"), ("index-original.js", "index-DhkP3kqa.js"),
+        ("logo-old-2024.png", "logo-DhkP3kqa.png"), ("jquery-3.6.0.min.js", "jquery-3.7.1.min.js"), ("bang-gia.js", "index-DhkP3kqa.js"), ("Roboto-Bold.ttf", "Roboto-Light.ttf"), ("app.min.js", "app.DhkP3kqa.js"), ("index-kQwertyu.js.map", "index-pLmnoabc.css.map"),
+    ] {
+        assert!(!are_of_one_tool(a, b) && !are_of_one_tool(b, a), "{a} {b}");
+    }
+    assert!(["a1b2c3", "DhkP3kqa", "8f3a2c1b"].iter().all(|p| is_hash(p)) && !["index", "deadbeef", "20241224", "2024T1", "Report", "WA0003", "a1b2c"].iter().any(|p| is_hash(p)));
 }
 
 #[test]
@@ -272,14 +676,14 @@ fn what_is_remembered_is_the_file_as_it_is_now() {
     d.write("gia.csv", "1");
     let path = d.0.join("gia.csv");
     let f = Seen::new(path.clone(), key(&path), key(&d.0).len() + 1, &fs::metadata(&path).unwrap(), false, false);
-    let text = |k: Option<Kept>| match k.map(|k| (k.file.size, k.how)) {
+    let text = |old: bool| match keep(&f, 0, false, old, false, &[]).map(|k| (k.file.size, k.how)) {
         Some((size, Way::Text(t))) => (size, String::from_utf8_lossy(&t).into_owned()),
         _ => panic!("nothing is kept"),
     };
-    assert_eq!(text(keep(&f, 0, false, false)), (1, "1".to_string()));
+    assert_eq!(text(false), (1, "1".to_string()));
     // The owner saves it, and the look at a large project is an older one.
     d.write("gia.csv", "22");
-    assert_eq!(text(keep(&f, 0, false, true)), (2, "22".to_string()));
+    assert_eq!(text(true), (2, "22".to_string()));
 }
 
 #[test]
@@ -468,6 +872,48 @@ fn only_what_is_opened_is_changed_or_made() {
     assert!(files.after(true).is_empty() && d.0.join("src/c.ts").exists(), "a new file is no edit");
 }
 
+/// The project's own program writes a row into its database, which Git does not
+/// ignore here. Only where the owner names it it is closed, and then SQLite's
+/// words are explained: they do not say which file they are about.
+#[test]
+fn a_program_keeps_its_database_where_one_folder_is_opened() {
+    let d = Dir::new();
+    for f in ["app.db", "app.db-wal", "chay.log", "cargo.lock", "gia.csv", "src/a.py", ".husky/pre-commit", "docs/videos/a.mp4", "tests/__snapshots__/a.snap"] {
+        d.write(f, "1");
+    }
+    let only_src = "## A\nChỉ sửa: src/**";
+    let mut files = d.hold(only_src);
+    assert_eq!(names(&files), [".husky/pre-commit", "app.db", "cargo.lock", "docs/videos/a.mp4", "gia.csv", "tests/__snapshots__/a.snap"]);
+    assert!(["app.db", "app.db-wal", "chay.log"].iter().all(|f| fs::write(d.0.join(f), "2").is_ok()) && fs::write(d.0.join("gia.csv"), "2").is_err());
+    // It is written, but not thrown away; what SQLite keeps beside it comes and goes.
+    assert!(fs::remove_file(d.0.join("app.db")).is_err() && fs::remove_file(d.0.join("app.db-wal")).is_ok());
+    let (e, _) = files.explain("PermissionError: [WinError 32] The process cannot access the file because it is being used by another process: 'app.db'", true).unwrap();
+    assert!(e.contains("it can be written, but not deleted"), "{e}");
+    assert!(files.explain("sqlite3.OperationalError: unable to open database file", true).is_none(), "that is no rule's work");
+    assert!(files.after(true).is_empty() && d.read("app.db").as_deref() == Some("2"));
+    // Beside a build and Git, where nothing is held, the same.
+    for manner in [BUILD, Manner { git: true, ..Default::default() }] {
+        d.write("app.db", "2").write("app.db-wal", "2");
+        let mut files = d.hold_as(only_src, manner);
+        d.write("app.db", "33");
+        assert!(files.after(true).is_empty() && d.read("app.db").as_deref() == Some("33"));
+        let mut files = d.hold_as(only_src, manner);
+        d.remove("app.db");
+        d.remove("app.db-wal");
+        d.remove("docs/videos/a.mp4");
+        let undone = files.after(true);
+        assert_eq!((d.read("app.db").as_deref(), d.read("app.db-wal").as_deref(), d.read("docs/videos/a.mp4").as_deref()), (Some("33"), Some("2"), Some("1")), "{}", problems(&undone));
+        assert!(undone.len() == 1 && undone[0].violation.problem.contains("removed app.db, app.db-wal, docs/videos/a.mp4"), "{}", problems(&undone));
+    }
+    assert!(is_leftover("test_app.db", "db") && !is_leftover("latest.db", "db"));
+    const SAID: &str = "sqlite3.OperationalError: attempt to write a readonly database";
+    let files = d.hold("## A\nCấm sửa: app.db");
+    let (e, tried) = files.explain(SAID, true).unwrap();
+    assert!(e.starts_with("(app.db is kept closed by the owner's rule \"Cấm sửa: app.db\"") && tried.is_none(), "{e}");
+    assert!(files.explain(SAID, false).is_none() && files.explain("no such table: gia", true).is_none());
+    assert!(d.hold("## A\nCấm sửa: gia.csv").explain(SAID, true).is_none(), "no database is held");
+}
+
 #[test]
 fn a_kind_of_file_is_not_made_by_a_compiler_either() {
     let d = Dir::new();
@@ -519,10 +965,10 @@ fn a_file_somebody_works_with_is_left_to_him() {
     let told = &undone[0].violation.problem;
     let place = told.split("changed is in ").nth(1).unwrap().trim_end_matches(')');
     assert_eq!(fs::read_to_string(Path::new(place).join("gia.xlsx")).unwrap(), "22", "nothing is lost: {told}");
-    // ... unless only tools ran.
+    // ... and what a tool did to it by itself, too.
     let mut files = d.hold_as("## A\nCấm sửa: *.xlsx", Manner { free: true, ..Default::default() });
     d.write("gia.xlsx", "333");
-    assert!(files.after(false).is_empty());
+    assert!(files.after(false).len() == 1 && d.read("gia.xlsx").as_deref() == Some("1"));
 }
 
 #[test]
@@ -532,7 +978,7 @@ fn what_was_deleted_comes_back() {
     d.write("data/ds.csv", "khách").write("old.txt", "name").write("away.txt", "moved").write("big.bin", &"x".repeat(MOST_OF_ONE as usize + 1)).write("dist/app.js", "").write("keep.txt", "1").write("sub/deep/a.txt", "a");
     let before = fs::metadata(d.0.join("data/ds.csv")).unwrap().modified().unwrap();
     let mut files = d.hold("## Tệp\nKhông xoá file.");
-    assert_eq!(names(&files), ["big.bin"]);
+    assert!(names(&files).is_empty(), "nothing is in the way of those who only change it");
     fs::remove_dir_all(d.0.join("data")).unwrap();
     fs::remove_dir_all(d.0.join("dist")).unwrap();
     fs::remove_file(d.0.join("big.bin")).unwrap();
@@ -551,6 +997,110 @@ fn what_was_deleted_comes_back() {
     assert_eq!(fs::metadata(d.0.join("big.bin")).unwrap().len(), MOST_OF_ONE + 1);
     assert!(!d.0.join("old.txt").exists() && !d.0.join("away.txt").exists() && !d.0.join("sub").exists() && !d.0.join("dist").exists());
     assert_eq!(d.read("keep.txt").as_deref(), Some("2"));
+}
+
+/// More than is remembered of a file that no rule names.
+fn large(c: &str) -> String {
+    c.repeat(MOST_OF_ONE as usize + 1)
+}
+
+/// `npm run don` under "Không xoá file.": photos and tables are large.
+#[test]
+fn a_large_file_comes_back_after_a_build_as_well() {
+    for rules in ["## A\nKhông xoá file.", "## A\nChỉ sửa: src/**"] {
+        let d = Dir::new();
+        d.write("anh/a.jpg", &large("a")).write("anh/nho.jpg", "n").write("bao-cao/t12.xlsx", &large("b")).write("dist/app.js", &large("d"));
+        let time = fs::metadata(d.0.join("anh/a.jpg")).unwrap().modified().unwrap();
+        let mut files = d.hold_as(rules, BUILD);
+        assert!(names(&files).is_empty() && files.more.is_empty(), "{rules}: {:?} {:?}", files.names, files.more);
+        d.remove("anh/a.jpg");
+        d.remove("anh/nho.jpg");
+        fs::remove_dir_all(d.0.join("bao-cao")).unwrap();
+        fs::remove_dir_all(d.0.join("dist")).unwrap();
+        let undone = files.after(true);
+        assert!(undone.len() == 1 && undone[0].violation.problem.contains("removed anh/a.jpg, anh/nho.jpg, bao-cao/t12.xlsx; it was put back"), "{rules}: {}", problems(&undone));
+        assert!(d.read("anh/a.jpg") == Some(large("a")) && d.read("bao-cao/t12.xlsx") == Some(large("b")) && !d.0.join("dist").exists());
+        assert_eq!(fs::metadata(d.0.join("anh/a.jpg")).unwrap().modified().unwrap(), time);
+        assert_eq!(fs::read_dir(d.0.join("anh")).unwrap().count(), 2, "and nothing besides");
+    }
+}
+
+/// ... and nobody who works with such a file meanwhile finds it taken.
+#[cfg(windows)]
+#[test]
+fn a_large_file_is_in_nobodys_way() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = Dir::new();
+    let at = |n: &str| d.0.join(n);
+    for n in ["a", "b", "c"] {
+        d.write(&format!("kho/{n}.bin"), &large(n));
+    }
+    let files = d.hold_as("## A\nKhông xoá file.", BUILD);
+    assert_eq!(files.kept.iter().filter(|k| matches!(k.how, Way::Open(_)) && !k.in_the_way).count(), 3);
+    assert_eq!(fs::read_dir(at("kho")).unwrap().count(), 3, "no second name is left");
+    // Another one is put over it, as many programs save; it is opened by one
+    // that wants it for itself; it is deleted and made anew; its folder moves
+    // and is taken away.
+    d.write("moi.tmp", "moi");
+    fs::rename(at("moi.tmp"), at("kho/a.bin")).unwrap();
+    assert!(fs::OpenOptions::new().read(true).write(true).share_mode(0).open(at("kho/b.bin")).is_ok());
+    d.remove("kho/c.bin");
+    d.write("kho/c.bin", "moi");
+    fs::rename(at("kho"), at("kho2")).unwrap();
+    fs::remove_dir_all(at("kho2")).unwrap();
+    assert!(!at("kho2").exists());
+    drop(files);
+    // To be moved is not to be deleted.
+    d.write("kho/a.bin", &large("a"));
+    let mut files = d.hold_as("## A\nKhông xoá file.", BUILD);
+    fs::rename(at("kho"), at("kho cu")).unwrap();
+    let undone = files.after(true);
+    assert!(undone.is_empty() && at("kho cu/a.bin").exists() && !at("kho").exists(), "{}", problems(&undone));
+}
+
+/// On a server no file gets a second name. Under its own it would be in the way of
+/// a build; so it is let be, and what becomes of it is told.
+#[cfg(windows)]
+#[test]
+fn a_large_file_on_a_server_is_in_nobodys_way_either() {
+    let d = Dir::new();
+    d.write("kho/a.bin", &large("a"));
+    let far = PathBuf::from(format!(r"\\localhost\{}", d.0.display()).replacen(':', "$", 1));
+    let path = far.join("kho").join("a.bin");
+    // (Not everybody reaches his own PC that way.)
+    let Ok(meta) = fs::metadata(&path) else { return };
+    let f = Seen::new(path.clone(), key(&path), key(&far).len() + 1, &meta, false, false);
+    let kept = |free: bool| keep(&f, 0, true, false, free, &[]).unwrap();
+    let k = kept(true);
+    assert!(matches!(k.how, Way::Not) && !k.in_the_way && k.became(How::Write) == Became::Same);
+    d.write("kho/a.bin", "moi");
+    assert!(k.became(How::Write) == Became::Other && k.became(How::Gone) == Became::Same);
+    fs::rename(d.0.join("kho/a.bin"), d.0.join("kho/b.bin")).unwrap();
+    assert!(k.became(How::Gone) == Became::Gone && k.is_in(&far.join("kho").join("b.bin")), "it only has another name");
+    fs::rename(d.0.join("kho/b.bin"), d.0.join("kho/a.bin")).unwrap();
+    // Beside any other command it is held under its own.
+    assert!(matches!(kept(false), Kept { how: Way::Open(_), in_the_way: true, .. }));
+}
+
+/// What was written into a file too large to remember cannot be taken back, and
+/// that is said. Where another file was put in its place it can.
+#[test]
+fn what_cannot_be_given_back_is_told() {
+    let d = Dir::new();
+    let rules = "## A\nChỉ sửa: src/**";
+    d.write("kho/a.bin", &large("a")).write("src/x.js", "1");
+    let mut files = d.hold_as(rules, BUILD);
+    std::thread::sleep(Duration::from_millis(50));
+    std::io::Write::write_all(&mut fs::OpenOptions::new().write(true).open(d.0.join("kho/a.bin")).unwrap(), b"hong").unwrap();
+    let undone = files.after(true);
+    assert!(undone.len() == 1 && undone[0].its && undone[0].violation.problem.contains("changed kho/a.bin; it could not be put back") && undone[0].notice.contains("kho/a.bin"), "{}", problems(&undone));
+    let now = d.read("kho/a.bin").unwrap();
+    assert!(now.starts_with("honga"));
+    let mut files = d.hold_as(rules, BUILD);
+    d.write("moi.tmp", "moi");
+    fs::rename(d.0.join("moi.tmp"), d.0.join("kho/a.bin")).unwrap();
+    let undone = files.after(true);
+    assert!(undone.len() == 1 && undone[0].violation.problem.contains("changed kho/a.bin; it was put back") && d.read("kho/a.bin") == Some(now), "{}", problems(&undone));
 }
 
 #[test]
@@ -678,6 +1228,487 @@ fn work_nobody_has_committed_is_not_thrown_away() {
     assert_eq!((d.read("data/ds.csv").as_deref(), d.read("other.csv").as_deref()), (Some("1 + mine"), Some("1")));
 }
 
+fn no_git() -> bool {
+    Command::new("git").arg("--version").output().is_err()
+}
+
+/// Twenty lines; what the second and the eighteenth say.
+fn table(second: &str, last: &str) -> String {
+    let line = |i: usize| match i {
+        2 => format!("2 {second}\n"),
+        18 => format!("18 {last}\n"),
+        _ => format!("{i}\n"),
+    };
+    (1..=20).map(line).collect()
+}
+
+/// On another branch somebody changed a table in KeToan, made a file there and
+/// deleted one; here another line of the table was changed. Both have changed
+/// `app.js`, so that no merge gets to its end.
+fn two_sides() -> Dir {
+    let d = Dir::new();
+    d.write("KeToan/so.txt", &table("x", "x")).write("KeToan/cu.txt", "cu\n").write("app.js", "gia = 1\n").commit_all();
+    d.git(&["switch", "-qc", "ban"]);
+    d.write("KeToan/so.txt", &table("cua ban", "x")).write("KeToan/moi.txt", "moi\n").write("app.js", "gia = 2\n").remove("KeToan/cu.txt");
+    d.git(&["add", "-A"]);
+    d.git(&["commit", "-qm", "two"]);
+    d.git(&["switch", "-q", "main"]);
+    d.write("KeToan/so.txt", &table("x", "o day")).write("app.js", "gia = 3\n");
+    d.git(&["commit", "-qam", "three"]);
+    d
+}
+
+const KE_TOAN: &str = "## A\nKhông sửa thư mục KeToan.";
+const PLAIN_GIT: Manner = Manner { git: true, free: true, builds: false, own: false, looks: false, unstashes: None, stashes: 0 };
+
+/// A conflict in one file, and what others wrote in all the rest is brought all
+/// the same: to take it back would throw it out of the merge without a word.
+#[test]
+fn what_git_brought_stays_when_it_stops_half_way() {
+    if no_git() {
+        return;
+    }
+    let ways: [(&[&str], &[&str]); 5] = [
+        (&["merge", "-q", "ban"], &["merge", "--abort"]),
+        (&["pull", "-q", "--no-rebase", ".", "ban"], &["merge", "--abort"]),
+        (&["cherry-pick", "ban"], &["cherry-pick", "--abort"]),
+        (&["rebase", "-q", "ban"], &["rebase", "--abort"]),
+        (&["merge", "-q", "--squash", "ban"], &["reset", "-q", "--merge"]),
+    ];
+    let state = |d: &Dir| (d.read("KeToan/so.txt"), d.read("KeToan/moi.txt").is_some(), d.read("KeToan/cu.txt").is_some());
+    for (i, (way, back)) in ways.into_iter().enumerate() {
+        // (Whether only Git ran, or something else behind it.)
+        let code = i % 2 == 1;
+        let d = two_sides();
+        let mut files = d.hold_as(KE_TOAN, PLAIN_GIT);
+        assert!(d.try_git(way).is_err(), "{way:?} stops");
+        let undone = files.after(code);
+        assert!(undone.is_empty() && state(&d) == (Some(table("cua ban", "o day")), true, false), "{way:?}: {}", problems(&undone));
+        // Given up, everything is as it was.
+        let mut files = d.hold_as(KE_TOAN, PLAIN_GIT);
+        d.git(back);
+        let undone = files.after(code);
+        assert!(undone.is_empty() && state(&d) == (Some(table("x", "o day")), false, true), "{back:?}: {}", problems(&undone));
+    }
+    // Patches one after the other, and what takes back an older commit.
+    let d = two_sides();
+    d.git(&["format-patch", "-q", "-1", "ban", "-o", ".git"]);
+    let mut files = d.hold_as(KE_TOAN, Manner { git: true, ..Default::default() });
+    assert!(d.try_git(&["am", "-q", "-3", ".git/0001-two.patch"]).is_err());
+    let undone = files.after(true);
+    assert!(undone.is_empty() && state(&d) == (Some(table("cua ban", "o day")), true, false), "am: {}", problems(&undone));
+    let d = two_sides();
+    d.write("KeToan/so.txt", &table("x", "khac")).write("app.js", "gia = 4\n");
+    d.git(&["commit", "-qam", "four"]);
+    d.write("app.js", "gia = 5\n");
+    d.git(&["commit", "-qam", "five"]);
+    let mut files = d.hold_as(KE_TOAN, PLAIN_GIT);
+    assert!(d.try_git(&["revert", "--no-edit", "HEAD~1"]).is_err());
+    let undone = files.after(false);
+    assert!(undone.is_empty() && d.read("KeToan/so.txt") == Some(table("x", "o day")), "revert: {}", problems(&undone));
+}
+
+/// A pull may clear up behind itself (`git gc --auto`), and that throws the old
+/// lines of the log away by which it is known what Git has brought.
+#[test]
+fn what_git_brought_is_known_when_its_log_was_cut() {
+    if no_git() {
+        return;
+    }
+    let d = two_sides();
+    d.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let log = d.0.join(".git/logs/HEAD");
+    let before = fs::read(&log).unwrap();
+    let mut files = d.hold_as(KE_TOAN, PLAIN_GIT);
+    d.git(&["merge", "-q", "ban"]);
+    fs::write(&log, &fs::read(&log).unwrap()[before.len()..]).unwrap();
+    let undone = files.after(false);
+    assert!(undone.is_empty() && d.read("KeToan/so.txt") == Some(table("cua ban", "x")) && d.read("KeToan/cu.txt").is_none(), "{}", problems(&undone));
+}
+
+/// What a script does behind it in the same line is no work of Git's: the file
+/// is again as the merge made it, in the folder and where it waits for the
+/// commit.
+#[test]
+fn what_is_changed_behind_a_merge_that_stopped_is_undone() {
+    if no_git() {
+        return;
+    }
+    let git = Manner { git: true, ..Default::default() };
+    for staged in [false, true] {
+        let d = two_sides();
+        let merged = table("cua ban", "o day");
+        let mut files = d.hold_as(KE_TOAN, git);
+        assert!(d.try_git(&["merge", "-q", "ban"]).is_err());
+        d.write("KeToan/so.txt", &table("SAI", "o day"));
+        if staged {
+            d.git(&["add", "KeToan/so.txt"]);
+        }
+        let undone = files.after(true);
+        assert!(undone.len() == 1 && undone[0].violation.problem.contains("changed KeToan/so.txt"), "{}", problems(&undone));
+        d.git(&["diff", "--quiet", "AUTO_MERGE", "--", "KeToan"]);
+        d.git(&["diff", "--cached", "--quiet", "AUTO_MERGE", "--", "KeToan"]);
+        // What the usual end of it commits is what others wrote.
+        d.git(&["add", "-A"]);
+        d.git(&["commit", "-qm", "merged"]);
+        d.git(&["diff", "--quiet", "HEAD", "--", "KeToan"]);
+        assert_eq!((d.read("KeToan/so.txt"), d.read("KeToan/moi.txt").is_some(), d.read("KeToan/cu.txt")), (Some(merged), true, None));
+    }
+    // A merge that is refused brings nothing, though Git notes what it would
+    // have been.
+    let d = two_sides();
+    let mine = table("cua toi", "o day");
+    d.write("KeToan/so.txt", &mine);
+    let mut files = d.hold_as(KE_TOAN, git);
+    assert!(d.try_git(&["merge", "-q", "ban"]).is_err());
+    d.write("KeToan/so.txt", "SAI");
+    let undone = files.after(true);
+    assert!(undone.len() == 1 && d.read("KeToan/so.txt") == Some(mine), "{}", problems(&undone));
+}
+
+/// The owner had put his work away, and has it back: Git has thrown the stash
+/// away by then.
+#[test]
+fn what_comes_out_of_the_stash_stays() {
+    if no_git() {
+        return;
+    }
+    let mine = table("x", "cua toi");
+    let put_away = || {
+        let d = Dir::new();
+        d.write("KeToan/so.txt", &table("x", "x")).write("src/a.txt", "a").commit_all();
+        d.write("KeToan/so.txt", &mine).write("KeToan/nhap.txt", "nhap");
+        d.git(&["stash", "-u", "-q"]);
+        assert!(d.read("KeToan/so.txt") == Some(table("x", "x")) && d.read("KeToan/nhap.txt").is_none());
+        d
+    };
+    let takes_out = |manner: Manner| Manner { unstashes: Some(0), ..manner };
+    let git = Manner { git: true, ..Default::default() };
+    // (With something else behind it, or alone.)
+    for (args, code) in [(["stash", "pop", "-q"], false), (["stash", "apply", "-q"], true)] {
+        for rules in [KE_TOAN, "## A\nKhông sửa file so.txt.", "## A\nChỉ sửa: src/**"] {
+            let d = put_away();
+            let mut files = d.hold_as(rules, takes_out(PLAIN_GIT));
+            d.git(&args);
+            let undone = files.after(code);
+            assert!(undone.is_empty() && d.read("KeToan/so.txt").as_ref() == Some(&mine) && d.read("KeToan/nhap.txt").is_some(), "{args:?}, {rules}: {}", problems(&undone));
+        }
+    }
+    // The older one of two.
+    let d = put_away();
+    d.write("src/a.txt", "b");
+    d.git(&["stash", "-q"]);
+    let mut files = d.hold_as(KE_TOAN, Manner { unstashes: Some(1), ..PLAIN_GIT });
+    d.git(&["stash", "apply", "-q", "stash@{1}"]);
+    let undone = files.after(true);
+    assert!(undone.is_empty() && d.read("KeToan/so.txt").as_ref() == Some(&mine) && d.read("KeToan/nhap.txt").is_some(), "{}", problems(&undone));
+    // Committed in the same line.
+    let d = put_away();
+    let mut files = d.hold_as(KE_TOAN, takes_out(git));
+    d.git(&["stash", "pop", "-q"]);
+    d.git(&["commit", "-qam", "x"]);
+    let undone = files.after(true);
+    assert!(undone.is_empty() && d.read("KeToan/so.txt").as_ref() == Some(&mine), "{}", problems(&undone));
+    // What a script does to it then is undone, and his work is still there.
+    let d = put_away();
+    let mut files = d.hold_as(KE_TOAN, takes_out(git));
+    d.git(&["stash", "pop", "-q"]);
+    d.write("KeToan/so.txt", "SAI");
+    let undone = files.after(true);
+    assert!(undone.len() == 1 && d.read("KeToan/so.txt").as_ref() == Some(&mine), "{}", problems(&undone));
+    // Thrown away it was not taken out: the file is what it was before.
+    let d = put_away();
+    let mut files = d.hold_as(KE_TOAN, git);
+    d.git(&["stash", "drop", "-q"]);
+    d.write("KeToan/so.txt", "SAI");
+    let undone = files.after(true);
+    assert!(undone.len() == 1 && d.read("KeToan/so.txt") == Some(table("x", "x")), "{}", problems(&undone));
+}
+
+/// `npm run build && git stash -u && git stash pop`: what a script changes goes
+/// into the stash and comes out again. That does not make it the owner's work.
+#[test]
+fn what_goes_through_a_stash_of_the_same_line_is_undone() {
+    if no_git() {
+        return;
+    }
+    let old = table("x", "x");
+    let d = Dir::new();
+    d.write("KeToan/so.txt", &old).commit_all();
+    let through = |d: &Dir| {
+        let mut files = d.hold_as(KE_TOAN, Manner { unstashes: Some(0), stashes: 1, ..PLAIN_GIT });
+        d.write("KeToan/so.txt", "HONG\n").write("KeToan/moi.txt", "moi\n");
+        d.git(&["add", "-A"]);
+        d.git(&["stash", "-q"]);
+        d.git(&["stash", "pop", "-q"]);
+        assert_eq!(d.read("KeToan/so.txt").as_deref(), Some("HONG\n"));
+        files.after(true)
+    };
+    let undone = through(&d);
+    assert!(undone.len() == 2 && undone.iter().all(|u| u.its) && d.read("KeToan/so.txt").as_ref() == Some(&old) && d.read("KeToan/moi.txt").is_none(), "{}", problems(&undone));
+    // With work of the owner's in the file his text comes back, not the last commit.
+    d.git(&["reset", "-q", "--hard"]);
+    let mine = table("x", "cua toi, chua commit");
+    d.write("KeToan/so.txt", &mine);
+    let undone = through(&d);
+    assert!(undone.len() == 2 && d.read("KeToan/so.txt").as_ref() == Some(&mine), "{}", problems(&undone));
+    // An older entry of his is about the same file: that one stays where it is.
+    d.git(&["reset", "-q", "--hard"]);
+    let older = table("x", "cua toi, tu truoc");
+    d.write("KeToan/so.txt", &older);
+    d.git(&["stash", "-q"]);
+    let undone = through(&d);
+    assert!(undone.len() == 2 && d.read("KeToan/so.txt").as_ref() == Some(&old), "{}", problems(&undone));
+    // `git stash -u; git stash apply stash@{1}`: his older one, which was number 0
+    // before. And with nothing to put away it still is.
+    for (entry, new) in [("stash@{1}", true), ("stash@{0}", false)] {
+        d.git(&["reset", "-q", "--hard"]);
+        let mut files = d.hold_as(KE_TOAN, Manner { unstashes: Some(usize::from(new)), stashes: 1, ..PLAIN_GIT });
+        if new {
+            d.write("ghi.txt", "x");
+        }
+        d.git(&["stash", "-u", "-q"]);
+        d.git(&["stash", "apply", "-q", entry]);
+        let undone = files.after(true);
+        assert!(undone.is_empty() && d.read("KeToan/so.txt").as_ref() == Some(&older), "{entry}: {}", problems(&undone));
+        if new {
+            d.git(&["stash", "drop", "-q"]);
+        }
+    }
+}
+
+/// The chat works in a folder that only holds the repository (as this one may
+/// hold several), or it is a submodule: what the owner has not committed there
+/// is as much his.
+#[test]
+fn work_in_a_repository_below_the_chats_folder_stays_too() {
+    if no_git() {
+        return;
+    }
+    let mine = |t: String| t.replace("10\n", "10 cua toi\n");
+    let chat = Dir::new();
+    let make = |name: &str| {
+        let d = Dir(chat.0.join(name));
+        fs::create_dir_all(&d.0).unwrap();
+        d.write("KeToan/so.txt", &table("x", "x")).commit_all();
+        d.git(&["switch", "-qc", "ban"]);
+        d.write("KeToan/so.txt", &table("cua ban", "x"));
+        d.git(&["commit", "-qam", "two"]);
+        d.git(&["switch", "-q", "main"]);
+        d.write("KeToan/so.txt", &mine(table("x", "x")));
+        d
+    };
+    let (app, other) = (make("app"), make("khach/web"));
+    let pull = |d: &Dir| d.git(&["pull", "-q", "--autostash", "--no-rebase", ".", "ban"]);
+    for d in [&app, &other] {
+        let mut files = chat.hold_as(KE_TOAN, PLAIN_GIT);
+        assert_eq!(files.unsaved.len(), 2, "his lines are known in both: {:?}", files.unsaved);
+        pull(d);
+        let undone = files.after(false);
+        assert!(undone.is_empty() && d.read("KeToan/so.txt") == Some(mine(table("cua ban", "x"))), "{}", problems(&undone));
+    }
+    // A script writes into the file behind it, or takes something out: his text
+    // comes back.
+    let without_his = table("cua ban", "x").replace("10\n", "");
+    for spoilt in ["SAI", "", without_his.as_str()] {
+        app.git(&["reset", "-q", "--hard", "ban~1"]);
+        app.write("KeToan/so.txt", &mine(table("x", "x")));
+        let mut files = chat.hold_as(KE_TOAN, Manner { git: true, ..Default::default() });
+        pull(&app);
+        app.write("KeToan/so.txt", spoilt);
+        let undone = files.after(true);
+        assert!(undone.len() == 1 && app.read("KeToan/so.txt") == Some(mine(table("x", "x"))), "{spoilt:?}: {}", problems(&undone));
+    }
+}
+
+/// A closed folder the rule names by its full path, elsewhere on the disk and in
+/// a repository: what a build does to it is undone, also what the owner has not
+/// committed. (The rule may spell it in small letters; Git tells them apart.)
+#[test]
+fn a_closed_folder_elsewhere_in_a_repository_comes_back() {
+    if no_git() {
+        return;
+    }
+    let (d, books) = (Dir::new(), Dir::new());
+    books.write("KeToan/gia.csv", "sp;1\n").write("KeToan/cu.csv", "cu\n").commit_all();
+    let place = books.0.join("KeToan").to_string_lossy().into_owned();
+    for (folder, mine) in [(place.clone(), "sp;1\n"), (place.clone(), "sp;1\nchua commit\n"), (place.to_lowercase(), "sp;1\nchua commit\n")] {
+        for manner in [BUILD, PLAIN_GIT] {
+            books.write("KeToan/gia.csv", mine);
+            let mut files = d.hold_as(&format!("## A\nCấm sửa: {folder}"), manner);
+            assert!(files.stands.contains_key(&key(&books.0)), "{:?}", files.stands.keys());
+            books.write("KeToan/gia.csv", "HONG").remove("KeToan/cu.csv");
+            let undone = files.after(true);
+            assert!(undone.len() == 2 && !problems(&undone).contains("could not"), "{folder}: {}", problems(&undone));
+            assert_eq!((books.read("KeToan/gia.csv").as_deref(), books.read("KeToan/cu.csv").as_deref()), (Some(mine), Some("cu\n")), "{folder}");
+        }
+    }
+}
+
+/// `mklink /J KeToan D:\SoSach2026`: what lies behind the link is the folder the
+/// rule names. It is held, compared and given back as any other.
+#[cfg(windows)]
+#[test]
+fn a_closed_folder_may_be_a_link() {
+    let (d, books) = (Dir::new(), Dir::new());
+    books.write("gia.csv", "1").write("2026/luong.csv", "2");
+    let mut made = Command::new("cmd");
+    assert!(crate::proc::hide_std(&mut made).args(["/c", "mklink", "/J"]).arg(d.0.join("KeToan")).arg(&books.0).output().unwrap().status.success());
+    let mut files = d.hold(KE_TOAN);
+    assert_eq!(names(&files).len(), 2, "{:?}", names(&files));
+    assert!(fs::write(d.0.join("KeToan/gia.csv"), "x").is_err() && fs::write(books.0.join("2026/luong.csv"), "x").is_err());
+    d.write("KeToan/moi.csv", "x");
+    let undone = files.after(true);
+    assert!(undone.len() == 1 && books.read("moi.csv").is_none(), "{}", problems(&undone));
+    let mut files = d.hold_as(KE_TOAN, BUILD);
+    d.write("KeToan/gia.csv", "HONG").remove("KeToan/2026/luong.csv");
+    let undone = files.after(true);
+    assert!(undone.len() == 2 && books.read("gia.csv").as_deref() == Some("1") && books.read("2026/luong.csv").as_deref() == Some("2"), "{}", problems(&undone));
+    fs::remove_dir(d.0.join("KeToan")).unwrap();
+}
+
+/// `--autostash`: what the owner had not committed is put away and comes back,
+/// at once or when the merge is over.
+#[test]
+fn what_git_puts_off_is_still_the_owners() {
+    if no_git() {
+        return;
+    }
+    let own = |t: String| t.replace("10\n", "10 cua toi\n");
+    // It goes through, and somebody else's line stands beside his.
+    let d = two_sides();
+    d.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    d.write("KeToan/so.txt", &own(table("x", "x")));
+    let mut files = d.hold_as(KE_TOAN, PLAIN_GIT);
+    d.git(&["pull", "-q", "--autostash", "--no-rebase", ".", "ban"]);
+    let undone = files.after(false);
+    assert!(undone.is_empty() && d.read("KeToan/so.txt") == Some(own(table("cua ban", "x"))), "{}", problems(&undone));
+    // It stops: his line is away for now, and back when the merge is given up.
+    for (way, back) in [(["rebase", "-q", "--autostash", "ban"], ["rebase", "--abort"]), (["merge", "-q", "--autostash", "ban"], ["merge", "--abort"])] {
+        let d = two_sides();
+        d.write("KeToan/so.txt", &own(table("x", "o day")));
+        let mut files = d.hold_as(KE_TOAN, PLAIN_GIT);
+        assert!(d.try_git(&way).is_err());
+        let undone = files.after(false);
+        assert!(undone.is_empty() && d.read("KeToan/so.txt") == Some(table("cua ban", "o day")), "{way:?}: {}", problems(&undone));
+        let mut files = d.hold_as(KE_TOAN, PLAIN_GIT);
+        d.git(&back);
+        let undone = files.after(false);
+        assert!(undone.is_empty() && d.read("KeToan/so.txt") == Some(own(table("x", "o day"))), "{back:?}: {}", problems(&undone));
+    }
+}
+
+/// What he had not committed and what a colleague wrote do not go together: both
+/// stand in the file, in some settings with what was there before them, and that
+/// is Git's doing. A line of a script in it is not.
+#[test]
+fn a_conflict_with_the_owners_work_is_left_to_him() {
+    if no_git() {
+        return;
+    }
+    let mine = table("cua toi", "x");
+    for (style, more) in [("merge", ""), ("diff3", ""), ("diff3", "HONG\n")] {
+        let d = two_sides();
+        d.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        d.git(&["config", "merge.conflictStyle", style]);
+        d.write("KeToan/so.txt", &mine);
+        let mut files = d.hold_as(KE_TOAN, Manner { git: true, ..Default::default() });
+        // (The pull itself is through then; whether Git calls that a success differs.)
+        let _ = d.try_git(&["pull", "-q", "--autostash", "--no-rebase", ".", "ban"]);
+        let left = d.read("KeToan/so.txt").unwrap();
+        assert!(left.contains("<<<<<<< ") && left.contains("cua ban") && left.contains("|||||||") == (style == "diff3"), "{left}");
+        let left = left.replace("=======\n", &format!("{more}=======\n"));
+        d.write("KeToan/so.txt", &left);
+        let undone = files.after(true);
+        let (told, wanted) = if more.is_empty() { (0, &left) } else { (1, &mine) };
+        assert!(undone.len() == told && d.read("KeToan/so.txt").as_ref() == Some(wanted), "{style}: {}", problems(&undone));
+    }
+}
+
+/// An editor asks Git something at the moment a file is to be given back, and
+/// Git refuses to touch it: what a colleague wrote in it comes back all the same.
+/// Where it cannot be had it is said that it is missing.
+#[test]
+fn what_git_brought_comes_back_without_the_index() {
+    if no_git() {
+        return;
+    }
+    for refuses in [false, true] {
+        let d = two_sides();
+        d.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        let mut files = d.hold_as(KE_TOAN, Manner { git: true, ..Default::default() });
+        d.git(&["merge", "-q", "ban"]);
+        d.write("KeToan/so.txt", "SAI");
+        if refuses {
+            d.write(".git/info/attributes", "so.txt filter=x\n");
+            for (name, value) in [("filter.x.required", "true"), ("filter.x.clean", "cat"), ("filter.x.smudge", "false")] {
+                d.git(&["config", name, value]);
+            }
+        } else {
+            d.write(".git/index.lock", "");
+        }
+        let undone = files.after(true);
+        let (told, is) = if refuses { ("Git brought a new state of KeToan/so.txt", table("x", "x")) } else { ("changed KeToan/so.txt; it was put back", table("cua ban", "x")) };
+        assert!(undone.len() == 1 && undone[0].violation.problem.contains(told) && d.read("KeToan/so.txt") == Some(is), "{}", problems(&undone));
+    }
+}
+
+/// `sleep 8; ls KeToan` while a script goes on in the background: that one is
+/// kept from the files all the same.
+#[test]
+fn a_command_that_only_looks_frees_nothing() {
+    let d = Dir::new();
+    d.write("KeToan/so.csv", "1");
+    let first = d.hold(KE_TOAN);
+    let write = |t: &str| fs::write(d.0.join("KeToan/so.csv"), t);
+    // Nothing is closed for either of them: this one looks, that one may.
+    let beside = |manner: Manner| Files::hold(Vec::new(), &[], &d.0, &[], &d.0.join("no-workspace"), manner);
+    let looks = beside(Manner { looks: true, ..Default::default() });
+    assert!(looks.lent.is_none() && looks.keeps().is_none() && write("x").is_err());
+    drop(looks);
+    let allowed = beside(Manner::default());
+    assert!(write("2").is_ok(), "what the owner allowed a command it gets");
+    drop(allowed);
+    assert!(write("x").is_err());
+    // What goes on in the same command is kept from the same files.
+    let (closed, elsewhere, manner, _) = first.keeps().unwrap();
+    drop(first);
+    assert!(write("3").is_ok());
+    let mut again = Files::hold(closed, &[], &d.0, &elsewhere, &d.0.join("no-workspace"), Manner { looks: true, ..manner });
+    assert!(write("x").is_err());
+    again.after(true);
+    assert!(again.keeps().is_none() && write("4").is_ok(), "once let go of it is free");
+}
+
+/// A checkout is let at files a script in the background is kept from. What
+/// that one does to them meanwhile is not taken for the owner's work.
+#[test]
+fn what_runs_beside_a_checkout_is_asked_as_well() {
+    let d = Dir::new();
+    let wait = || std::thread::sleep(Duration::from_millis(80));
+    for (acts, left) in [(5u64, "1"), (0, "2")] {
+        d.write("KeToan/so.csv", "1");
+        let first = d.hold(KE_TOAN);
+        let its: Arc<Mutex<Diary>> = Arc::default();
+        first.held.follow(its.clone());
+        let mut git = d.hold_as(KE_TOAN, Manner { git: true, ..Default::default() });
+        // (The checkout itself did nothing at that moment.)
+        let mut diary = Diary::default();
+        diary.add(SystemTime::now(), Done::default());
+        lock(&its).add(SystemTime::now(), Done::default());
+        wait();
+        d.write("KeToan/so.csv", "2");
+        wait();
+        let done = Done { bytes: acts, writes: acts.min(1), acts };
+        lock(&its).add(SystemTime::now(), done);
+        diary.add(SystemTime::now(), Done::default());
+        git.diary = Some(diary);
+        let undone = git.after(false);
+        assert_eq!((undone.len(), d.read("KeToan/so.csv").as_deref()), (usize::from(acts > 0), Some(left)), "{}", problems(&undone));
+        drop((git, first));
+    }
+}
+
 #[test]
 fn a_checkout_is_not_stopped_by_a_command_in_the_background() {
     let d = Dir::new();
@@ -726,9 +1757,9 @@ fn files_are_held_where_the_command_works() {
 }
 
 #[test]
-fn a_rule_about_a_topic_closes_no_file() {
+fn a_rule_about_a_topic_closes_files_all_the_same() {
     let rules = parse("## Khách\nKhi nói về giá, không xoá file.", "RULES.md");
-    assert!(rules[0].items().iter().all(|i| !i.when.is_empty()) && closed(&rules, &[]).is_empty());
+    assert!(rules[0].items().iter().all(|i| i.when.is_empty()) && closed(&rules, &[]).len() == 1);
 }
 
 #[test]

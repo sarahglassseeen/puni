@@ -145,7 +145,10 @@ pub struct Inbound {
     /// are ignored silently.
     pub is_dm: bool,
     /// Check this id instead of the sender (a group or room allowed as a
-    /// whole).
+    /// whole). In a direct chat it is the entry of `allowFrom` that names the
+    /// sender himself where that is not his id (a username, his number written
+    /// another way): `/pairing` is only for people let in by such an entry or
+    /// by pairing. A driver that sets `authorized` may give it as well.
     pub authorization_id: Option<String>,
     /// Defaults to `<channel>:<chat_id>`; drivers that keep threads apart
     /// pass their own (e.g. `slack:C1:1712.33`).
@@ -233,6 +236,12 @@ pub trait ChannelFactory: Send + Sync + 'static {
     /// Check the credentials against the platform (Settings → Check).
     /// Returns a short description such as "bot @punibot".
     async fn verify(&self, ctx: &ChannelContext) -> Result<String, String>;
+
+    /// The owner has switched the channel off (also called at every start while
+    /// it is off). A driver that keeps where it stopped reading forgets it here:
+    /// what comes until the channel is on again is not for PUNI. Not called when
+    /// only PUNI is closed.
+    fn switched_off(&self) {}
 
     /// Whether [`ChannelFactory::login`] is implemented (Settings then shows
     /// a sign-in button).
@@ -538,9 +547,16 @@ impl ChannelManager {
                 }
             }
         }
-        self.stop_channel(name).await;
+        let stopped = self.stop_channel(name).await;
         if !enabled {
             self.idle.lock().unwrap().insert(name.to_string(), ChannelStatus::default());
+            if let Some(factory) = driver(name) {
+                if let Some(stop) = stopped {
+                    // The driver may still be writing down how far it has read.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), stop.closed()).await;
+                }
+                factory.switched_off();
+            }
             return;
         }
         let Some(factory) = driver(name) else {
@@ -589,10 +605,12 @@ impl ChannelManager {
         });
     }
 
-    async fn stop_channel(&self, name: &str) {
-        if let Some(r) = self.running.write().await.remove(name) {
-            let _ = r.stop.send(true);
-        }
+    /// Tells a running driver to stop. What it returns is `closed()` once the
+    /// driver has ended.
+    async fn stop_channel(&self, name: &str) -> Option<watch::Sender<bool>> {
+        let stop = self.running.write().await.remove(name)?.stop;
+        let _ = stop.send(true);
+        Some(stop)
     }
 
     pub async fn stop_all(&self) {
@@ -730,10 +748,12 @@ pub(crate) fn remember_target(state: &AppState, session_key: &str, channel: &str
     });
 }
 
-/// The pairing message sent to unknown senders in a DM.
+/// The pairing message sent to unknown senders in a DM. It names no command:
+/// strangers would only try it themselves.
 pub fn pairing_reply(code: &str) -> String {
-    format!(
-        "Hi! This is a private punibot.\n\nYour pairing code is: `{code}`\n\nAsk the owner to approve it in punibot (Settings → Channels), or from an already paired chat with `/pairing approve {code}`."
+    say!(
+        "Hi! This is PUNI, a private assistant that has not met you yet.\n\nYour pairing code is: `{code}`\n\nPlease pass it on to PUNI's owner, who approves it in the PUNI app. Then just write again.",
+        "Chào bạn! Mình là PUNI, một trợ lý riêng, và chưa biết bạn là ai.\n\nMã ghép đôi (pairing code) của bạn: `{code}`\n\nBạn gửi mã này cho chủ của PUNI nhé: họ duyệt mã trong app PUNI, xong bạn nhắn lại là được."
     )
 }
 

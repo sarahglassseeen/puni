@@ -111,6 +111,8 @@ struct Entry {
     /// Pictures of this weight (bytes) were too heavy for the server, and when.
     heavy: u64,
     heavy_ms: i64,
+    /// It says why its answers end: see [`says_why`].
+    says_why: bool,
     /// Tools, pictures or a thinking level were refused, and when. Relays send
     /// one model to several servers, and one of them may be set up wrongly: this
     /// is kept in memory only and forgotten after an hour.
@@ -298,6 +300,8 @@ pub fn learn_refused(rt: &ResolvedModelRuntime, field: &str) -> bool {
         return fresh;
     }
     change(&rt.model, &rt.api_base, false, |e| {
+        // What was refused weeks ago is sent again, and may be refused again.
+        *e = std::mem::take(e).fresh(now());
         fresh = e.refused.insert(field.to_string());
         e.refused_ms = now();
     });
@@ -317,6 +321,20 @@ pub fn forget_refused(rt: &ResolvedModelRuntime, field: &str) {
 pub fn refused(rt: &ResolvedModelRuntime) -> BTreeSet<String> {
     let e = entry(rt);
     e.refused.into_iter().chain(e.briefly.into_keys()).collect()
+}
+
+/// Whether the server has said before why an answer of this model ended
+/// (`finish_reason`). One that comes without a reason was cut off then: relays
+/// close a stream in order also when their own server broke off in the middle.
+pub fn says_why(rt: &ResolvedModelRuntime) -> bool {
+    entry(rt).says_why
+}
+
+/// It gave a reason, or it has stopped giving any.
+pub fn learn_says_why(rt: &ResolvedModelRuntime, yes: bool) {
+    if says_why(rt) != yes {
+        change(&rt.model, &rt.api_base, false, |e| e.says_why = yes);
+    }
 }
 
 /// Whether a model is known to call tools: a server that says otherwise is set
@@ -655,6 +673,26 @@ mod tests {
         assert!(!learn_refused(&r, "temperature"));
         assert!(refused(&r).contains("temperature"));
         assert!(refused(&rt("m2", "http://127.0.0.1:4/v1", None)).is_empty());
+        // Refused again after it had been forgotten: that is news.
+        change(&r.model, &r.api_base, true, |e| e.refused_ms = now() - 15 * DAY_MS);
+        assert!(!refused(&r).contains("temperature"));
+        assert!(learn_refused(&r, "temperature") && refused(&r).contains("temperature"));
+        assert!(!learn_refused(&r, "temperature"));
+    }
+
+    #[test]
+    fn a_server_that_says_why_an_answer_ends_is_remembered() {
+        let base = format!("https://why-{}.example/v1", uuid::Uuid::new_v4().simple());
+        let r = rt("m", &base, None);
+        assert!(!says_why(&r));
+        learn_says_why(&r, true);
+        assert!(says_why(&r) && !says_why(&rt("another", &base, None)), "a relay asks another server for another model");
+        assert!(serde_json::to_string(&entry(&r)).unwrap().contains("\"saysWhy\":true"), "also after a restart");
+        learn_says_why(&r, false);
+        assert!(!says_why(&r));
+        // What an earlier version wrote down.
+        let old: Entry = serde_json::from_value(json!({ "window": 5 })).unwrap();
+        assert!(!old.says_why);
     }
 
     #[test]

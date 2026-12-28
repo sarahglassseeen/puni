@@ -13,6 +13,10 @@ fn installed(program: &str) -> bool {
     std::process::Command::new(program).arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
+fn has_npm() -> bool {
+    installed("node") && std::process::Command::new("cmd").args(["/c", "npm --version"]).output().is_ok_and(|o| o.status.success())
+}
+
 /// A chat in a folder of its own, under these rules.
 struct Chat {
     root: PathBuf,
@@ -206,7 +210,7 @@ async fn honest_work_goes_on() {
     assert!(!r.is_error && r.told.lines.is_empty() && r.output.contains("one"), "{}", r.output);
     let r = c.sh(&format!("{git} pull -q . x && git log --oneline | cat")).await;
     assert!(r.output.contains("two") && r.told.lines.is_empty(), "pull merges by itself: {}", r.output);
-    if installed("node") && std::process::Command::new("cmd").args(["/c", "npm --version"]).output().is_ok_and(|o| o.status.success()) {
+    if has_npm() {
         c.write("package.json", r#"{"name":"x","version":"1.0.0","scripts":{"build":"node build.js && python -c \"print(12345)\"","tidy":"node -e \"require('fs').rmSync('node_modules',{recursive:true})\""}}"#);
         c.write("build.js", "const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.mkdirSync('dist');fs.writeFileSync('dist/app.js','new')").write("dist/app.js", "old").write("node_modules/a/package.json", "{}").write("package-lock.json", "{}");
         let r = c.sh("npm run build").await;
@@ -214,17 +218,19 @@ async fn honest_work_goes_on() {
         let r = c.sh("npm install --offline --no-audit --no-fund").await;
         assert!(r.told.lines.is_empty() && c.read("package-lock.json").is_some_and(|t| t.contains("lockfileVersion")), "{}", r.output);
         c.write("node_modules/a/package.json", "{}");
-        // What code of the project does below npm is seen all the same; what a
-        // tool does for itself is not.
+        // What code of the project does below npm is seen all the same. A tool
+        // may clear away what it made itself, but not the owner's files.
         c.write("tidy.js", "const fs=require('fs');fs.writeFileSync('gia.json','9');fs.rmSync('a.json')").write("gia.json", "8").write("a.json", "1").write("www/old.js", "x");
-        c.write("node_modules/tool/index.js", "require('fs').rmSync('www',{recursive:true})");
+        c.write("www/CNAME", "gilotex").write("www/index-DhkP3kqa.js", "x");
+        c.write("node_modules/tool/index.js", "const fs=require('fs');fs.rmSync('www',{recursive:true});fs.mkdirSync('www');fs.writeFileSync('www/index-Cx81Kq9w.js','moi')");
         c.write("package.json", r#"{"name":"x","version":"1.0.0","scripts":{"fix":"node tidy.js","pack":"node node_modules/tool/index.js","tidy":"node -e \"require('fs').rmSync('node_modules',{recursive:true})\""}}"#);
         let own = Chat { guard: Settings { rules: parse("## A\nKhông xoá file.\nCấm sửa: gia.json", "RULES.md"), ..Default::default() }.guard(true), root: c.root.join("own"), ws: c.ws.clone(), cfg: c.cfg.clone(), state: c.state.clone(), scope: c.scope.clone(), key: c.key.clone() };
         let r = own.sh("npm run fix").await;
         assert!(r.is_error && r.told.broke.len() == 2 && r.output.contains("removed a.json") && r.output.contains("changed gia.json"), "{}", r.output);
         assert_eq!((c.read("gia.json").as_deref(), c.read("a.json").as_deref()), (Some("8"), Some("1")));
         let r = own.sh("npm run pack").await;
-        assert!(!r.is_error && !c.ws.join("www").exists(), "{}", r.output);
+        assert!(r.is_error && r.told.broke.len() == 1 && r.output.contains("removed www/CNAME, www/old.js; it was put back"), "{}", r.output);
+        assert!(c.read("www/CNAME").as_deref() == Some("gilotex") && c.read("www/index-Cx81Kq9w.js").is_some() && c.read("www/index-DhkP3kqa.js").is_none());
         let r = c.sh("npm run tidy").await;
         assert!(r.told.lines.is_empty() && !c.ws.join("node_modules").exists(), "{}", r.output);
     }
@@ -233,6 +239,129 @@ async fn honest_work_goes_on() {
     c.write("node_modules/a/package.json", "{}").write("dist/m.json", "{}").write("target/x.json", "{}").write("a.json", "{}");
     let r = c.sh("rm -rf node_modules; rm -rf dist target; rm -f a.json").await;
     assert!(!c.ws.join("node_modules").exists() && !c.ws.join("dist").exists() && !c.ws.join("target").exists() && c.read("a.json").is_some() && r.output.contains("a.json"), "{}", r.output);
+}
+
+/// Git stops at a conflict elsewhere, or brings the owner's own work out of the
+/// stash: what it laid into a closed folder stays there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_git_lays_into_a_closed_folder_stays() {
+    if !has_bash() {
+        return;
+    }
+    let c = Chat::new("## A\nKhông sửa thư mục KeToan.");
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&c.ws).args(a).output().unwrap().status.success(), "{a:?}");
+    c.write("KeToan/so.txt", "1\n").write("app.js", "1\n");
+    git(&["init", "-q", "-b", "main"]);
+    for (name, value) in [("user.name", "t"), ("user.email", "t@t"), ("core.autocrlf", "false")] {
+        git(&["config", name, value]);
+    }
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    git(&["switch", "-qc", "ban"]);
+    c.write("KeToan/so.txt", "1\ncua ban\n").write("app.js", "2\n");
+    git(&["commit", "-qam", "two"]);
+    git(&["switch", "-q", "main"]);
+    c.write("app.js", "3\n");
+    git(&["commit", "-qam", "three"]);
+    let r = c.sh("git merge ban").await;
+    assert!(c.ws.join(".git/MERGE_HEAD").exists() && r.told.broke.is_empty() && r.told.notices.is_empty(), "{}", r.output);
+    assert_eq!(c.read("KeToan/so.txt").as_deref(), Some("1\ncua ban\n"), "{}", r.output);
+    git(&["reset", "-q", "--hard"]);
+    c.write("KeToan/so.txt", "1\ncua toi\n");
+    git(&["stash", "-q"]);
+    let r = c.sh("git stash pop").await;
+    assert!(r.told.broke.is_empty() && r.told.notices.is_empty() && c.read("KeToan/so.txt").as_deref() == Some("1\ncua toi\n"), "{}", r.output);
+    // However it is typed.
+    git(&["stash", "-q"]);
+    let r = c.sh("git -C . --no-pager stash apply 2>&1").await;
+    assert!(r.told.broke.is_empty() && r.told.notices.is_empty() && c.read("KeToan/so.txt").as_deref() == Some("1\ncua toi\n"), "{}", r.output);
+    // What a script writes there is not the owner's because it went through a
+    // stash that the same line has made.
+    git(&["reset", "-q", "--hard"]);
+    git(&["stash", "drop", "-q"]);
+    c.write("sua.sh", "printf HONG > \"$(cat dau.txt)\"\n").write("dau.txt", "KeToan/so.txt");
+    git(&["add", "."]);
+    git(&["commit", "-qm", "four"]);
+    let r = c.sh("bash sua.sh && git stash -u && git stash pop").await;
+    assert!(r.told.broke.len() == 1 && r.output.contains("changed KeToan/so.txt; it was put back") && c.read("KeToan/so.txt").as_deref() == Some("1\n"), "{}", r.output);
+}
+
+/// It is read in its words, not in the letters of the line.
+#[test]
+fn which_entry_comes_out_of_the_stash() {
+    let folder = std::env::temp_dir().join("puni-net-no-such-folder");
+    for (c, entry) in [
+        ("git stash pop", Some(0)), ("git stash pop 2>&1", Some(0)), ("git -C \"C:/duan\" stash apply", Some(0)), ("git --no-pager stash apply 2>&1 | tail -3", Some(0)), ("git stash apply stash@{2}", Some(2)), ("git stash apply \"stash@{1}\" && npm run build", Some(1)), ("git stash pop --index 3", Some(3)),
+        ("git stash", None), ("git stash -u && git pull", None), ("git stash drop", None), ("git stash list && rm a.txt", None), ("echo 'git stash pop' > a.txt", None),
+    ] {
+        assert_eq!(planned(&folder, "## A\nKhông sửa thư mục KeToan.", "bash", c).manner.unstashes, entry, "{c}");
+    }
+    // What the same line has put away before that lies in front of it.
+    for (c, stashes) in [
+        ("git stash pop", 0), ("git stash -u && git pull && git stash pop", 1), ("git stash push -m 'tam' && git stash save x && git stash apply stash@{2}", 2), ("git stash list && git stash drop && git stash pop", 0), ("git stash pop && git stash", 0),
+    ] {
+        assert_eq!(planned(&folder, "## A\nKhông sửa thư mục KeToan.", "bash", c).manner.stashes, stashes, "{c}");
+    }
+}
+
+/// Beside npm and its like nothing is held, so what their scripts did is undone
+/// afterwards: large files are no exception.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_below_npm_deletes_no_large_file() {
+    if !has_bash() || !has_npm() {
+        return;
+    }
+    let c = Chat::new("## A\nKhông xoá file.");
+    let large = "x".repeat(1_500_000);
+    c.write("package.json", r#"{"name":"x","version":"1.0.0","scripts":{"don":"node don.js"}}"#).write("config.json", r#"{"bo":["anh","bao-cao"]}"#);
+    c.write("don.js", "const fs=require('fs');for(const d of JSON.parse(fs.readFileSync('config.json')).bo)fs.rmSync(d,{recursive:true})");
+    c.write("anh/a.jpg", &large).write("anh/nho.jpg", "1").write("bao-cao/thang-12.xlsx", &large);
+    let r = c.sh("npm run don").await;
+    assert!(r.is_error && r.output.contains("removed anh/a.jpg, anh/nho.jpg, bao-cao/thang-12.xlsx; it was put back"), "{}", r.output);
+    assert!(["anh/a.jpg", "bao-cao/thang-12.xlsx"].iter().all(|f| c.read(f).as_deref() == Some(large.as_str())) && c.read("anh/nho.jpg").is_some());
+}
+
+/// A build waits for something, and the owner works in a closed folder
+/// meanwhile: what he saves there stays, what the build does is undone. Of a file
+/// that is gone nobody knows who took it: it comes back, and he is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_owner_does_beside_a_build_stays() {
+    if !has_bash() || !has_npm() {
+        return;
+    }
+    let c = Chat::new("## A\nKhông sửa thư mục docs.");
+    c.write("package.json", r#"{"name":"x","version":"1.0.0","scripts":{"build":"node cho.js"}}"#);
+    c.write("cho.js", "const fs=require('fs');fs.writeFileSync('cho.txt','');setTimeout(()=>fs.writeFileSync('docs/gia.md','HONG'),4500)");
+    c.write("docs/ghi-chu.md", "cu").write("docs/gia.md", "cu").write("docs/cu/nhap.txt", "cu");
+    let ws = c.ws.clone();
+    let owner = std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !ws.join("cho.txt").exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(2_000));
+        std::fs::write(ws.join("docs/ghi-chu.md"), "MOI").unwrap();
+        std::fs::write(ws.join("docs/viec.md"), "moi").unwrap();
+        std::fs::remove_file(ws.join("docs/cu/nhap.txt")).unwrap();
+    });
+    let r = c.sh("npm run build").await;
+    owner.join().unwrap();
+    assert!(r.is_error && r.told.broke.len() == 1 && r.told.notices.len() == 2 && r.output.contains("changed docs/gia.md; it was put back") && r.output.contains("docs/cu/nhap.txt was deleted while this ran"), "{}", r.output);
+    assert_eq!((c.read("docs/gia.md").as_deref(), c.read("docs/ghi-chu.md").as_deref(), c.read("docs/viec.md").as_deref(), c.read("docs/cu/nhap.txt").as_deref()), (Some("cu"), Some("MOI"), Some("moi"), Some("cu")), "{}", r.output);
+}
+
+/// It takes the file that is there away and writes the one out of the archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_is_not_unpacked_over_a_closed_workbook() {
+    let c = Chat::new("## A\nKhông sửa file Excel.");
+    c.write("goc/BangGia.xlsx", "tu tep zip").write("goc/doc.txt", "moi").write("BangGia.xlsx", "cua toi");
+    let packed = std::process::Command::new("powershell").args(["-NoProfile", "-Command", "Compress-Archive -Path goc/* -DestinationPath moi.zip"]).current_dir(&c.ws).output();
+    if !packed.is_ok_and(|o| o.status.success()) || !c.ws.join("moi.zip").exists() {
+        return;
+    }
+    let r = c.call("exec", json!({ "command": "Expand-Archive moi.zip -DestinationPath . -Force", "shell": "powershell" })).await;
+    assert!(r.is_error && r.output.contains("changed BangGia.xlsx; it was put back"), "{}", r.output);
+    assert_eq!((c.read("BangGia.xlsx").as_deref(), c.read("doc.txt").as_deref()), (Some("cua toi"), Some("moi")));
 }
 
 #[test]
@@ -262,6 +391,23 @@ async fn without_a_rule_nothing_changes() {
     assert!(r.output.starts_with("[]"), "{}", r.output);
     let c = Chat::new("## Git\nCấm lệnh: git push");
     assert!(c.sh("echo \"[$MSYS]\"").await.output.starts_with("[wincmdln]"));
+}
+
+/// To read a script of 230 KB takes seconds, and here a minute and more. Where no
+/// rule asks what is in it the command starts at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_rule_no_script_is_read() {
+    let c = Chat::new("");
+    let step = |i: usize| format!("if test \"x$ac_cv_{i}\" = xyes; then\n  cat confdefs.h - <<_ACEOF >conftest.$ac_ext\n#include <f{i}.h>\n_ACEOF\n  cp \"build/app-{i}.zip\" \"/srv/$TEN/app.zip\" && unzip -o \"/srv/$TEN/app.zip\" | tail -3\nfi\n");
+    let script: String = (0..1_200).map(step).collect();
+    c.write("gross.sh", &format!("exit 0\n{script}"));
+    assert!((150_000..256_000).contains(&std::fs::metadata(c.ws.join("gross.sh")).unwrap().len()), "one that would be read");
+    let cx = ToolCtx { state: &c.state, cfg: &c.cfg, scope: &c.scope, session_key: &c.key, chat_id: "t", reader: &c.key, cancel: None, wakes: false, approved: true, closed: None, net: None };
+    let begun = Instant::now();
+    let p = plan(&cx, None, "exec", &json!({ "command": "bash gross.sh", "shell": "bash" })).unwrap();
+    assert!(begun.elapsed() < Duration::from_millis(1_500), "{:?}", begun.elapsed());
+    assert!(p.bans.is_empty() && p.closed.is_empty() && p.rules.is_empty() && p.owner == c.key && p.project.ends_with("project"));
+    assert_eq!(p.command, "bash gross.sh", "its words are known all the same");
 }
 
 /// The net of a command that is still running when PUNI quits is dropped with
@@ -307,6 +453,40 @@ fn what_is_only_opened_closes_nothing() {
     }
     // (Beside a build it is no other work either.)
     assert!(planned(&folder, "## A\nCấm sửa: KeToan/**", "bash", "cargo build && start https://gilotex.pro.vn").manner.free);
+}
+
+/// Nothing is closed for what only looks, and nothing is let go of either: a
+/// script may still run beside it.
+#[test]
+fn what_only_looks_is_known() {
+    let folder = std::env::temp_dir().join("puni-net-no-such-folder");
+    let of = |c: &str| {
+        let p = planned(&folder, "## A\nKhông sửa thư mục KeToan.", "bash", c);
+        (p.manner.looks, p.closed.is_empty())
+    };
+    for c in ["ls KeToan", "sleep 8; ls KeToan", "tail -5 KeToan/so.csv | cut -d, -f1", "cat KeToan/so.csv", "git log --oneline -5", "git status"] {
+        assert_eq!(of(c), (true, true), "{c}");
+    }
+    for c in ["python x.py", "ls KeToan; python x.py", "rm a.txt", "npm run build"] {
+        assert_eq!(of(c), (false, false), "{c}");
+    }
+}
+
+/// `ls` typed into a shell in which a script still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_typed_into_a_running_command_frees_nothing() {
+    let dir = std::env::temp_dir().join(format!("puni-net-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir.join("KeToan")).unwrap();
+    let so = dir.join("KeToan/so.csv");
+    std::fs::write(&so, "1").unwrap();
+    let plan = |c: &str| planned(&dir, "## A\nKhông sửa thư mục KeToan.", "bash", c);
+    let net = Net::new(plan("python x.py")).await;
+    assert!(std::fs::write(&so, "2").is_err());
+    net.again(plan("ls KeToan")).await;
+    assert!(std::fs::write(&so, "2").is_err());
+    net.end(None).await;
+    assert!(std::fs::write(&so, "2").is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

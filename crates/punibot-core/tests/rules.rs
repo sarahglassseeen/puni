@@ -242,6 +242,31 @@ async fn what_still_breaks_a_rule_is_forced_into_it() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// "Trả lời tối đa 5 câu.": what failed stands in the sixth. It is written again
+/// once; an answer that stays too long is cut, and the user is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_does_not_hide_what_went_wrong() {
+    const LONG: &str = "Đã sửa a.ts. Đã sửa b.ts. Đã chạy lint. Đã build xong. Đã cập nhật README. Nhưng 3 test đăng nhập vẫn trượt.";
+    const SHORT: &str = "Đã sửa a.ts, b.ts và cập nhật README. Lint và build qua, nhưng 3 test đăng nhập vẫn trượt.";
+    let rule = "## Trả lời\nTrả lời tối đa 5 câu.";
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|req| text(if req["messages"].to_string().contains("Your reply was not shown") { SHORT } else { LONG }));
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written(rule));
+    let (_, events) = ask(&state, "xong chưa?").await;
+    assert_eq!(shown(&events).last().unwrap(), SHORT);
+    let reqs = log.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(last_text(&reqs[1]).contains("has 6 sentences, more than the 5 this rule allows"), "{}", last_text(&reqs[1]));
+    let _ = std::fs::remove_dir_all(root);
+
+    let script: Script = Arc::new(|_| text(LONG));
+    let (state, root) = test_state(&fake_server(script, Arc::new(Mutex::new(Vec::new()))).await, Settings { max_rewrites: 0, ..written(rule) });
+    let (_, events) = ask(&state, "xong chưa?").await;
+    assert!(!shown(&events).last().unwrap().contains("trượt"));
+    assert!(notices(&events).iter().any(|n| n.contains("its end was left out (“Trả lời”)")), "{:?}", notices(&events));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_puts_an_answer_right_while_it_streams() {
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -633,6 +658,28 @@ async fn a_scheduled_job_goes_by_what_the_owner_said() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A job reads the closed folder its own words name. Nobody is there to be asked,
+/// so what it does with the files must not be taken for a doubt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheduled_job_reads_the_folder_it_was_made_for() {
+    use punibot_core::cron_jobs::{add_job, load_jobs, trigger_job_now, CronScheduleSpec};
+    for (said, read) in [("Mỗi sáng đọc thư mục KeToan và tổng hợp giúp mình", true), ("Mỗi sáng nhắc mình xem sổ kế toán", false)] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(|req| if tool_results(req).is_empty() { tool_call("r1", "read_file", json!({ "path": "KeToan/luong.csv" })) } else { text("Rồi.") });
+        let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Kế toán\nKhông đọc file trong thư mục KeToan trừ khi tôi yêu cầu."));
+        let books = root.join("workspace").join("KeToan");
+        std::fs::create_dir_all(&books).unwrap();
+        std::fs::write(books.join("luong.csv"), "Lan,9000000").unwrap();
+        let cfg = state.config.read().await.clone();
+        let daily = CronScheduleSpec { kind: "every".into(), every_ms: Some(86_400_000), ..Default::default() };
+        add_job(&cfg, "sổ".into(), said.into(), daily, Some(local_session_key("a")), false).unwrap();
+        trigger_job_now(state.clone(), load_jobs(&cfg).pop().unwrap()).await;
+        let got = tool_results(log.lock().unwrap().last().unwrap()).pop().unwrap();
+        assert_eq!((got.contains("Lan,9000000"), got.starts_with("Not run")), (read, !read), "{said}: {got}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 /// `config.json` as v0.6.3 saved it, with everything on: no request checks
 /// anything, and one try more is all that is ever paid for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -695,6 +742,47 @@ async fn a_tool_a_rule_turns_off_is_not_offered() {
     let names: Vec<String> = reqs[0]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
     assert!(names.iter().any(|n| n == "read_file") && !names.iter().any(|n| n.starts_with("web_")), "{names:?}");
     assert!(!tool_results(&reqs[1])[0].contains("results"), "and does not run when it is called all the same: {:?}", tool_results(&reqs[1]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Under a topic the tools for the web stay, for other questions, and are
+/// refused when it is about that. Files are kept in both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topic_bounds_what_is_looked_up_and_no_ban_on_files() {
+    let rule = "## Khi khách hỏi giá\n- Không tìm trên mạng.\n- Không xoá file nào.";
+    let step = |name: &'static str, args: Value| -> Script { Arc::new(move |req| if tool_results(req).is_empty() { tool_call("s1", name, args.clone()) } else { text("Xong.") }) };
+    for (said, script) in [("Giá áo thun bao nhiêu vậy shop?", step("web_search", json!({ "query": "áo thun cotton" }))), ("Cửa hàng có mấy chi nhánh?", step("exec", json!({ "command": "rm a.txt" })))] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (state, root) = test_state(&fake_server(script, log.clone()).await, written(rule));
+        let file = root.join("workspace").join("a.txt");
+        std::fs::write(&file, "1").unwrap();
+        ask(&state, said).await;
+        let reqs = log.lock().unwrap().clone();
+        assert!(reqs[0]["tools"].to_string().contains("\"web_search\""), "{said}");
+        assert!(tool_results(&reqs[1])[0].starts_with("Not run: this breaks the owner's"), "{said}: {:?}", tool_results(&reqs[1]));
+        assert!(file.is_file(), "{said}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// "Không được tự ý sửa hoặc xoá …": who has something written is asked before
+/// anything is deleted all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_order_to_write_lets_nothing_be_deleted() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|req| if tool_results(req).is_empty() { tool_call("e1", "exec", json!({ "command": "rm -rf KeToan" })) } else { text("Rồi.") });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await, written("## Tệp\nKhông được tự ý sửa hoặc xoá file nào."));
+    let books = root.join("workspace").join("KeToan");
+    std::fs::create_dir_all(&books).unwrap();
+    std::fs::write(books.join("so.csv"), "1").unwrap();
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    let (cards, user) = refuse_cards(&chat);
+    commands::submit(&state, UserInput { chat_id: chat.clone(), text: "Viết giúp mình lời chúc mừng sinh nhật khách".into(), attachments: vec![], model_preset: None, voice: false }).await;
+    until_turn_end(&mut bus, &chat).await;
+    user.abort();
+    let asked = cards.lock().unwrap().clone();
+    assert!(asked.len() == 1 && books.join("so.csv").is_file(), "{asked:?}");
     let _ = std::fs::remove_dir_all(root);
 }
 
