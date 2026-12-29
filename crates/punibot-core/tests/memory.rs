@@ -651,7 +651,7 @@ async fn a_new_conversation_gets_a_new_name() {
         _ => text("Xong."),
     })
     .await;
-    let said = [(true, "giúp mình sửa lỗi đăng nhập trên điện thoại"), (false, "Đã sửa.")];
+    let said = [(true, "giúp mình sửa lỗi đăng nhập trên điện thoại, bấm nút mà không có gì xảy ra"), (false, "Đã sửa.")];
     let (named, born, mine) = (b.chat("named", &said), b.chat("born", &said), b.chat("mine", &said));
     titles::spawn(&b.state, &named, said[0].1, "Đã sửa.");
     soon(|| b.title(&named) == "Sửa lỗi đăng nhập").await;
@@ -665,7 +665,7 @@ async fn a_new_conversation_gets_a_new_name() {
 
     let mut bus = b.state.subscribe();
     for chat in ["named", "mine"] {
-        send(&b.state, chat, "lên lịch đi Đà Lạt 3 ngày").await;
+        send(&b.state, chat, "lên lịch đi Đà Lạt 3 ngày cho cả nhà bốn người, có trẻ nhỏ, đi xe khách").await;
         assert_eq!(until_turn_end(&mut bus, chat).await, "completed");
     }
     soon(|| b.title(&named) == "Lịch trình Đà Lạt ba ngày").await;
@@ -675,7 +675,7 @@ async fn a_new_conversation_gets_a_new_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_users_name_stays_and_failures_are_silent() {
     let b = Bench::new(|_, _| text("Model name")).await;
-    let said = [(true, "fix the login button on mobile please"), (false, "done")];
+    let said = [(true, "fix the login button on mobile please, nothing happens when I press it"), (false, "done")];
     let key = b.chat("mine", &said);
     sessions::rename(&b.state, &key, "  Việc của mình ").await;
     titles::spawn(&b.state, &key, said[0].1, "done");
@@ -706,14 +706,27 @@ async fn the_users_name_stays_and_failures_are_silent() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(b.requests().is_empty() && b.title(&key) == "chào bạn");
     // A matter, but no model: the beginning of the message stays, and the next answer is another chance.
-    b.chat("hello", &[(true, "lên lịch đi Đà Lạt 3 ngày"), (false, "Ngày 1 …")]);
+    let plan = "lên lịch đi Đà Lạt 3 ngày cho cả nhà bốn người, có trẻ nhỏ, đi xe khách";
+    b.chat("hello", &[(true, plan), (false, "Ngày 1 …")]);
     for n in 1..=2 {
-        titles::spawn(&b.state, &key, "lên lịch đi Đà Lạt 3 ngày", "Ngày 1 …");
+        titles::spawn(&b.state, &key, plan, "Ngày 1 …");
         soon(|| b.requests().len() == n).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     soon(|| b.title(&key) == "Lịch trình Đà Lạt ba ngày").await;
     assert!(user_text(&b.requests()[1]).contains("USER: chào bạn\n\nUSER: lên lịch"));
+}
+
+/// A short message is a name already: no request for one, now or later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_message_names_its_chat_without_the_model() {
+    let b = Bench::new(|_, _| text("Tên của model")).await;
+    let key = b.chat("short", &[(true, "hey"), (false, "Chào!"), (true, "lên lịch đi Đà Lạt 3 ngày"), (false, "Ngày 1 …")]);
+    titles::spawn(&b.state, &key, "lên lịch đi Đà Lạt 3 ngày", "Ngày 1 …");
+    soon(|| b.title(&key) == "Lên lịch đi Đà Lạt 3 ngày").await;
+    titles::spawn(&b.state, &key, "còn khách sạn thì sao, chỗ nào gần chợ đêm mà yên tĩnh cho trẻ con ngủ", "Có …");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(b.requests().is_empty() && b.title(&key) == "Lên lịch đi Đà Lạt 3 ngày");
 }
 
 /// A server that knows "low" to "max" but not "none": the switch that turns
@@ -727,7 +740,7 @@ async fn a_refused_none_does_not_turn_thinking_on() {
     })
     .await;
     b.state.config.write().await.agents.defaults.model = "deepseek-v4.1-flash".into();
-    let said = [(true, "giúp mình sửa lỗi đăng nhập trên điện thoại"), (false, "Đã sửa.")];
+    let said = [(true, "giúp mình sửa lỗi đăng nhập trên điện thoại, bấm nút mà không có gì xảy ra"), (false, "Đã sửa.")];
     let sent = |b: &Bench| b.requests().iter().map(|r| (r["reasoning_effort"].clone(), r["thinking"]["type"].clone())).collect::<Vec<_>>();
     let (one, two) = (b.chat("one", &said), b.chat("two", &said));
     titles::spawn(&b.state, &one, said[0].1, "Đã sửa.");

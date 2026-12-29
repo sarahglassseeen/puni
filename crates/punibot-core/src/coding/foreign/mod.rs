@@ -99,14 +99,70 @@ pub struct Msg {
     pub calls: Vec<(String, String, String)>,
     pub call_id: Option<String>,
     pub name: Option<String>,
+    /// When it was said (ms), as the transcript has it; 0 or less: it does not
+    /// say ([`Clock`]).
+    pub at: i64,
+}
+
+/// Gives the messages of a transcript their times while it is read: what a
+/// record brings was said when the record says it was.
+#[derive(Default)]
+struct Clock(i64);
+
+impl Clock {
+    /// `record` is read next.
+    fn tick(&mut self, out: &mut [Msg], record: &Value) {
+        self.tick_at(out, time_of(record));
+    }
+
+    fn tick_at(&mut self, out: &mut [Msg], at: Option<i64>) {
+        self.done(out);
+        if let Some(at) = at {
+            self.0 = at;
+        }
+    }
+
+    /// The messages added since the last record.
+    fn done(&self, out: &mut [Msg]) {
+        // (Those before them have a time, or -1.)
+        for m in out.iter_mut().rev().take_while(|m| m.at == 0) {
+            m.at = if self.0 > 0 { self.0 } else { -1 };
+        }
+    }
+}
+
+/// The time a record of a transcript carries, in milliseconds.
+fn time_of(v: &Value) -> Option<i64> {
+    let at = ["timestamp", "created_at", "createdAt", "time", "ts"].iter().find_map(|k| v.get(*k).filter(|t| !t.is_null()))?;
+    match at {
+        Value::String(s) => match s.trim().parse::<f64>() {
+            Ok(n) => epoch_ms(n),
+            Err(_) => chrono::DateTime::parse_from_rfc3339(s.trim()).ok().map(|t| t.timestamp_millis()),
+        },
+        Value::Number(n) => n.as_f64().and_then(epoch_ms),
+        // OpenCode: `{created, completed}`.
+        Value::Object(o) => o.get("created").and_then(Value::as_f64).and_then(epoch_ms),
+        _ => None,
+    }
+}
+
+/// Seconds, milliseconds or microseconds since 1970, by their size. What lies
+/// before 2001 is some other number.
+fn epoch_ms(n: f64) -> Option<i64> {
+    let ms = match n {
+        n if n >= 1e14 => n / 1e3,
+        n if n >= 1e11 => n,
+        n => n * 1e3,
+    };
+    (ms.is_finite() && (1e12..1e13).contains(&ms)).then_some(ms as i64)
 }
 
 impl Msg {
     fn text(role: &str, content: String) -> Self {
-        Self { role: role.into(), content, calls: Vec::new(), call_id: None, name: None }
+        Self { role: role.into(), content, calls: Vec::new(), call_id: None, name: None, at: 0 }
     }
     fn tool(id: String, name: Option<String>, content: String) -> Self {
-        Self { role: "tool".into(), content, calls: Vec::new(), call_id: Some(id), name }
+        Self { role: "tool".into(), content, calls: Vec::new(), call_id: Some(id), name, at: 0 }
     }
 }
 
@@ -478,7 +534,9 @@ pub fn parse_claude(lines: &[Value]) -> Vec<Msg> {
     // message.id of the assistant message `out.last()` was built from.
     let mut last_assistant_id: Option<String> = None;
     let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut clock = Clock::default();
     for v in lines {
+        clock.tick(&mut out, v);
         if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
         }
@@ -560,6 +618,7 @@ pub fn parse_claude(lines: &[Value]) -> Vec<Msg> {
             _ => {}
         }
     }
+    clock.done(&mut out);
     out
 }
 
@@ -1155,7 +1214,6 @@ pub async fn import(state: &AppState, s: &ForeignSession) -> Result<Imported, St
     let scope = WorkspaceScope::new(&cwd, cfg.tools.restrict_to_workspace);
     let chat_id = uuid::Uuid::new_v4().to_string();
     let key = crate::events::local_session_key(&chat_id);
-    let base_ms = chrono::Utc::now().timestamp_millis() - msgs.len() as i64;
     let title = format!("{}: {}", s.source_label(), if s.title.is_empty() { "imported chat" } else { &s.title });
     let from = json!({
         "source": s.source, "path": s.path.to_string_lossy(), "id": s.id, "db_id": db_id(s),
@@ -1167,8 +1225,8 @@ pub async fn import(state: &AppState, s: &ForeignSession) -> Result<Imported, St
         let db = state.db.lock().unwrap();
         db.atomically(|| {
             db.ensure_session(&key, Some(&scope), None).map_err(|e| e.to_string())?;
-            write_messages(&db, &key, &msgs, base_ms)?;
-            db.set_title_and_preview(&key, Some(&title), Some(&preview_of(&msgs)), chrono::Utc::now().timestamp_millis()).map_err(|e| e.to_string())?;
+            let last = write_messages(&db, &key, &msgs, 0, mtime)?;
+            db.set_title_and_preview(&key, Some(&title), Some(&preview_of(&msgs)), last).map_err(|e| e.to_string())?;
             db.update_metadata(&key, |meta| {
                 meta.insert("imported_from".into(), from.clone());
             })
@@ -1245,7 +1303,7 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
     if raw.is_empty() {
         return Ok(0);
     }
-    let msgs = repair(raw.clone());
+    let mut msgs = repair(raw.clone());
     let raw_fp = raw_fingerprint(&raw);
     let count = |k: &str| from.get(k).and_then(Value::as_u64).map(|n| n as usize);
     let (added, changed) = {
@@ -1278,13 +1336,21 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
             let (added, changed) = if untouched {
                 let same = msgs.len() == current.len() && msgs.iter().zip(&current).all(|(m, c)| m.role == c.role && m.content == c.content);
                 if !same {
-                    let base_ms = current.first().map(|m| m.created_at_ms).unwrap_or_else(|| chrono::Utc::now().timestamp_millis() - msgs.len() as i64);
+                    let stand = msgs.iter().zip(&current).take_while(|(m, c)| m.role == c.role && m.content == c.content).count();
+                    // Of a transcript without times (Grok, Aizen) the messages known
+                    // already keep theirs: only what is new was said just now. (In
+                    // one that has times, one without stands behind the one before.)
+                    if msgs.iter().all(|m| m.at <= 0) {
+                        let (n, end) = (msgs.len() as i64, if mtime > 0 { mtime } else { chrono::Utc::now().timestamp_millis() });
+                        for (i, m) in msgs.iter_mut().enumerate() {
+                            m.at = if i < stand { current[i].created_at_ms } else { end - (n - i as i64) };
+                        }
+                    }
                     db.clear_messages_and_events(key).map_err(|e| e.to_string())?;
-                    write_messages(&db, key, &msgs, base_ms)?;
-                    let _ = db.set_title_and_preview(key, None, Some(&preview_of(&msgs)), chrono::Utc::now().timestamp_millis());
+                    let last = write_messages(&db, key, &msgs, 0, mtime)?;
+                    let _ = db.set_title_and_preview(key, None, Some(&preview_of(&msgs)), last);
                     // A checkpoint stands for the messages it was made of, not
                     // for what the source has in their place now.
-                    let stand = msgs.iter().zip(&current).take_while(|(m, c)| m.role == c.role && m.content == c.content).count();
                     if db.get_metadata(key).get("archived_upto").and_then(Value::as_u64).is_some_and(|n| n > stand as u64) {
                         db.update_metadata(key, |meta| crate::context::ARCHIVED.iter().for_each(|k| {
                             meta.remove(*k);
@@ -1313,13 +1379,15 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
                     _ => Vec::new(),
                 };
                 if !tail.is_empty() {
-                    let at = chrono::Utc::now().timestamp_millis();
-                    write_messages(&db, key, &tail, at)?;
+                    // (Behind what was said here and the end of its turn, also
+                    // when it is older: a fork takes events by their time.)
+                    let here = current.last().map_or(0, |m| m.created_at_ms).max(db.last_event_ms(key));
+                    let last = write_messages(&db, key, &tail, here, mtime)?;
                     let preview = Some(preview_of(&tail))
                         .filter(|p| !p.is_empty())
                         .or_else(|| current.iter().rev().find(|m| m.role == "assistant" && !m.content.trim().is_empty()).map(|m| m.content.chars().take(120).collect()))
                         .unwrap_or_default();
-                    let _ = db.set_title_and_preview(key, None, Some(&preview), at + tail.len() as i64);
+                    let _ = db.set_title_and_preview(key, None, Some(&preview), last);
                 }
                 fields.push(("stored", json!(current.len() + tail.len())));
                 fields.push(("went_on", json!(true)));
@@ -1489,7 +1557,15 @@ pub fn spawn_sync_loop(state: Arc<AppState>) {
 
 /// Stores messages and the thread events the GUI shows, after what the chat
 /// already holds.
-fn write_messages(db: &crate::db::DbStore, key: &str, msgs: &[Msg], base_ms: i64) -> Result<(), String> {
+///
+/// Each gets the time it was said, later than `after` and than the one before
+/// it (by their times messages are told apart). Of those without one the last
+/// was said at `end`, when the transcript was written last. Returns the time of
+/// the last one.
+fn write_messages(db: &crate::db::DbStore, key: &str, msgs: &[Msg], after: i64, end: i64) -> Result<i64, String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let end = if end > 0 { end.min(now) } else { now };
+    let mut last = after;
     let mut turn_id = uuid::Uuid::new_v4().simple().to_string();
     let mut seq = 0i64;
     let mut ev = |db: &crate::db::DbStore, turn: &str, event: Value, at: i64| {
@@ -1503,7 +1579,9 @@ fn write_messages(db: &crate::db::DbStore, key: &str, msgs: &[Msg], base_ms: i64
     // A part that begins with an answer continues a turn: it gets its own.
     let mut open_turn = msgs.first().is_some_and(|m| m.role != "user");
     for (i, m) in msgs.iter().enumerate() {
-        let at = base_ms + i as i64;
+        let said = if m.at > 0 { m.at.min(now) } else if i == 0 { end - msgs.len() as i64 } else { last + 1 };
+        let at = said.max(last + 1);
+        last = at;
         let tool_calls = (!m.calls.is_empty()).then(|| {
             Value::Array(m.calls.iter().map(|(id, name, args)| json!({ "id": id, "type": "function", "function": { "name": name, "arguments": args } })).collect())
         });
@@ -1534,14 +1612,58 @@ fn write_messages(db: &crate::db::DbStore, key: &str, msgs: &[Msg], base_ms: i64
         }
     }
     if open_turn {
-        ev(db, &turn_id, json!({ "event": "turn_end", "turn_phase": "complete", "outcome": "completed" }), base_ms + msgs.len() as i64);
+        ev(db, &turn_id, json!({ "event": "turn_end", "turn_phase": "complete", "outcome": "completed" }), last + 1);
     }
-    Ok(())
+    Ok(last)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "What did I do this week?" goes by these times.
+    #[test]
+    fn messages_keep_the_time_they_were_said_at() {
+        let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
+        let line = |at: &str, kind: &str, text: &str| json!({"type": kind, "uuid": uuid::Uuid::new_v4().to_string(), "timestamp": at, "message": {"role": kind, "id": uuid::Uuid::new_v4().to_string(), "content": text}});
+        let msgs = repair(parse_claude(&[line("2026-03-01T08:00:00Z", "user", "hỏi"), line("2026-03-01T08:01:00Z", "assistant", "đáp"), line("2026-05-01T08:00:00Z", "user", "hỏi tiếp"), line("2026-05-01T08:00:00Z", "assistant", "đáp tiếp")]));
+        assert_eq!(msgs.iter().map(|m| m.at).collect::<Vec<_>>(), ["2026-03-01T08:00:00Z", "2026-03-01T08:01:00Z", "2026-05-01T08:00:00Z", "2026-05-01T08:00:00Z"].map(ms));
+
+        let root = std::env::temp_dir().join(format!("puni-times-{}", uuid::Uuid::new_v4().simple()));
+        let db = crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap();
+        let times = |key: &str| db.get_messages(key).unwrap().iter().map(|m| m.created_at_ms).collect::<Vec<_>>();
+        db.ensure_session("a", None, None).unwrap();
+        let last = write_messages(&db, "a", &msgs, 0, 0).unwrap();
+        let may = ms("2026-05-01T08:00:00Z");
+        // No two messages have the same time.
+        assert_eq!((times("a"), last), (vec![ms("2026-03-01T08:00:00Z"), ms("2026-03-01T08:01:00Z"), may, may + 1], may + 1));
+        // Behind what was said in the chat here.
+        write_messages(&db, "a", &msgs[..1], may + 500, 0).unwrap();
+        assert_eq!(times("a").last(), Some(&(may + 501)));
+        // A transcript without times ends when its file was written last, one
+        // from the future now.
+        let bare = [Msg::text("user", "a".into()), Msg::text("assistant", "b".into())];
+        db.ensure_session("b", None, None).unwrap();
+        write_messages(&db, "b", &bare, 0, may).unwrap();
+        assert_eq!(times("b"), [may - 2, may - 1]);
+        let mut ahead = bare[0].clone();
+        ahead.at = ms("2090-01-01T00:00:00Z");
+        db.ensure_session("c", None, None).unwrap();
+        write_messages(&db, "c", &[ahead], 0, 0).unwrap();
+        assert!(times("c")[0] <= chrono::Utc::now().timestamp_millis());
+
+        for (v, want) in [
+            (json!({"timestamp": 1_770_000_000}), Some(1_770_000_000_000)),
+            (json!({"timestamp": 1_770_000_000_123i64}), Some(1_770_000_000_123)),
+            (json!({"time": {"created": 1_770_000_000_123i64}}), Some(1_770_000_000_123)),
+            (json!({"created_at": "1770000000123"}), Some(1_770_000_000_123)),
+            (json!({"timestamp": 1}), None),
+            (json!({"timestamp": "yesterday"}), None),
+            (json!({}), None),
+        ] {
+            assert_eq!(time_of(&v), want, "{v}");
+        }
+    }
 
     /// The conversations on this computer, as counts only (no words of them):
     /// `cargo test -p punibot-core --lib real_conversations -- --ignored --nocapture`,
@@ -1622,6 +1744,31 @@ mod tests {
             assert_eq!(texts(copy).len(), own);
         }
         assert_eq!((sync_chat(&state, &key).await, texts(&key).len()), (Ok(2), 6));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A transcript that has no times (Grok, Aizen) grows: what was said weeks
+    /// ago was not said just now.
+    #[tokio::test]
+    async fn messages_without_a_time_keep_the_one_they_have() {
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let file = root.join("conv.jsonl");
+        let touch = |days: u64| fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400)).unwrap();
+        let mut turns = vec![("p1", "r1"), ("p2", "r2")];
+        transcript(&file, &turns);
+        touch(30);
+        let key = crate::events::local_session_key(&import(&state, &of_claude(&file)).await.unwrap().chat_id);
+        let times = || state.db.lock().unwrap().get_messages(&key).unwrap().iter().map(|m| m.created_at_ms).collect::<Vec<_>>();
+        let (first, day) = (times(), 86_400_000);
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(first.iter().all(|t| (now - t - 30 * day).abs() < day), "{first:?}");
+        turns.push(("p3", "r3"));
+        transcript(&file, &turns);
+        touch(1);
+        assert_eq!(sync_chat(&state, &key).await, Ok(2));
+        let then = times();
+        assert_eq!(then[..4], first[..]);
+        assert!(then[4..].iter().all(|t| (now - t - day).abs() < day / 2), "{then:?}");
         let _ = fs::remove_dir_all(root);
     }
 

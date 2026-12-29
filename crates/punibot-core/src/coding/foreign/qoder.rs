@@ -285,10 +285,12 @@ fn db_messages(db: &Path, session: &str) -> Vec<Msg> {
     }
     let images = generated_images(&conn, db, session);
     let role = if m_cols.contains("role") { "role" } else { "NULL" };
-    let sql = format!("SELECT message_id, IFNULL(turn_id, ''), {role}, payload_json FROM chat_session_messages WHERE session_id = ?1 ORDER BY sequence");
+    let time = if m_cols.contains("updated_at") { "updated_at" } else { "NULL" };
+    let sql = format!("SELECT message_id, IFNULL(turn_id, ''), {role}, payload_json, {time} FROM chat_session_messages WHERE session_id = ?1 ORDER BY sequence");
     let Ok(mut st) = conn.prepare(&sql) else { return Vec::new() };
     let Ok(mut rows) = st.query([session]) else { return Vec::new() };
     let mut b = Builder { images, ..Builder::default() };
+    let mut clock = super::Clock::default();
     // One row at a time: a turn's payload can be megabytes.
     while let Ok(Some(r)) = rows.next() {
         let text = |i: usize| -> Option<String> {
@@ -301,8 +303,10 @@ fn db_messages(db: &Path, session: &str) -> Vec<Msg> {
         if replaced_messages.contains(&row.message_id) || (!row.turn_id.is_empty() && replaced_turns.contains(&row.turn_id)) {
             continue;
         }
+        clock.tick_at(&mut b.out, r.get_ref(4).ok().map(millis).filter(|t| *t > 0));
         b.row(&row);
     }
+    clock.done(&mut b.out);
     b.out
 }
 

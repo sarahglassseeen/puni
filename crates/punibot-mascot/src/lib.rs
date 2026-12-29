@@ -902,6 +902,8 @@ pub struct MascotCore {
     start: Instant,
     last_frame: Instant,
     last_interaction: Instant,
+    /// When something set her moving last (another state, a feeling, let go).
+    stirred: Instant,
     blink_countdown: f32,
     blink_phase: f32,
     blink_val: f32,
@@ -953,6 +955,10 @@ pub struct MascotCore {
     /// A gesture asked for from the menu, and when it ends.
     asked: Option<(Gesture, Instant)>,
 }
+
+/// How long until the next picture ([`MascotCore::tick`]).
+const MOVING: Duration = Duration::from_millis(16);
+const STILL: Duration = Duration::from_millis(48);
 
 /// What she is doing, as far as the arms and the stance go.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1040,6 +1046,7 @@ impl MascotCore {
             start: now,
             last_frame: now,
             last_interaction: now,
+            stirred: now,
             blink_countdown: 2.3,
             blink_phase: 0.0,
             blink_val: 1.0,
@@ -1165,7 +1172,7 @@ impl MascotCore {
 
     fn enter_state(&mut self, next: MascotState, now: Instant) {
         self.state = next;
-        self.state_started = now;
+        (self.state_started, self.stirred) = (now, now);
         self.dance_from = 0.0;
     }
 
@@ -1243,6 +1250,7 @@ impl MascotCore {
         if matches!(self.state, MascotState::Dragging) {
             return;
         }
+        self.stirred = now;
         self.mood = mood;
         self.mood_until = now + Duration::from_secs_f32(secs);
         self.mood_settled = now + Duration::from_secs_f32(MOOD_MIN.min(secs));
@@ -1501,6 +1509,7 @@ impl MascotCore {
 
     pub fn finish_drag(&mut self, p: &MascotPhrases) {
         let now = self.now();
+        self.stirred = now;
         if self.shake_energy >= 2.8 {
             self.manual_expr = None;
             self.enter_state(MascotState::Dizzy { until: now + Duration::from_secs_f32(3.4) }, now);
@@ -1669,12 +1678,28 @@ impl MascotCore {
         self.step_rig(dt, sim, &input, cursor_gaze, hovered);
 
         // egui takes one 60 Hz frame off this: 16 ms is "with every refresh of the
-        // screen", the only pace that stays even. Asleep she hardly moves, and
-        // may do so for hours: about 30 pictures a second.
-        if matches!(self.state, MascotState::Sleepy) && self.particles.is_empty() {
-            Duration::from_millis(48)
-        } else {
-            Duration::from_millis(16)
+        // screen", the only pace that stays even for what moves fast. Asleep, or
+        // standing there and breathing, she hardly moves, and may do so for
+        // hours: every second refresh, about 30 pictures a second.
+        let looking = cursor_gaze.is_some() && self.cursor_still_secs < 0.4;
+        if !dragging && self.is_still(&input, hovered || looking) { STILL } else { MOVING }
+    }
+
+    /// Nothing about her moves but her breath, her hair and her tails. `watched`:
+    /// the mouse is over her or moves, and her eyes follow it (not in her sleep).
+    fn is_still(&self, input: &MascotInput, watched: bool) -> bool {
+        if !self.particles.is_empty() {
+            return false;
+        }
+        match self.state {
+            MascotState::Sleepy => true,
+            MascotState::Idle => {
+                let busy = watched || input.speaking || input.listening || input.streaming || self.asked.is_some() || self.stream_energy > 0.02;
+                // (An arm needs a moment to come to rest, and so does what trails
+                // behind it; a blink is short.)
+                !busy && self.act == Act::Gesture(Gesture::Rest) && self.act_t > 1.5 && self.last_frame.saturating_duration_since(self.stirred).as_secs_f32() > 1.5 && self.blink_phase == 0.0
+            }
+            _ => false,
         }
     }
 
@@ -2919,6 +2944,19 @@ mod tests {
             self.core.tick(input, None, false, false, &MascotPhrases::VI);
         }
 
+        /// The share of the next `secs` she is content with half the pictures.
+        fn still(&mut self, secs: f64, input: &MascotInput, gaze: impl Fn(f64) -> Option<(f32, f32)>) -> f64 {
+            let n = (secs * 60.0) as u32;
+            let still = (0..n)
+                .filter(|_| {
+                    self.t += 1.0 / 60.0;
+                    self.core.set_clock(self.core.born() + Duration::from_secs_f64(self.t));
+                    self.core.tick(input.clone(), gaze(self.t), false, false, &MascotPhrases::VI) == STILL
+                })
+                .count();
+            still as f64 / n as f64
+        }
+
         /// What is drawn now: layer names with their opacity.
         fn drawn(&self) -> Vec<(&str, u8)> {
             self.core.build_draw_list(410.0).cmds.iter().map(|c| (self.core.geometries[c.layer_idx].id.as_str(), c.tint[3])).collect()
@@ -2947,6 +2985,25 @@ mod tests {
             let w = self.core.arms[k].bones().wrist;
             self.core.body.torso(w[0], w[1])
         }
+    }
+
+    /// Standing there for hours costs half of what moving does.
+    #[test]
+    fn standing_still_takes_fewer_pictures() {
+        let mut film = Film::new(Outfit::ALL[0]);
+        let quiet = MascotInput::default();
+        // The greeting is over.
+        film.still(8.0, &quiet, |_| None);
+        let mut most = 0.0f64;
+        for _ in 0..6 {
+            most = most.max(film.still(2.0, &quiet, |_| Some((0.2, 0.1))));
+        }
+        assert!(most > 0.8, "{most}");
+        // Her mouth follows her voice, her eyes a mouse that moves.
+        let talking = MascotInput { speaking: true, speech_level: 0.5, ..Default::default() };
+        assert_eq!(film.still(2.0, &talking, |_| None), 0.0);
+        film.still(3.0, &quiet, |_| None);
+        assert_eq!(film.still(1.0, &quiet, |t| Some(((t * 5.0).sin() as f32, 0.0))), 0.0);
     }
 
     #[test]

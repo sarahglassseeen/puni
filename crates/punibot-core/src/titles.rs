@@ -1,7 +1,8 @@
 //! Names for chats. A chat is first called after the beginning of its first
-//! message; once it has an answer, one small call to the model finds a name of
-//! a few words for the list. A name the user gave is never touched, and when
-//! the call fails the beginning of the message stays. The rules for the name
+//! message. A short message is a name as it stands; for a longer one, once it
+//! has an answer, one small call to the model finds a name of a few words. A
+//! name the user gave is never touched, and when the call fails the beginning
+//! of the message stays. The rules for the name
 //! follow hermes-agent (`agent/title_generator.py`, MIT).
 
 use serde_json::{json, Map, Value};
@@ -15,7 +16,7 @@ use crate::events::LOCAL_SESSION_PREFIX;
 use crate::state::AppState;
 
 /// Characters of the first message a chat is called after (`agent.rs`).
-const SNIPPET: usize = 60;
+pub(crate) const SNIPPET: usize = 60;
 const MAX_CHARS: usize = 60;
 /// More words than this are an answer, not a name.
 const MAX_WORDS: usize = 12;
@@ -36,7 +37,7 @@ Too vague: Code changes / Câu hỏi về máy tính";
 /// The name is still the beginning of the message.
 fn born_with(title: &str, first: &str) -> bool {
     let (t, first) = (title.trim(), first.trim());
-    t.is_empty() || first.starts_with(t) && t.chars().count() + 5 >= first.chars().count().min(SNIPPET)
+    t.is_empty() || t == crate::sessions::short_name(first, SNIPPET) || first.starts_with(t) && t.chars().count() + 5 >= first.chars().count().min(SNIPPET)
 }
 
 /// Marks a name as the user's own; an empty one gives the choice back.
@@ -89,10 +90,7 @@ fn clean(answer: &str) -> Option<String> {
     if t.chars().count() <= MAX_CHARS {
         return Some(t.to_string());
     }
-    // Cut between words, when that leaves most of it.
-    let head: String = t.chars().take(MAX_CHARS - 1).collect();
-    let cut = head.rfind(' ').filter(|i| head[..*i].chars().count() > MAX_CHARS / 2).map_or(head.as_str(), |i| &head[..i]);
-    Some(format!("{}…", cut.trim_end_matches([',', ';', ':', '-', ' '])))
+    Some(crate::sessions::short_name(t, MAX_CHARS))
 }
 
 /// The user's messages so far, when the chat still has the name it was born
@@ -111,18 +109,74 @@ fn waiting(state: &AppState, session_key: &str) -> Option<(Vec<String>, String)>
     (said.len() <= TRIES && born_with(&title, first)).then_some((said, title))
 }
 
+/// Greetings, thanks and words of assent.
+const SMALL_TALK: &[&str] = &[
+    "hi", "hello", "hey", "yo", "chao", "xin", "ban", "oi", "alo", "a", "cam", "on", "thanks", "thank", "you", "ok", "oke", "okay", "vang", "da", "u", "um", "uh", "yes", "no", "khong", "co",
+    "bye", "tam", "biet", "nhe", "nha", "cu", "em", "anh", "chi", "puni", "good", "morning", "night", "chuc", "ngu", "ngon", "buoi", "sang", "toi", "the", "nao", "gi", "khoe", "how", "are", "sup", "lam", "viec",
+];
+
+/// Words of a request that do not say what it is about.
+const FILLER: &[&str] = &[
+    "giup", "gium", "ho", "minh", "voi", "cho", "nay", "cai", "mot", "chut", "xem", "can", "hoi", "muon", "nho", "duoc", "di", "roi", "hom", "vay", "la", "bay", "gio", "help", "me", "with", "something", "could", "please", "i", "need", "have", "question", "to", "a", "the", "is", "there", "doing", "today", "it",
+];
+
 /// A message with something in it to name a chat after: anything but a
 /// greeting, thanks or a word of assent ("hey", "chào bạn", "ok cảm ơn"),
 /// and more than a handful of letters ("giải thích Rust" is enough).
 fn has_matter(text: &str) -> bool {
-    const SMALL_TALK: &[&str] = &[
-        "hi", "hello", "hey", "yo", "chao", "xin", "ban", "oi", "alo", "a", "cam", "on", "thanks", "thank", "you", "ok", "oke", "okay", "vang", "da", "u", "um", "uh", "yes", "no", "khong", "co",
-        "bye", "tam", "biet", "nhe", "nha", "cu", "em", "anh", "chi", "puni", "good", "morning", "night", "chuc", "ngu", "ngon", "buoi", "sang", "toi", "the", "nao", "gi", "khoe", "how", "are", "sup", "lam", "viec",
-    ];
     let folded = crate::session_search::fold(text);
     let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let letters: usize = words.iter().map(|w| w.chars().count()).sum();
     !words.is_empty() && letters >= 10 && !words.iter().all(|w| SMALL_TALK.contains(w))
+}
+
+/// A message that is a name already: one line, short enough for the list. The
+/// model would only say it in other words, for a request of its own.
+fn names_itself(text: &str) -> Option<String> {
+    let text = text.trim();
+    if !has_matter(text) || text.lines().count() > 1 || text.chars().count() > SNIPPET || text.contains("://") || text.starts_with(['/', '!', '{', '<', '[']) || !crate::tools::redact::secrets(text).is_empty() {
+        return None;
+    }
+    // "Giúp mình với nhé", "hello, how are you doing today": the matter comes in
+    // the next message, and the model says NONE to this one.
+    let folded = crate::session_search::fold(text);
+    let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let greets = words.first().is_some_and(|w| ["hi", "hello", "hey", "yo", "chao", "xin", "alo", "good"].contains(w));
+    if greets || words.iter().all(|w| SMALL_TALK.contains(w) || FILLER.contains(w)) {
+        return None;
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.trim_end_matches(['.', ',', ';', ':', '!', ' ']);
+    // A capital in front, unless the first word is a file, a command or a name
+    // that is written like that.
+    let first = text.split(' ').next().unwrap_or("");
+    if first.chars().all(|c| c.is_lowercase()) {
+        let mut c = text.chars();
+        return c.next().map(|a| a.to_uppercase().chain(c).collect());
+    }
+    Some(text.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn a_short_message_is_a_name_as_it_stands() {
+    for (said, want) in [
+        ("lên lịch đi Đà Lạt 3 ngày", Some("Lên lịch đi Đà Lạt 3 ngày")),
+        ("  Hôm nay là thứ mấy? ", Some("Hôm nay là thứ mấy?")),
+        ("build.ps1 bị lỗi gì vậy.", Some("build.ps1 bị lỗi gì vậy")),
+        ("iPhone không sạc được", Some("iPhone không sạc được")),
+        ("chào bạn", None),
+        ("giúp mình với nhé", None),
+        ("can you help me with something", None),
+        ("hello how are you doing today", None),
+        ("chào puni hôm nay bạn thế nào rồi", None),
+        ("dịch đoạn này:\nHello world", None),
+        ("xem giúp https://example.com/a", None),
+        ("giúp mình sửa cái lỗi đăng nhập trên điện thoại, bấm nút mà không có gì xảy ra", None),
+        ("đặt mật khẩu ghp_q7Zt2KfW9xLmB4vNc8RyH3sJd6TgP5aEuXo1", None),
+    ] {
+        assert_eq!(names_itself(said).as_deref(), want, "{said}");
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +225,9 @@ async fn find(state: &AppState, session_key: &str, said: &[String], answer: &str
     let cfg = state.config.read().await.clone();
     if !cfg.agents.defaults.auto_title {
         return None;
+    }
+    if let Some(name) = said.iter().find(|t| has_matter(t)).and_then(|t| names_itself(t)) {
+        return Some(name);
     }
     let rt = utility_runtime(&cfg, preset.as_deref());
     let user: Vec<String> = said.iter().map(|t| format!("USER: {}", clip(t, 1_000))).collect();

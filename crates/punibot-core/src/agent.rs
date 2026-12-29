@@ -812,6 +812,13 @@ struct Reply {
     cues: Vec<crate::mood::Cue>,
 }
 
+impl Reply {
+    /// Nothing was asked: the answer is there already.
+    fn none() -> Self {
+        Self { resp: LlmResponse::default(), used: 0, stream_id: String::new(), r_stream_id: String::new(), request_id: String::new(), saw_text: false, saw_reasoning: false, cut_warning: None, passed: None, cues: Vec::new() }
+    }
+}
+
 impl Turn {
     fn stopped(&self) -> bool {
         *self.cancel.borrow()
@@ -1455,6 +1462,31 @@ impl Turn {
             return Vec::new();
         }
         crate::coding::todo::read(&self.state, &self.req.session_key).into_iter().filter(|t| t.status != "completed").map(|t| format!("- [{}] {}", t.status, t.content)).collect()
+    }
+
+    /// The task list has items, and all of them are done.
+    fn list_is_done(&self) -> bool {
+        let list = if self.req.temporary { Vec::new() } else { crate::coding::todo::read(&self.state, &self.req.session_key) };
+        !list.is_empty() && list.iter().all(|t| t.status == "completed")
+    }
+
+    /// The answer is there, and the only item still open is the last one, which
+    /// was being done: it is done with the answer. Models forget to say so, and
+    /// to ask them took two requests. Whether there was one like that.
+    async fn finish_last_todo(&mut self) -> bool {
+        if self.req.temporary {
+            return false;
+        }
+        let mut list = crate::coding::todo::read(&self.state, &self.req.session_key);
+        let Some((last, before)) = list.split_last_mut() else { return false };
+        if last.status != "in_progress" || before.is_empty() || before.iter().any(|t| t.status != "completed") {
+            return false;
+        }
+        last.status = "completed".into();
+        crate::coding::todo::write(&self.state, &self.req.session_key, &list);
+        self.em.emit(crate::coding::todo::event(&list), true).await;
+        self.tell("The last item of your task list counts as completed with this answer; the list needs no further call.").await;
+        true
     }
 
     /// Asks the model, shortening the conversation when it turns out to be too
@@ -2371,9 +2403,9 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
 /// Tools that stand in front of `tool_search` in this chat: those `needed` now
 /// and those an earlier turn needed (plan mode, a goal, `/crew`). They stay
 /// there, so the list changes once and not with every turn.
-fn in_front(state: &AppState, session_key: &str, needed: &[&'static str]) -> Vec<&'static str> {
+pub(crate) fn in_front(state: &AppState, session_key: &str, needed: &[&'static str]) -> Vec<&'static str> {
     const KEY: &str = "tools_in_front";
-    const ALL: [&str; 5] = ["present_plan", "create_goal", "update_goal", "ui_theme", "crew"];
+    const ALL: [&str; 8] = ["present_plan", "create_goal", "update_goal", "ui_theme", "crew", "cron", "generate_image", "search_sessions"];
     let before = crate::plan_mode::read(state, session_key);
     let before: Vec<&str> = before.get(KEY).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let all: Vec<&'static str> = ALL.into_iter().filter(|t| needed.contains(t) || before.contains(t)).collect();
@@ -2433,7 +2465,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
             }
         }
         if let Some(input) = req.input.as_ref().filter(|i| i.origin == InputOrigin::User) {
-            let snippet: String = input.text.chars().take(60).collect();
+            let snippet = crate::sessions::short_name(&input.text, crate::titles::SNIPPET);
             // One row, not the whole list of sessions on every turn.
             let has_title = db.title_of(&req.session_key).map(|t| !t.trim().is_empty());
             let title = if has_title == Some(true) { None } else { Some(snippet.as_str()) };
@@ -2546,6 +2578,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         let (shown, news) = crate::memory::known::for_chat(&state.memory_known, &req.session_key, now, (archive.upto, history.len()), &crate::memory::known::own_calls(&history));
         (Some(shown), news)
     };
+    let new_chat = history.is_empty() && archive.upto == 0;
     let archive = archive.sent_to(&primary);
     let (wire, call_ids) = so_far(history, &archive, guard.as_ref(), face, mind.as_deref());
     without_tools(&mut tools, guard.as_ref());
@@ -2559,6 +2592,9 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     // `/theme` and `/crew` begin their request like this.
     let begins = |tag: &str| req.input.as_ref().is_some_and(|i| [i.text.as_str(), i.model_text.as_deref().unwrap_or("")].iter().any(|t| t.trim_start().starts_with(tag)));
     needed.extend([("[Theme]", "ui_theme"), ("[Crew]", "crew")].into_iter().filter(|(tag, _)| begins(tag)).map(|(_, tool)| tool));
+    if new_chat && origin == InputOrigin::User {
+        needed.extend(req.input.as_ref().map(|i| crate::thrift::asked_for(&i.text)).unwrap_or_default());
+    }
     let must = in_front(&state, &req.session_key, &needed);
     let opts = crate::prompt::Options {
         include_memory: !req.temporary,
@@ -2572,7 +2608,9 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         mcp: crate::prompt::mcp_note(&state).await,
         model: crate::prompt::model_name(&primary),
         lean: None,
-        must: needed,
+        // (Also what the first message asks for: it no longer waits behind
+        // tool_search, so the short prompt of a small window has to keep it.)
+        must: must.clone(),
         rules: guard.is_some().then(|| rules_at_top.clone()),
         closed: guard.as_ref().and_then(|g| g.closed.clone()),
     };
@@ -2675,6 +2713,9 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     let mut circling: Option<String> = None;
     let mut todos_written = false;
     let mut todo_poked = false;
+    // A step of the last round has failed; something was done since the list
+    // was written last; and the app has ticked its last item off.
+    let (mut failed_last, mut done_since_list, mut ticked) = (false, false, false);
     let mut record = crate::coding::claims::Record::default();
     let mut claim_poked = false;
     // An answer that only announced the next step is asked about once; which
@@ -2716,6 +2757,12 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     // last step has sent words or a file to this very chat.
     let mut answered = false;
     let mut spoken_for = false;
+    // The last reply was the whole answer, with notes beside it (`thrift`): the
+    // turn ends as behind any other, without asking the model once more.
+    let mut wrapped = false;
+    // How many inputs this turn has read, and whether the first was the user's.
+    let mut inputs = t.req.input.is_some() as u32;
+    let by_user = t.req.input.as_ref().is_some_and(|i| i.origin == InputOrigin::User);
 
     loop {
         if t.stopped() {
@@ -2730,7 +2777,8 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             *(if q.step { &mut asked_step } else { &mut asked_if_done }) = false;
         }
         for input in arrived {
-            answered = false;
+            (answered, wrapped, spoken_for) = (false, false, false);
+            inputs += 1;
             worked &= input.origin != InputOrigin::User;
             // The user says something new: the model may act on it, and knows what
             // has led nowhere. (The report of a command does not lift that, or one
@@ -2747,11 +2795,14 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             }
             ledger.new_input();
         }
+        let ended = std::mem::take(&mut wrapped);
         let cuts = t.cuts;
-        t.shrink(0, None).await;
+        if !ended {
+            t.shrink(0, None).await;
+        }
 
         let again = std::mem::take(&mut closed);
-        let closing = again || ledger.rounds_left() == 0 || force_answer.is_some();
+        let closing = !ended && (again || ledger.rounds_left() == 0 || force_answer.is_some());
         if closing && !again {
             circling = None;
             let text = force_answer.take().unwrap_or_else(|| format!(
@@ -2767,7 +2818,8 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         let was_quiet = quiet.take();
         let spoke = std::mem::take(&mut spoken_for);
         t.chain.iter_mut().for_each(|rt| rt.may_be_silent = spoke);
-        let mut r = match t.ask(closing, was_quiet.is_some() || t.unattended()).await {
+        let reply = if ended { Ok(Reply::none()) } else { t.ask(closing, was_quiet.is_some() || t.unattended()).await };
+        let mut r = match reply {
             Ok(r) => r,
             Err(e) if e.kind == ErrorKind::Cancelled || t.stopped() => {
                 t.book_lost(&e, None);
@@ -2936,7 +2988,17 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             let (words, cues) = crate::mood::strip(&r.resp.content);
             words.trim().is_empty() && cues.iter().chain(&r.cues).any(|c| matches!(c, crate::mood::Cue::Wait | crate::mood::Cue::Bye))
         };
-        t.publish(&mut r, has_tools, took, false).await;
+        // The whole answer, and beside it only notes to keep: it is shown as one.
+        let last = has_tools && !t.unattended() && t.brief.is_none() && !t.checks_rules() && prepared.iter().all(|p| p.error.is_none()) && {
+            let said = crate::mood::strip(&r.resp.content).0;
+            // (`asked` is only the newest message: it stands for the whole turn
+            // when nothing else was said or done in it.)
+            let asked = if rounds == 0 && inputs == 1 && by_user { t.asked.as_str() } else { "" };
+            crate::thrift::beside(&said, asked, &prepared.iter().map(|p| (p.name.as_str(), &p.args)).collect::<Vec<_>>())
+        };
+        if !ended {
+            t.publish(&mut r, has_tools && !last, took, false).await;
+        }
         if stands || sign {
             // New messages arrived meanwhile: answer them in this turn.
             if has_pending(&t.state, &t.req.chat_id) {
@@ -3060,33 +3122,42 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                     continue;
                 }
             }
+            let has_goal = !t.req.temporary && goals::read_goal(&t.state, &t.req.session_key).is_some_and(|g| g.is_active());
+            // What is wrong with the answer is said in one go: each question of
+            // its own costs a request over the whole conversation.
+            let mut amiss: Vec<String> = Vec::new();
             // "All tests pass", but none ran after the last change.
             if coding.verify && !claim_poked && !closing {
                 if let Some(text) = crate::coding::claims::unproven(&text, &record) {
                     claim_poked = true;
-                    t.tell(&text).await;
-                    continue;
+                    amiss.push(text);
                 }
             }
             // The plan this turn wrote still has open items: one reminder.
             if coding.todo && todos_written && !todo_poked && !closing {
+                // (With a goal an answer ends only a stretch of the work.)
+                let at_rest = amiss.is_empty() && done_since_list && !failed_last && !writing && checked_by.is_none() && !has_goal;
+                if at_rest && !text.trim_end().ends_with('?') && !crate::thrift::leaves_something(&text) && !t.background().await {
+                    ticked |= t.finish_last_todo().await;
+                }
                 let open = t.open_todos();
                 if !open.is_empty() {
                     todo_poked = true;
-                    t.tell(&format!(
+                    amiss.push(format!(
                         "Your task list still has open items:\n{}\nFinish them now, or bring the list up to date with todo_write: mark what is done, take out what no longer applies and say why.",
                         open.join("\n")
-                    ))
-                    .await;
-                    continue;
+                    ));
                 }
+            }
+            if !amiss.is_empty() {
+                t.tell(&amiss.join("\n\n")).await;
+                continue;
             }
             // New messages arrived meanwhile: answer them in this turn.
             if has_pending(&t.state, &t.req.chat_id) {
                 continue;
             }
-            let has_goal = !t.req.temporary && goals::read_goal(&t.state, &t.req.session_key).is_some_and(|g| g.is_active());
-            if coding.double_check && !asked_if_done && !closing && !writing && checked_by.is_none() && !has_goal && file_changes >= 3 && rounds >= 6 && !request_text.trim().is_empty() && edits.needs_second_look(&request_text) {
+            if coding.double_check && !asked_if_done && !closing && !writing && checked_by.is_none() && !has_goal && file_changes >= 3 && rounds >= 6 && !request_text.trim().is_empty() && edits.needs_second_look(&request_text, todos_written && !ticked && t.list_is_done()) {
                 asked_if_done = true;
                 let request: String = request_text.chars().take(2_000).collect();
                 let q = note(&format!(
@@ -3187,6 +3258,16 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         }
         rounds += 1;
         worked = true;
+        failed_last = done.iter().any(|d| d.is_error);
+        // (In their order: what stands before the list in one reply belongs to
+        // the item it has just ticked off.)
+        for d in done.iter().filter(|d| !d.is_error) {
+            match d.name.as_str() {
+                "todo_write" => done_since_list = false,
+                "memory" => {}
+                _ => done_since_list = true,
+            }
+        }
         // Words or a file sent to this very chat are an answer: whoever has
         // nothing to add to them may say nothing.
         let (channel, chat) = t.req.session_key.split_once(':').unwrap_or(("websocket", &t.req.chat_id));
@@ -3199,6 +3280,10 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 final_text = files.map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f)).collect::<Vec<_>>().join(", ");
             }
             (answered, spoken_for) = (true, true);
+        }
+        if last && done.iter().all(|d| d.ran && !d.is_error) {
+            final_text = r.resp.content.clone();
+            (answered, wrapped) = (true, true);
         }
         let mut images: Vec<(String, String)> = Vec::new();
         for d in &done {

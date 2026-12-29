@@ -22,6 +22,13 @@ pub fn chat_id_from_key(key: &str) -> &str {
     key.split_once(':').map(|(_, id)| id).unwrap_or(key)
 }
 
+/// The id a chat's turns run under and its events carry: of a local chat the part
+/// behind the prefix, of a channel's the whole key (two channels may have a chat
+/// 77 each).
+pub fn chat_id_of(key: &str) -> &str {
+    key.strip_prefix(LOCAL_SESSION_PREFIX).unwrap_or(key)
+}
+
 #[derive(Debug, Clone)]
 pub struct BusEvent {
     /// `None` means the event concerns the whole app (session list, pairing, …).

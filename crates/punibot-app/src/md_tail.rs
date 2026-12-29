@@ -29,25 +29,25 @@ pub fn steady(prefix: &str) -> Cow<'_, str> {
 }
 
 /// A code fence still open at the end of the text.
-struct Fence {
-    ch: char,
-    len: usize,
+pub(crate) struct Fence {
+    pub ch: char,
+    pub len: usize,
     /// Where the opener line starts.
-    start: usize,
+    pub start: usize,
     /// The opener is the last line, with no line break after it.
-    alone: bool,
+    pub alone: bool,
 }
 
 /// One line: where it starts, its text without the line break, where the
 /// next one starts, and whether a line break followed.
-struct Line<'a> {
-    start: usize,
-    text: &'a str,
+pub(crate) struct Line<'a> {
+    pub start: usize,
+    pub text: &'a str,
     next: usize,
     ended: bool,
 }
 
-fn lines(s: &str) -> impl Iterator<Item = Line<'_>> {
+pub(crate) fn lines(s: &str) -> impl Iterator<Item = Line<'_>> {
     let mut start = 0;
     s.split_inclusive('\n').map(move |raw| {
         let line = Line {
@@ -86,14 +86,14 @@ fn last_block(text: &str) -> (usize, Option<Fence>) {
 }
 
 // Indentation is not checked, so fences inside list items count too.
-fn opens_fence(line: &str) -> Option<(char, usize)> {
+pub(crate) fn opens_fence(line: &str) -> Option<(char, usize)> {
     let t = line.trim_start_matches([' ', '\t']);
     let ch = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let len = t.len() - t.trim_start_matches(ch).len();
     (len >= 3 && !(ch == '`' && t[len..].contains('`'))).then_some((ch, len))
 }
 
-fn closes_fence(line: &str, fence: &Fence) -> bool {
+pub(crate) fn closes_fence(line: &str, fence: &Fence) -> bool {
     let t = line.trim_start_matches([' ', '\t']);
     let len = t.len() - t.trim_start_matches(fence.ch).len();
     len >= fence.len && t[len..].trim().is_empty()
@@ -500,7 +500,7 @@ impl Inline {
 }
 
 /// End of a link destination: the `)` that closes it, if it has come.
-fn dest_end(b: &[u8], mut q: usize, end: usize) -> Option<usize> {
+pub(crate) fn dest_end(b: &[u8], mut q: usize, end: usize) -> Option<usize> {
     let mut depth = 0usize;
     while q < end {
         match b[q] {
@@ -517,7 +517,7 @@ fn dest_end(b: &[u8], mut q: usize, end: usize) -> Option<usize> {
 }
 
 /// `<scheme:…>` or `<name@host>`: markers inside it are not markers.
-fn autolink_end(b: &[u8], p: usize, end: usize) -> Option<usize> {
+pub(crate) fn autolink_end(b: &[u8], p: usize, end: usize) -> Option<usize> {
     let close = p + 1 + b[p + 1..end].iter().position(|&c| c == b'>')?;
     let inner = &b[p + 1..close];
     let ok = inner.first().is_some_and(u8::is_ascii_alphabetic)
@@ -528,7 +528,7 @@ fn autolink_end(b: &[u8], p: usize, end: usize) -> Option<usize> {
 
 /// A bare URL (`https://x.com/_next`); trailing punctuation and markers
 /// stay outside it, as in GFM.
-fn bare_url_end(s: &str, p: usize, end: usize) -> Option<usize> {
+pub(crate) fn bare_url_end(s: &str, p: usize, end: usize) -> Option<usize> {
     let rest = &s[p..end];
     if !["https://", "http://", "www."].iter().any(|k| rest.starts_with(k)) {
         return None;
@@ -554,7 +554,7 @@ fn heading_marker(t: &str) -> Option<usize> {
 }
 
 /// `- `, `* `, `+ `, `1. `, `1) ` → the length up to the item's text.
-fn list_marker(t: &str) -> Option<usize> {
+pub(crate) fn list_marker(t: &str) -> Option<usize> {
     let b = t.as_bytes();
     let m = match b.first()? {
         b'-' | b'*' | b'+' => 1,
@@ -573,7 +573,7 @@ fn list_marker(t: &str) -> Option<usize> {
 }
 
 /// A thematic break or setext underline: the paragraph above has ended.
-fn is_rule_line(t: &str) -> bool {
+pub(crate) fn is_rule_line(t: &str) -> bool {
     let t = t.trim();
     let Some(&first) = t.as_bytes().first() else { return false };
     let same = t.bytes().all(|c| c == first || c == b' ' || c == b'\t');
@@ -585,7 +585,7 @@ fn is_rule_line(t: &str) -> bool {
     }
 }
 
-fn run_len(b: &[u8], p: usize, end: usize) -> usize {
+pub(crate) fn run_len(b: &[u8], p: usize, end: usize) -> usize {
     b[p..end].iter().take_while(|&&c| c == b[p]).count()
 }
 

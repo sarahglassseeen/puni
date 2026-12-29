@@ -342,6 +342,188 @@ async fn task_list_is_published_and_open_items_get_one_reminder() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn text_and_call(said: &str, id: &str, name: &str, args: Value) -> Reply {
+    sse(&[
+        json!({"choices": [{"delta": {"content": said}}]}),
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": id, "function": {"name": name, "arguments": args.to_string()}}]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+}
+
+/// The whole answer, and beside it only the finished list or a note for the
+/// memory: the model is not asked once more for "Xong.".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_with_notes_beside_it_costs_no_further_request() {
+    const REPORT: &str = "Đã sửa lỗi đăng nhập trong login.ts:42: nút giờ gửi đúng biểu mẫu, và trang mở lại được sau khi tải lại. Nguyên nhân là tên trường gửi đi khác với tên máy chủ đọc, nên mật khẩu luôn trống. Mình cũng xem các biểu mẫu khác trong dự án và không thấy chỗ nào giống vậy.";
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c1", "todo_write", json!({ "todos": [{ "content": "Sửa", "status": "in_progress" }, { "content": "Xem lại", "status": "pending" }] })),
+        1 => text_and_call(REPORT, "c2", "todo_write", json!({ "todos": [{ "content": "Sửa", "status": "completed" }, { "content": "Xem lại", "status": "completed" }] })),
+        2 => text_and_call("Đã nhớ.", "c3", "memory", json!({ "target": "user", "operations": [{ "action": "add", "content": "Thích cà phê đen" }] })),
+        // A note in the middle of work is no answer.
+        3 => text_and_call("Chào Nam!", "c4", "memory", json!({ "target": "user", "operations": [{ "action": "add", "content": "Tên là Nam" }] })),
+        _ => text("Hôm nay trời nắng."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    for (say, answer, requests) in [("sửa lỗi đăng nhập", REPORT, 2), ("nhớ là tôi thích cà phê đen", "Đã nhớ.", 3), ("tôi là Nam, hôm nay trời thế nào?", "Hôm nay trời nắng.", 5)] {
+        send(&state, &chat, say).await;
+        let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+        assert_eq!((outcome.as_str(), final_text(&events).as_str(), log.lock().unwrap().len()), ("completed", answer, requests), "{say}");
+        // The answer is one, not words on the way to a tool.
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::StreamEnd { text, resuming: false, .. } if text == answer)), "{say}");
+    }
+    // The next turn goes on behind the call and its result.
+    let log = log.lock().unwrap();
+    let roles: Vec<&str> = log[2]["messages"].as_array().unwrap().iter().rev().take(3).filter_map(|m| m["role"].as_str()).collect();
+    assert_eq!(roles, ["user", "tool", "assistant"]);
+    assert!(state.db.lock().unwrap().get_messages(&local_session_key(&chat)).unwrap().iter().any(|m| m.role == "assistant" && m.content == REPORT && m.tool_calls.is_some()));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// "Nhớ là …" ends a turn with its note only when nothing else was asked for in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_does_not_end_a_turn_that_has_more_to_do() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => Reply { delay_ms: 2_500, ..text("Đang xem nút đó.") },
+        1 => text_and_call("Đã nhớ.", "c1", "memory", json!({ "target": "user", "operations": [{ "action": "add", "content": "Dùng tab" }] })),
+        _ => text("Đã đổi màu nút."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "đổi màu nút đăng nhập").await;
+    // While the first answer is on its way.
+    while log.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send(&state, &chat, "nhớ là mình dùng tab").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), final_text(&events).as_str(), log.lock().unwrap().len()), ("completed", "Đã đổi màu nút.", 3));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Models forget to tick the last item off: it is done with the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_item_of_the_list_is_done_with_the_answer() {
+    let list = |last: &str| json!({ "todos": [{ "content": "Step A", "status": "completed" }, { "content": "Step B", "status": last }] });
+    // Not when it asks, says that something is open, or has done nothing for it.
+    for (answer, works, reminded) in [("Both steps are done.", true, false), ("Shall I go on with step B?", true, true), ("A is done. B is still running.", true, true), ("Both steps are done.", false, true)] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(move |i, _| match i {
+            0 => tool_call("c1", "todo_write", list("in_progress")),
+            1 if works => tool_call("c2", "list_dir", json!({ "path": "." })),
+            _ => text(answer),
+        });
+        let (state, root) = test_state(&fake_server(script, log.clone()).await);
+        let mut bus = state.subscribe();
+        let chat = sessions::new_chat(&state, None).await;
+        send(&state, &chat, "do A and B").await;
+        let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+        assert_eq!((outcome.as_str(), final_text(&events).as_str(), log.lock().unwrap().len()), ("completed", answer, 2 + works as usize + reminded as usize), "{answer}");
+        let stored = punibot_core::coding::todo::read(&state, &local_session_key(&chat));
+        assert_eq!(stored[1].status, if reminded { "in_progress" } else { "completed" });
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// The work of the first item and the list that ticks it off in one reply: for
+/// the second nothing was done yet, and an answer about the first is no end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_beside_the_list_belongs_to_the_item_before() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let list = json!({ "todos": [{ "content": "Step A", "status": "completed" }, { "content": "Step B", "status": "in_progress" }] });
+    let script: Script = Arc::new(move |i, _| match i {
+        0 => sse(&[
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "list_dir", "arguments": "{\"path\": \".\"}"}},
+                {"index": 1, "id": "c2", "function": {"name": "todo_write", "arguments": list.to_string()}}]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ]),
+        _ => text("Step A is done."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "do A and B").await;
+    let (_, outcome) = until_turn_end(&mut bus, &chat).await;
+    let log = log.lock().unwrap();
+    assert_eq!((outcome.as_str(), log.len()), ("completed", 3));
+    assert!(last_user(&log[2]).contains("Your task list still has open items"));
+    assert_eq!(punibot_core::coding::todo::read(&state, &local_session_key(&chat))[1].status, "in_progress");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A claim without a run and open items: one question, not two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_amiss_is_said_in_one_go() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|i, _| match i {
+        0 => tool_call("c1", "todo_write", json!({ "todos": [{ "content": "Step A", "status": "in_progress" }, { "content": "Step B", "status": "pending" }] })),
+        1 => tool_call("c2", "write_file", json!({ "path": "a.txt", "content": "x" })),
+        2 => text("Done, all tests pass."),
+        _ => text("I did not run any tests, and step B is open."),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "do A and B").await;
+    let (_, outcome) = until_turn_end(&mut bus, &chat).await;
+    let log = log.lock().unwrap();
+    assert_eq!((outcome.as_str(), log.len()), ("completed", 4));
+    let asked = last_user(&log[3]);
+    assert!(asked.contains("Your answer says") && asked.contains("Your task list still has open items"), "{asked}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// "Nhắc tôi lúc 8h" needs `cron`: offered at once it spares the search for it,
+/// and it stays for the whole chat. A later message does not change the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_message_brings_the_tool_it_asks_for() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, _| text("ok"));
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    let mut bus = state.subscribe();
+    for words in [["nhắc tôi uống nước lúc 8h", "cảm ơn"], ["xin chào", "nhắc tôi uống nước lúc 8h"]] {
+        let chat = sessions::new_chat(&state, None).await;
+        for w in words {
+            send(&state, &chat, w).await;
+            until_turn_end(&mut bus, &chat).await;
+        }
+    }
+    let has: Vec<bool> = log.lock().unwrap().iter().map(|r| r["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "cron")).collect();
+    assert_eq!(has, [true, true, false, false]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// So it is with a small window, whose prompt leaves out most tools: what the
+/// chat asks for is there, once, and the context view shows the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_window_keeps_the_tool_that_was_asked_for() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, _| text("ok"));
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    state.config.write().await.agents.defaults.context_window_tokens = 16_384;
+    std::fs::write(root.join("workspace").join("USER.md"), "- Tên Quynh, làm kế toán.\n".repeat(60)).unwrap();
+    let mut bus = state.subscribe();
+    for (words, tool) in [("nhắc tôi uống nước lúc 8h", "cron"), ("tìm lại chat trước về thuế", "search_sessions")] {
+        let chat = sessions::new_chat(&state, None).await;
+        send(&state, &chat, words).await;
+        until_turn_end(&mut bus, &chat).await;
+        let mut sent: Vec<String> = log.lock().unwrap().last().unwrap()["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(sent.iter().filter(|n| *n == tool).count(), 1, "{sent:?}");
+        assert!(!sent.iter().any(|n| n == "ask_user"), "not the short prompt: {sent:?}");
+        let report = punibot_core::context_report::context_report(&state, &local_session_key(&chat)).await;
+        let mut shown: Vec<String> = report.tools.iter().map(|(n, _)| n.clone()).collect();
+        sent.sort();
+        shown.sort();
+        assert_eq!(shown, sent);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_commands_and_project_instructions_reach_the_model() {
     let log = Arc::new(Mutex::new(Vec::new()));

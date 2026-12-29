@@ -131,7 +131,10 @@ fn local(name: &[u8]) -> &[u8] {
 }
 
 fn attr(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
-    e.attributes().flatten().find(|a| a.key.as_ref() == key || local(a.key.as_ref()) == key).and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+    // Without the search for names that stand there twice: it compares each one
+    // with all before it, and a small file made for that kept PUNI busy for half
+    // a minute.
+    e.attributes().with_checks(false).flatten().find(|a| a.key.as_ref() == key || local(a.key.as_ref()) == key).and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
 }
 
 /// What is open at a place of a document, from the outside in: a paragraph may
@@ -1285,6 +1288,25 @@ pub fn pdf_pages(path: &Path, pages: Option<&str>, max_pages: usize, max_chars: 
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_file_made_to_be_slow_is_read_at_once() {
+        // Tens of thousands of attributes on one cell: a few kilobytes when packed.
+        let many: String = (0..60_000).map(|i| format!(" a{i}=\"\"")).collect();
+        let sheet = format!("<worksheet><sheetData><row r=\"1\"><c{many} r=\"A1\" t=\"inlineStr\"><is><t>đọc được</t></is></c></row></sheetData></worksheet>");
+        let path = std::env::temp_dir().join(format!("puni-slow-{}.xlsx", uuid::Uuid::new_v4().simple()));
+        make_zip(&path, &[
+            ("xl/workbook.xml", r#"<workbook xmlns:r="r"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#),
+            ("xl/worksheets/sheet1.xml", &sheet),
+        ]);
+        let begun = std::time::Instant::now();
+        let shown: Vec<String> = office_lines(&path).unwrap().iter().map(DocLine::shown).collect();
+        let _ = std::fs::remove_file(&path);
+        assert!(shown.iter().any(|l| l.contains("đọc được")), "{shown:?}");
+        // (Half a minute before; a debug build on a busy PC gets its time.)
+        assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
+    }
 
     #[test]
     fn a_workbook_is_read_as_people_see_it() {

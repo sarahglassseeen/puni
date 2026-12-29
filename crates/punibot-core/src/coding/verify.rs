@@ -328,9 +328,10 @@ impl EditLog {
     /// Whether the question "is everything done?" is worth a model call over
     /// the whole conversation: when nothing has shown that the work holds, or
     /// when `request` asks for several things and several files were changed,
-    /// so that one may be forgotten.
-    pub fn needs_second_look(&self, request: &str) -> bool {
-        !self.proven() || (self.edits.len() >= 3 && super::claims::has_parts(request))
+    /// so that one may be forgotten. (Not when the agent has kept a list of them
+    /// and all are done, `listed`.)
+    pub fn needs_second_look(&self, request: &str, listed: bool) -> bool {
+        !self.proven() || (!listed && self.edits.len() >= 3 && super::claims::has_parts(request))
     }
 
     fn covered(&self, kind: &ProjectKind, edit: u64, tests: bool) -> bool {
@@ -1162,18 +1163,19 @@ mod tests {
         let (one, many) = ("fix a.rs", "1. fix a.rs\n2. fix b.rs\n3. tell me why");
         let mut log = EditLog::default();
         b.edit(&mut log, "src/a.rs");
-        assert!(!log.proven() && log.needs_second_look(one));
+        assert!(!log.proven() && log.needs_second_look(one, false));
         assert_eq!(b.gate(&mut log).await, None);
-        assert!(log.proven() && !log.needs_second_look(one) && !log.needs_second_look(many), "one file, checked");
+        assert!(log.proven() && !log.needs_second_look(one, false) && !log.needs_second_look(many, false), "one file, checked");
         b.edit(&mut log, "src/b.rs");
         b.edit(&mut log, "src/z.rs");
-        assert!(log.needs_second_look(one), "edited after the check");
+        assert!(log.needs_second_look(one, false), "edited after the check");
         log.note_command(&b.root, "cargo test");
-        assert!(!log.needs_second_look(one) && log.needs_second_look(many), "three files for three wishes");
+        assert!(!log.needs_second_look(one, false) && log.needs_second_look(many, false), "three files for three wishes");
+        assert!(!log.needs_second_look(many, true), "each of them stood in a list that is done");
         // The check passes, the tests do not: that shows nothing.
         b.answers(|c| if c == CHECK { passed() } else { fails("test a::t ... FAILED\nerror: test failed\n") });
         b.edit(&mut log, "src/a.rs");
         assert!(b.gate(&mut log).await.is_some());
-        assert!(!log.proven() && log.needs_second_look(one));
+        assert!(!log.proven() && log.needs_second_look(one, false));
     }
 }

@@ -178,7 +178,9 @@ pub(super) fn parse(lines: &[Value]) -> Vec<Msg> {
     let mut names: HashMap<String, String> = HashMap::new();
     // (prompt_index, words) of the prompt with no answer after it yet.
     let mut last_prompt: Option<(Value, String)> = None;
+    let mut clock = super::Clock::default();
     for v in lines {
+        clock.tick(&mut out, v);
         match v.get("type").and_then(Value::as_str) {
             Some("user") if is_prompt(v) => {
                 let text = prompt_text(v);
@@ -227,6 +229,7 @@ pub(super) fn parse(lines: &[Value]) -> Vec<Msg> {
             _ => {}
         }
     }
+    clock.done(&mut out);
     out
 }
 

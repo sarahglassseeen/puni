@@ -315,7 +315,9 @@ pub fn parse(steps: &[Value]) -> Vec<Msg> {
     let mut marks: Vec<(i64, usize)> = Vec::new();
     // (id, name) of the calls of the last response still waiting for a result.
     let mut waiting: VecDeque<(String, String)> = VecDeque::new();
+    let mut clock = super::Clock::default();
     for (line, step) in steps.iter().enumerate() {
+        clock.tick(&mut out, step);
         let index = step.get("step_index").and_then(Value::as_i64).unwrap_or(line as i64);
         let at = marks.partition_point(|(i, _)| *i < index);
         if at < marks.len() {
@@ -363,6 +365,7 @@ pub fn parse(steps: &[Value]) -> Vec<Msg> {
             _ => {}
         }
     }
+    clock.done(&mut out);
     out
 }
 

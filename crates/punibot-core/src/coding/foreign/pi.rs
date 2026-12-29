@@ -73,7 +73,9 @@ fn pi_envelopes(text: &str) -> String {
 pub(super) fn parse_messages<'a>(messages: impl IntoIterator<Item = &'a Value>) -> Vec<Msg> {
     let mut out: Vec<Msg> = Vec::new();
     let mut names: HashMap<String, String> = HashMap::new();
+    let mut clock = super::Clock::default();
     for m in messages {
+        clock.tick(&mut out, m);
         match m.get("role").and_then(Value::as_str) {
             Some("user") => {
                 let text = user_text(m);
@@ -145,6 +147,7 @@ pub(super) fn parse_messages<'a>(messages: impl IntoIterator<Item = &'a Value>) 
             _ => {}
         }
     }
+    clock.done(&mut out);
     out
 }
 

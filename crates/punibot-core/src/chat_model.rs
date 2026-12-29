@@ -10,7 +10,7 @@
 
 use serde_json::{json, Value};
 
-use crate::events::{chat_id_from_key, BusEvent};
+use crate::events::{chat_id_of, BusEvent};
 use crate::state::AppState;
 
 /// Session metadata: the name of a preset.
@@ -33,7 +33,7 @@ pub fn set(state: &AppState, session_key: &str, preset: Option<&str>) {
             m.remove(KEY);
         }
     });
-    let chat = chat_id_from_key(session_key).to_string();
+    let chat = chat_id_of(session_key).to_string();
     let payload = json!({ "event": "chat_model", "chat_id": chat, "preset": preset });
     let _ = state.events.send(BusEvent { chat_id: Some(chat), payload });
 }
@@ -53,7 +53,7 @@ mod tests {
             set(&state, &key, Some("nhanh"));
             assert_eq!(of_chat(&state, &key).as_deref(), Some("nhanh"));
             let told = bus.try_recv().unwrap();
-            assert_eq!(told.chat_id.as_deref(), Some(chat_id_from_key(&key)));
+            assert_eq!(told.chat_id.as_deref(), Some(chat_id_of(&key)));
             assert!(matches!(told.parsed(), AgentEvent::ChatModel { preset: Some(p) } if p == "nhanh"));
             set(&state, &key, None);
             assert_eq!(of_chat(&state, &key), None);

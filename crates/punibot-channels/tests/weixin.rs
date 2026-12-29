@@ -303,6 +303,9 @@ async fn weixin_end_to_end() {
     let saved: Vec<Vec<u8>> = std::fs::read_dir(home.join("media").join("weixin")).unwrap().filter_map(|e| std::fs::read(e.ok()?.path()).ok()).collect();
     assert!(saved.contains(&image), "decrypted image not saved");
 
+    // (Its answer is on its way: what is sent next has to come behind it.)
+    wait_for(&fake.log, "answer to the image", |l| texts_to(l, "alice@im.wechat").len() > 1).await;
+
     // Outbound media through the message tool: getuploadurl, encrypted CDN
     // upload, then an image item and the text.
     let file = root.join("pic.png");

@@ -246,6 +246,7 @@ tr_table! {
         theme_delete: "Xoá", "Delete";
         text_size: "Cỡ chữ", "Text size";
         show_reasoning: "Hiện phần suy luận của model", "Show the model's reasoning";
+        startup_section: "Khởi động", "Startup";
         autostart: "Chạy khi khởi động Windows", "Start with Windows";
         autostart_help: "Tự mở ẩn ở khay hệ thống khi đăng nhập, để kênh chat và lịch hẹn vẫn chạy.", "Opens hidden in the system tray when you sign in, so channels and schedules keep running.";
         memory_section: "Trí nhớ", "Memory";

@@ -45,18 +45,49 @@ pub fn write_workspace_state(mut state: WorkspaceStateFile) -> std::io::Result<W
     let dir = webui_dir();
     fs::create_dir_all(&dir)?;
     let path = dir.join("workspace-state.json");
-    fs::write(path, serde_json::to_string_pretty(&state).unwrap_or_default())?;
+    // Through a second file: whoever reads meanwhile gets the old list or the
+    // new one, never half of it.
+    let new = dir.join(format!("workspace-state.{}.tmp", std::process::id()));
+    fs::write(&new, serde_json::to_string_pretty(&state).unwrap_or_default())?;
+    crate::config::move_over(&new, &path)?;
     Ok(state)
 }
 
+/// Puts a folder first among the recent ones, at once: the owner's rules go by
+/// the list right after. Whether the others are still there is looked at on a
+/// thread of its own: a network drive that is gone takes half a minute to say
+/// so, and a turn must not wait for that.
 pub fn remember_project(project_path: &str) {
-    let mut state = read_workspace_state();
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let known = {
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = read_workspace_state();
+        if state.recent_projects.first().is_some_and(|p| p == project_path) {
+            return;
+        }
+        state.recent_projects.retain(|p| p != project_path);
+        state.recent_projects.insert(0, project_path.to_string());
+        state.recent_projects.truncate(2 * RECENT);
+        let known = state.recent_projects.clone();
+        let _ = write_workspace_state(state);
+        known
+    };
+    if known.len() <= RECENT {
+        return;
+    }
     // Folders that are gone only take the places of those that are there.
-    state.recent_projects.retain(|p| p != project_path && Path::new(p).is_dir());
-    state.recent_projects.insert(0, project_path.to_string());
-    state.recent_projects.truncate(20);
-    let _ = write_workspace_state(state);
+    let _ = std::thread::Builder::new().name("recent-projects".into()).spawn(move || {
+        let gone: Vec<String> = known.into_iter().filter(|p| !Path::new(p).is_dir()).collect();
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = read_workspace_state();
+        state.recent_projects.retain(|p| !gone.contains(p));
+        state.recent_projects.truncate(RECENT);
+        let _ = write_workspace_state(state);
+    });
 }
+
+/// Folders worth remembering.
+const RECENT: usize = 20;
 
 pub fn workspaces_payload(cfg: &Config) -> Value {
     let st = read_workspace_state();

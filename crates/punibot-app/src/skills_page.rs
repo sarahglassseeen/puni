@@ -277,17 +277,25 @@ impl SkillsPage {
         let skills_dir = self.ws.join("skills");
 
         let mut reload = false;
-        ui.horizontal(|ui| {
-            style::search_input(ui, "skills-installed-search", &mut tab.filter, t.search_installed, 260.0);
-            let on = tab.skills.iter().filter(|s| s.enabled).count();
-            let off = tab.skills.len() - on;
+        let on = tab.skills.iter().filter(|s| s.enabled).count();
+        let counts = [(StatusFilter::All, t.filter_all, tab.skills.len()), (StatusFilter::Enabled, t.filter_enabled, on), (StatusFilter::Disabled, t.filter_disabled, tab.skills.len() - on)];
+        let chips = |ui: &mut egui::Ui, status: &mut StatusFilter| {
             style::seg_track(ui, |ui| {
-                for (status, label, n) in [(StatusFilter::All, t.filter_all, tab.skills.len()), (StatusFilter::Enabled, t.filter_enabled, on), (StatusFilter::Disabled, t.filter_disabled, off)] {
-                    if style::seg_chip(ui, tab.status == status, &format!("{label} {n}")).clicked() {
-                        tab.status = status;
+                for (which, label, n) in counts {
+                    if style::seg_chip(ui, *status == which, &format!("{label} {n}")).clicked() {
+                        *status = which;
                     }
                 }
             });
+        };
+        // Search, filter and buttons need this much; else the filter goes below.
+        let narrow = ui.available_width() < 640.0;
+        ui.horizontal(|ui| {
+            let search = if narrow { (ui.available_width() - 84.0).max(120.0) } else { 260.0 };
+            style::search_input(ui, "skills-installed-search", &mut tab.filter, t.search_installed, search);
+            if !narrow {
+                chips(ui, &mut tab.status);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if style::icon_button(ui, crate::icons::Icon::REFRESH, t.reload).clicked() {
                     reload = true;
@@ -298,6 +306,9 @@ impl SkillsPage {
                 }
             });
         });
+        if narrow {
+            ui.horizontal(|ui| chips(ui, &mut tab.status));
+        }
         if let Some((ok, m)) = &tab.msg {
             ui.add(egui::Label::new(RichText::new(m).small().color(if *ok { p.ok } else { p.danger })).selectable(true));
         }
@@ -486,6 +497,7 @@ fn shown_description(skill: &SkillInfo) -> &str {
     }
     let (vi, en) = match skill.name.as_str() {
         "code-review" => ("Xem lại diff, commit, pull request hoặc file để tìm lỗi thật trước khi nhập vào dự án.", "Looks for real faults in a diff, a commit, a pull request or a file before it goes in."),
+        "crew" => ("Cho nhiều công cụ lập trình AI (Claude Code, Codex, Aizen…) cùng làm một việc, mỗi bên một bản riêng, rồi xem lại chéo nhau.", "Several coding CLIs (Claude Code, Codex, Aizen …) work on one job side by side, each in its own copy, and review each other."),
         "cron" => ("Nhắc việc và chạy tác vụ theo giờ hẹn hoặc theo chu kỳ.", "Reminders and jobs at a set time or at intervals."),
         "data-analysis" => ("Làm việc với bảng Excel, CSV, PDF: tính tổng, lọc, so sánh, làm sạch, vẽ biểu đồ.", "Tables from Excel, CSV and PDF: totals, filters, comparisons, cleaning, charts."),
         "debugging" => ("Tìm nguyên nhân khi chương trình lỗi hoặc cho kết quả sai, rồi mới sửa.", "Finds the cause when something fails or gives a wrong result, before anything is changed."),
@@ -499,6 +511,7 @@ fn shown_description(skill: &SkillInfo) -> &str {
         "research" => ("Tìm hiểu từ nhiều nguồn, so sánh, kiểm tra thông tin mới.", "Researches several sources, compares, checks current facts."),
         "skill-creator" => ("Viết skill mới hoặc cải thiện skill đang có.", "Writes a new skill or improves one."),
         "summarize" => ("Tóm tắt trang web, bài viết, PDF, Word, đoạn chat hoặc video YouTube.", "Summarizes web pages, articles, PDF and Word files, chats and YouTube videos."),
+        "theme" => ("Đổi màu, sáng tối, cỡ chữ, góc bo và ảnh nền của PUNI.", "Changes PUNI's colours, light or dark, text size, corners and wallpaper."),
         "weather" => ("Xem thời tiết hiện tại và những ngày tới.", "The weather now and in the next days."),
         "windows-admin" => ("Chăm sóc máy Windows: máy chậm, đầy ổ đĩa, cài gỡ phần mềm, mạng, máy in, báo lỗi.", "Looks after this Windows PC: slow, disk full, software, network, printers, error messages."),
         "writing-docs" => ("Viết hoặc sửa văn bản cho người khác đọc: hướng dẫn, báo cáo, thư, đề xuất, kể cả Word và PDF.", "Writes or reworks texts others will read: guides, reports, letters, proposals, also as Word or PDF."),

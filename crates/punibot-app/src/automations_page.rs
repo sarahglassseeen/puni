@@ -618,7 +618,7 @@ impl AutomationsPage {
         let line = ui.available_rect_before_wrap();
         ui.painter().hline(line.x_range(), line.top(), egui::Stroke::new(1.0, p.border));
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(t.new_trigger).size(13.0).color(p.muted_fg));
             ui.add(crate::style::line_edit(&mut self.trigger_name).hint_text(t.trigger_name_hint).desired_width(220.0));
             let label = self.trigger_chat.as_deref().map(|k| self.data.chat_label(k)).unwrap_or_else(|| t.pick_chat.to_string());

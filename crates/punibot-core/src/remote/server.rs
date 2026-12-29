@@ -18,7 +18,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::agent::{admit, Admission, TurnInput, TurnRequest};
 use crate::commands::{self, Submitted, UserInput};
 use crate::config::{APP_VERSION, main_model, model_choices, resolve_model_runtime};
-use crate::events::{chat_id_from_key, local_session_key, LOCAL_SESSION_PREFIX};
+use crate::events::{chat_id_of, local_session_key, LOCAL_SESSION_PREFIX};
 use crate::gemini_api::http::{decode, reason, write_reply, Reply, Request};
 use crate::plan_mode::{Decision, Proposed};
 use crate::sessions;
@@ -491,11 +491,9 @@ fn pending_bundle(filter_chat: Option<&str>) -> Value {
 
 async fn session_dtos(state: &AppState, archived: bool) -> Vec<Value> {
     let list = sessions::list(state, archived).await;
-    let active = state.active_turns.read().await;
     list.into_iter()
         .map(|s| {
             let external = !s.key.starts_with(LOCAL_SESSION_PREFIX);
-            let running = if external { active.contains_key(&s.key) } else { s.running };
             let waiting_kind = if external { None } else { waiting_kind_for(&s.chat_id) };
             let display_title = s.display_title();
             json!({
@@ -507,7 +505,7 @@ async fn session_dtos(state: &AppState, archived: bool) -> Vec<Value> {
                 "activity_ms": s.activity_ms,
                 "archived": s.archived,
                 "pinned": s.pinned,
-                "running": running,
+                "running": s.running,
                 "external": external,
                 "project_path": s.project_path,
                 "waiting_kind": waiting_kind,
@@ -929,7 +927,13 @@ async fn route_session(ctx: &ServerCtx, method: &str, raw_rest: &str, req: &Requ
         return Reply::json(404, &json!({ "error": "not_found" }));
     }
     let key = decode(raw_key);
-    let chat_id = chat_id_from_key(&key).to_string();
+    // Phones up to 0.7.1 put the prefix of a local chat in front of a channel's
+    // whole key when they know only its id ("websocket:telegram:77").
+    let key = match key.strip_prefix(LOCAL_SESSION_PREFIX) {
+        Some(rest) if rest.contains(':') => rest.to_string(),
+        _ => key,
+    };
+    let chat_id = chat_id_of(&key).to_string();
     let external = !key.starts_with(LOCAL_SESSION_PREFIX);
 
     match (method, sub) {
@@ -1032,7 +1036,6 @@ async fn route_session(ctx: &ServerCtx, method: &str, raw_rest: &str, req: &Requ
             // at. Whatever happens while the rest is read has a higher one: the
             // phone lays those events over this answer, also when they are in it.
             let (seq, live_stream) = live_stream_for(&chat_id);
-            let live_stream = live_stream.filter(|_| !external);
             let turn = ctx.state.active_turns.read().await.get(if external { &key } else { &chat_id }).map(|t| t.turn_id.clone());
             let mut events = sessions::thread_events(&ctx.state, &key, limit).await;
             // (A turn writes its end down just before it leaves the list.)

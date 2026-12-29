@@ -238,18 +238,22 @@ impl Thread {
         let mut t = Self::from_events(events);
         t.queued = queued;
         let over = |turn: &str| events.iter().rev().any(|e| e["event"] == "turn_end" && e["turn_id"] == turn);
-        if let Some(Live(open)) = live.filter(|l| !l.0.items.is_empty() && !over(&l.0.turn.0)) {
-            if t.turn.0 != open.turn.0 {
-                t.turn = (open.turn.0.clone(), t.items.len());
-            }
-            for item in &open.items {
-                // (An answer can be stored while the event that says so is on its way.)
-                if item.stream().is_none_or(|s| !t.items.iter().any(|i| i.stream() == Some(s))) {
-                    t.items.push(item.clone());
-                }
+        t.join(live.filter(|l| !over(&l.0.turn.0)));
+        t
+    }
+
+    /// Puts what is being written and what runs behind the history.
+    fn join(&mut self, live: Option<&Live>) {
+        let Some(Live(open)) = live.filter(|l| !l.0.items.is_empty()) else { return };
+        if self.turn.0 != open.turn.0 {
+            self.turn = (open.turn.0.clone(), self.items.len());
+        }
+        for item in &open.items {
+            // (An answer can be stored while the event that says so is on its way.)
+            if item.stream().is_none_or(|s| !self.items.iter().any(|i| i.stream() == Some(s))) {
+                self.items.push(item.clone());
             }
         }
-        t
     }
 
     /// Puts up to `most` events in front that came before those it was read from
@@ -276,8 +280,9 @@ impl Thread {
         Some((added, start > 0))
     }
 
-    /// History of a chat that came in from an external channel (only plain messages are stored).
-    pub fn from_messages(messages: &[StoredMessage]) -> Self {
+    /// History of a chat that came in from an external channel (only plain
+    /// messages are stored), and what it is doing now (`live`).
+    pub fn from_messages(messages: &[StoredMessage], live: Option<&Live>) -> Self {
         let mut t = Thread::default();
         for m in messages {
             match m.role.as_str() {
@@ -292,6 +297,7 @@ impl Thread {
                 _ => {}
             }
         }
+        t.join(live);
         t.revision = t.revision.wrapping_add(1);
         t
     }
@@ -689,6 +695,14 @@ impl Thread {
                 }
                 if outcome == "failed" {
                     if let Some(msg) = failure_message {
+                        // Core also says it as a message, for those who do not
+                        // read how a turn ended (the island, chat channels):
+                        // here once is enough, in the red frame.
+                        let from = self.turn.1.min(self.items.len());
+                        let said = self.items[from..].iter().rposition(|i| matches!(i, Item::Assistant { stream_id, text, .. } if stream_id.is_empty() && text.trim() == msg.trim()));
+                        if let Some(i) = said {
+                            self.items.remove(from + i);
+                        }
                         let already = matches!(self.items.last(), Some(Item::Error { text }) if msg.contains(text.as_str()));
                         if !already {
                             self.items.push(Item::Error { text: msg.clone() });
@@ -993,6 +1007,39 @@ mod tests {
         assert!(!t.interrupted);
     }
 
+    /// A chat of Telegram or Discord, opened while its answer is being written.
+    #[test]
+    fn a_channel_chat_opened_at_work_shows_what_is_being_written() {
+        let said = |role: &str, content: &str| StoredMessage { role: role.into(), content: content.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: 1, unseen: None };
+        let mut live = Live::default();
+        for e in [
+            json!({"event": "delta", "stream_id": "s1", "text": "Đang vi", "turn_id": "t1"}),
+            json!({"event": "delta", "stream_id": "s1", "text": "ết", "turn_id": "t1"}),
+        ] {
+            live.note(&ev(e.clone()), &e);
+        }
+        let mut t = Thread::from_messages(&[said("user", "hỏi")], Some(&live));
+        assert!(matches!(&t.items[..], [Item::User { .. }, Item::Assistant { text, streaming: true, .. }] if text == "Đang viết"), "{:?}", t.items);
+        let end = json!({"event": "stream_end", "stream_id": "s1", "text": "Đang viết xong", "turn_id": "t1"});
+        t.apply_raw(&ev(end.clone()), &end);
+        assert!(matches!(&t.items[..], [_, Item::Assistant { text, streaming: false, .. }] if text == "Đang viết xong"), "{:?}", t.items);
+    }
+
+    /// Core says why a turn failed twice, as a message and at the end of the turn.
+    #[test]
+    fn why_a_turn_failed_is_shown_once() {
+        let why = "Model không trả lời.";
+        let said = |text: &str| json!({"event": "message", "turn_phase": "answer", "text": text, "render_as": "text", "turn_id": "t1"});
+        let end = json!({"event": "turn_end", "outcome": "failed", "failure_message": why, "turn_id": "t1"});
+        let t = Thread::from_events(&[json!({"event": "user_message", "text": "q", "turn_id": "t1"}), said(why), end.clone()]);
+        assert_eq!(t.items.len(), 2, "{:?}", t.items);
+        assert!(matches!(&t.items[1], Item::Error { text } if text == why));
+        // Words of the model stay, and so does the same sentence of an earlier turn.
+        let before = json!({"event": "message", "turn_phase": "answer", "text": why, "turn_id": "t0"});
+        let t = Thread::from_events(&[before, json!({"event": "user_message", "text": "q", "turn_id": "t1"}), said("Đã đọc xong."), end]);
+        assert_eq!(t.items.len(), 4, "{:?}", t.items);
+    }
+
     /// "Show older messages": they go in front, and what was on the screen stays,
     /// also the reply of a command, which stands in no history.
     #[test]
@@ -1173,7 +1220,7 @@ pub fn demo() -> Thread {
             },
             Item::Assistant {
                 stream_id: "a1".into(),
-                text: "Đã dọn xong. `target/` chiếm **22,1 GB** (debug 20 GB, release 1,5 GB); sau `cargo clean` ổ C còn trống **45,4 GB**.\n\nLần build sau sẽ chậm hơn vì phải biên dịch lại từ đầu.".into(),
+                text: "Đã dọn xong. `target/` chiếm **22,1 GB** (debug 20 GB, release 1,5 GB); sau `cargo clean` ổ C còn trống **45,4 GB**.\n\nLần build sau sẽ chậm hơn vì phải biên dịch lại từ đầu. Xem thêm ở [sách Cargo](https://doc.rust-lang.org/cargo/) hoặc https://doc.rust-lang.org/cargo/commands/cargo-clean.html.".into(),
                 streaming: false,
             },
             Item::TurnDone { worked_ms: 134_000, at_ms: chrono::Utc::now().timestamp_millis() - 3_600_000, stopped: false },

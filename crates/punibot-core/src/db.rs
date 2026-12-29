@@ -476,6 +476,11 @@ impl DbStore {
     /// oldest first, the newest `limit`. Read from the thread events: they have
     /// the user's own words without the notes added for the model, and tell a
     /// message of the user from one of cron or a subagent.
+    /// When the last event of a chat was stored (ms); 0 when it has none.
+    pub fn last_event_ms(&self, key: &str) -> i64 {
+        self.conn.query_row("SELECT IFNULL(MAX(created_at_ms), 0) FROM rs_thread_events WHERE session_key = ?1", [key], |r| r.get(0)).unwrap_or(0)
+    }
+
     pub fn talk_since(&self, key: &str, after_ms: i64, limit: usize) -> rusqlite::Result<Vec<Said>> {
         let mut stmt = self.conn.prepare(
             "SELECT event_json, created_at_ms FROM rs_thread_events

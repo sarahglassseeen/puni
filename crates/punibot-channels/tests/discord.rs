@@ -67,6 +67,16 @@ fn route(req: &Req, n: usize) -> (u16, &'static str, String) {
     match (req.method.as_str(), parts.as_slice()) {
         ("GET", ["channels", id]) => (200, "application/json", json!({ "id": id, "type": 0 }).to_string()),
         ("GET", ["users", "@me"]) => (200, "application/json", json!({ "id": BOT_ID, "username": "punitest" }).to_string()),
+        // Too many changes of a message: twice "not yet", then it goes through.
+        ("PATCH", ["channels", "C429", ..]) => {
+            static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            match ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 | 1 => (429, "application/json", json!({ "message": "You are being rate limited.", "retry_after": 0.4 }).to_string()),
+                _ => (200, "application/json", "{}".into()),
+            }
+        }
+        // Somebody has deleted it meanwhile.
+        ("PATCH", ["channels", "C404", ..]) => (404, "application/json", json!({ "message": "Unknown Message" }).to_string()),
         ("POST", ["channels", _, "messages"]) => (200, "application/json", json!({ "id": format!("m{n}") }).to_string()),
         _ => (204, "application/json", String::new()),
     }
@@ -442,5 +452,35 @@ async fn attachments_are_uploaded_and_buttons_shown_as_text() {
     assert_eq!(reqs.len(), 2);
     assert!(reqs[0].body.contains("payload_json") && reqs[0].body.contains("report body"), "{}", reqs[0].body);
     assert_eq!(reqs[1].json()["content"], "Here it is\n\n[Yes] [No]");
+    state.channels.stop_all().await;
+}
+
+/// The last change of a streamed answer is the one that counts: refused for now
+/// it is sent again, and an answer whose message is gone comes as a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_a_streamed_answer_arrives() {
+    let (http, log) = http_server().await;
+    let (gw_url, mut conns) = gateway().await;
+    let state = start(&http, &gw_url, json!({})).await;
+    let mut ws = next_conn(&mut conns).await;
+    hello(&mut ws, 45_000, 2).await;
+    ready(&mut ws, &gw_url).await;
+    wait_state(&state, ChannelState::Running).await;
+    let (discord, _) = state.channels.get("discord").await.unwrap();
+    for channel in ["C429", "C404"] {
+        let target = punibot_core::channels::Target { chat_id: channel.into(), ..Default::default() };
+        discord.stream_update(&target, "s1", "Đang", false).await.unwrap();
+        // Refused, and then not asked again before its time.
+        let _ = discord.stream_update(&target, "s1", "Đang viết", false).await;
+        let _ = discord.stream_update(&target, "s1", "Đang viết tiếp", false).await;
+        discord.stream_update(&target, "s1", "Đang viết tiếp, và hết.", true).await.unwrap();
+    }
+    let sent = |channel: &str, method: &str| -> Vec<String> {
+        let path = format!("/api/v10/channels/{channel}/messages");
+        log.lock().unwrap().iter().filter(|r| r.method == method && r.path.starts_with(&path)).map(|r| if r.body.is_empty() { String::new() } else { r.json()["content"].as_str().unwrap_or("").to_string() }).collect()
+    };
+    assert_eq!((sent("C429", "POST"), sent("C429", "PATCH")), (vec!["Đang".to_string()], ["Đang viết", "Đang viết tiếp, và hết.", "Đang viết tiếp, và hết."].map(String::from).to_vec()));
+    assert_eq!(sent("C404", "POST"), ["Đang", "Đang viết tiếp, và hết."]);
+    assert_eq!(sent("C404", "DELETE").len(), 1);
     state.channels.stop_all().await;
 }

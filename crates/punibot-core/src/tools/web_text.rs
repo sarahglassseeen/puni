@@ -287,7 +287,7 @@ pub fn feed(xml: &str) -> Option<(String, String)> {
                 match name.as_str() {
                     "item" | "entry" => now = Some(Item::default()),
                     "link" => {
-                        let get = |k: &str| e.attributes().flatten().find(|a| a.key.as_ref() == k.as_bytes()).map(|a| decode_entities(&String::from_utf8_lossy(&a.value)));
+                        let get = |k: &str| e.attributes().with_checks(false).flatten().find(|a| a.key.as_ref() == k.as_bytes()).map(|a| decode_entities(&String::from_utf8_lossy(&a.value)));
                         if let (Some(it), Some(href)) = (now.as_mut(), get("href")) {
                             if it.link.is_empty() || get("rel").is_none_or(|r| r == "alternate") {
                                 it.link = href;

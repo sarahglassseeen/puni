@@ -215,7 +215,9 @@ fn parse(stored: &[Stored], revert: Option<&Value>) -> Vec<Msg> {
         None => stored.len(),
     };
     let mut out = Vec::new();
+    let mut clock = super::Clock::default();
     for (_, data, parts) in &stored[..cut] {
+        clock.tick(&mut out, data);
         match data.get("role").and_then(Value::as_str) {
             Some("user") => {
                 if let Some(text) = user_text(parts.iter().map(|(_, p)| p)).filter(|t| !t.is_empty()) {
@@ -226,6 +228,7 @@ fn parse(stored: &[Stored], revert: Option<&Value>) -> Vec<Msg> {
             _ => {}
         }
     }
+    clock.done(&mut out);
     out
 }
 

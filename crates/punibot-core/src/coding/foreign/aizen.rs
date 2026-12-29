@@ -40,7 +40,9 @@ pub fn parse(doc: &Value) -> Vec<Msg> {
     let mut out: Vec<Msg> = Vec::new();
     let mut names: HashMap<String, String> = HashMap::new();
     let mut recorded = 0usize;
+    let mut clock = super::Clock::default();
     for m in messages {
+        clock.tick(&mut out, m);
         let content = m.get("content").unwrap_or(&Value::Null);
         match m.get("role").and_then(Value::as_str) {
             Some("user") => {
@@ -94,6 +96,7 @@ pub fn parse(doc: &Value) -> Vec<Msg> {
             _ => {}
         }
     }
+    clock.done(&mut out);
     out
 }
 

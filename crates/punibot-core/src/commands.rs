@@ -722,7 +722,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         let mut lines = vec![l!("Checkpoints of this chat, newest first. `/rewind <number>` restores the files changed since then:", "Các bản lưu của chat này, mới nhất trước. `/rewind <số>` trả các file đã sửa từ lúc đó về như cũ:").to_string()];
         for (i, cp) in list.iter().take(15).enumerate() {
             let when = chrono::DateTime::from_timestamp_millis(cp.manifest.created_ms).map(|d| d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string()).unwrap_or_default();
-            let prompt: String = cp.manifest.prompt.chars().take(60).collect();
+            let prompt = crate::sessions::short_name(&cp.manifest.prompt, 60);
             lines.push(format!("{}. {when} · {} {} · {}", i + 1, cp.manifest.files.len(), l!("file(s)", "file"), if prompt.is_empty() { l!("(no prompt)", "(không có lời nhắn)").into() } else { prompt }));
         }
         return Some(lines.join("  \n"));

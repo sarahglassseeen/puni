@@ -379,7 +379,9 @@ fn read(lines: &[Value]) -> (Vec<Msg>, Info) {
     let mut open = false;
     let mut cwd = String::new();
     let mut titles = Titles::default();
+    let mut clock = super::Clock::default();
     for (i, v) in lines.iter().enumerate() {
+        clock.tick(&mut out, v);
         if cwd.is_empty() {
             if let Some(c) = v.get("cwd").and_then(Value::as_str) {
                 cwd = c.trim().to_string();
@@ -473,6 +475,7 @@ fn read(lines: &[Value]) -> (Vec<Msg>, Info) {
             _ => {}
         }
     }
+    clock.done(&mut out);
     // An edit nothing was sent after yet: the conversation stands before the edited message.
     for (keep, _, _) in pending {
         out.truncate(keep);

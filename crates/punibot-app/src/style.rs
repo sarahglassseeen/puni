@@ -1193,6 +1193,13 @@ pub fn section<R>(
     r
 }
 
+/// The width of a field that wants `want` points: what is left of the row when
+/// that is less, so that it never pushes its card over the edge. Put the buttons
+/// beside it into a `horizontal_wrapped` row: they go below it then.
+pub fn fit(ui: &egui::Ui, want: f32) -> f32 {
+    ui.available_width().clamp(90.0_f32.min(want), want)
+}
+
 /// An empty list: an icon in a concentric soft ring and one line of text.
 pub fn empty_state(ui: &mut egui::Ui, icon: Icon, text: &str) {
     let p = palette(ui);
@@ -1282,16 +1289,27 @@ pub fn page_header(
     right: impl FnOnce(&mut egui::Ui),
 ) {
     let p = palette(ui);
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(display_text(title, 26.0).color(p.fg));
-            if let Some(sub) = subtitle {
-                ui.label(RichText::new(sub).size(13.5).color(p.muted_fg));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+    // The buttons first: the subtitle takes what is left of the row and wraps
+    // there, instead of running under them.
+    let words = |ui: &mut egui::Ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(display_text(title, 26.0).color(p.fg));
+        if let Some(sub) = subtitle {
+            ui.add(egui::Label::new(RichText::new(sub).size(13.5).color(p.muted_fg)).wrap());
+        }
+    };
+    let beside = ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        right(ui);
+        let room = ui.available_width() >= 200.0;
+        if room {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), words);
+        }
+        room
     });
+    // Buttons that fill the row stand above.
+    if !beside.inner {
+        ui.scope(words);
+    }
     ui.add_space(22.0);
 }
 

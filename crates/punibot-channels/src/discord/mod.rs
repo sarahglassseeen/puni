@@ -10,7 +10,7 @@ use crate::ws;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use punibot_core::channels::text::split_message;
 use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target};
@@ -241,6 +241,8 @@ struct Streamed {
     message_id: String,
     /// The text the message shows now (first chunk).
     shown: String,
+    /// Discord wants no more changes before this moment.
+    not_before: Option<Instant>,
 }
 
 pub struct Discord {
@@ -449,7 +451,8 @@ impl Discord {
     /// Post a text message; returns its id.
     async fn post_message(&self, channel: &str, content: &str, reference: Option<&str>) -> Result<String, SendError> {
         let body = Self::with_reference(json!({ "content": content }), reference);
-        let sent = self.rest.call(Method::POST, &format!("/channels/{channel}/messages"), Some(body)).await?;
+        let path = format!("/channels/{channel}/messages");
+        let sent = util::patiently(|| self.rest.call(Method::POST, &path, Some(body.clone()))).await?;
         Ok(str_of(&sent["id"]))
     }
 
@@ -463,11 +466,14 @@ impl Discord {
             return Err(SendError::fatal(format!("{} is larger than 20 MB", path.display())));
         }
         let payload = Self::with_reference(json!({}), reference);
-        let form = reqwest::multipart::Form::new()
-            .text("payload_json", payload.to_string())
-            .part("files[0]", util::file_part(path).map_err(SendError::fatal)?);
-        let req = self.rest.request(Method::POST, &format!("/channels/{channel}/messages")).multipart(form);
-        Rest::answer(req.send().await?).await.map(|_| ())
+        util::patiently(|| async {
+            let form = reqwest::multipart::Form::new()
+                .text("payload_json", payload.to_string())
+                .part("files[0]", util::file_part(path).map_err(SendError::fatal)?);
+            let req = self.rest.request(Method::POST, &format!("/channels/{channel}/messages")).multipart(form);
+            Rest::answer(req.send().await?).await.map(|_| ())
+        })
+        .await
     }
 
     fn stop_tasks(&self, channel: &str) {
@@ -537,24 +543,52 @@ impl Channel for Discord {
                 return Ok(());
             }
             let id = self.post_message(&target.chat_id, first, reference.as_deref()).await?;
-            let s = Streamed { channel: target.chat_id.clone(), message_id: id, shown: first.clone() };
+            let s = Streamed { channel: target.chat_id.clone(), message_id: id, shown: first.clone(), not_before: None };
             self.streams.lock().unwrap().insert(stream_id.to_string(), s);
             return Ok(());
         };
         // While streaming the message shows the first 2000 characters; the
         // rest is sent as new messages when the stream ends.
-        if *first != s.shown {
-            let path = format!("/channels/{}/messages/{}", s.channel, s.message_id);
-            self.rest.call(Method::PATCH, &path, Some(json!({ "content": first }))).await?;
-            s.shown = first.clone();
-        }
-        if done {
-            self.streams.lock().unwrap().remove(stream_id);
-            for chunk in &parts[1..] {
-                self.post_message(&s.channel, chunk, None).await?;
+        let path = format!("/channels/{}/messages/{}", s.channel, s.message_id);
+        if !done {
+            if *first == s.shown || s.not_before.is_some_and(|t| Instant::now() < t) {
+                return Ok(());
             }
-        } else {
+            let r = self.rest.call(Method::PATCH, &path, Some(json!({ "content": first }))).await;
+            match &r {
+                Ok(_) => s.shown = first.clone(),
+                // Discord allows few changes of a message: the next one waits,
+                // or the last, which matters, would be refused as well.
+                Err(e) => s.not_before = e.retry_after.map(|w| Instant::now() + w),
+            }
             self.streams.lock().unwrap().insert(stream_id.to_string(), s);
+            return r.map(|_| ());
+        }
+        self.streams.lock().unwrap().remove(stream_id);
+        let mut from = 1;
+        if *first != s.shown {
+            // The end of the answer: what is refused now is tried until it is there.
+            let mut tries = 0;
+            let last = loop {
+                tries += 1;
+                match util::patiently(|| self.rest.call(Method::PATCH, &path, Some(json!({ "content": first })))).await {
+                    Err(e) if e.retryable && e.retry_after.is_none() && tries < 3 => tokio::time::sleep(util::backoff(tries - 1)).await,
+                    r => break r,
+                }
+            };
+            if let Err(e) = last {
+                // The message cannot be changed (somebody has deleted it, or the
+                // wait is too long): the answer comes as a new one, whole.
+                eprintln!("discord: the last change of an answer failed, sending it anew: {e}");
+                from = 0;
+            }
+        }
+        for chunk in &parts[from..] {
+            self.post_message(&s.channel, chunk, None).await?;
+        }
+        if from == 0 {
+            // (Else its first half would stand there twice.)
+            let _ = self.rest.call(Method::DELETE, &path, None).await;
         }
         Ok(())
     }

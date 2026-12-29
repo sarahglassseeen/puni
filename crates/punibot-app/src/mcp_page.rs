@@ -343,14 +343,14 @@ impl McpPage {
                 for f in preset.iter().flat_map(|p| p.fields.iter()) {
                     ui.label(&f.label);
                     let v = edit.fields.entry(f.name.clone()).or_default();
-                    ui.add(crate::style::line_edit(v).password(f.secret).hint_text(&f.placeholder).desired_width(300.0));
+                    ui.add(crate::style::line_edit(v).password(f.secret).hint_text(&f.placeholder).desired_width(crate::style::fit(ui, 300.0)));
                     ui.end_row();
                 }
                 ui.label(t.tool_timeout);
                 ui.add(egui::DragValue::new(&mut edit.timeout).range(1..=3600));
                 ui.end_row();
                 ui.label(t.enabled_tools);
-                ui.add(crate::style::line_edit(&mut edit.tools).hint_text("*").desired_width(300.0));
+                ui.add(crate::style::line_edit(&mut edit.tools).hint_text("*").desired_width(crate::style::fit(ui, 300.0)));
                 ui.end_row();
                 if remote {
                     ui.label("");
@@ -496,7 +496,7 @@ impl McpPage {
                 for f in &preset.fields {
                     ui.label(if f.required { format!("{} *", f.label) } else { f.label.clone() });
                     let v = self.values.entry(f.name.clone()).or_default();
-                    ui.add(crate::style::line_edit(v).password(f.secret).hint_text(&f.placeholder).desired_width(300.0));
+                    ui.add(crate::style::line_edit(v).password(f.secret).hint_text(&f.placeholder).desired_width(crate::style::fit(ui, 300.0)));
                     ui.end_row();
                 }
             });
@@ -532,7 +532,7 @@ impl McpPage {
         let f = &mut self.custom;
         egui::Grid::new("mcp-custom-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label(t.server_name);
-            ui.add(crate::style::line_edit(&mut f.name).hint_text("my-server").desired_width(300.0));
+            ui.add(crate::style::line_edit(&mut f.name).hint_text("my-server").desired_width(crate::style::fit(ui, 300.0)));
             ui.end_row();
             ui.label(t.transport);
             crate::style::combo("mcp-kind").selected_text(KINDS[f.kind].1).show_ui(ui, |ui| {
@@ -543,20 +543,20 @@ impl McpPage {
             ui.end_row();
             if f.kind == 0 {
                 ui.label(t.command);
-                ui.add(crate::style::line_edit(&mut f.command).hint_text("npx").desired_width(300.0));
+                ui.add(crate::style::line_edit(&mut f.command).hint_text("npx").desired_width(crate::style::fit(ui, 300.0)));
                 ui.end_row();
                 ui.label(t.args_hint);
-                ui.add(egui::TextEdit::multiline(&mut f.args).hint_text("-y\n@modelcontextprotocol/server-filesystem\nC:\\Users").desired_rows(3).desired_width(300.0));
+                ui.add(egui::TextEdit::multiline(&mut f.args).hint_text("-y\n@modelcontextprotocol/server-filesystem\nC:\\Users").desired_rows(3).desired_width(crate::style::fit(ui, 300.0)));
                 ui.end_row();
                 ui.label(t.env_hint);
-                ui.add(egui::TextEdit::multiline(&mut f.env).hint_text("API_KEY=…").desired_rows(2).desired_width(300.0));
+                ui.add(egui::TextEdit::multiline(&mut f.env).hint_text("API_KEY=…").desired_rows(2).desired_width(crate::style::fit(ui, 300.0)));
                 ui.end_row();
             } else {
                 ui.label("URL");
-                ui.add(crate::style::line_edit(&mut f.url).hint_text("https://example.com/mcp").desired_width(300.0));
+                ui.add(crate::style::line_edit(&mut f.url).hint_text("https://example.com/mcp").desired_width(crate::style::fit(ui, 300.0)));
                 ui.end_row();
                 ui.label(t.headers_hint);
-                ui.add(egui::TextEdit::multiline(&mut f.headers).hint_text("Authorization: Bearer …").desired_rows(2).desired_width(300.0));
+                ui.add(egui::TextEdit::multiline(&mut f.headers).hint_text("Authorization: Bearer …").desired_rows(2).desired_width(crate::style::fit(ui, 300.0)));
                 ui.end_row();
             }
         });

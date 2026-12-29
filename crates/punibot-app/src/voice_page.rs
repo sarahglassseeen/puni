@@ -182,7 +182,7 @@ impl VoicePage {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t.voice_api_key).size(13.0).color(p.fg));
                     let key = self.api_key.get_or_insert_with(|| c.api_key.clone().unwrap_or_default());
-                    if ui.add(crate::style::line_edit(key).password(true).hint_text("sk_…").desired_width(320.0)).changed() {
+                    if ui.add(crate::style::line_edit(key).password(true).hint_text("sk_…").desired_width(crate::style::fit(ui, 320.0))).changed() {
                         let k = key.trim().to_string();
                         c.api_key = (!k.is_empty()).then_some(k);
                     }
@@ -243,7 +243,7 @@ impl VoicePage {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t.voice_paste).size(12.5).color(p.muted_fg));
-                    ui.add(crate::style::line_edit(&mut self.paste).password(true).hint_text("AMf-\u{2026}").desired_width(240.0));
+                    ui.add(crate::style::line_edit(&mut self.paste).password(true).hint_text("AMf-\u{2026}").desired_width(crate::style::fit(ui, 240.0)));
                     if !self.paste.trim().is_empty() && crate::style::secondary_button(ui, Some(Icon::CHECK), t.voice_paste_save).clicked() {
                         self.message = Some(match tts::set_web_token(&self.paste) {
                             Ok(_) => {
@@ -377,7 +377,7 @@ impl VoicePage {
                 {
                     ui.label(RichText::new(t.voice_voice_id).size(13.0).color(p.fg));
                     let hint = t.voice_default.replace("{x}", &tts::voice_id(&TtsConfig { voice_id: String::new(), ..c.clone() }));
-                    if ui.add(crate::style::line_edit(&mut c.voice_id).hint_text(hint).desired_width(240.0)).changed() {
+                    if ui.add(crate::style::line_edit(&mut c.voice_id).hint_text(hint).desired_width(crate::style::fit(ui, 240.0))).changed() {
                         c.voice_name.clear();
                     }
                 }

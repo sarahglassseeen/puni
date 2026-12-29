@@ -116,7 +116,7 @@ impl CodingPage {
                     ui.add_space(28.0);
                     ui.label(RichText::new(t.coding_verify_cmd).size(12.5).color(p.muted_fg));
                     let cmd = self.verify_cmd.get_or_insert_with(|| c.verify_command.clone());
-                    if ui.add(crate::style::line_edit(cmd).hint_text(t.coding_verify_cmd_hint).desired_width(260.0)).changed() {
+                    if ui.add(crate::style::line_edit(cmd).hint_text(t.coding_verify_cmd_hint).desired_width(crate::style::fit(ui, 260.0))).changed() {
                         c.verify_command = cmd.trim().to_string();
                     }
                 });

@@ -794,7 +794,7 @@ impl RemotePage {
                 ui.end_row();
 
                 ui.label(tr.device_name_label);
-                ui.add(style::line_edit(&mut settings.device_name).hint_text(tr.device_name_hint).desired_width(280.0));
+                ui.add(style::line_edit(&mut settings.device_name).hint_text(tr.device_name_hint).desired_width(crate::style::fit(ui, 280.0)));
                 ui.end_row();
             });
 

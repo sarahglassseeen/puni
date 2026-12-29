@@ -22,7 +22,9 @@ pub fn instance_names(data_dir: &Path) -> (String, String) {
 mod win {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
@@ -59,18 +61,61 @@ mod win {
     pub enum Acquire {
         First(InstanceGuard),
         AlreadyRunning,
+        /// It runs, and Windows does not let this start speak to it: it was
+        /// started as administrator, by a PUNI older than 0.7.2.
+        OutOfReach,
     }
 
+    /// Whoever is signed in may open these, also when PUNI runs as administrator
+    /// and is started once more without: by default Windows says "no access"
+    /// then, which looked like "nothing runs yet", and two PUNIs wrote into the
+    /// same data.
+    const FOR_THE_USER: &str = "D:(A;;GA;;;IU)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;ME)";
+
     pub fn acquire(mutex_name: &str, event_name: &str) -> Acquire {
+        acquire_as(mutex_name, event_name, FOR_THE_USER)
+    }
+
+    fn acquire_as(mutex_name: &str, event_name: &str, access: &str) -> Acquire {
         unsafe {
-            let m = CreateMutexW(std::ptr::null(), 0, wide(mutex_name).as_ptr());
-            if !m.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                CloseHandle(m);
-                return Acquire::AlreadyRunning;
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let made = ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(access).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) != 0;
+            let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+            let attributes: *const SECURITY_ATTRIBUTES = if made { &attributes } else { std::ptr::null() };
+            let m = CreateMutexW(attributes, 0, wide(mutex_name).as_ptr());
+            let found = match GetLastError() {
+                ERROR_ALREADY_EXISTS if !m.is_null() => {
+                    CloseHandle(m);
+                    Acquire::AlreadyRunning
+                }
+                ERROR_ACCESS_DENIED if m.is_null() => Acquire::OutOfReach,
+                // Auto-reset event: one SetEvent wakes the waiting thread once.
+                _ => Acquire::First(InstanceGuard { mutex: m, event: CreateEventW(attributes, 0, 0, wide(event_name).as_ptr()) }),
+            };
+            if made {
+                LocalFree(sd);
             }
-            // Auto-reset event: one SetEvent wakes the waiting thread once.
-            let e = CreateEventW(std::ptr::null(), 0, 0, wide(event_name).as_ptr());
-            Acquire::First(InstanceGuard { mutex: m, event: e })
+            found
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn one_that_may_not_be_opened_runs_too() {
+            let name = |what: &str| format!("Local\\puni-test-{what}-{}", std::process::id());
+            let (mutex, event) = (name("m"), name("e"));
+            let Acquire::First(first) = acquire(&mutex, &event) else { panic!("nothing runs yet") };
+            assert!(matches!(acquire(&mutex, &event), Acquire::AlreadyRunning));
+            assert!(signal_existing(&event));
+            drop(first);
+            assert!(!signal_existing(&event));
+            // Nobody may open it: as one of an administrator is for the others.
+            let Acquire::First(first) = acquire_as(&mutex, &event, "D:(D;;GA;;;WD)") else { panic!("nothing runs any more") };
+            assert!(matches!(acquire(&mutex, &event), Acquire::OutOfReach));
+            drop(first);
         }
     }
 
@@ -196,6 +241,8 @@ mod fallback {
         First(InstanceGuard),
         #[allow(dead_code)]
         AlreadyRunning,
+        #[allow(dead_code)]
+        OutOfReach,
     }
     pub fn acquire(_m: &str, _e: &str) -> Acquire {
         Acquire::First(InstanceGuard)

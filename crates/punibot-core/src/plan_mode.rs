@@ -23,7 +23,7 @@ use tokio::sync::watch;
 
 use crate::ask_user::{new_id, record, End, Waiting, PATIENCE};
 use crate::coding::command_risk::Risk;
-use crate::events::{chat_id_from_key, local_session_key, BusEvent};
+use crate::events::{chat_id_of, local_session_key, BusEvent};
 use crate::state::{AppState, WorkspaceScope};
 
 // ----------------------------------------------------------------- the switch
@@ -142,7 +142,7 @@ pub fn set_approval_mode(state: &AppState, session_key: &str, mode: Option<&str>
 
 /// Tells the front end (`plan_mode` event).
 fn publish(state: &AppState, session_key: &str) {
-    let chat = chat_id_from_key(session_key).to_string();
+    let chat = chat_id_of(session_key).to_string();
     let now = modes(state, session_key);
     let payload = json!({ "event": "plan_mode", "chat_id": chat, "on": now.planning, "asking": now.asking });
     let _ = state.events.send(BusEvent { chat_id: Some(chat), payload });

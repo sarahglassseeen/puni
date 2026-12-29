@@ -305,8 +305,10 @@ pub(super) fn parse_qwen(lines: &[Value]) -> Vec<Msg> {
     // of an `@path` command, until the next message.
     let mut command: Option<(String, Option<i64>)> = None;
     let mut at_query: Option<String> = None;
+    let mut clock = super::Clock::default();
     for i in branch(lines) {
         let r = &lines[i];
+        clock.tick(&mut out, r);
         if r.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
         }
@@ -371,6 +373,7 @@ pub(super) fn parse_qwen(lines: &[Value]) -> Vec<Msg> {
             _ => {}
         }
     }
+    clock.done(&mut out);
     out
 }
 
@@ -489,7 +492,9 @@ pub(super) fn parse_gemini(doc: &Value) -> Vec<Msg> {
         return Vec::new();
     }
     let mut out: Vec<Msg> = Vec::new();
+    let mut clock = super::Clock::default();
     for (n, m) in doc.get("messages").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        clock.tick(&mut out, m);
         let content = m.get("content").unwrap_or(&Value::Null);
         match m.get("type").and_then(Value::as_str) {
             Some("user") => {
@@ -520,6 +525,7 @@ pub(super) fn parse_gemini(doc: &Value) -> Vec<Msg> {
             _ => {}
         }
     }
+    clock.done(&mut out);
     out
 }
 

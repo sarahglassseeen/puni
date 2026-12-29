@@ -275,7 +275,9 @@ pub fn parse(lines: &[Value]) -> Vec<Msg> {
     let mut out: Vec<Msg> = Vec::new();
     let mut names: HashMap<String, String> = HashMap::new();
     let mut searches = 0usize;
+    let mut clock = super::Clock::default();
     for v in records(lines) {
+        clock.tick(&mut out, v);
         if kind(v) == "event_msg" {
             let p = v.get("payload").unwrap_or(&Value::Null);
             if kind(p) == "thread_rolled_back" {
@@ -342,6 +344,7 @@ pub fn parse(lines: &[Value]) -> Vec<Msg> {
             _ => {}
         }
     }
+    clock.done(&mut out);
     out
 }
 

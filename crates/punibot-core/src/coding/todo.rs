@@ -22,7 +22,7 @@ pub struct TodoItem {
 pub fn tool_definition() -> Value {
     json!({ "type": "function", "function": {
         "name": "todo_write",
-        "description": "The task list of the current work, seen live by the user. For work of three steps or more, or several tasks: write it first, keep exactly one item in_progress, and mark each one completed as soon as it is done. Every call sends the whole list.",
+        "description": "The task list of the current work, seen live by the user. For work of three steps or more, or several tasks: write it first, keep exactly one item in_progress, and mark each one completed as soon as it is done. Every call sends the whole list. Send it beside other calls, never in a reply of its own: tick the last item off beside the last check, before your final answer.",
         "parameters": {
             "type": "object",
             "properties": {

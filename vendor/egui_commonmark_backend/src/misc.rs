@@ -344,8 +344,11 @@ impl Link {
         let (has_active_match, search_ranges_snapshot): (bool, Vec<Range<usize>>) = (false, vec![]);
 
         let mut layout_job = LayoutJob::default();
+        // PUNI: the app's one text colour (`override_text_color`) would hide that
+        // it is a link, so its colour is said here.
+        let link_color = ui.visuals().hyperlink_color;
         for t in text {
-            t.append_to(
+            t.color(link_color).append_to(
                 &mut layout_job,
                 ui.style(),
                 egui::FontSelection::Default,

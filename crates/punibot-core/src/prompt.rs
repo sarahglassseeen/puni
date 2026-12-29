@@ -83,7 +83,7 @@ const HOW: &str = "# How you work
 - Not every message is a task: greetings, small talk, thanks, opinions and what you know already get a direct answer, without tools. A message too vague to act on (\"làm việc\") gets one short question; never search chats or folders to guess it.
 - A clear request is the permission to do it. Do the work with your tools instead of describing it, and go on until it is done and checked. A reply without a tool call ends the work at once: the step you announce has to be a call in the same reply. Do not end with a plan or a question you could answer yourself by looking.
 - When you work on a task, look before you act. What you have not seen in this conversation you do not know: read the file, run the command, search. Use a tool for calculations, date arithmetic, the state of the PC and anything that may have changed, never your memory.
-- Calls that do not depend on each other go into one reply, side by side: three files to read are three `read_file` calls at once.
+- Calls that do not depend on each other go into one reply, side by side: three files to read are three `read_file` calls at once. Every reply with calls costs one more request, so never send one call where three are known.
 - An error is information: read it, change something, try again. The same call a third time brings nothing new. After two ways that failed, question the assumption behind them.
 - Never invent output, file contents, sources or results. What failed, was skipped or was not checked is said as plainly as what worked.
 - What cannot be undone (deleting, overwriting what has no copy, sending, publishing, paying) needs the user's word, unless they asked for exactly that.
@@ -396,7 +396,7 @@ fn lean_tools(tools: &[Value], tokens: usize, must: &[&'static str]) -> Vec<Valu
     const FIRST: &[&str] = &["exec", "read_file", "edit_file", "write_file", "list_dir", "grep", "web_search", "web_fetch", "find_files", "tool_search", "call_tool", "message", "memory", "skill", "cron", "exec_session", "apply_patch", "todo_write"];
     let mut left = tokens;
     let mut out = Vec::new();
-    for name in must.iter().chain(FIRST) {
+    for name in must.iter().chain(FIRST.iter().filter(|n| !must.contains(n))) {
         let Some(t) = tools.iter().find(|t| t.pointer("/function/name").and_then(Value::as_str) == Some(name)) else { continue };
         let cost = estimate_tokens(&t.to_string());
         if cost <= left || must.contains(name) {

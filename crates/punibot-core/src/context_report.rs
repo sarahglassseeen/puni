@@ -164,6 +164,11 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
         tools.extend([crate::ask_user::tool_definition(), crate::plan_mode::tool_definition()]);
     }
     let guard = crate::rules::Settings::load(&cfg).guard_for(crate::rules::in_app(session_key), Some(std::path::Path::new(&scope.project_path)));
+    // The same tools in front as a turn has them (`agent::begin`).
+    let mut must = crate::agent::in_front(state, session_key, &[]);
+    let mut also = |on: bool, names: &[&'static str]| names.iter().filter(|_| on).for_each(|n| if !must.contains(n) { must.push(n) });
+    also(local && crate::plan_mode::is_on(state, session_key), &["present_plan"]);
+    also(goal.as_ref().is_some_and(crate::goals::Goal::is_active), &["create_goal", "update_goal"]);
     let opts = crate::prompt::Options {
         include_memory: !temporary,
         memory: None,
@@ -174,20 +179,13 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
         mcp: crate::prompt::mcp_note(state).await,
         model: crate::prompt::model_name(&primary),
         lean: None,
-        must: Vec::new(),
+        must: must.clone(),
         rules: guard.as_ref().map(|g| g.prompt()),
         closed: guard.as_ref().and_then(|g| g.closed.clone()),
     };
     let budget = context::input_budget(&primary);
     // The same split as a turn makes (`agent::begin`): what waits behind
     // tool_search is not sent.
-    let mut must: Vec<&str> = Vec::new();
-    if local && crate::plan_mode::is_on(state, session_key) {
-        must.push("present_plan");
-    }
-    if goal.as_ref().is_some_and(crate::goals::Goal::is_active) {
-        must.extend(["create_goal", "update_goal"]);
-    }
     let tools = crate::tools::offer(tools, crate::tools::is_code_project(&scope.project_path), &must, crate::tools::mcp_deferred(state).await).core;
     let crate::prompt::Fixed { parts: segments, tools, tokens } = crate::prompt::fit(&cfg, &scope, opts, tools, budget);
     let system_tokens = estimate_tokens(&crate::prompt::join(&segments));

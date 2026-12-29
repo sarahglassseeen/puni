@@ -781,13 +781,16 @@ impl Channel for Mattermost {
             match shown {
                 Some((_, old)) if &old == chunk => {}
                 Some((id, _)) => {
-                    self.api(Method::PUT, &format!("/posts/{}/patch", urlencoding::encode(&id)), Some(json!({ "message": chunk }))).await?;
+                    let path = format!("/posts/{}/patch", urlencoding::encode(&id));
+                    let change = || self.api(Method::PUT, &path, Some(json!({ "message": chunk })));
+                    // The last change has to arrive, one in between has not.
+                    if done { util::patiently(change).await? } else { change().await? };
                     if let Some(p) = self.streams.lock().unwrap().get_mut(&key).and_then(|p| p.get_mut(i)) {
                         p.1 = chunk.clone();
                     }
                 }
                 None => {
-                    let id = self.create_post(&target.chat_id, chunk, root, &[]).await?;
+                    let id = util::patiently(|| self.create_post(&target.chat_id, chunk, root, &[])).await?;
                     self.streams.lock().unwrap().entry(key.clone()).or_default().push((id, chunk.clone()));
                 }
             }

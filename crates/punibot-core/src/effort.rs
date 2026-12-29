@@ -18,7 +18,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::events::{chat_id_from_key, BusEvent};
+use crate::events::{chat_id_of, BusEvent};
 use crate::state::AppState;
 
 /// The levels a chat can choose, from the least thinking to the most.
@@ -96,7 +96,7 @@ pub fn set(state: &AppState, session_key: &str, effort: Option<&str>) {
             m.insert(KEY.into(), Value::Object(opts));
         }
     });
-    let chat = chat_id_from_key(session_key).to_string();
+    let chat = chat_id_of(session_key).to_string();
     let payload = json!({ "event": "chat_effort", "chat_id": chat, "effort": level });
     let _ = state.events.send(BusEvent { chat_id: Some(chat), payload });
 }

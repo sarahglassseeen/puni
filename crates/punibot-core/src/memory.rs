@@ -914,7 +914,7 @@ fn files_in_prompt(agent_ws: &Path, room: Option<usize>) -> String {
 pub fn tool_definition() -> Value {
     json!({ "type": "function", "function": {
         "name": "memory",
-        "description": "Keep, change or drop what is remembered: short entries that stand in every prompt (user, memory) or the vault, searched on demand. The operations of one call apply together or not at all (in the vault each for itself); without operations user and memory return the whole file.",
+        "description": "Keep, change or drop what is remembered: short entries that stand in every prompt (user, memory) or the vault, searched on demand. The operations of one call apply together or not at all (in the vault each for itself); without operations user and memory return the whole file. Send it beside the calls of the next step, before your final answer, not in a reply of its own.",
         "parameters": {
             "type": "object",
             "properties": {

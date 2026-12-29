@@ -16,6 +16,7 @@ mod icons;
 mod mascot;
 mod mascot_host;
 mod mcp_page;
+mod md_links;
 mod md_tail;
 mod model_menu;
 mod notify;
@@ -106,6 +107,12 @@ fn main() {
     let (mutex_name, event_name) = platform::instance_names(&data_dir);
     let guard = match platform::acquire(&mutex_name, &event_name) {
         platform::Acquire::First(g) => g,
+        platform::Acquire::OutOfReach => {
+            platform::fatal("PUNI đang chạy bằng quyền quản trị. Mở nó từ biểu tượng ở khay hệ thống (góc phải thanh tác vụ), hoặc thoát nó ở đó rồi mở lại.
+
+PUNI is running as administrator. Open it from its icon in the system tray, or quit it there and start it again.");
+            return;
+        }
         platform::Acquire::AlreadyRunning => {
             // A different build (e.g. an older punibot.exe still starting with
             // Windows) holds the data folder: offer to replace it with this one.

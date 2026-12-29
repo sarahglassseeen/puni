@@ -24,6 +24,8 @@ use crate::style;
 struct Form {
     values: HashMap<String, String>,
     enabled: bool,
+    /// The settings it was filled from.
+    from: Map<String, Value>,
 }
 
 #[derive(Default)]
@@ -96,7 +98,7 @@ fn login_view(ui: &mut egui::Ui, t: &Tr, state: &Arc<AppState>, name: &str, step
             LoginStep::AskCode(prompt) => {
                 ui.label(prompt);
                 ui.horizontal(|ui| {
-                    let resp = ui.add(crate::style::line_edit(code).desired_width(200.0));
+                    let resp = ui.add(crate::style::line_edit(code).desired_width(crate::style::fit(ui, 200.0)));
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (ui.button(t.ch_submit).clicked() || enter) && !code.trim().is_empty() {
                         state.channels.login_answer(name, code);
@@ -168,8 +170,32 @@ impl ChannelsPage {
             Form {
                 values: m.fields.iter().map(|f| (f.field.clone(), chs::field_text(&sec, f))).collect(),
                 enabled: sec.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                from: sec,
             }
         })
+    }
+
+    /// A sign-in has stored the keys it was given (`live`): they go into the open
+    /// form too, or "Save and apply" would write its empty fields over them. What
+    /// the user has typed into the other fields stays.
+    fn take_signed_in(&mut self, cfg: &mut Config, m: &ChannelManifest, live: Map<String, Value>) {
+        // (Not what `cfg` says: another save may have taken them in already.)
+        if let Some(form) = self.forms.get_mut(&m.name).filter(|f| f.from != live) {
+            let before = std::mem::replace(&mut form.from, live.clone());
+            for f in &m.fields {
+                let now = chs::field_text(&live, f);
+                if now != chs::field_text(&before, f) {
+                    form.values.insert(f.field.clone(), now);
+                }
+            }
+            let on = |sec: &Map<String, Value>| sec.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            if on(&live) != on(&before) {
+                form.enabled = on(&live);
+            }
+        }
+        if section(cfg, &m.name) != live {
+            cfg.channels.insert(m.name.clone(), Value::Object(live));
+        }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, t: &Tr, rt: &Runtime, state: &Arc<AppState>, cfg: &mut Config) {
@@ -276,6 +302,11 @@ impl ChannelsPage {
         }
 
         let name = m.name.clone();
+        if matches!(state.channels.login_step(&name), Some(channels::LoginStep::Done(_))) {
+            if let Ok(live) = state.config.try_read() {
+                self.take_signed_in(cfg, m, section(&live, &name));
+            }
+        }
         let notes = self.notes.clone();
         let mut refresh = false;
         let mut code_input = std::mem::take(self.codes.entry(name.clone()).or_default());
@@ -307,10 +338,10 @@ impl ChannelsPage {
                             });
                         }
                         "json" => {
-                            ui.add(egui::TextEdit::multiline(v).code_editor().desired_rows(2).desired_width(320.0).hint_text(f.default_text()));
+                            ui.add(egui::TextEdit::multiline(v).code_editor().desired_rows(2).desired_width(crate::style::fit(ui, 320.0)).hint_text(f.default_text()));
                         }
                         kind => {
-                            ui.add(crate::style::line_edit(v).password(kind == "secret").desired_width(320.0).hint_text(f.default_text()));
+                            ui.add(crate::style::line_edit(v).password(kind == "secret").desired_width(crate::style::fit(ui, 320.0)).hint_text(f.default_text()));
                         }
                     }
                     ui.end_row();
@@ -394,5 +425,38 @@ impl ChannelsPage {
         if refresh {
             self.statuses_at = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scanning the code of Feishu, QQ or WeChat stores keys while the form is
+    /// open: saving the form keeps them.
+    #[test]
+    fn saving_the_form_after_a_sign_in_keeps_the_keys() {
+        punibot_channels::register_all();
+        let m = chs::all_channel_manifests().into_iter().find(|m| m.name == "feishu").expect("feishu");
+        let field = |name: &str| m.fields.iter().find(|f| f.field == name).unwrap_or_else(|| panic!("{name}: {:?}", m.fields.iter().map(|f| &f.field).collect::<Vec<_>>()));
+        let (id, secret) = (field("appId"), field("appSecret"));
+        let other = m.fields.iter().find(|f| f.kind == "text" && f.field != "appId" || f.kind == "string" && f.field != "appId").unwrap_or(secret);
+        let mut cfg = Config::default();
+        let mut page = ChannelsPage::default();
+        page.form_for(&cfg, &m).values.insert("typed".into(), "mine".into());
+        let mut live = Map::new();
+        live.insert("appId".into(), json!("cli_1"));
+        live.insert("appSecret".into(), json!("s3cret"));
+        live.insert("hidden".into(), json!(true));
+        // Another section was saved meanwhile, and `cfg` knows them already.
+        cfg.channels.insert("feishu".into(), Value::Object(live.clone()));
+        page.take_signed_in(&mut cfg, &m, live.clone());
+        let form = page.form_for(&cfg, &m);
+        assert_eq!((form.values[&id.field].as_str(), form.values[&secret.field].as_str(), form.values["typed"].as_str()), ("cli_1", "s3cret", "mine"));
+        assert_eq!(section(&cfg, "feishu"), live);
+        // Once only: what is typed from now on is not taken away again.
+        page.form_for(&cfg, &m).values.insert(other.field.clone(), "typed later".into());
+        page.take_signed_in(&mut cfg, &m, live);
+        assert_eq!(page.form_for(&cfg, &m).values[&other.field], "typed later");
     }
 }

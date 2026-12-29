@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, Key, RichText, Stroke};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use punibot_core::commands::{self, UserInput};
 use punibot_core::goals::Goal;
-use punibot_core::events::{chat_id_from_key, local_session_key, AgentEvent, BusEvent, LOCAL_SESSION_PREFIX};
+use punibot_core::events::{chat_id_of, local_session_key, AgentEvent, BusEvent, LOCAL_SESSION_PREFIX};
 use punibot_core::plan_mode;
 use punibot_core::runtime::Runtime;
 use punibot_core::session_search::{fold, Hit, Passage};
@@ -442,8 +442,7 @@ impl RunClock {
 }
 
 /// The chats a turn runs in, and how long each has worked (for "12 s" next to
-/// Thinking). Turns of channel chats run under the whole key; here they stand
-/// by the chat id the list of chats has.
+/// Thinking), by the id their events carry.
 #[derive(Default)]
 struct Running(HashMap<String, RunClock>);
 
@@ -453,11 +452,11 @@ impl Running {
     }
 
     fn begins(&mut self, id: &str) {
-        self.0.entry(chat_id_from_key(id).to_string()).or_insert_with(RunClock::new);
+        self.0.entry(id.to_string()).or_insert_with(RunClock::new);
     }
 
     fn ends(&mut self, id: &str) {
-        self.0.remove(chat_id_from_key(id));
+        self.0.remove(id);
     }
 
     /// The turns there are now ([`sessions::running`]): not what the list of
@@ -811,7 +810,7 @@ impl PunibotApp {
         self.chat.older = more > 0;
         events.drain(..more);
         self.chat.thread = if events.is_empty() && self.chat.external {
-            Thread::from_messages(&self.rt.block_on(sessions::messages(&self.state, &self.chat.key)))
+            Thread::from_messages(&self.rt.block_on(sessions::messages(&self.state, &self.chat.key)), self.live.get(&self.chat.chat_id))
         } else {
             Thread::at_work(&events, self.live.get(&self.chat.chat_id), sessions::queued(&self.state, &self.chat.chat_id))
         };
@@ -1424,6 +1423,8 @@ impl PunibotApp {
                         crate::fonts::ensure_for(&self.ctx, text);
                     }
                     match &parsed {
+                        // (A channel's chat is only looked at here: nothing to steer.)
+                        AgentEvent::GoalState { .. } | AgentEvent::PlanMode { .. } | AgentEvent::ChatEffort { .. } if self.chat.external => {}
                         AgentEvent::GoalState { goal } => self.chat.goal = serde_json::from_value(goal.clone()).ok(),
                         AgentEvent::PlanMode { on, asking } => self.chat.modes = plan_mode::Modes { planning: *on, asking: *asking },
                         AgentEvent::ChatEffort { effort } => self.chat.effort = effort.clone(),
@@ -3110,7 +3111,7 @@ impl PunibotApp {
             .iter()
             .enumerate()
             .filter_map(|(i, it)| match it {
-                Item::User { text, .. } => Some((i, text.lines().next().unwrap_or("").chars().take(60).collect())),
+                Item::User { text, .. } => Some((i, sessions::short_name(text.lines().next().unwrap_or(""), 60))),
                 _ => None,
             })
             .collect();
@@ -4824,7 +4825,7 @@ fn draw_item(
                 // Voice tags such as [laughs] are for the voice, not the screen; files get a card.
                 let (body, files) = crate::thread::split_attachments(text);
                 if !body.trim().is_empty() {
-                    CommonMarkViewer::new().show(ui, cache, &punibot_core::tts::strip_audio_tags(&body));
+                    CommonMarkViewer::new().show(ui, cache, &crate::md_links::with_links(&punibot_core::tts::strip_audio_tags(&body)));
                 }
                 for f in &files {
                     attachment_card(ui, f, t);
@@ -5094,7 +5095,7 @@ fn draw_item(
                         ui.style_mut().text_styles.insert(egui::TextStyle::Heading, egui::FontId::new(17.5, style::sb()));
                         ui.spacing_mut().item_spacing.y = 8.0;
                         ui.spacing_mut().interact_size.y = 22.0;
-                        CommonMarkViewer::new().show(ui, cache, &plan.plan);
+                        CommonMarkViewer::new().show(ui, cache, &crate::md_links::with_links(&plan.plan));
                     });
                 });
                 if !remarks.is_empty() {
@@ -5147,7 +5148,7 @@ fn draw_item(
                             ui.style_mut().text_styles.insert(egui::TextStyle::Heading, egui::FontId::new(15.5, style::sb()));
                             ui.spacing_mut().item_spacing.y = 5.5;
                             ui.spacing_mut().interact_size.y = 20.0;
-                            CommonMarkViewer::new().show(ui, cache, text);
+                            CommonMarkViewer::new().show(ui, cache, &crate::md_links::with_links(text));
                         });
                     });
                 });
@@ -5576,7 +5577,7 @@ impl eframe::App for PunibotApp {
                 } else {
                     self.page = None;
                     self.middle_scroll.cancel();
-                    self.open_chat_id(punibot_core::events::chat_id_from_key(&key));
+                    self.open_chat_id(chat_id_of(&key));
                 }
             }
             if let Some(cmd) = send_to_chat {
@@ -5775,9 +5776,9 @@ mod tests {
         assert!(!running.contains("temporary") && running.contains("another"));
         running.are(&ids(&[]));
         assert!(running.0.is_empty());
-        // A chat of a channel: its turn has the whole key, its row the part behind it.
+        // Two channels may have a chat 77 each.
         running.begins("telegram:77");
-        assert!(running.contains("77"));
+        assert!(running.contains("telegram:77") && !running.contains("discord:77"));
         running.ends("telegram:77");
         assert!(running.0.is_empty());
     }

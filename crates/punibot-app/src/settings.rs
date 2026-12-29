@@ -709,7 +709,10 @@ impl SettingsWindow {
             (Tab::Api, Icon::LAPTOP, t.api_tab),
         ];
         let full = ui.available_rect_before_wrap();
-        let nav_w = 224.0;
+        // A small window or large text: the list keeps its icons only (the words
+        // come up under the mouse), so that the section has room.
+        let narrow = full.width() < 224.0 + 32.0 + 440.0;
+        let nav_w = if narrow { 36.0 } else { 224.0 };
         let nav_rect = egui::Rect::from_min_size(full.min, egui::vec2(nav_w, full.height()));
         let content_rect = egui::Rect::from_min_max(egui::pos2(full.left() + nav_w + 32.0, full.top()), full.max);
         // The section list sits straight on the canvas (no panel of its own:
@@ -719,17 +722,22 @@ impl SettingsWindow {
         let island_running = punibot_core::island::is_running();
         ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                ui.label(crate::style::strong(t.settings, 15.0).color(p.fg));
-            });
-            ui.add_space(8.0);
+            if !narrow {
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(crate::style::strong(t.settings, 15.0).color(p.fg));
+                });
+                ui.add_space(8.0);
+            }
+            let row = |ui: &mut egui::Ui, icon: Icon, label: &str, active: bool| {
+                if narrow { crate::style::nav_row(ui, icon, "", active).on_hover_text(label) } else { crate::style::nav_row(ui, icon, label, active) }
+            };
             // Room for the scroll bar once the island adds its sections to the list.
-            ui.spacing_mut().scroll.floating_allocated_width = 8.0;
+            ui.spacing_mut().scroll.floating_allocated_width = if narrow { 0.0 } else { 8.0 };
             egui::ScrollArea::vertical().id_salt("settings-nav").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (tab, icon, label) in tabs {
-                    if crate::style::nav_row(ui, icon, label, self.tab == tab).clicked() {
+                    if row(ui, icon, label, self.tab == tab).clicked() {
                         if tab == Tab::Providers && self.tab != Tab::Providers {
                             self.model_lists.lock().unwrap().retain(|_, l| matches!(l, ModelList::Ready(_)));
                         }
@@ -738,17 +746,21 @@ impl SettingsWindow {
                 }
                 // The island's own settings, one row per section it reports.
                 if island_tabs.is_empty() || !island_running {
-                    if crate::style::nav_row(ui, Icon::SPARKLES, t.island_nav, self.tab == Tab::Island).clicked() {
+                    if row(ui, Icon::SPARKLES, t.island_nav, self.tab == Tab::Island).clicked() {
                         self.tab = Tab::Island;
                     }
                 } else {
-                    crate::style::caption(ui, t.island_nav);
+                    if narrow {
+                        ui.add_space(8.0);
+                    } else {
+                        crate::style::caption(ui, t.island_nav);
+                    }
                     for (i, it) in island_tabs.iter().enumerate() {
                         if i > 0 && !it.group.is_empty() {
                             ui.add_space(6.0);
                         }
                         let active = self.tab == Tab::Island && self.island_tab == it.id;
-                        if crate::style::nav_row(ui, island_icon(&it.icon), &it.label, active).clicked() {
+                        if row(ui, island_icon(&it.icon), &it.label, active).clicked() {
                             self.tab = Tab::Island;
                             self.island_tab = it.id.clone();
                         }
@@ -1060,16 +1072,17 @@ impl SettingsWindow {
             ui.label(RichText::new(t.mascot_help).small().weak());
         });
 
-        crate::style::section(ui, t.island_nav, None, None, |_| {}, |ui| {
+        crate::style::section(ui, t.startup_section, None, None, |_| {}, |ui| {
             let mut autostart = platform::autostart_enabled();
             if crate::style::toggle_row(ui, &mut autostart, t.autostart).changed() {
                 let _ = platform::set_autostart(autostart);
                 out.autostart_changed = true;
             }
             ui.label(RichText::new(t.autostart_help).small().weak());
+        });
 
+        crate::style::section(ui, t.island_nav, None, None, |_| {}, |ui| {
             // The Dynamic Island: applied at once (like autostart), non-blocking check.
-            ui.add_space(8.0);
             let live_on = state
                 .config
                 .try_read()
@@ -1116,8 +1129,8 @@ impl SettingsWindow {
 
         crate::style::section(ui, t.default_workspace, None, None, |_| {}, |ui| {
             let d = &mut self.cfg.agents.defaults;
-            ui.horizontal(|ui| {
-                ui.add(crate::style::line_edit(&mut d.project_folder).hint_text(d.workspace.clone()).desired_width(360.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(crate::style::line_edit(&mut d.project_folder).hint_text(d.workspace.clone()).desired_width(crate::style::fit(ui, 360.0)));
                 if ui.button(t.choose_folder).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         d.project_folder = punibot_core::workspaces::clean_win_path(&dir);
@@ -1131,7 +1144,7 @@ impl SettingsWindow {
 
             ui.add_space(10.0);
             ui.label(RichText::new(t.proxy).family(crate::style::sb()));
-            ui.add(crate::style::line_edit(&mut self.proxy).hint_text("http://127.0.0.1:7890 · socks5://…").desired_width(360.0));
+            ui.add(crate::style::line_edit(&mut self.proxy).hint_text("http://127.0.0.1:7890 · socks5://…").desired_width(crate::style::fit(ui, 360.0)));
             ui.label(RichText::new(t.proxy_help).small().weak());
 
             ui.add_space(10.0);
@@ -1259,7 +1272,7 @@ impl SettingsWindow {
             let mut main = punibot_core::config::main_model(&self.cfg);
             crate::style::field_row(ui, t.main_model, |ui| {
                 let label = main.as_deref().and_then(label_of).unwrap_or_else(|| self.cfg.agents.defaults.model.clone());
-                crate::style::combo("main-model").selected_text(label).width(300.0).height(380.0).show_ui(ui, |ui| {
+                crate::style::combo("main-model").selected_text(label).width((ui.available_width() * 0.62).min(300.0)).height(380.0).show_ui(ui, |ui| {
                     for c in &choices {
                         crate::style::menu_value(ui, &mut main, Some(c.name.clone()), format!("{} · {}", c.short(), punibot_core::config::provider_label(&c.provider)));
                     }
@@ -1272,7 +1285,7 @@ impl SettingsWindow {
             let d = &mut self.cfg.agents.defaults;
             crate::style::field_row(ui, t.utility_model, |ui| {
                 let label = label_of(&d.utility_model).unwrap_or_else(|| t.utility_model_same.to_string());
-                crate::style::combo("utility-model").selected_text(label).width(300.0).height(380.0).show_ui(ui, |ui| {
+                crate::style::combo("utility-model").selected_text(label).width((ui.available_width() * 0.62).min(300.0)).height(380.0).show_ui(ui, |ui| {
                     crate::style::menu_value(ui, &mut d.utility_model, String::new(), t.utility_model_same);
                     for c in &choices {
                         crate::style::menu_value(ui, &mut d.utility_model, c.name.clone(), format!("{} · {}", c.short(), punibot_core::config::provider_label(&c.provider)));
@@ -1459,15 +1472,15 @@ impl SettingsWindow {
             ui.add_space(10.0);
             egui::Grid::new("api-server").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                 ui.label(t.api_host);
-                ui.add(crate::style::line_edit(&mut self.api.host).hint_text("127.0.0.1").desired_width(200.0));
+                ui.add(crate::style::line_edit(&mut self.api.host).hint_text("127.0.0.1").desired_width(crate::style::fit(ui, 200.0)));
                 ui.end_row();
                 ui.label(t.api_port);
                 ui.add(crate::style::line_edit(&mut self.api_port).hint_text("4981").desired_width(90.0));
                 ui.end_row();
                 for (label, hint, value) in [(t.api_key_label, t.api_key_hint, &mut self.api.api_key), (t.api_admin_key, t.api_admin_hint, &mut self.api.admin_key)] {
                     ui.label(label);
-                    ui.horizontal(|ui| {
-                        ui.add(crate::style::line_edit(value).password(true).hint_text(hint).desired_width(300.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(crate::style::line_edit(value).password(true).hint_text(hint).desired_width(crate::style::fit(ui, 300.0)));
                         if crate::style::pill_with(ui, Some(Icon::KEY), t.api_generate, true, false).clicked() {
                             *value = punibot_core::gemini_api::new_key();
                         }
@@ -1478,7 +1491,7 @@ impl SettingsWindow {
                     ui.end_row();
                 }
                 ui.label(t.api_rate);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add(egui::DragValue::new(&mut self.api.rate_limit).range(0..=100_000));
                     ui.label(RichText::new(t.api_rate_hint).size(12.5).color(p.muted_fg));
                 });
@@ -1509,7 +1522,7 @@ impl SettingsWindow {
                     ui.label(RichText::new(name).family(crate::style::sb()));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(&url).monospace().size(12.5));
                             if crate::style::icon_button(ui, Icon::COPY, t.api_copy).clicked() {
                                 ui.ctx().copy_text(url.clone());
@@ -1528,8 +1541,8 @@ impl SettingsWindow {
         let p = *crate::style::palette(ui);
         egui::Grid::new("prov-gemini-web").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             ui.label(t.gw_cookie);
-            ui.horizontal(|ui| {
-                ui.add(crate::style::line_edit(&mut edit.key).password(true).hint_text("__Secure-1PSID=…; __Secure-1PSIDTS=…").desired_width(280.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(crate::style::line_edit(&mut edit.key).password(true).hint_text("__Secure-1PSID=…; __Secure-1PSIDTS=…").desired_width(crate::style::fit(ui, 280.0)));
                 if crate::style::pill_with(ui, Some(crate::icons::Icon::IMPORT), t.gw_import, true, false).on_hover_text(t.gw_import_help).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter(t.gw_import_filter, &["txt", "json", "cookies", "log"]).add_filter("*", &["*"]).pick_file() {
                         edit.import = Some(match std::fs::read(&path) {
@@ -1542,7 +1555,7 @@ impl SettingsWindow {
             ui.end_row();
             ui.label(t.gw_account);
             let mut slot = edit.extra.get("authUser").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-            if ui.add(crate::style::line_edit(&mut slot).hint_text(t.gw_account_hint).desired_width(200.0)).changed() {
+            if ui.add(crate::style::line_edit(&mut slot).hint_text(t.gw_account_hint).desired_width(crate::style::fit(ui, 200.0))).changed() {
                 let slot = slot.trim().to_string();
                 if slot.is_empty() {
                     edit.extra.remove("authUser");
@@ -1574,19 +1587,19 @@ impl SettingsWindow {
         egui::Grid::new(("prov", name)).num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             if !local || spec.is_some_and(|s| !s.env_key.is_empty()) {
                 ui.label(if bedrock { t.bedrock_key } else { t.api_key });
-                ui.add(crate::style::line_edit(&mut edit.key).password(true).desired_width(320.0));
+                ui.add(crate::style::line_edit(&mut edit.key).password(true).desired_width(crate::style::fit(ui, 320.0)));
                 ui.end_row();
             }
             ui.label(t.api_base);
             let hint = spec.map(|s| s.default_api_base).filter(|b| !b.is_empty()).unwrap_or(t.api_base_hint);
-            ui.add(crate::style::line_edit(&mut edit.base).hint_text(hint).desired_width(320.0));
+            ui.add(crate::style::line_edit(&mut edit.base).hint_text(hint).desired_width(crate::style::fit(ui, 320.0)));
             ui.end_row();
             if bedrock {
                 ui.label(t.region);
-                ui.add(crate::style::line_edit(&mut edit.region).hint_text("us-east-1").desired_width(160.0));
+                ui.add(crate::style::line_edit(&mut edit.region).hint_text("us-east-1").desired_width(crate::style::fit(ui, 160.0)));
                 ui.end_row();
                 ui.label(t.aws_profile);
-                ui.add(crate::style::line_edit(&mut edit.profile).hint_text("default").desired_width(160.0));
+                ui.add(crate::style::line_edit(&mut edit.profile).hint_text("default").desired_width(crate::style::fit(ui, 160.0)));
                 ui.end_row();
             }
         });
@@ -1622,7 +1635,7 @@ impl SettingsWindow {
                     ("extraBody", &mut edit.body, "{\"top_p\": 0.9}"),
                 ] {
                     ui.label(label);
-                    ui.add(egui::TextEdit::multiline(value).code_editor().hint_text(hint).desired_rows(2).desired_width(320.0));
+                    ui.add(egui::TextEdit::multiline(value).code_editor().hint_text(hint).desired_rows(2).desired_width(crate::style::fit(ui, 320.0)));
                     ui.end_row();
                 }
             });
@@ -1770,7 +1783,7 @@ impl SettingsWindow {
         ui.add_space(6.0);
         crate::style::section(ui, t.add_endpoint, None, None, |_| {}, |ui| {
             ui.horizontal(|ui| {
-                ui.add(crate::style::line_edit(&mut self.new_endpoint).hint_text(t.endpoint_name).desired_width(220.0));
+                ui.add(crate::style::line_edit(&mut self.new_endpoint).hint_text(t.endpoint_name).desired_width(crate::style::fit(ui, 220.0)));
                 let name = punibot_core::registry::normalize_name(&self.new_endpoint).replace(' ', "_");
                 let valid = !name.is_empty() && find_provider_spec(&name).is_none() && !self.providers.contains_key(&name) && name != "auto";
                 if ui.add_enabled(valid, egui::Button::new(t.add)).clicked() {

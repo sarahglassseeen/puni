@@ -492,17 +492,18 @@ impl CrewPage {
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    icons::show(ui, icon, 15.0, if is_err { p.danger } else { p.ok });
-                    ui.add(
-                        egui::Label::new(RichText::new(text).size(12.5).color(fg))
-                            .wrap()
-                            .selectable(true),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if style::icon_button(ui, Icon::X, t.close).clicked() {
-                            self.msg = None;
-                        }
+                // The button first: a text that wraps takes all the room there is.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if style::icon_button(ui, Icon::X, t.close).clicked() {
+                        self.msg = None;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        icons::show(ui, icon, 15.0, if is_err { p.danger } else { p.ok });
+                        ui.add(
+                            egui::Label::new(RichText::new(text).size(12.5).color(fg))
+                                .wrap()
+                                .selectable(true),
+                        );
                     });
                 });
             });
@@ -1724,7 +1725,7 @@ impl CrewPage {
                                 })
                                 .unwrap_or_default();
                             style::combo("crew-cli")
-                                .width(300.0)
+                                .width(style::fit(ui, 300.0))
                                 .selected_text(current_label)
                                 .show_ui(ui, |ui| {
                                     for (idx, (id, label)) in crew::CREW_CLIS.iter().enumerate() {
@@ -1751,12 +1752,12 @@ impl CrewPage {
                             ui.add(
                                 style::line_edit(&mut self.launch_name)
                                     .hint_text(t.name_hint)
-                                    .desired_width(300.0),
+                                    .desired_width(style::fit(ui, 300.0)),
                             );
                             ui.end_row();
 
                             ui.label(RichText::new(t.workdir_label).size(13.0).color(p.muted_fg));
-                            let wd_w = (ui.available_width() - 8.0).clamp(200.0, 480.0);
+                            let wd_w = style::fit(ui, 480.0);
                             ui.add(
                                 style::line_edit(&mut self.launch_workdir)
                                     .hint_text(t.workdir_hint)
@@ -1768,16 +1769,16 @@ impl CrewPage {
                             ui.add(
                                 style::line_edit(&mut self.launch_worktree)
                                     .hint_text(t.worktree_hint)
-                                    .desired_width(300.0),
+                                    .desired_width(style::fit(ui, 300.0)),
                             );
                             ui.end_row();
 
                             ui.label(RichText::new(t.node_label).size(13.0).color(p.muted_fg));
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.add(
                                     style::line_edit(&mut self.launch_node)
                                         .hint_text(t.node_hint)
-                                        .desired_width(220.0),
+                                        .desired_width(style::fit(ui, 220.0)),
                                 );
                                 if !self.nodes.is_empty() {
                                     let sel = if self.launch_node.trim().is_empty() {
@@ -2027,8 +2028,8 @@ impl CrewPage {
                     });
 
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let input_w = (ui.available_width() - 290.0).max(160.0);
+                ui.horizontal_wrapped(|ui| {
+                    let input_w = (ui.available_width() - 290.0).max(style::fit(ui, 200.0));
                     let resp = ui.add_enabled(
                         !self.sending,
                         style::line_edit(&mut self.input_text)
@@ -2186,16 +2187,17 @@ impl CrewPage {
                             ui.add(
                                 style::line_edit(&mut self.node_ssh)
                                     .hint_text(t.ssh_args_hint)
-                                    .desired_width(340.0),
+                                    .desired_width(style::fit(ui, 340.0)),
                             );
                             let ready = !self.node_ssh.trim().is_empty() && !self.action_busy;
-                            ui.add_enabled_ui(ready, |ui| {
-                                if style::primary_button(ui, Some(Icon::PLUS), t.add_node_btn)
-                                    .clicked()
-                                {
-                                    pending.push(PendingAction::AddNode);
-                                }
-                            });
+                            // (The last of the row. In a ui of its own it would not
+                            // wrap below the field.)
+                            if !ready {
+                                ui.disable();
+                            }
+                            if style::primary_button(ui, Some(Icon::PLUS), t.add_node_btn).clicked() {
+                                pending.push(PendingAction::AddNode);
+                            }
                         });
                     });
             });

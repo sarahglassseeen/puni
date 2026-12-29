@@ -3,12 +3,13 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use crate::events::{chat_id_from_key, local_session_key, LOCAL_SESSION_PREFIX};
+use crate::events::{chat_id_from_key, chat_id_of, local_session_key};
 use crate::state::{AppState, TemporaryChat, WorkspaceScope};
 
 #[derive(Debug, Clone)]
 pub struct SessionSummary {
     pub key: String,
+    /// The id its events carry ([`chat_id_of`]).
     pub chat_id: String,
     pub title: String,
     pub preview: String,
@@ -27,10 +28,36 @@ impl SessionSummary {
         }
         let p = self.preview.trim();
         if !p.is_empty() {
-            return p.chars().take(48).collect();
+            return short_name(p, 48);
         }
         say!("New chat", "Chat mới")
     }
+}
+
+/// The beginning of `text` in one line, at most `most` characters: cut between
+/// two words and with "…" when something is missing.
+pub fn short_name(text: &str, most: usize) -> String {
+    let mut line = String::new();
+    let mut n = 0;
+    // (No further than needed: the text may be a whole document.)
+    for w in text.split_whitespace() {
+        n += w.chars().count() + usize::from(!line.is_empty());
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.extend(w.chars().take(most + 1));
+        if n > most {
+            break;
+        }
+    }
+    if n <= most {
+        return line;
+    }
+    let head: String = line.chars().take(most.saturating_sub(1)).collect();
+    // The next letter tells whether the last word is whole.
+    let whole = line[head.len()..].starts_with(' ');
+    let cut = if whole { head.as_str() } else { head.rfind(' ').filter(|i| head[..*i].chars().count() > most / 2).map_or(head.as_str(), |i| &head[..i]) };
+    format!("{}…", cut.trim_end_matches([',', ';', ':', '-', '.', ' ']))
 }
 
 /// Sessions from every source (local chats and external channels), pinned first,
@@ -43,13 +70,12 @@ pub async fn list(state: &AppState, archived: bool) -> Vec<SessionSummary> {
     let mut out: Vec<SessionSummary> = rows
         .into_iter()
         .map(|r| {
-            let chat_id = chat_id_from_key(&r.key).to_string();
+            let chat_id = chat_id_of(&r.key).to_string();
             let activity_ms = r.conversation_activity_ms.unwrap_or_else(|| {
                 chrono::DateTime::parse_from_rfc3339(&r.updated_at).map(|d| d.timestamp_millis()).unwrap_or(0)
             });
             SessionSummary {
-                // Turns of channel chats run under the whole key.
-                running: active.contains_key(&chat_id) || active.contains_key(&r.key),
+                running: active.contains_key(&chat_id),
                 project_path: r
                     .workspace_scope
                     .as_ref()
@@ -74,7 +100,7 @@ pub async fn list(state: &AppState, archived: bool) -> Vec<SessionSummary> {
 /// that stand in no list: temporary and archived ones, and a new one whose row
 /// is not written yet.
 pub async fn running(state: &AppState) -> std::collections::HashSet<String> {
-    state.active_turns.read().await.keys().map(|id| chat_id_from_key(id).to_string()).collect()
+    state.active_turns.read().await.keys().cloned().collect()
 }
 
 /// Creates a chat id. The session row is written when the first message is sent.
@@ -155,10 +181,8 @@ pub async fn set_pinned(state: &AppState, key: &str, pinned: bool) {
 }
 
 pub async fn delete(state: &AppState, key: &str) {
-    let chat_id = chat_id_from_key(key);
-    // Turns of channel chats run under the whole key.
-    let runs_as = if key.starts_with(LOCAL_SESSION_PREFIX) { chat_id } else { key };
-    crate::commands::end_conversation(state, runs_as, key, Duration::ZERO).await;
+    let chat_id = chat_id_of(key);
+    crate::commands::end_conversation(state, chat_id, key, Duration::ZERO).await;
     state.draft_scopes.write().await.remove(chat_id);
     let _ = state.db.lock().unwrap().delete_session(key);
     state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
@@ -335,7 +359,7 @@ pub async fn truncate_from(state: &AppState, key: &str, created_at_ms: i64, text
     // Held to the end, so that no turn begins in between: work that goes on
     // would write behind what was cut off.
     let turns = state.active_turns.read().await;
-    if turns.contains_key(chat_id_from_key(key)) {
+    if turns.contains_key(chat_id_of(key)) {
         return Truncated::Busy;
     }
     let changed_goal = {
@@ -358,7 +382,7 @@ pub async fn truncate_from(state: &AppState, key: &str, created_at_ms: i64, text
     // Nor does anybody wait for a build one of them has started.
     crate::commands::forget_work_since(state, key, created_at_ms).await;
     if changed_goal {
-        crate::goals::publish(state, chat_id_from_key(key), goal(state, key).as_ref()).await;
+        crate::goals::publish(state, chat_id_of(key), goal(state, key).as_ref()).await;
     }
     Truncated::Done
 }
@@ -381,6 +405,23 @@ pub fn model_preset(state: &AppState, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_end_between_words() {
+        use super::short_name;
+        assert_eq!(short_name("Sửa  lỗi\nđăng nhập", 60), "Sửa lỗi đăng nhập");
+        let long = "sửa 14 lỗi còn lại cũng như làm sao tối ưu được không tiêu tốn requests đi nhé";
+        assert_eq!(short_name(long, 60), "sửa 14 lỗi còn lại cũng như làm sao tối ưu được không tiêu…");
+        for most in 5..90 {
+            let name = short_name(long, most);
+            assert!(name.chars().count() <= most, "{most}: {name}");
+            let part = name.trim_end_matches('…');
+            assert!(long.starts_with(part) && (most < 12 || long[part.len()..].starts_with(' ') || part == long), "{most}: {name}");
+        }
+        // One endless word is cut where the room ends.
+        assert_eq!(short_name(&"x".repeat(500), 10), format!("{}…", "x".repeat(9)));
+        assert_eq!(short_name("", 10), "");
+    }
+
     use super::*;
     use crate::ask_user::tests::state_with_chat;
     use crate::tools::file_state::{self, Known};
@@ -399,9 +440,9 @@ mod tests {
             state.active_turns.write().await.insert(id.clone(), crate::state::ActiveTurn { turn_id: "t".into(), started_at: 0.0, cancel });
         }
         let listed: Vec<(String, bool)> = list(&state, false).await.into_iter().map(|s| (s.chat_id, s.running)).collect();
-        assert_eq!(listed, [("77".to_string(), true)], "a chat of a channel runs under its whole key");
+        assert_eq!(listed, [("telegram:77".to_string(), true)], "a chat of a channel runs under its whole key");
         let mut at_work: Vec<String> = running(&state).await.into_iter().collect();
-        let mut expected = vec![archived, temporary, fresh.clone(), "77".to_string()];
+        let mut expected = vec![archived, temporary, fresh.clone(), "telegram:77".to_string()];
         at_work.sort();
         expected.sort();
         assert_eq!(at_work, expected);
