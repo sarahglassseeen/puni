@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "punibot"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "chrono",
  "daozai",
@@ -3480,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-channels"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -3503,7 +3503,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-core"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-mascot"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "image",
  "serde",
@@ -3546,7 +3546,7 @@ dependencies = [
 
 [[package]]
 name = "punibot-pet"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "eframe 0.31.1",
  "log",
