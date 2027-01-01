@@ -1291,9 +1291,11 @@ impl eframe::App for Shell {
                 Cmd::Notify(title,body,sound)=>{
                     #[cfg(windows)] {
                         if sound==app::NotificationSound::Health {crate::tray::play_health_sound();}
-                        if let Some(tray)=&self.tray {
-                            tray.notify(App::notification_title(&title),App::notification_body(&title,&body).as_ref(),sound==app::NotificationSound::System);
-                        }
+                        let (title,body)=(App::notification_title(&title),App::notification_body(&title,&body));
+                        let sound=sound==app::NotificationSound::System;
+                        if let Some(tray)=&self.tray {tray.notify(title,&body,sound);}
+                        // Inside PUNI there is no tray icon here to show it on: PUNI shows it.
+                        else {crate::punibot_host::notify(title,&body,sound);}
                     }
                 },
                 cmd @ (Cmd::RequestNotifications|Cmd::RequestQqNotifications)=>{
@@ -1715,7 +1717,8 @@ mod open_path_tests {
 /// Daozai's entry point (its own exe calls this; so does PUNI's island mode).
 pub fn main() -> std::process::ExitCode {
     #[cfg(all(windows, feature = "sdk-js"))]
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--codex-task-hook") {
+    // (`PUNI.exe island --codex-task-hook` inside PUNI.)
+    if std::env::args_os().skip(1).take(2).any(|arg| arg == "--codex-task-hook") {
         crate::sdk_spike::codex_tasks::run_hook();
         return std::process::ExitCode::SUCCESS;
     }

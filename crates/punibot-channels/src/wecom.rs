@@ -9,7 +9,8 @@
 //! - `aibot_msg_callback` / `aibot_event_callback` bring messages and events,
 //! - `aibot_respond_msg` (with the message's `req_id`) replies, as a stream
 //!   that is updated in place (`stream.id`, `finish`), so answers stream,
-//! - `aibot_send_msg` sends on our own initiative (cron, `message` tool),
+//! - `aibot_send_msg` sends on our own initiative (cron, `message` tool), and
+//!   whatever comes later than WeCom takes replies to a message (24 hours),
 //! - `aibot_respond_welcome_msg` answers `enter_chat` with `welcomeMessage`,
 //! - attachments are uploaded in chunks (`aibot_upload_media_*`); received
 //!   files are AES-256-CBC encrypted with the message's `aeskey`.
@@ -26,7 +27,7 @@ use std::time::Duration;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use punibot_core::channels::text::split_message;
-use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target};
+use punibot_core::channels::{async_trait, too_large, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -37,11 +38,16 @@ use crate::util;
 const WS_URL: &str = "wss://openws.work.weixin.qq.com";
 const HEARTBEAT: Duration = Duration::from_secs(30);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same for a message that goes once more, because no answer came the first time.
+const ANSWER_AGAIN: Duration = Duration::from_secs(30);
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
 /// A stream's content is limited to 20480 bytes: at most 3 bytes a character.
 const MAX_STREAM_CHARS: usize = 6000;
 const UPLOAD_CHUNK: usize = 512 * 1024;
 const SEEN_MAX: usize = 1000;
+/// WeCom takes replies for 24 hours after a message; a little less, so that a
+/// long answer does not run over the end.
+const REPLY_WINDOW_MS: i64 = 23 * 3600 * 1000;
 
 pub struct Factory;
 
@@ -101,6 +107,20 @@ pub struct WeCom {
     seen: Mutex<VecDeque<String>>,
     /// Streams being shown: relay stream id → (WeCom stream id, last text).
     streams: Mutex<HashMap<String, (String, String)>>,
+    called: Mutex<Called>,
+    chats: util::InOrder,
+}
+
+/// What messages to the bot in groups begin with: its name, as far as that is
+/// known ([`heard`]).
+#[derive(Default)]
+struct Called {
+    words: Vec<String>,
+    /// Two messages have gone apart behind these words, or a command stood there.
+    /// Until then they may be the name with the beginning of a sentence.
+    sure: bool,
+    /// The message heard last.
+    last: String,
 }
 
 enum End {
@@ -144,7 +164,16 @@ async fn next_json(socket: &mut ws::Ws) -> Result<Value, String> {
 
 impl WeCom {
     fn new(ctx: ChannelContext, cfg: Settings) -> Self {
-        Self { ctx, cfg, link: Mutex::default(), pending: Mutex::default(), seen: Mutex::default(), streams: Mutex::default() }
+        Self {
+            ctx,
+            cfg,
+            link: Mutex::default(),
+            pending: Mutex::default(),
+            seen: Mutex::default(),
+            streams: Mutex::default(),
+            called: Mutex::default(),
+            chats: util::InOrder::default(),
+        }
     }
 
     /// Connect and subscribe.
@@ -221,9 +250,7 @@ impl WeCom {
                         Err(e) => return End::Retry(e),
                     };
                     match f.get("cmd").and_then(Value::as_str) {
-                        Some("aibot_msg_callback") => {
-                            tokio::spawn(self.clone().on_message(f));
-                        }
+                        Some("aibot_msg_callback") => self.dispatch(&f),
                         Some("aibot_event_callback") => {
                             if str_at(&f, "/body/event/eventtype") == "disconnected_event" {
                                 return End::Retry("WeCom moved the bot to another connection (is punibot running twice with this bot?)".into());
@@ -263,14 +290,22 @@ impl WeCom {
 
     /// Send a command and wait for its answer.
     async fn request(&self, cmd: &str, rid: &str, body: Value) -> Result<Value, SendError> {
+        // (A piece of a file is on its way for longer than a line of text.)
+        let time = if cmd == "aibot_upload_media_chunk" { util::time_for(UPLOAD_CHUNK as u64) } else { ANSWER_TIMEOUT };
+        self.request_within(time, cmd, rid, body).await
+    }
+
+    async fn request_within(&self, time: Duration, cmd: &str, rid: &str, body: Value) -> Result<Value, SendError> {
         let link = self.link.lock().unwrap().clone().ok_or_else(|| SendError::retry("WeCom is not connected"))?;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().entry(rid.to_string()).or_default().push_back(tx);
         if link.send(frame(cmd, rid, Some(body)).to_string()).is_err() {
             return Err(SendError::retry("WeCom is not connected"));
         }
-        let answer = match tokio::time::timeout(ANSWER_TIMEOUT, rx).await {
+        let answer = match tokio::time::timeout(time, rx).await {
             Ok(Ok(a)) => a,
+            // It was handed over: what people are to read may be there.
+            _ if matches!(cmd, "aibot_respond_msg" | "aibot_send_msg") => return Err(util::unknown("WeCom")),
             Ok(Err(_)) => return Err(SendError::retry("the WeCom connection dropped")),
             Err(_) => return Err(SendError::retry(format!("WeCom did not answer {cmd}"))),
         };
@@ -283,21 +318,68 @@ impl WeCom {
         }
     }
 
+    /// Sends what is to stay in the chat. When no answer comes nobody knows whether it
+    /// is there: then it goes once more, with more time, since an answer that is lost
+    /// is worse than one that stands there twice. But not a third time, and as what it
+    /// was: WeCom knows a stream by its id, and a late word about the first try counts
+    /// for the second as well.
+    async fn post(&self, cmd: &str, rid: &str, body: Value) -> Result<(), SendError> {
+        let mut sent = self.request(cmd, rid, body.clone()).await;
+        if sent.as_ref().is_err_and(util::is_unknown) {
+            // (After a break the line is back in a moment.)
+            for _ in 0..20 {
+                if self.link.lock().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            sent = self.request_within(ANSWER_AGAIN, cmd, rid, body).await;
+        }
+        sent.map(|_| ())
+    }
+
     async fn reply_stream(&self, req_id: &str, stream_id: &str, content: &str, finish: bool) -> Result<(), SendError> {
         let body = json!({ "msgtype": "stream", "stream": { "id": stream_id, "finish": finish, "content": content } });
+        if finish {
+            return self.post("aibot_respond_msg", req_id, body).await;
+        }
         self.request("aibot_respond_msg", req_id, body).await.map(|_| ())
     }
 
     /// Send on our own initiative (no message to reply to).
     async fn send_msg(&self, chat_id: &str, mut body: Value) -> Result<(), SendError> {
         body["chatid"] = json!(chat_id);
-        self.request("aibot_send_msg", &new_req_id("aibot_send_msg"), body).await.map(|_| ())
+        self.post("aibot_send_msg", &new_req_id("aibot_send_msg"), body).await
     }
 
-    async fn on_message(self: Arc<Self>, f: Value) {
-        let req_id = str_at(&f, "/headers/req_id").to_string();
+    /// Finishes a reply to `req_id`, or writes a message of our own where there
+    /// is nothing to reply to or WeCom does not take the reply: it is too late for
+    /// one, or the stream has been open too long. What it refuses for another
+    /// reason it refuses there as well.
+    async fn say(&self, target: &Target, req_id: Option<&str>, stream_id: &str, part: &str) -> Result<(), SendError> {
+        if let Some(r) = req_id {
+            match self.reply_stream(r, stream_id, part, true).await {
+                Err(e) if !e.retryable && !util::is_unknown(&e) => eprintln!("wecom: {e}; sending a message of our own"),
+                r => return r,
+            }
+        }
+        self.send_msg(&target.chat_id, json!({ "msgtype": "markdown", "markdown": { "content": part } })).await
+    }
+
+    /// Each chat gets its messages in the order they come in.
+    fn dispatch(self: &Arc<Self>, f: &Value) {
         let Some(m) = f.get("body").and_then(parse_message) else { return };
-        let meta = json!({ "req_id": req_id, "chattype": m.chat_type });
+        let meta = json!({ "req_id": str_at(f, "/headers/req_id"), "chattype": m.chat_type, "at": chrono::Utc::now().timestamp_millis() });
+        let mut words = m.parts.iter().find_map(|p| if let Part::Text(t) = p { Some(t.clone()) } else { None }).unwrap_or_default();
+        if m.chat_type == "group" {
+            // (Only a look: what the bot is called it learns from those who may write.)
+            words = command_in(&words, &self.called.lock().unwrap()).unwrap_or(words);
+        }
+        let chat = m.chat_id.clone();
+        self.chats.run(&chat, &words, |place| self.clone().on_message(m, meta, place));
+    }
+
+    async fn on_message(self: Arc<Self>, m: Received, meta: Value, place: util::Place) {
         let ch: Arc<dyn Channel> = self.clone();
         if !self.ctx.is_allowed(&m.sender) {
             // Strangers in a 1:1 chat get a pairing code; in groups they are ignored.
@@ -321,6 +403,10 @@ impl WeCom {
         let mut media = Vec::new();
         for part in m.parts {
             match part {
+                Part::Text(t) if m.chat_type == "group" && lines.is_empty() => {
+                    let command = command_of(&mut self.called.lock().unwrap(), &t);
+                    lines.push(command.unwrap_or(t));
+                }
                 Part::Text(t) => lines.push(t),
                 Part::Media { url, aes_key, kind, name, failed } => match self.download(&url, &aes_key, kind, name.as_deref()).await {
                     Ok(p) => {
@@ -349,6 +435,10 @@ impl WeCom {
             authorized: Some(true),
             ..Default::default()
         };
+        // (WeCom brings only messages of a group that mention the bot.)
+        if util::calls_off(&self.ctx, &*self, &msg, &place).await || !place.goes_on() {
+            return;
+        }
         self.ctx.receive(ch, msg).await;
     }
 
@@ -393,11 +483,23 @@ impl WeCom {
 
     /// Upload a file in chunks; returns (media type, media id).
     async fn upload(&self, path: &Path) -> Result<(String, String), SendError> {
-        let data = std::fs::read(path).map_err(|e| SendError::fatal(format!("cannot read {}: {e}", path.display())))?;
-        if data.is_empty() {
-            return Err(SendError::fatal("empty file"));
-        }
+        let meta = std::fs::metadata(path).map_err(|e| SendError::fatal(format!("cannot be read: {e}")))?;
         let kind = media_kind(path);
+        // (WeCom's documentation, December 2026.)
+        let (most, place) = match kind {
+            "image" => (10u64, "WeCom (for a picture)"),
+            "video" => (10, "WeCom (for a video)"),
+            "voice" => (2, "WeCom (for a voice message)"),
+            _ => (20, "WeCom"),
+        };
+        if !meta.is_file() {
+            return Err(SendError::fatal("it is not a file"));
+        } else if meta.len() < 5 {
+            return Err(SendError::fatal("it is empty, or nearly so, and WeCom takes no file of less than 5 bytes"));
+        } else if meta.len() > most << 20 {
+            return Err(SendError::fatal(too_large(most << 20, place)));
+        }
+        let data = std::fs::read(path).map_err(|e| SendError::fatal(format!("cannot be read: {e}")))?;
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
         let chunks: Vec<&[u8]> = data.chunks(UPLOAD_CHUNK).collect();
         let init = json!({ "type": kind, "filename": name, "total_size": data.len(), "total_chunks": chunks.len(), "md5": md5_hex(&data) });
@@ -418,6 +520,15 @@ impl WeCom {
         }
         let kind = Some(str_at(&done, "/body/type")).filter(|t| !t.is_empty()).unwrap_or(kind);
         Ok((kind.to_string(), media_id))
+    }
+
+    async fn send_file(&self, chat_id: &str, req_id: Option<&str>, path: &Path) -> Result<(), SendError> {
+        let (kind, media_id) = self.upload(path).await?;
+        let body = json!({ "msgtype": kind, kind.as_str(): { "media_id": media_id } });
+        match req_id {
+            Some(r) => self.post("aibot_respond_msg", r, body).await,
+            None => self.send_msg(chat_id, body).await,
+        }
     }
 }
 
@@ -449,42 +560,24 @@ impl Channel for WeCom {
     async fn send(&self, msg: &Outbound) -> Result<(), SendError> {
         let chat_id = msg.target.chat_id.as_str();
         // Reply to the message when there is one, else send proactively.
-        let req_id = msg.target.meta_str("req_id").filter(|_| !msg.proactive);
+        let req_id = open_reply(&msg.target).filter(|_| !msg.proactive);
         let mut text = msg.text.trim().to_string();
         for row in &msg.buttons {
             text.push_str(&format!("\n{}", row.iter().map(|b| format!("[{b}]")).collect::<Vec<_>>().join(" ")));
         }
+        let mut parts = util::Parts::new();
         for p in &msg.media {
-            if !p.is_file() {
-                eprintln!("wecom: media file not found: {}", p.display());
-                continue;
-            }
-            let (kind, media_id) = match self.upload(p).await {
-                Ok(u) => u,
-                Err(e) => {
-                    eprintln!("wecom: media upload failed for {}: {e}", p.display());
-                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    text.push_str(&format!("\n[file upload failed: {name}]"));
-                    continue;
-                }
-            };
-            let body = json!({ "msgtype": kind, kind.as_str(): { "media_id": media_id } });
-            match req_id {
-                Some(r) => self.request("aibot_respond_msg", r, body).await.map(|_| ())?,
-                None => self.send_msg(chat_id, body).await?,
-            }
+            while parts.file(p, self.send_file(chat_id, req_id, p).await).await {}
         }
         let text = text.trim();
         if text.is_empty() {
-            return Ok(());
+            return parts.end();
         }
         for part in split_message(text, MAX_STREAM_CHARS, false) {
-            match req_id {
-                Some(r) => self.reply_stream(r, &new_req_id("stream"), &part, true).await?,
-                None => self.send_msg(chat_id, json!({ "msgtype": "markdown", "markdown": { "content": part } })).await?,
-            }
+            let stream = new_req_id("stream");
+            while parts.piece(&part, self.say(&msg.target, req_id, &stream, &part).await).await? {}
         }
-        Ok(())
+        parts.end()
     }
 
     fn streaming(&self) -> bool {
@@ -492,7 +585,7 @@ impl Channel for WeCom {
     }
 
     async fn stream_update(&self, target: &Target, stream_id: &str, text: &str, done: bool) -> Result<(), SendError> {
-        let Some(req_id) = target.meta_str("req_id") else {
+        let Some(req_id) = open_reply(target) else {
             if done {
                 let mut out = Outbound::text(target.clone(), text, OutKind::Answer);
                 out.proactive = true;
@@ -511,11 +604,12 @@ impl Channel for WeCom {
             return self.reply_stream(req_id, &id, &shown, false).await;
         }
         let id = self.streams.lock().unwrap().remove(stream_id).map(|s| s.0).unwrap_or_else(|| new_req_id("stream"));
+        let mut parts = util::Parts::new();
         for (i, part) in split_message(text, MAX_STREAM_CHARS, false).iter().enumerate() {
             let sid = if i == 0 { id.clone() } else { new_req_id("stream") };
-            self.reply_stream(req_id, &sid, part, true).await?;
+            while parts.piece(part, self.say(target, Some(req_id), &sid, part).await).await? {}
         }
-        Ok(())
+        parts.end()
     }
 
     async fn stream_discard(&self, target: &Target, stream_id: &str) {
@@ -529,6 +623,13 @@ impl Channel for WeCom {
 
 // ---------------------------------------------------------------------------
 // Protocol helpers
+
+/// The message a reply can go to: WeCom takes none any more once it is a day
+/// old. (Where nothing says when it came, an older PUNI has stored it.)
+fn open_reply(target: &Target) -> Option<&str> {
+    let at = target.meta.get("at").and_then(Value::as_i64)?;
+    target.meta_str("req_id").filter(|_| chrono::Utc::now().timestamp_millis() - at < REPLY_WINDOW_MS)
+}
 
 fn subscribe_result(answer: &Value) -> Result<(), End> {
     match answer.get("errcode").and_then(Value::as_i64).unwrap_or(0) {
@@ -611,6 +712,71 @@ fn parse_message(body: &Value) -> Option<Received> {
         other => parts.push(Part::Text(placeholder(other))),
     }
     Some(Received { msg_id, sender, chat_id, chat_type, parts })
+}
+
+/// The command a message in a group is, and what the message says about the name of
+/// the bot.
+fn command_of(called: &mut Called, text: &str) -> Option<String> {
+    let command = command_in(text, called);
+    heard(called, text);
+    // What stood in front of a command is the whole name. In a group where people
+    // send nothing but commands no message goes on behind it to show that, and
+    // `/goal …` would stay talk for good.
+    called.sure |= command.is_some() && text.trim_start().starts_with('@');
+    command
+}
+
+/// What stands beside the mention of the bot in a group, where that is a command:
+/// `@PUNI /stop`, `/goal … @PUNI`. WeCom writes the mention into the text and never
+/// says what the bot is called. A name of one word is clear, and so is one with a
+/// blank behind it that nobody types; one with blanks of its own is known from the
+/// messages before (`called`). In `@PUNI what does /stop do` the words are no name,
+/// and nothing is taken off, however often it is asked.
+fn command_in(text: &str, called: &Called) -> Option<String> {
+    let text = text.trim();
+    let is_name = |s: &str| {
+        let words: Vec<&str> = s.split_whitespace().collect();
+        words.iter().all(|w| w.starts_with('@')) || words.len() <= called.words.len() && words.iter().zip(&called.words).all(|(w, c)| w == c)
+    };
+    let behind_blank = |i: usize| text[..i].ends_with(char::is_whitespace);
+    if text.starts_with('@') {
+        let (slash, _) = text.match_indices('/').find(|(i, _)| behind_blank(*i))?;
+        let (name, command) = (text[..slash].trim_end(), &text[slash..]);
+        let special = |s: &str| s.contains(['\u{2005}', '\u{a0}']);
+        let marked = special(&text[name.len()..slash]) && !special(name);
+        // Until two messages have shown where a name of several words ends, only a
+        // command by itself is taken for one: the other message went on behind the
+        // name, or it is this very one, which has not worked the first time.
+        let mut words = name.split_whitespace();
+        let bare = !command.contains(char::is_whitespace);
+        let clear = called.sure || words.all(|w| w.starts_with('@')) || bare && (text == called.last || name.split_whitespace().count() < called.words.len());
+        return (is_name(name) && clear || marked).then(|| command.to_string());
+    }
+    let (at, _) = text.match_indices('@').rfind(|(i, _)| behind_blank(*i)).filter(|_| text.starts_with('/'))?;
+    let name = &text[at..];
+    // Somebody else may be mentioned as well: `/goal @PUNI ask @An`.
+    let the_bot = match called.words.first() {
+        Some(first) => name.split_whitespace().next() == Some(first.as_str()),
+        None => !text[..at].match_indices('@').any(|(i, _)| behind_blank(i)),
+    };
+    (the_bot && is_name(name)).then(|| text[..at].trim_end().to_string())
+}
+
+/// Learns from a message in a group what the bot is called: each one has to
+/// mention it, so what they all begin with is its name.
+fn heard(called: &mut Called, text: &str) {
+    let words: Vec<String> = text.split_whitespace().take_while(|w| !w.starts_with('/')).take(8).map(str::to_string).collect();
+    if !words.first().is_some_and(|w| w.starts_with('@')) {
+        return;
+    }
+    let same = called.words.iter().zip(&words).take_while(|(a, b)| a == b).count();
+    if same == 0 {
+        *called = Called { words, ..Default::default() };
+    } else {
+        called.sure |= words != called.words;
+        called.words.truncate(same);
+    }
+    called.last = text.trim().to_string();
 }
 
 /// The WeCom media type for an upload.
@@ -770,6 +936,121 @@ mod tests {
         assert_eq!(mixed.parts[2], Part::Text("[file]".into()));
         assert_eq!(parse_message(&json!({ "msgtype": "video" })).unwrap().parts, vec![Part::Text("[video]".into())]);
         assert!(parse_message(&json!("x")).is_none());
+    }
+
+    #[test]
+    fn a_mention_beside_a_command_is_taken_off() {
+        let known = |text: &str| Called { words: text.split_whitespace().map(str::to_string).collect(), sure: false, last: text.into() };
+        for (text, called, command) in [
+            ("@PUNI /stop", "", Some("/stop")),
+            ("@PUNI\u{2005}/stop", "", Some("/stop")),
+            ("@PUNI\u{a0}/stop", "", Some("/stop")),
+            (" @PUNI\n/goal dọn thư mục /tmp, hỏi an@x.vn ", "", Some("/goal dọn thư mục /tmp, hỏi an@x.vn")),
+            ("@小 助手\u{2005} /new", "", Some("/new")),
+            ("@An @PUNI /help", "", Some("/help")),
+            // A name with plain blanks is known from the messages before.
+            ("@My Robot /stop", "@My Robot hello there", Some("/stop")),
+            ("@My Robot /stop", "", None),
+            // Behind the words.
+            ("/stop @PUNI", "", Some("/stop")),
+            ("/goal gửi thư cho an@x.vn @PUNI\u{2005}", "", Some("/goal gửi thư cho an@x.vn")),
+            ("/goal hỏi @An @PUNI", "@PUNI", Some("/goal hỏi @An")),
+            ("/goal dọn ổ D @My Robot", "@My Robot", Some("/goal dọn ổ D")),
+            ("/goal @PUNI hỏi @An", "@PUNI", None),
+            ("/goal @PUNI hỏi @An", "", None),
+            ("/goal gửi thư cho an@x.vn", "", None),
+            // Only words, whatever stands in them.
+            ("@PUNI lệnh /stop làm gì?", "@PUNI", None),
+            ("@PUNI xin chào", "", None),
+            ("hỏi @PUNI /stop là gì", "@PUNI", None),
+            ("mail an@x.vn", "", None),
+            ("/stop", "", None),
+            ("@", "", None),
+        ] {
+            assert_eq!(command_in(text, &known(called)).as_deref(), command, "{text:?}");
+        }
+        let mut called = Called::default();
+        for (text, name) in [("chào @X", ""), ("@My Robot hello there", "@My Robot hello there"), ("@My Robot /stop", "@My Robot"), ("@My Robot hi", "@My Robot"), ("@An @My Robot hi", "@An @My Robot hi"), ("@My Robot ok", "@My Robot ok")] {
+            heard(&mut called, text);
+            assert_eq!(called.words.join(" "), name, "{text}");
+        }
+    }
+
+    /// Each message of a group in turn, from PUNI's start on, and what is done.
+    #[test]
+    fn a_question_asked_again_is_no_command() {
+        let (stop, goal) = (Some("/stop"), Some("/goal dọn ổ D"));
+        for talk in [
+            vec![("@PUNI what does /new do?", None), ("@PUNI what does /new do?", None), ("@PUNI what does /goal do?", None), ("@PUNI /stop", stop), ("@PUNI /goal dọn ổ D", goal)],
+            vec![("@PUNI giải thích /new", None), ("@PUNI giải thích /stop", None), ("@PUNI chào", None), ("@PUNI giải thích /stop", None), ("@PUNI giải thích /stop", None)],
+            // A name with blanks: a command works at the second try at the latest,
+            // and with words behind it once another one has, or a message has come.
+            vec![("@My Robot /stop", None), ("@My Robot /stop", stop), ("@My Robot chào", None), ("@My Robot /goal dọn ổ D", goal)],
+            vec![("@My Robot chào bạn", None), ("@My Robot /stop", stop), ("@My Robot /goal dọn ổ D", goal)],
+            // Nothing but commands, from the first message on.
+            vec![("@Trợ lý PUNI /goal dọn ổ D", None), ("@Trợ lý PUNI /stop", None), ("@Trợ lý PUNI /stop", stop), ("@Trợ lý PUNI /goal dọn ổ D", goal), ("@Trợ lý PUNI giải thích /stop", None), ("@Trợ lý PUNI /goal dọn ổ D", goal)],
+            // A command behind a name of one word lets no question pass for another.
+            vec![("@PUNI /stop", stop), ("@PUNI what does /goal do?", None), ("@PUNI what does /goal do?", None), ("@PUNI giải thích /stop", None), ("@PUNI giải thích /stop", None), ("@PUNI /goal dọn ổ D", goal)],
+        ] {
+            let mut called = Called::default();
+            for (text, command) in talk {
+                assert_eq!(command_of(&mut called, text).as_deref(), command, "{text}");
+            }
+        }
+    }
+
+    /// No answer comes, or the line breaks: the message goes once more as what it was,
+    /// so that a stream stands there once, and then it is told that nobody knows.
+    #[tokio::test(start_paused = true)]
+    async fn what_may_be_there_goes_once_more() {
+        punibot_core::island::set_lang("en");
+        let root = std::env::temp_dir().join(format!("wecom-lost-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = punibot_core::config::Config::default();
+        let state = punibot_core::state::AppState::new(cfg.clone(), punibot_core::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let settings = Settings { bot_id: "B1".into(), secret: "s".into(), ws_url: String::new(), welcome: String::new(), streaming: true };
+        let bot = Arc::new(WeCom::new(ChannelContext::new(state, "wecom", Default::default(), &cfg), settings));
+        let meta = json!({ "req_id": "r1", "at": chrono::Utc::now().timestamp_millis() });
+        let mut msg = Outbound::text(Target { chat_id: "alice".into(), meta }, "Xong rồi nhé", OutKind::Answer);
+        // How many times WeCom says nothing, whether the line breaks then, and what it
+        // says to a reply after that.
+        for (silent, breaks, code) in [(1, false, 0), (1, true, 0), (9, false, 0), (1, false, 846608)] {
+            for own in [false, true] {
+                msg.proactive = own;
+                let (tx, mut out) = mpsc::unbounded_channel::<String>();
+                *bot.link.lock().unwrap() = Some(tx.clone());
+                let frames = Arc::new(Mutex::new(Vec::<Value>::new()));
+                let (line, got) = (bot.clone(), frames.clone());
+                let wecom = tokio::spawn(async move {
+                    while let Some(f) = out.recv().await {
+                        let f: Value = serde_json::from_str(&f).unwrap();
+                        got.lock().unwrap().push(f.clone());
+                        if got.lock().unwrap().len() > silent {
+                            let code = if f["cmd"] == "aibot_respond_msg" { code } else { 0 };
+                            line.resolve(str_at(&f, "/headers/req_id"), json!({ "errcode": code }));
+                        } else if breaks {
+                            *line.link.lock().unwrap() = None;
+                            line.pending.lock().unwrap().clear();
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            *line.link.lock().unwrap() = Some(tx.clone());
+                        }
+                    }
+                });
+                let sent = punibot_core::channels::send_with_retry(&cfg, bot.as_ref(), &msg).await;
+                wecom.abort();
+                let frames = frames.lock().unwrap().clone();
+                let case = format!("{silent} {breaks} {code} {own}: {sent:?} {frames:?}");
+                assert!(frames.len() >= 2 && frames[0] == frames[1], "{case}");
+                assert_eq!(frames[0]["cmd"], if own { "aibot_send_msg" } else { "aibot_respond_msg" }, "{case}");
+                // (A reply that is refused then may not be there either.)
+                assert_eq!(frames.len(), if code != 0 && !own { 3 } else { 2 }, "{case}");
+                assert_eq!(sent.map_err(|e| e.may_be_there()), if silent == 9 { Err(true) } else { Ok(()) }, "{case}");
+            }
+        }
+        // Nothing was handed over: that can be tried again.
+        *bot.link.lock().unwrap() = None;
+        assert!(bot.send(&msg).await.unwrap_err().retryable);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

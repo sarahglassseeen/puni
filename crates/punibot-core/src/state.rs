@@ -276,7 +276,7 @@ mod tests {
         let (own, chosen) = (home.to_string_lossy().to_string(), project.to_string_lossy().to_string());
         let mut cfg = Config::default();
         cfg.agents.defaults.workspace = own.clone();
-        let hourly = crate::cron_jobs::CronScheduleSpec { kind: "every".into(), at_ms: None, every_ms: Some(3_600_000), expr: None, tz: None };
+        let hourly = crate::cron_jobs::CronScheduleSpec { kind: "every".into(), at_ms: None, every_ms: Some(3_600_000), expr: None, tz: None, both_days: false };
         crate::cron_jobs::add_job(&cfg, "Thư".into(), "xem thư".into(), hourly, None, false).unwrap();
         let before = WorkspaceScope::from_default(&cfg);
         assert_eq!(before.project_path, own, "nothing was chosen");

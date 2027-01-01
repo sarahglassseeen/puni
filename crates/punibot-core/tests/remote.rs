@@ -539,6 +539,7 @@ async fn a_loaded_chat_says_up_to_which_event_it_was_read() {
     assert!(at >= last, "{at} < {last}");
     assert_eq!(read["live_stream"]["text"], "w1 w2 w3 w4 w5 ");
     assert_eq!(read["running"], true);
+    assert_eq!(read["older"], false, "all of the chat is in it");
     // What comes later has a higher number, so it is laid over what was read.
     say(json!({ "event": "delta", "stream_id": "s1", "text": "w6" })).await;
     let next = next_where(&mut ws, |v| is_event(v, &chat, "delta") && v["payload"]["text"] == "w6").await;

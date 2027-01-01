@@ -13,12 +13,14 @@ pub enum Error {
     Auth(String),
     /// A 5xx reply or a missing feature: retrying will not help.
     Fatal(String),
+    /// The server has the whole mail, but did not say whether it takes it.
+    Unknown(String),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Temp(e) | Error::Fatal(e) => f.write_str(e),
+            Error::Temp(e) | Error::Fatal(e) | Error::Unknown(e) => f.write_str(e),
             Error::Auth(e) => write!(f, "SMTP login failed: {e}"),
         }
     }
@@ -187,7 +189,10 @@ impl Smtp {
         let mut body = dot_stuff(data);
         body.extend_from_slice(b".\r\n");
         self.c.write(&body).await?;
-        let (code, text) = self.reply().await?;
+        // Servers look through a mail before they take it, which can take minutes
+        // (RFC 5321, 4.5.3.2.6). Sent again because of that it would come twice.
+        self.c.patience = std::time::Duration::from_secs(300);
+        let (code, text) = self.reply().await.map_err(|e| Error::Unknown(e.to_string()))?;
         if code != 250 {
             return Err(classify(code, &format!("message refused: {code} {text}")));
         }

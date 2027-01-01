@@ -344,14 +344,25 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
     })
 }
 
-/// A version's id: the time to the millisecond, never the same twice, so that
-/// ids sort in the order of the changes.
+/// A version's id: what the clock shows, to the millisecond, for the user to
+/// read. The order of the changes is that of [`made_at`].
 fn version_id() -> (String, chrono::DateTime<chrono::Local>) {
     static LAST: Mutex<i64> = Mutex::new(0);
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
     *last = Utc::now().timestamp_millis().max(*last + 1);
     let at = chrono::DateTime::from_timestamp_millis(*last).unwrap_or_default().with_timezone(&chrono::Local);
     (format!("{}-{}", at.format("%Y%m%d-%H%M%S%3f"), &uuid::Uuid::new_v4().simple().to_string()[..4]), at)
+}
+
+/// When a version was made. Its id cannot tell: where the PC has moved west, or
+/// the clocks went back, a later change has an earlier time in it.
+fn made_at(id: &str, created_at: &str) -> i64 {
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(created_at) {
+        return at.timestamp_millis();
+    }
+    // (Its `version.json` cannot be read.)
+    let shown = id.get(..15).and_then(|t| chrono::NaiveDateTime::parse_from_str(t, "%Y%m%d-%H%M%S").ok());
+    shown.and_then(|t| t.and_local_timezone(chrono::Local).earliest()).map_or(0, |t| t.timestamp_millis())
 }
 
 impl MemoryStore {
@@ -441,7 +452,7 @@ impl MemoryStore {
                 }
             })
             .collect();
-        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out.sort_by_cached_key(|v| std::cmp::Reverse((made_at(&v.id, &v.created_at), v.id.clone())));
         out
     }
 
@@ -964,9 +975,10 @@ static FAILED: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// Failures in one answer after which the model is told to leave it.
 const PATIENCE: u32 = 3;
 
-/// The `memory` tool. `turn` is the turn it is called in (or the chat). Returns
-/// the answer, and whether something was changed: a call may also only look.
-pub fn tool(workspace: &Path, turn: &str, args: &Value) -> Result<(String, bool), String> {
+/// The `memory` tool. `chat` is where it is called (an entry of the vault keeps
+/// that), `turn` the answer it is called in. Returns what to tell the model, and
+/// whether something was changed: a call may also only look.
+pub fn tool(workspace: &Path, chat: &str, turn: &str, args: &Value) -> Result<(String, bool), String> {
     let fail = |text: String| {
         if count_failure(turn) > PATIENCE {
             Err("Error: memory could not be changed, again. Leave it as it is and go on with your answer to the user; it can be saved another time.".to_string())
@@ -981,7 +993,7 @@ pub fn tool(workspace: &Path, turn: &str, args: &Value) -> Result<(String, bool)
         .and_then(Value::as_str)
         .is_some_and(vault::is_vault_target)
     {
-        return match vault::tool(workspace, turn, args) {
+        return match vault::tool(workspace, chat, args) {
             Ok(out) => {
                 FAILED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(t, _)| t != turn);
                 Ok(out)
@@ -1161,13 +1173,13 @@ mod tests {
     }
 
     fn tool(workspace: &Path, turn: &str, args: &Value) -> Result<String, String> {
-        super::tool(workspace, turn, args).map(|(text, _)| text)
+        super::tool(workspace, "", turn, args).map(|(text, _)| text)
     }
 
     #[test]
     fn the_tool_tells_a_change_from_a_look() {
         let w = ws();
-        let changed = |args: Value| super::tool(&w.0, &turn(), &args).unwrap().1;
+        let changed = |args: Value| super::tool(&w.0, "", &turn(), &args).unwrap().1;
         assert!(changed(json!({ "target": "user", "operations": [{ "action": "add", "content": "Thích trà" }] })));
         assert!(!changed(json!({ "target": "user" })));
         let deal = json!({ "target": "vault", "action": "archive", "topic": "hợp đồng", "content": "Hợp đồng ABC giá 12 triệu" });
@@ -1340,6 +1352,35 @@ mod tests {
         assert_eq!(store.undo().unwrap(), None);
         // Nothing is gone for good.
         assert!(store.list_versions().iter().any(|v| v.memory_chars > 20));
+    }
+
+    /// A laptop flew from Vietnam to Europe: the newest change had the earliest
+    /// time in its name, and `/memory undo` took back the one before it.
+    #[test]
+    fn undo_goes_by_the_time_that_passed_not_by_the_clock_on_the_wall() {
+        let w = ws();
+        let store = MemoryStore::new(&w.0);
+        store.apply(&[add(Target::Memory, "right, before the journey")], true, "chat").unwrap();
+        // As it is named on a PC whose zone is six hours further east.
+        let first = store.list_versions().remove(0);
+        let made = chrono::DateTime::parse_from_rfc3339(&first.created_at).unwrap();
+        let there = made.with_timezone(&chrono::FixedOffset::east_opt((made.offset().local_minus_utc() + 6 * 3600).min(14 * 3600)).unwrap());
+        let id = format!("{}-{}", there.format("%Y%m%d-%H%M%S%3f"), &first.id[first.id.len() - 4..]);
+        let versions = w.0.join("memory").join(".versions");
+        fs::rename(versions.join(&first.id), versions.join(&id)).unwrap();
+        let mut meta: Value = serde_json::from_str(&fs::read_to_string(versions.join(&id).join("version.json")).unwrap()).unwrap();
+        (meta["id"], meta["created_at"]) = (json!(id), json!(there.to_rfc3339()));
+        fs::write(versions.join(&id).join("version.json"), meta.to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.apply(&[add(Target::Memory, "wrong, after it")], true, "chat").unwrap();
+        assert_eq!(store.list_versions()[1].id, id);
+        assert_eq!(store.undo().unwrap().unwrap().gone, ["- wrong, after it"]);
+        assert!(get(&w, Target::Memory).contains("right, before the journey"));
+        // The one before it comes next, as ever.
+        assert!(store.undo().unwrap().unwrap().gone.contains(&"- right, before the journey".to_string()));
+        // Without its note a version still stands where its name says.
+        assert!(made_at("20251202-101500-cd34", "") > made_at("20251201-101500123-ab12", "?") && made_at("20251201-101500-ab12", "") > 0);
+        assert_eq!(made_at("mine", ""), 0);
     }
 
     #[test]

@@ -347,6 +347,32 @@ pub(super) fn without_bad(text: &str, bad: &dyn Fn(&str) -> bool) -> String {
     out.trim().to_string()
 }
 
+/// `text` without the lines `bad` finds fault with only among the others: that "- Giảm
+/// 25% cho mẫu cũ" is an offer the rest of the answer tells, by what it sells. `None`:
+/// no such line is found, or without it the text is no better.
+pub(super) fn without_bad_lines(text: &str, bad: &dyn Fn(&str) -> bool) -> Option<String> {
+    /// Each of them is looked at in the whole answer, so not too many.
+    const MOST: usize = 20;
+    const SHARE: [char; 2] = ['%', '％'];
+    fn words(line: &str) -> &str {
+        line[text::item_mark(line).map_or(0, str::len)..].trim()
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    // As it stands, and the others without their figures.
+    let alone = |i: &usize| bad(&lines.iter().enumerate().map(|(k, l)| if k == *i { l.to_string() } else { l.replace(SHARE, " ") }).collect::<Vec<_>>().join("\n"));
+    let shares: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].contains(SHARE)).collect();
+    if shares.len() > MOST {
+        return None;
+    }
+    let found: Vec<usize> = shares.into_iter().filter(alone).collect();
+    let without = |gone: &[usize]| {
+        let gone: Vec<&str> = gone.iter().map(|i| words(lines[*i])).collect();
+        let hit = |t: &str| t.split('\n').map(words).any(|t| t.contains(SHARE) && gone.iter().any(|g| *g == t || sentences(g).into_iter().any(|r| g[r].trim() == t)));
+        Some(without_bad(text, &hit)).filter(|t| !bad(t))
+    };
+    found.iter().find_map(|i| without(&[*i])).or_else(|| without(&found))
+}
+
 /// A paragraph without its bad sentences and those that hang on them. A
 /// sentence is looked at with the one before it too: "Bên em đang giảm giá ạ.
 /// Mức cao nhất là 30%."

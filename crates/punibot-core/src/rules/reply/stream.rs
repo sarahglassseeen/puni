@@ -6,6 +6,7 @@ use super::super::checks::{At, Check};
 use super::super::text::{self, comparable, occurrences, one_word, Edges, Part, Reader, Tidy, Wanted};
 use super::super::Rule;
 use super::language::Judge;
+use crate::tools::redact;
 use super::percent::Offers;
 use super::{held, opening, without_secrets, Asked, Spot, CONCISE};
 
@@ -100,6 +101,39 @@ impl Plan {
 /// How much of an answer tells its language.
 const BEGINNING: usize = 160;
 
+fn is_fence(line: &str) -> bool {
+    line.trim_start().starts_with("```")
+}
+
+/// Stands for the marker of a private key that was shown some lines above.
+const MARKER: &str = "-----BEGIN PRIVATE KEY-----\n";
+
+/// `text` without the lines of a private key, wherever they stand in it.
+fn without_key_lines(text: &str) -> String {
+    let (mut out, mut key): (Vec<String>, Vec<&str>) = (Vec::new(), Vec::new());
+    for line in text.split('\n') {
+        if redact::key_text(line) {
+            key.push(line);
+            continue;
+        }
+        if !key.is_empty() {
+            out.push(without_secrets(MARKER, &std::mem::take(&mut key).join("\n")));
+        }
+        out.push(line.to_string());
+    }
+    if !key.is_empty() {
+        out.push(without_secrets(MARKER, &key.join("\n")));
+    }
+    out.join("\n")
+}
+
+/// Whether `line` is a secret when nothing else stands in its block of code: a word
+/// below "Mật khẩu:" and the line that opens the block.
+fn alone_in_block(above: &str, line: &str) -> bool {
+    let shut = "\n```";
+    above.contains("```") && !line.trim().is_empty() && without_secrets(above, &format!("{line}{shut}")) != without_secrets(above, line) + shut
+}
+
 /// Lets an answer through as it comes, as far as nothing in it can break a
 /// rule; what code puts right is right already when it is shown.
 pub struct Filter {
@@ -120,10 +154,16 @@ pub struct Filter {
     /// The end of what was shown, and its last line.
     shown: String,
     line: String,
-    /// The last lines as the model wrote them: they may name a password.
+    /// The last lines as the model wrote them: they may name a password. Of a
+    /// table the row that does stays as long as the table goes on, and a label
+    /// above a block of code until its first line has come.
     above: String,
-    /// Inside a private key, which has several lines.
-    in_key: bool,
+    table: String,
+    /// Lines only the next one can tell about (a private key, a word alone in a block
+    /// of code), and what stood above them.
+    unsure: Option<(String, String)>,
+    /// The marker of a private key has come, its end or another block has not.
+    marked: bool,
     /// Read what was shown, line by line.
     reader: Reader,
     offers: Vec<Offers>,
@@ -147,7 +187,9 @@ impl Filter {
             shown: String::new(),
             line: String::new(),
             above: String::new(),
-            in_key: false,
+            table: String::new(),
+            unsure: None,
+            marked: false,
             reader: Reader::default(),
             count: 0,
             broken: false,
@@ -247,7 +289,7 @@ impl Filter {
     fn put_right(&mut self, last: bool) {
         while let Some(i) = self.raw.find('\n') {
             let line: String = self.raw.drain(..=i).collect();
-            self.whole(line.trim_end_matches('\n'));
+            self.whole(line.trim_end_matches('\n'), false);
         }
         if !last {
             let now = if self.plan.secret { self.tidy.begun(&self.safe()) } else { self.tidy.begun(&self.raw) };
@@ -258,7 +300,7 @@ impl Filter {
             return;
         }
         let line = std::mem::take(&mut self.raw);
-        self.whole(&line);
+        self.whole(&line, true);
         let mut rest = Vec::new();
         self.tidy.finish(&mut rest);
         self.lines(rest);
@@ -268,36 +310,67 @@ impl Filter {
     }
 
     /// What of the line being written can hold no part of a key or a password
-    /// any more: its whole words.
+    /// any more: its whole words, below or beside the name of a secret in a table
+    /// its whole cells.
     fn safe(&self) -> String {
-        if self.in_key || self.raw.contains("-----BEGIN") {
+        if self.unsure.is_some() || self.raw.contains("-----BEGIN") || self.marked && redact::key_text(&self.raw) {
             return String::new();
         }
-        without_secrets(&self.above, &self.raw[..self.raw.rfind(char::is_whitespace).unwrap_or(0)])
+        let mut text = &self.raw[..self.raw.rfind(char::is_whitespace).unwrap_or(0)];
+        if !self.table.is_empty() || redact::names_column(text) {
+            text = &self.raw[..self.raw.rfind('|').map_or(0, |i| i + 1)];
+        }
+        let above = format!("{}{}", self.table, self.above);
+        if alone_in_block(&above, text) { String::new() } else { without_secrets(&above, text) }
     }
 
-    /// A line without what is hidden in it; `None` for one inside a key.
-    fn hide(&mut self, line: &str) -> Option<String> {
-        if self.in_key {
-            self.in_key = !line.contains("-----END");
+    /// A line without what is hidden in it, with those that have waited for it.
+    /// `None`: it has to wait itself.
+    fn hide(&mut self, line: &str, last: bool) -> Option<String> {
+        let (waited, marked) = (self.unsure.is_some(), self.marked);
+        let (above, text, alone) = match self.unsure.take() {
+            Some((above, waited)) => (above, format!("{waited}\n{line}"), false),
+            // A sentence stood behind the marker, and the key comes all the same.
+            None if self.marked && redact::key_text(line) => (MARKER.to_string(), line.to_string(), false),
+            None => {
+                let above = format!("{}{}", self.table, self.above);
+                let alone = alone_in_block(&above, line);
+                (above, line.to_string(), alone)
+            }
+        };
+        self.remember(line);
+        if !last && (alone || redact::may_be_key(&format!("{above}{text}"))) {
+            self.unsure = Some((above, text));
             return None;
         }
-        let key = line.find("-----BEGIN").filter(|i| line[*i..].contains("PRIVATE KEY") && !line[*i..].contains("-----END"));
-        self.in_key = key.is_some();
-        let shown = without_secrets(&self.above, &line[..key.unwrap_or(line.len())]);
-        self.above = if line.trim().is_empty() { format!("{}\n", self.above) } else { format!("{line}\n") };
-        Some(if key.is_some() { shown + &say!("[hidden]", "[đã ẩn]") } else { shown })
+        let shown = without_secrets(&above, &text);
+        // Only the key right behind the marker is gone by now: a second one, below a
+        // heading that let nothing go, has waited with it.
+        Some(if waited && marked { without_key_lines(&shown) } else { shown })
     }
 
-    fn whole(&mut self, line: &str) {
-        let hidden;
-        let line = if self.plan.secret {
-            let Some(l) = self.hide(line) else { return };
-            hidden = l;
-            &hidden
-        } else {
-            line
-        };
+    /// Keeps of what the model has written what may name a secret further down.
+    fn remember(&mut self, line: &str) {
+        self.marked = redact::open_key(line).is_some() || self.marked && !redact::ends_key(line);
+        if line.matches('|').count() < 2 {
+            self.table.clear();
+        } else if self.table.is_empty() && redact::names_column(line) {
+            self.table = format!("{line}\n");
+        }
+        let goes_on = line.trim().is_empty() || is_fence(line) && !self.above.contains("```");
+        self.above = if goes_on { format!("{}{line}\n", self.above) } else { format!("{line}\n") };
+    }
+
+    fn whole(&mut self, line: &str, last: bool) {
+        if !self.plan.secret {
+            return self.tell(line);
+        }
+        if let Some(text) = self.hide(line, last) {
+            text.split('\n').for_each(|l| self.tell(l));
+        }
+    }
+
+    fn tell(&mut self, line: &str) {
         let mut out = Vec::new();
         self.tidy.line(line, &mut out);
         self.lines(out);

@@ -10,6 +10,9 @@
 //!
 //! A file the owner wants to be asked about first is closed in the same way
 //! until he has allowed it in this turn or ordered it himself ([`Asks`]).
+//!
+//! In a chat several people read, what PUNI keeps about its owner is closed like
+//! that as well, whatever the rules say ([`Closed::memory`]).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -17,13 +20,16 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+use serde_json::Value;
 
-use super::actions::{git_words, may_be, ToRead};
+use super::actions::{git_words, may_be, Call, ToRead};
 use super::line::INTERPRETERS;
 use super::scripts::handed_on;
 use super::text::tones;
 use super::{real_path, Check, Rule};
+use crate::coding::command_files::{effects, Effect, Role};
 use crate::coding::command_risk::{self, Dialect, Run, Word};
+use crate::state::WorkspaceScope;
 use crate::workspaces::{composed, native_path, path_is_within};
 
 pub use super::blanks::withheld;
@@ -51,6 +57,8 @@ struct Pattern {
     shape: Option<Shape>,
     /// He wants to be asked first.
     asks: Option<Asks>,
+    /// No rule: PUNI's memory of its owner ([`Closed::memory`]).
+    own: bool,
 }
 
 /// What is open of the files the owner wants to be asked about.
@@ -122,7 +130,7 @@ fn is_absolute(p: &str) -> bool {
 
 /// The pattern without what only says "and everything in it".
 pub(super) fn stem(pattern: &str) -> (String, bool) {
-    let mut p = pattern.trim().replace('\\', "/");
+    let mut p = super::reach::spelled_out(pattern).replace('\\', "/");
     let mut below = false;
     while p.ends_with("/**") || p.ends_with("/*") || p.ends_with('/') {
         p = p.trim_end_matches("/**").trim_end_matches("/*").trim_end_matches('/').to_string();
@@ -145,7 +153,7 @@ impl Pattern {
             let body = super::reach::expression(&p);
             Regex::new(&format!("{start}{body}{}$", if below { "(/.*)?" } else { "" })).ok().map(Shape::Glob)
         };
-        Self { text: text.trim().to_string(), shape, asks: None }
+        Self { text: text.trim().to_string(), shape, asks: None, own: false }
     }
 
     /// Whether it speaks of this file and keeps it closed now.
@@ -244,6 +252,87 @@ impl Closed {
         (!patterns.is_empty()).then(|| Arc::new(Closed { patterns }))
     }
 
+    /// What PUNI keeps about its owner in its own folder, for a chat several people
+    /// read. By the whole path: a project's own `memory/` is no secret.
+    pub(super) fn memory(workspace: &Path) -> Closed {
+        let mut patterns: Vec<Pattern> = Vec::new();
+        for path in ["USER.md", "memory", "plans"].map(|n| workspace.join(n)) {
+            // (Behind a link the tools see where it leads.)
+            for text in [plain(&path), plain(&real_path(&path))] {
+                if !patterns.iter().any(|p| p.text == text) {
+                    patterns.push(Pattern { own: true, ..Pattern::new(&text) });
+                }
+            }
+        }
+        Closed { patterns }
+    }
+
+    /// The files whose words are looked for in what is printed in `folder`: all that the
+    /// rules close, and of the memory what PUNI keeps in words about its owner. (Plans and
+    /// notes quote commands and code, which stand in honest files as well.)
+    pub(super) fn told_in(&self, folder: &Path) -> Vec<PathBuf> {
+        let (own, rules): (Vec<Pattern>, Vec<Pattern>) = self.patterns.iter().cloned().partition(|p| p.own);
+        let mut out = if rules.is_empty() { Vec::new() } else { Closed { patterns: rules }.files(folder).to_vec() };
+        let memory = own.iter().flat_map(|p| [PathBuf::from(&p.text), Path::new(&p.text).join("MEMORY.md")]).filter(|f| f.is_file());
+        out.extend(memory.map(|f| std::fs::canonicalize(&f).unwrap_or(f)));
+        out
+    }
+
+    /// These files and those the rules close.
+    pub(super) fn and(mut self, rules: Option<&Arc<Closed>>) -> Arc<Closed> {
+        self.patterns.extend(rules.into_iter().flat_map(|c| c.patterns.iter().cloned()));
+        Arc::new(self)
+    }
+
+    /// Whether a call names one of these files or folders, to open it or to write
+    /// there, or searches through them with a command. (The search tools leave them
+    /// out by themselves, so a `glob` says nothing.)
+    pub(super) fn named_by(&self, name: &str, args: &Value, scope: &WorkspaceScope) -> bool {
+        const PLACES: &[&str] = &["path", "file_path", "filepath", "file", "filename", "source", "uri", "url", "working_dir", "workdir", "media", "paths", "files", "file_paths"];
+        let (name, args) = super::unwrapped(name, args);
+        // (It names files of the skill, as they are called there.)
+        if name == "skill" {
+            return false;
+        }
+        let given = PLACES.iter().filter_map(|k| args.get(*k)).flat_map(|v| v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice)).filter_map(Value::as_str);
+        // `HEAD:USER.md`; the words of the `rg` tool.
+        let of_git = args.get("rev").and_then(Value::as_str).and_then(|r| r.split_once(':')).map(|(_, file)| file);
+        let words: Vec<String> = args.get("args").filter(|_| name == "rg").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let of_rg = rg_paths(&words);
+        let whole = WorkspaceScope { restrict_to_workspace: false, ..scope.clone() };
+        // (`plans/q1.md` for a server may be a file there: here it counts when it is one.)
+        let served = name.starts_with("mcp_");
+        let path = |t: &str| {
+            let file = by_address(Word::new(t.trim())).text;
+            crate::workspaces::resolve_scoped_path(&file, &whole).ok().filter(|p| !served || Path::new(&file).is_absolute() || p.exists())
+        };
+        let written = crate::coding::checkpoint::paths_for(&name, &args, scope);
+        if given.chain(of_git).chain(of_rg.iter().map(String::as_str)).filter_map(path).chain(written).any(|p| self.reaches(&p)) {
+            return true;
+        }
+        if !name.starts_with("mcp_") && !matches!(name.as_str(), "exec" | "exec_session" | "run_cli_app" | "crew" | "cron") {
+            return false;
+        }
+        let call = Call::new(&name, &args, scope);
+        call.commands.iter().any(|c| {
+            // A folder that is packed or copied whole takes the memory with it.
+            let packs = |r: &Run| matches!(r.program.as_str(), "tar" | "bsdtar" | "zip" | "7z" | "7za" | "compress-archive" | "cp" | "copy-item" | "xcopy" | "robocopy" | "rsync" | "scp");
+            let around = |at: &Path| self.patterns.iter().any(|p| p.own && Path::new(&p.text).exists() && crate::workspaces::path_is_within(at, Path::new(&p.text)));
+            let changes = |r: &Run| {
+                let of_it = |e: &Effect| if matches!(e.role, Role::Reads | Role::Uses | Role::Maybe) { e.role == Role::Reads && packs(r) && around(&real_path(&e.path)) } else { self.holds(&real_path(&e.path)) };
+                effects(r, c.cwd.as_deref()).iter().any(of_it)
+            };
+            let mut hit = c.runs.iter().any(changes);
+            // (`npm run plans`, `cargo test memory`: a word, no folder.)
+            let shows = c.runs.iter().any(|r| SHOWS.contains(&r.program.as_str()));
+            readings(&c.text, c.dialect, &c.runs, c.cwd.as_deref(), self, &mut |way, files| {
+                hit |= shows || way != Way::Opens || files.iter().any(|f| f.extension().is_some());
+                !hit
+            });
+            hit
+        })
+    }
+
     /// Whether the owner wants to be asked about some of the files.
     pub(super) fn asks(&self) -> bool {
         self.patterns.iter().any(|p| p.asks.is_some())
@@ -264,7 +353,10 @@ impl Closed {
     /// Whether a path somebody names is closed or, with a wildcard, may reach
     /// a closed file.
     pub fn reaches(&self, path: &Path) -> bool {
-        self.patterns.iter().any(|p| may_be(path, &p.text) && !p.asks.as_ref().is_some_and(|a| a.opens(&p.text, path, &plain(path))))
+        // (`cat *.csv` right beside the memory is common work: what a wildcard stands
+        // for there the files themselves tell, [`reached`]. `\\?\` holds none.)
+        let front: PathBuf = Path::new(&crate::workspaces::clean_win_path(path)).components().take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?'])).collect();
+        self.patterns.iter().any(|p| may_be(if p.own { &front } else { path }, &p.text) && !p.asks.as_ref().is_some_and(|a| a.opens(&p.text, path, &plain(path))))
     }
 
     /// The patterns that hold for programs with globs of their own. Those cannot
@@ -370,7 +462,10 @@ impl Closed {
     /// Nearest first: in a project too large to be seen whole, what lies deep
     /// is what is missed.
     fn look(&self, root: &Path, left: &mut usize, started: Instant, out: &mut Vec<PathBuf>) {
-        let built = |n: &str| crate::tools::made_by_tools(n) && !self.patterns.iter().any(|p| p.names_in(n));
+        // (Old versions of the memory hold most of it once more, and what stands in
+        // several files `blanks` takes for a form that everybody knows.)
+        let copies = self.patterns.iter().any(|p| p.own);
+        let built = |n: &str| copies && n == ".versions" || crate::tools::made_by_tools(n) && !self.patterns.iter().any(|p| p.names_in(n));
         if root.is_file() {
             out.extend(self.holds(root).then(|| root.to_path_buf()));
             return;
@@ -930,10 +1025,14 @@ pub(super) fn reads(text: &str, dialect: Dialect, runs: &[Run], folder: Option<&
 /// Every place where a command line shows files `pattern` keeps closed: how, and
 /// which of them it names. `found` says whether to go on.
 pub(super) fn each_reading(text: &str, dialect: Dialect, runs: &[Run], folder: Option<&Path>, pattern: &str, found: &mut dyn FnMut(Way, Vec<PathBuf>) -> bool) {
+    readings(text, dialect, runs, folder, &Closed { patterns: vec![Pattern::new(pattern)] }, found);
+}
+
+/// [`each_reading`] of any of the files of `closed`.
+fn readings(text: &str, dialect: Dialect, runs: &[Run], folder: Option<&Path>, closed: &Closed, found: &mut dyn FnMut(Way, Vec<PathBuf>) -> bool) {
     /// The values go to a program and nobody sees them: `export $(grep -v '^#'
     /// .env | xargs)`, `source <(…)`, `eval "$(…)"`.
     static LOADS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:\b(?:export|env)\s+\$|(?:\bsource|(?:^|[\s;&])\.)\s+<|\beval\s+["']?\$)\([^()]*\)["']?"#).expect("loads"));
-    let closed = Closed { patterns: vec![Pattern::new(pattern)] };
     let here = folder.map(Path::to_path_buf).unwrap_or_default();
     let loaded = (dialect == Dialect::Posix && LOADS.is_match(text)).then(|| LOADS.replace_all(text, " true ").into_owned());
     let others = loaded.as_deref().map(|t| command_risk::runs(t, dialect, folder));
@@ -945,7 +1044,7 @@ pub(super) fn each_reading(text: &str, dialect: Dialect, runs: &[Run], folder: O
         if let Some(args) = git_args(r) {
             let args: Vec<Word> = args.iter().map(|w| stands_for(w, &vars, dialect).pop().unwrap_or_else(|| w.clone())).collect();
             let at = args.windows(2).filter(|w| w[0].text == "-C").fold(at.clone(), |at, w| at.join(&w[1].text));
-            if git_shows(&Run { program: "git".into(), args, ..r.clone() }, text, &at, &closed) && !found(Way::Git, Vec::new()) {
+            if git_shows(&Run { program: "git".into(), args, ..r.clone() }, text, &at, closed) && !found(Way::Git, Vec::new()) {
                 return;
             }
             if r.program == "git" {
@@ -955,25 +1054,25 @@ pub(super) fn each_reading(text: &str, dialect: Dialect, runs: &[Run], folder: O
         let shown = shown_by(r);
         let all = shown.iter().flat_map(|w| std::iter::once(w.clone()).chain(stands_for(w, &vars, dialect))).map(by_address).collect();
         let paths = command_risk::paths_of(&Run { args: all, ..r.clone() }, Some(&at));
-        if let Some(named) = named_of(&paths, &closed, r.dialect) {
+        if let Some(named) = named_of(&paths, closed, r.dialect) {
             if !found(Way::Opens, named) {
                 return;
             }
         }
         if digs(r, text) {
             let places = if shown.is_empty() { vec![at.clone()] } else { paths };
-            let shows = |d: &PathBuf| !reached(d, &closed, r.dialect, true).is_empty() || d.is_dir() && closed.files(d).iter().any(|f| path_is_within(d, f) && !passes_over(r, f, d));
+            let shows = |d: &PathBuf| !reached(d, closed, r.dialect, true).is_empty() || d.is_dir() && closed.files(d).iter().any(|f| path_is_within(d, f) && !passes_over(r, f, d));
             if places.iter().any(shows) && !found(Way::Searches, Vec::new()) {
                 return;
             }
         }
-        if is_given(r, &shown, &at, spread).is_some_and(|g| is_handed(runs, i, g, &here, &closed)) && !found(Way::Searches, Vec::new()) {
+        if is_given(r, &shown, &at, spread).is_some_and(|g| is_handed(runs, i, g, &here, closed)) && !found(Way::Searches, Vec::new()) {
             return;
         }
         // `find . -name '*.env' -exec cat {} +`
         let exec = r.args.iter().position(|a| matches!(a.text.as_str(), "-exec" | "-execdir" | "-ok" | "-x" | "-X" | "--exec")).filter(|_| matches!(r.program.as_str(), "find" | "fd" | "fdfind"));
         if let Some(k) = exec.filter(|k| r.args[k + 1..].iter().any(|a| SHOWS.contains(&a.text.as_str()))) {
-            if !listed(&Run { args: r.args[..k].to_vec(), ..r.clone() }, &at, &closed).is_empty() && !found(Way::Searches, Vec::new()) {
+            if !listed(&Run { args: r.args[..k].to_vec(), ..r.clone() }, &at, closed).is_empty() && !found(Way::Searches, Vec::new()) {
                 return;
             }
         }
@@ -981,7 +1080,7 @@ pub(super) fn each_reading(text: &str, dialect: Dialect, runs: &[Run], folder: O
     let word = |t: String| Word { text: t, quoted: true, ..Default::default() };
     let from = sources(text, dialect).into_iter().map(word).flat_map(|w| stands_for(&w, &vars, dialect).into_iter().chain([w])).map(|w| w.text);
     let opened: Vec<PathBuf> = from.chain(opened_in(text)).map(|p| here.join(native_path(&p))).collect();
-    if let Some(named) = named_of(&opened, &closed, dialect) {
+    if let Some(named) = named_of(&opened, closed, dialect) {
         found(Way::Opens, named);
     }
 }
@@ -1056,8 +1155,8 @@ pub(super) fn rg_paths(args: &[String]) -> Vec<String> {
 
 /// What Git answers, or nothing.
 fn ask_git(folder: &Path, args: &[String]) -> String {
-    let mut c = std::process::Command::new("git");
-    crate::proc::hide_std(&mut c).args(args).current_dir(folder).env("GIT_OPTIONAL_LOCKS", "0").stdin(std::process::Stdio::null());
+    let mut c = crate::coding::git::command(folder);
+    c.args(args).current_dir(folder).env("GIT_OPTIONAL_LOCKS", "0").stdin(std::process::Stdio::null());
     c.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
 }
 
@@ -1188,7 +1287,7 @@ fn git_shows(r: &Run, text: &str, folder: &Path, closed: &Closed) -> bool {
             // Only tracked files are searched. Below a folder, only its own.
             let places: Vec<PathBuf> = paths.iter().map(|w| folder.join(w)).filter(|p| p.exists()).collect();
             let everything = has(&["--no-index", "--untracked", "--no-exclude-standard"]) || paths.iter().any(|w| !folder.join(w).exists() && !w.contains(['*', '?']));
-            let inside = |f: &Path| (places.is_empty() || places.iter().any(|p| path_is_within(p, f))) && !barred(f);
+            let inside = |f: &Path| path_is_within(&root, f) && (places.is_empty() || places.iter().any(|p| path_is_within(p, f))) && !barred(f);
             let globs: Vec<&&str> = paths.iter().filter(|p| p.contains(['*', '?'])).collect();
             let asked = |f: &Path| globs.is_empty() || !places.is_empty() || globs.iter().any(|g| fits(g, &below(f, folder)));
             let files = closed.files(&root);

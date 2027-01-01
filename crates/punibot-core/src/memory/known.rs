@@ -18,6 +18,9 @@ const KEPT: Duration = Duration::from_secs(2 * 3600);
 /// More than this many characters are no news: then the files are shown anew.
 const MOST: usize = 2_000;
 
+/// How the note begins that tells a chat what has changed.
+const NEWS: &str = "What you remember has changed since the list in your instructions was made.";
+
 /// The memory as one chat knows it.
 pub struct Known {
     /// In its prompt.
@@ -89,7 +92,17 @@ pub fn for_chat(chats: &Chats, key: &str, now: String, (upto, len): (usize, usiz
         k.len = len + 1;
         k.before = Some((before, len));
     }
-    (k.shown.clone(), (!news.is_empty()).then(|| format!("What you remember has changed since the list in your instructions was made. This is background, not a request.{news}")))
+    (k.shown.clone(), (!news.is_empty()).then(|| format!("{NEWS} This is background, not a request.{news}")))
+}
+
+/// Takes out of the stored conversation of a group what the app has told the
+/// model from the memory: versions up to 0.7.2 did so there too. (`added` holds
+/// nothing else in a channel, since the note for spoken messages is the app's.)
+pub fn leave_out(history: &mut [StoredMessage]) {
+    for u in history.iter_mut().filter_map(|m| m.unseen.as_mut()) {
+        u.added.clear();
+        u.notes.retain(|n| !n.contains(NEWS));
+    }
 }
 
 /// Everything the chat has called the memory tool with since the user wrote the

@@ -5,6 +5,7 @@ use eframe::egui;
 const ID: &str = "example.sticky-notes";
 const TODAY: &str = "2026-11-23";
 const MANIFEST: &str = include_str!("examples/sticky-notes/plugin.json");
+const PUNI: &str = crate::punibot_host::PLUGIN_ID;
 
 struct Fixture {
     root: PathBuf,
@@ -49,6 +50,46 @@ impl Fixture {
         host.set_pinned(ID, true)?;
         Ok(host)
     }
+
+    /// PUNI's own page as PUNI installs it, fed by a loopback server that
+    /// refuses to answer while the flag is set.
+    fn puni(&self) -> Result<(LocalPlugins, Arc<AtomicBool>)> {
+        self.puni_showing(r#"{"lang":"vi","items":[]}"#)
+    }
+
+    /// The same with this state of PUNI.
+    fn puni_showing(&self, state: &str) -> Result<(LocalPlugins, Arc<AtomicBool>)> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/island/status?key=test", listener.local_addr()?);
+        let down = Arc::new(AtomicBool::new(false));
+        let server_down = Arc::clone(&down);
+        let state = state.to_owned();
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                {
+                    let mut request = BufReader::new(&stream);
+                    let mut line = String::new();
+                    while request.read_line(&mut line).is_ok_and(|read| read > 2) {
+                        line.clear();
+                    }
+                }
+                let (code, body) = if server_down.load(Ordering::Acquire) {
+                    ("503 Service Unavailable", "")
+                } else {
+                    ("200 OK", state.as_str())
+                };
+                let _ = write!(
+                    stream, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+                );
+            }
+        });
+        let mut host = LocalPlugins::open(self.root.join("puni"));
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/punibot-plugin/plugin.json");
+        host.punibot_bootstrap(&manifest, &url)?;
+        settle(&mut host);
+        Ok((host, down))
+    }
 }
 
 impl Drop for Fixture {
@@ -87,6 +128,61 @@ fn queue_note(host: &mut LocalPlugins, current: u64, note: &str) -> bool {
         current,
         ClickTarget::Button(0),
     )
+}
+
+/// Starts a refresh the user has not asked for. It counts as running until the
+/// next tick, whatever its thread does.
+fn start_refresh(host: &mut LocalPlugins, id: &str) {
+    host.next.remove(id);
+    host.tick(true, true, TODAY);
+    assert!(host.jobs.contains_key(id));
+}
+
+fn draw_page(host: &mut LocalPlugins, id: &str, ui: &mut egui::Ui) -> InteractionResponse {
+    let card = Card::new(ui, egui::Pos2::ZERO, ui.max_rect());
+    host.draw_status_controls(
+        &card, id,
+        crate::plugin_status_ui::StatusBackdrop { palette: None, island: egui::Color32::BLACK },
+        true, false,
+        crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
+    )
+}
+
+/// One frame of PUNI's page; says whether its field counts as being typed in.
+fn puni_frame(ctx: &egui::Context, host: &mut LocalPlugins, events: Vec<egui::Event>) -> bool {
+    let mut focused = false;
+    super::super::management_test::frame(ctx, events, |ui| focused = draw_page(host, PUNI, ui).focused);
+    focused
+}
+
+fn typed(words: &str) -> Vec<egui::Event> {
+    vec![egui::Event::Text(words.into())]
+}
+
+fn pressed(key: egui::Key) -> Vec<egui::Event> {
+    vec![egui::Event::Key {
+        key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+    }]
+}
+
+/// The text box of PUNI's page as it is now, clicked so that it has the cursor.
+fn click_question(ctx: &egui::Context, host: &mut LocalPlugins) -> egui::Id {
+    puni_frame(ctx, host, vec![]);
+    let filled = host.interactions.given[PUNI]["prompt"].filled;
+    let id = egui::Id::new(("plugin-field", PUNI, filled, "prompt", true)).with("value");
+    let pos = ctx.read_response(id).unwrap().rect.center();
+    super::super::management_test::click_at(ctx, pos, |ui| {
+        draw_page(host, PUNI, ui);
+    });
+    assert!(ctx.memory(|memory| memory.has_focus(id)));
+    id
+}
+
+fn asked(host: &LocalPlugins) -> Option<&str> {
+    match host.interactions.calls.get(PUNI)?.front()? {
+        Call::Action { id, form, .. } if id == "ask" => Some(form["prompt"].as_str()),
+        _ => None,
+    }
 }
 
 #[test]
@@ -736,6 +832,273 @@ function action({action}) {
     settle(&mut host);
     assert_eq!(host.records[ID].storage["id"], "canvas-click");
     Ok(())
+}
+
+/// A bubble shows the beginning of a long answer; a click copies all PUNI has sent.
+#[test]
+fn a_click_on_an_answer_of_puni_copies_all_of_it() -> Result<()> {
+    fn copies(nodes: &[Node], found: &mut Vec<(String, String)>) {
+        for node in nodes {
+            match (&node.kind, &node.hit) {
+                (Kind::Group { group, .. }, _) => copies(group, found),
+                (Kind::Text { text, .. }, Some(Hit::Copy(copy))) => found.push((text.clone(), copy.clone())),
+                _ => {}
+            }
+        }
+    }
+    let shown = |state: Value| -> Result<Vec<(String, String)>> {
+        let fixture = Fixture::new()?;
+        let (host, _down) = fixture.puni_showing(&state.to_string())?;
+        let mut found = Vec::new();
+        copies(&host.status_page(PUNI).unwrap().1.unwrap().canvas.as_ref().unwrap().nodes, &mut found);
+        Ok(found)
+    };
+    let long = "Một câu trả lời dài.\n".repeat(95);
+    let found = shown(json!({"lang":"vi","items":[{"q":"Vì sao?","a":long,"state":"done","part":true}]}))?;
+    let [(text, copy)] = found.as_slice() else { panic!("{found:?}") };
+    assert!(text.chars().count() == 420 && text.ends_with('…'));
+    assert_eq!(*copy, long);
+
+    // Short ones stand there whole; of two questions asked in a row only the open one has dots.
+    let found = shown(json!({"lang":"en","items":[
+        {"q":"Two?","a":"","state":"read"}, {"q":"One?","a":"One.","state":"done"},
+    ]}))?;
+    assert_eq!(found, ["One?", "One.", "Two?"].map(|text| (text.to_owned(), text.to_owned())));
+    Ok(())
+}
+
+/// PUNI has its page refreshed after every turn, also when the user has thrown the
+/// plugin away. A deadline without a plugin ended the island once a Codex plugin ran.
+#[cfg(windows)]
+#[test]
+fn a_refresh_for_an_uninstalled_plugin_does_no_harm() -> Result<()> {
+    let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new()?;
+    // (Where the hooks of the real Codex are looked for.)
+    std::env::set_var("DAOZAI_DATA_DIR", fixture.root.join("data"));
+    let (mut host, _down) = fixture.puni()?;
+    host.next.remove(PUNI);
+    host.refresh_soon(PUNI);
+    assert!(host.next.contains_key(PUNI), "an installed one is read again at once");
+    host.uninstall(PUNI, false)?;
+    host.refresh_soon(PUNI);
+    assert!(!host.next.contains_key(PUNI));
+
+    let codex = "example.codex-tasks";
+    host.install(&Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/codex-tasks/plugin.json"))?;
+    host.enable(codex, true)?;
+    host.set_codex_tasks_grant(codex, true)?;
+    let later = || RefreshDeadline::Fixed(Instant::now() + Duration::from_secs(600));
+    host.next.insert("gone.plugin".into(), later());
+    host.next.insert(codex.into(), later());
+    let until = Instant::now() + Duration::from_secs(5);
+    while host.next.contains_key(codex) {
+        assert!(Instant::now() < until, "the first look at the tasks refreshes the plugin");
+        host.poll_codex_tasks();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(host.next.contains_key("gone.plugin"));
+    Ok(())
+}
+
+#[test]
+fn a_question_for_puni_survives_the_refreshes_of_its_page_and_an_outage() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (mut host, down) = fixture.puni()?;
+    let ctx = egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    let field = click_question(&ctx, &mut host);
+
+    // The first refresh comes before the first letter.
+    start_refresh(&mut host, PUNI);
+    assert!(puni_frame(&ctx, &mut host, typed("Tóm ")), "the field stays open while the page refreshes");
+    settle(&mut host);
+    puni_frame(&ctx, &mut host, typed("?"));
+    puni_frame(&ctx, &mut host, pressed(egui::Key::ArrowLeft));
+    for (during, after) in [("tắt ", "thư "), ("hôm ", "nay")] {
+        let before = host.status[PUNI].as_ref().unwrap().0;
+        start_refresh(&mut host, PUNI);
+        assert!(puni_frame(&ctx, &mut host, typed(during)));
+        settle(&mut host);
+        assert_ne!(host.status[PUNI].as_ref().unwrap().0, before);
+        assert!(puni_frame(&ctx, &mut host, typed(after)));
+        assert!(ctx.memory(|memory| memory.has_focus(field)));
+    }
+    // Every word went to where the cursor stood, in front of the question mark.
+    assert_eq!(host.interactions.forms[PUNI]["prompt"], "Tóm tắt thư hôm nay?");
+
+    // PUNI does not answer for once: the page is gone, the question comes back with it.
+    down.store(true, Ordering::Release);
+    host.refresh_soon(PUNI);
+    settle(&mut host);
+    assert!(matches!(host.status_page(PUNI), Some((_, None, StatusHealth::Offline))));
+    puni_frame(&ctx, &mut host, vec![]);
+    down.store(false, Ordering::Release);
+    host.refresh_soon(PUNI);
+    settle(&mut host);
+    assert_eq!(click_question(&ctx, &mut host), field);
+    puni_frame(&ctx, &mut host, pressed(egui::Key::Enter));
+    assert_eq!(asked(&host), Some("Tóm tắt thư hôm nay?"));
+
+    // The question is on its way: the field is empty, a new text box without the old undo steps.
+    settle(&mut host);
+    assert!(!host.interactions.forms.contains_key(PUNI));
+    assert_ne!(click_question(&ctx, &mut host), field);
+    assert_eq!(host.interactions.forms[PUNI]["prompt"], "");
+    Ok(())
+}
+
+#[test]
+fn enter_during_a_refresh_waits_for_the_new_page_and_sends_once() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (mut host, _down) = fixture.puni()?;
+    let ctx = egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    click_question(&ctx, &mut host);
+    puni_frame(&ctx, &mut host, typed("Mấy giờ rồi"));
+    start_refresh(&mut host, PUNI);
+    // The island would fold up if the field no longer counted as being typed in.
+    assert!(puni_frame(&ctx, &mut host, pressed(egui::Key::Enter)));
+    assert!(puni_frame(&ctx, &mut host, typed("!")));
+    assert!(!host.interactions.has_call(PUNI));
+    settle(&mut host);
+    puni_frame(&ctx, &mut host, vec![]);
+    assert_eq!(asked(&host), Some("Mấy giờ rồi"));
+    settle(&mut host);
+    puni_frame(&ctx, &mut host, vec![]);
+    puni_frame(&ctx, &mut host, vec![]);
+    assert!(!host.interactions.has_call(PUNI));
+
+    // Who leaves the page before the refresh has ended sends nothing later on.
+    click_question(&ctx, &mut host);
+    puni_frame(&ctx, &mut host, typed("Để sau"));
+    start_refresh(&mut host, PUNI);
+    puni_frame(&ctx, &mut host, pressed(egui::Key::Enter));
+    super::super::management_test::frame(&ctx, vec![], |_| {});
+    settle(&mut host);
+    puni_frame(&ctx, &mut host, vec![]);
+    puni_frame(&ctx, &mut host, vec![]);
+    assert!(!host.interactions.has_call(PUNI));
+    assert_eq!(host.interactions.forms[PUNI]["prompt"], "Để sau");
+    Ok(())
+}
+
+#[test]
+fn a_draft_outlives_events_and_failed_refreshes_and_goes_with_an_action() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut host = fixture.host()?;
+    let write = |host: &mut LocalPlugins| {
+        host.interactions.forms.insert(ID.into(), Values::from([("note".into(), "half a note".into())]));
+    };
+    let set_script = |host: &mut LocalPlugins, source: &str| {
+        host.records.get_mut(ID).unwrap().package.as_mut().unwrap().source = source.into();
+    };
+    write(&mut host);
+    host.queue_event(FocusFinished::new(1_700_000_000, 25), true, true, false);
+    assert!(host.fields_open(ID));
+    host.tick(true, true, TODAY);
+    assert!(host.jobs.contains_key(ID) && host.fields_open(ID));
+    settle(&mut host);
+    assert_eq!(shown(&host), "便签 1 / 8");
+    assert_eq!(host.interactions.forms[ID]["note"], "half a note");
+
+    let script = host.records[ID].package.as_ref().unwrap().source.clone();
+    set_script(&mut host, "function refresh() { throw Error('broken'); }");
+    start_refresh(&mut host, ID);
+    settle(&mut host);
+    assert!(host.errors[ID].contains("broken"));
+    assert!(host.status_page(ID).unwrap().1.is_none());
+    set_script(&mut host, &script);
+    start_refresh(&mut host, ID);
+    settle(&mut host);
+    assert_eq!(host.interactions.forms[ID]["note"], "half a note");
+
+    let current = revision(&host);
+    assert!(host.submit_action(&egui::Context::default(), ID, current, ClickTarget::Button(0)));
+    assert!(!host.fields_open(ID), "what is typed now would go with the form");
+    host.tick(true, true, TODAY);
+    assert!(host.jobs.contains_key(ID) && !host.fields_open(ID));
+    settle(&mut host);
+    assert_eq!(host.records[ID].storage["items"][0]["text"], "half a note");
+    assert!(host.fields_open(ID) && !host.interactions.forms.contains_key(ID));
+
+    write(&mut host);
+    host.enable(ID, false)?;
+    host.enable(ID, true)?;
+    settle(&mut host);
+    assert!(!host.interactions.forms.contains_key(ID));
+    Ok(())
+}
+
+#[test]
+fn a_new_output_decides_field_by_field_what_stays() {
+    let give = |state: &mut InteractionState, fields: Value, acted: bool| {
+        let fields: Vec<StatusField> = serde_json::from_value(fields).unwrap();
+        state.revision += 1;
+        state.renew_form(ID, &fields, acted);
+    };
+    let write = |state: &mut InteractionState, values: &[(&str, &str)]| {
+        let values = values.iter().map(|(key, text)| (key.to_string(), text.to_string())).collect();
+        state.forms.insert(ID.into(), values);
+    };
+    let note = |value: &Value, max: usize| json!([{"key":"note","label":"Note","max":max,"value":value}]);
+    // The value given before, what stands in the field, the value given now,
+    // what stands there then, and whether it is still the same text box.
+    for (before, draft, now, text, same) in [
+        (json!(null), "", json!(null), "", true),
+        (json!(null), "half a", json!(null), "half a", true),
+        (json!("old"), "old and more", json!("old"), "old and more", true),
+        (json!("old"), "", json!("old"), "", true),
+        (json!("old"), "old and more", json!(null), "old and more", true),
+        (json!("old"), "old", json!(null), "", false),
+        (json!("old"), "old", json!("new"), "new", false),
+        (json!("old"), "old and more", json!("new"), "new", false),
+        (json!("old"), "new", json!("new"), "new", true),
+        (json!(null), "half a", json!(""), "", false),
+    ] {
+        let mut state = InteractionState::default();
+        give(&mut state, note(&before, 80), false);
+        write(&mut state, &[("note", draft)]);
+        let filled = state.given[ID]["note"].filled;
+        give(&mut state, note(&now, 80), false);
+        assert_eq!(state.forms[ID]["note"], text, "{before} / {draft} / {now}");
+        assert_eq!(state.given[ID]["note"].filled == filled, same, "{before} / {draft} / {now}");
+    }
+
+    let mut state = InteractionState::default();
+    give(&mut state, note(&json!(null), 80), false);
+    write(&mut state, &[("note", "Hẹn gặp")]);
+    give(&mut state, note(&json!(null), 5), false);
+    assert_eq!(state.forms[ID]["note"], "Hẹn g");
+
+    // Each field for itself: one is replaced, one is left alone, one is gone,
+    // one is new, one has become another kind of field.
+    give(&mut state, json!([
+        {"key":"title","label":"Title","max":80}, {"key":"body","label":"Body","max":80},
+        {"key":"tag","label":"Tag","max":80}
+    ]), false);
+    write(&mut state, &[("title", "typed"), ("body", "typed"), ("tag", "typed")]);
+    let filled = state.given[ID]["title"].filled;
+    give(&mut state, json!([
+        {"key":"title","label":"Title","max":80}, {"key":"body","label":"Body","max":80,"value":"from the plugin"},
+        {"key":"place","label":"Place","max":80,"value":"home"}
+    ]), false);
+    let form = &state.forms[ID];
+    assert_eq!((form["title"].as_str(), form["body"].as_str(), form["place"].as_str()),
+        ("typed", "from the plugin", "home"));
+    assert!(!form.contains_key("tag"));
+    assert_eq!(state.given[ID]["title"].filled, filled);
+    assert_ne!(state.given[ID]["body"].filled, filled);
+    give(&mut state, json!([{"key":"title","label":"Title","max":80,"multiline":true}]), false);
+    assert_eq!(state.forms[ID]["title"], "");
+
+    write(&mut state, &[("title", "typed")]);
+    let filled = state.given[ID]["title"].filled;
+    give(&mut state, json!([{"key":"title","label":"Title","max":80,"multiline":true}]), true);
+    assert!(!state.forms.contains_key(ID));
+    assert_ne!(state.given[ID]["title"].filled, filled);
+    state.forget(ID);
+    assert!(!state.given.contains_key(ID));
 }
 
 #[test]

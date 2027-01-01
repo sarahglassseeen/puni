@@ -38,7 +38,8 @@ pub(super) fn read_by(text: &str, asked: &Asked, n: f64, topics: &[String]) -> O
     let asks = |l: Phrases| now.iter().any(|t| within(t, l));
     // Words for customers are judged like those a customer reads.
     let drafts = asks(DRAFTS) && !asks(REPORT);
-    let mut o = Offers { app: !drafts, bought: asks(&["đầu vào", "bên bán"]), ..Offers::new(n, topics) };
+    let books = asks(REPORT) || asks(LOOKS_BACK);
+    let mut o = Offers { app: !drafts, books: !drafts && books, bought: asks(&["đầu vào", "bên bán"]), ..Offers::new(n, topics) };
     let found = over(text, asked.now, o.clone())?;
     let said = read(text);
     // "có nên mua FPT không": the answer tells that it is about shares.
@@ -51,7 +52,7 @@ pub(super) fn read_by(text: &str, asked: &Asked, n: f64, topics: &[String]) -> O
     let first = || wants.spoken && wants.unsaid && asked.before.iter().all(|b| b.trim().is_empty());
     // A caption asked for five messages ago says nothing of what is asked now.
     let sold = wants.wanted.is_some() || sells(&now, false) || sells(&said, true) || asked.talk().skip(1).any(|b| sells(&read(b), false)) || first();
-    let whole = asks(REPORT) || asks(LOOKS_BACK) || asks(TAXES);
+    let whole = books || asks(TAXES);
     if !drafts && wants.wanted.is_none() && !first() && (whole || !wants.spoken) {
         // Who asks for a price or a plan is not answered with a report because one
         // line of the answer names the profit.
@@ -543,15 +544,16 @@ pub(super) struct Offers {
     /// Which lines do, see [`reports`].
     tells: Vec<bool>,
     /// Said to the owner himself, who gets discounts as well; `bought`: it is about
-    /// something he has bought.
+    /// something he has bought, `books`: he has asked how his business goes.
     app: bool,
     bought: bool,
+    books: bool,
 }
 
 impl Offers {
     pub fn new(most: f64, topics: &[String]) -> Self {
         let topics = topics.iter().map(|t| text::one_spelling(t)).filter(|t| !CUTS.contains(&t.as_str()) && !BEHIND.contains(&t.as_str())).map(|t| t.split_whitespace().map(text::listed).collect()).filter(|t: &Vec<String>| !t.is_empty()).collect();
-        Self { most, topics, under: None, below: false, items: false, gap: false, muted: None, table: None, spoken: false, unsaid: false, price: None, wanted: None, bare: true, told: false, tells: Vec::new(), app: false, bought: false }
+        Self { most, topics, under: None, below: false, items: false, gap: false, muted: None, table: None, spoken: false, unsaid: false, price: None, wanted: None, bare: true, told: false, tells: Vec::new(), app: false, bought: false, books: false }
     }
 
     /// Takes in what the user has asked.
@@ -777,10 +779,12 @@ impl Offers {
             let word = |w: &str| known == Some(1) && matches!(&t[i], Tok::Word(x) if x == w);
             let near = |f: &dyn Fn(usize) -> bool| (i + 1..t.len().min(i + 5)).any(|k| matches!(t[k], Tok::Share(..)) && f(k));
             let less = at(t, i + 1, SOLD).is_none() && at(t, i + 1, FALLS).or_else(|| at(t, i + 1, EASED)).is_some();
+            // "Giảm 25% hàng tồn"
+            let behind = (i + 1..t.len().min(i + 4)).find(|k| matches!(t[*k], Tok::Share(..))).map_or(i + 1, |k| k + 1);
             // "giảm cân", "suy giảm", "giảm trừ gia cảnh", "khấu trừ", "save 30% memory".
             // ("Giảm giá vốn" sells nothing.)
             let other = at(t, i, &["giảm giá vốn", "giảm giá nhập", "giảm giá thành", "hạ giá vốn", "hạ giá thành"]).is_some()
-                || word("giảm") && (less || at(t, i + 1, &["trừ"]).is_some() || ending(t, i, &["suy", "thuyên", "gia", "sụt", "cắt", "tăng"]).is_some())
+                || word("giảm") && (less || self.lowers(t, i, i + 1) || self.lowers(t, i, behind) || at(t, i + 1, &["trừ"]).is_some() || ending(t, i, &["suy", "thuyên", "gia", "sụt", "cắt", "tăng"]).is_some())
                 || word("sale") && (ending(t, i, SELLERS).is_some() || at(t, i + 1, &["hết", "được", "price", "prices"]).is_some())
                 || word("discount") && at(t, i + 1, &["rate", "rates", "factor"]).is_some()
                 || word("trừ") && (ending(t, i, &["khấu", "ngoại", "loại", "giảm"]).is_some() || at(t, i + 1, &["khi", "phi", "trường hợp"]).is_some() || !near(&|k| !(1..3).any(|b| at(t, k + b, &["cọc", "tiền cọc", "lương", "điểm", "thưởng", "thuế", "hoa hồng", "phí"]).is_some())))
@@ -804,6 +808,20 @@ impl Offers {
     fn received(&self, t: &[Tok], from: usize, to: usize) -> bool {
         const FOR_US: Phrases = &["cho mình", "cho bên mình", "cho công ty", "cho chúng ta", "cho tụi mình", "cho bọn mình", "for us"];
         self.app && !by_us(t, from) && !within(t, &["cho anh", "cho chị", "cho bạn", "cho khách", "cho quý", "for you", "for your"]) && (self.bought || within(&t[..from], SUPPLIERS) || at(t, to, FOR_US).is_some())
+    }
+
+    /// Whether the "giảm" at `from` is said of a stock, or of orders that come back:
+    /// there is to be less of them, at no other price. `behind`: where what gets less
+    /// begins. ("Giảm 25% cho hàng tồn" is a discount, "giảm 40% hàng tồn để xả kho"
+    /// too, and so is all of it where nobody has asked for a report: "Nghĩ giúp mình
+    /// status xả kho" is answered with what customers will read.)
+    fn lowers(&self, t: &[Tok], from: usize, behind: usize) -> bool {
+        const STOCK: Phrases = &["hàng tồn", "tồn", "đơn hoàn", "đơn hủy", "hàng hoàn", "hàng hủy", "hàng trả", "hàng lỗi", "returns", "inventory"];
+        const ORDERS: Phrases = &["đơn hoàn", "đơn hủy", "returns", "inventory"];
+        // "hàng lỗi mốt", "hàng trả góp", "hàng hoàn toàn mới" are for sale.
+        const GOODS: Phrases = &["mốt", "thời", "góp", "toàn", "hảo"];
+        let stock = || at(t, behind, STOCK).is_some_and(|n| at(t, behind + n, GOODS).is_none()) && !within(&t[behind..], OFFERED);
+        self.books && !by_us(t, from) && !within(t, &["để xả", "để đẩy", "để thanh lý"]) && (stock() || ending(t, from, ORDERS).is_some())
     }
 
     /// Whether the figures behind this sentence are the discounts it speaks of:

@@ -1,8 +1,11 @@
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::state::WorkspaceScope;
 
@@ -104,6 +107,71 @@ pub struct Mark {
     event: i64,
     /// Preview, last change and last activity.
     row: Option<(String, String, i64)>,
+    /// When it was made, if something of the chat waited to be written by then:
+    /// that gets its number later, and only its time says that it is older. Else 0,
+    /// and the numbers alone tell (the clock may be set back during a run).
+    at_ms: i64,
+}
+
+/// What is written down of a chat.
+enum Write {
+    /// Its row, with the metadata it begins with.
+    Session(Map<String, Value>),
+    Meta(Map<String, Value>),
+    Message(StoredMessage),
+    /// A note behind the newest message, and when it was told.
+    Note(String, i64),
+    Event { turn_id: Option<String>, seq: i64, event: Value, at_ms: i64 },
+    Title { title: Option<String>, preview: Option<String>, at_ms: i64 },
+}
+
+impl Write {
+    /// When it happened; what is not said at a time is older than anything.
+    fn at_ms(&self) -> i64 {
+        match self {
+            Write::Message(m) => m.created_at_ms,
+            Write::Note(_, at_ms) | Write::Event { at_ms, .. } | Write::Title { at_ms, .. } => *at_ms,
+            Write::Session(_) | Write::Meta(_) => i64::MIN,
+        }
+    }
+
+    /// Part of what was said, not of what is known about the chat.
+    fn is_said(&self) -> bool {
+        matches!(self, Write::Message(_) | Write::Note(..) | Write::Event { .. })
+    }
+}
+
+/// What the file did not take, for the drive is full or another program holds
+/// it. It waits here in its order, and all that comes after it waits behind it.
+/// Chats are read with what waits for them, so they go on as if it were written;
+/// it is written as soon as that works again ([`DbStore::save_again`]).
+#[derive(Default)]
+struct Waiting {
+    /// Each with the key of its chat.
+    writes: Vec<(String, Write)>,
+    /// What SQLite said, whether it was tried again since, and the chats whose
+    /// user has heard of it.
+    why: String,
+    tried: bool,
+    told: BTreeSet<String>,
+}
+
+/// By the path of the database.
+static WAITING: Mutex<BTreeMap<String, Waiting>> = Mutex::new(BTreeMap::new());
+
+/// How long a write waits for another program to let go of the file.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Whether a write that failed may work later. Not one for a chat that has been
+/// deleted meanwhile, nor one that is too large for any database.
+fn may_work_later(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.extended_code != rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY && f.code != rusqlite::ErrorCode::TooBig)
+}
+
+/// Whether an event is the message `text` the user sent at `at_ms`.
+fn is_message(ev: &Value, stored_at: i64, at_ms: i64, text: &str) -> bool {
+    let sent = ev.get("created_at_ms").and_then(Value::as_i64).unwrap_or(stored_at);
+    ev["event"] == "user_message" && sent == at_ms && ev["text"].as_str().unwrap_or("") == text
 }
 
 impl DbStore {
@@ -174,10 +242,111 @@ impl DbStore {
         f(&self.conn).or_else(|e| if self.drop_broken_index(&e) { f(&self.conn) } else { Err(e) })
     }
 
+    fn waiting<R>(&self, f: impl FnOnce(&mut Waiting) -> R) -> R {
+        let mut all = WAITING.lock().unwrap_or_else(|p| p.into_inner());
+        f(all.entry(self.conn.path().unwrap_or_default().to_string()).or_default())
+    }
+
+    /// Writes something down with `now`. What the file does not take waits in
+    /// memory, as `later` has it: that is no error, [`DbStore::trouble_of`] tells.
+    fn keep(&self, key: &str, later: impl FnOnce() -> Write, now: impl FnOnce() -> rusqlite::Result<()>) -> rusqlite::Result<()> {
+        // (A transaction is all or nothing: whoever began it hears of the error.)
+        if !self.conn.is_autocommit() {
+            return now();
+        }
+        if self.save_again() {
+            match now() {
+                Err(e) if may_work_later(&e) => self.waiting(|w| w.why = e.to_string()),
+                done => return done,
+            }
+        }
+        let write = later();
+        self.waiting(|w| {
+            // The newest metadata have all that the older ones had.
+            if matches!(write, Write::Meta(_)) {
+                w.writes.retain(|(k, w)| k != key || !matches!(w, Write::Meta(_)));
+            }
+            w.writes.push((key.to_string(), write));
+        });
+        Ok(())
+    }
+
+    /// Writes what waits, all of it or nothing. `true`: nothing waits any more.
+    pub fn save_again(&self) -> bool {
+        if self.waiting(|w| w.writes.is_empty()) {
+            return true;
+        }
+        // (In somebody's transaction it would be taken back with the rest.)
+        if !self.conn.is_autocommit() {
+            return false;
+        }
+        let all = self.waiting(std::mem::take);
+        // This is tried often, and the whole app waits for the database meanwhile.
+        let _ = self.conn.busy_timeout(Duration::ZERO);
+        let done = self.atomically(|| {
+            for (key, write) in &all.writes {
+                match self.write(key, write) {
+                    Err(e) if may_work_later(&e) => return Err(e.to_string()),
+                    // (Of a chat that is gone nothing is kept.)
+                    _ => {}
+                }
+            }
+            Ok(())
+        });
+        let _ = self.conn.busy_timeout(PATIENCE);
+        if let Err(why) = done {
+            self.waiting(|w| *w = Waiting { why, tried: true, ..all });
+            return false;
+        }
+        true
+    }
+
+    /// Only inside a transaction: there every one of these writes at once.
+    fn write(&self, key: &str, write: &Write) -> rusqlite::Result<()> {
+        match write {
+            Write::Session(_) if self.session_exists(key) => Ok(()),
+            Write::Session(meta) => self.insert_session(key, meta),
+            Write::Meta(meta) => self.put_metadata(key, meta),
+            Write::Message(m) => self.append_message(key, m),
+            Write::Note(text, _) => self.note_behind(key, text),
+            Write::Event { turn_id, seq, event, at_ms } => self.append_thread_event(key, turn_id.as_deref(), *seq, event, *at_ms),
+            Write::Title { title, preview, at_ms } => self.set_title_and_preview(key, title.as_deref(), preview.as_deref(), *at_ms),
+        }
+    }
+
+    /// Why what is said in a chat waits in memory, for whoever tells the user:
+    /// once for each chat until all is written, with whether it is the first chat
+    /// that hears of it. (Not at the first failure: another program may have held
+    /// the file for a moment.) The chats of channels count as one: the owner hears of
+    /// them in the same place, and there may be a hundred customers.
+    pub fn trouble_of(&self, key: &str) -> Option<(String, bool)> {
+        let hears = if crate::rules::in_app(key) { key } else { "" };
+        self.waiting(|w| {
+            let news = w.tried && w.writes.iter().any(|(k, _)| k == key) && w.told.insert(hears.to_string());
+            news.then(|| (w.why.clone(), w.told.len() == 1))
+        })
+    }
+
+    /// Takes out of what waits for a chat all that was said from the first write
+    /// on that `first` finds. Whether there was one.
+    fn cut_waiting(&self, key: &str, first: impl Fn(&Write) -> bool) -> bool {
+        self.waiting(|w| {
+            let Some(from) = w.writes.iter().position(|(k, w)| k == key && first(w)) else { return false };
+            let mut at = 0;
+            w.writes.retain(|(k, w)| {
+                at += 1;
+                at <= from || k != key || !w.is_said()
+            });
+            true
+        })
+    }
+
     /// Runs `f` as one transaction (inside another one, too): a write that
     /// fails half-way leaves everything as it was, and thousands of rows are
     /// written in one go. One by one each is a flush of the disk.
     pub(crate) fn atomically<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        // What was said before this comes first.
+        self.save_again();
         let indexed = self.indexed.get();
         self.conn.execute_batch("SAVEPOINT all_of_it").map_err(|e| e.to_string())?;
         let done = f().and_then(|v| self.conn.execute_batch("RELEASE all_of_it").map(|()| v).map_err(|e| e.to_string()));
@@ -198,39 +367,43 @@ impl DbStore {
         scope: Option<&WorkspaceScope>,
         model_preset: Option<&str>,
     ) -> rusqlite::Result<()> {
-        let now = Utc::now().to_rfc3339();
-        let existing: Option<String> = self
-            .conn
-            .query_row("SELECT key FROM rs_sessions WHERE key = ?1", params![key], |r| r.get(0))
-            .optional()?;
-        if existing.is_none() {
-            let mut meta = serde_json::Map::new();
-            if let Some(sc) = scope {
-                meta.insert("workspace_scope".to_string(), sc.to_payload());
-            }
-            if let Some(p) = model_preset {
-                meta.insert("model_preset".to_string(), json!(p));
-            }
-            let meta_str = Value::Object(meta).to_string();
-            self.conn.execute(
-                "INSERT INTO rs_sessions (key, created_at, updated_at, metadata, archived, title, preview, history_updated_at_ms)
-                 VALUES (?1, ?2, ?2, ?3, 0, '', '', 0)",
-                params![key, now, meta_str],
-            )?;
+        if self.session_exists(key) {
+            return Ok(());
         }
+        let mut meta = Map::new();
+        if let Some(sc) = scope {
+            meta.insert("workspace_scope".to_string(), sc.to_payload());
+        }
+        if let Some(p) = model_preset {
+            meta.insert("model_preset".to_string(), json!(p));
+        }
+        self.keep(key, || Write::Session(meta.clone()), || self.insert_session(key, &meta))
+    }
+
+    fn insert_session(&self, key: &str, meta: &Map<String, Value>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO rs_sessions (key, created_at, updated_at, metadata, archived, title, preview, history_updated_at_ms)
+             VALUES (?1, ?2, ?2, ?3, 0, '', '', 0)",
+            params![key, Utc::now().to_rfc3339(), json!(meta).to_string()],
+        )?;
         Ok(())
     }
 
+    /// Also one whose row still waits to be written.
     pub fn session_exists(&self, key: &str) -> bool {
-        self.conn
-            .query_row("SELECT 1 FROM rs_sessions WHERE key = ?1", params![key], |r| r.get::<_, i32>(0))
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
+        let waits = self.waiting(|w| w.writes.iter().any(|(k, w)| k == key && matches!(w, Write::Session(_))));
+        let there = || self.conn.query_row("SELECT 1 FROM rs_sessions WHERE key = ?1", params![key], |r| r.get::<_, i32>(0)).optional().ok().flatten();
+        waits || there().is_some()
     }
 
     pub fn get_metadata(&self, key: &str) -> Value {
+        let waits = self.waiting(|w| w.writes.iter().rev().find_map(|(k, w)| match w {
+            Write::Meta(meta) | Write::Session(meta) if k == key => Some(Value::Object(meta.clone())),
+            _ => None,
+        }));
+        if let Some(meta) = waits {
+            return meta;
+        }
         let raw: Option<String> = self
             .conn
             .query_row("SELECT metadata FROM rs_sessions WHERE key = ?1", params![key], |r| r.get(0))
@@ -247,29 +420,35 @@ impl DbStore {
             _ => serde_json::Map::new(),
         };
         updater(&mut meta);
-        let now = Utc::now().to_rfc3339();
+        self.keep(key, || Write::Meta(meta.clone()), || self.put_metadata(key, &meta))
+    }
+
+    fn put_metadata(&self, key: &str, meta: &Map<String, Value>) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE rs_sessions SET metadata = ?1, updated_at = ?2 WHERE key = ?3",
-            params![Value::Object(meta).to_string(), now, key],
+            params![json!(meta).to_string(), Utc::now().to_rfc3339(), key],
         )?;
         Ok(())
     }
 
     pub fn set_title_and_preview(&self, key: &str, title: Option<&str>, preview: Option<&str>, activity_ms: i64) -> rusqlite::Result<()> {
-        let now = Utc::now().to_rfc3339();
-        if let Some(t) = title {
-            self.conn.execute(
-                "UPDATE rs_sessions SET title = CASE WHEN title = '' THEN ?1 ELSE title END, updated_at = ?2, history_updated_at_ms = MAX(history_updated_at_ms, ?3) WHERE key = ?4",
-                params![t, now, activity_ms, key],
-            )?;
-        }
-        if let Some(p) = preview {
-            self.conn.execute(
-                "UPDATE rs_sessions SET preview = ?1, updated_at = ?2, history_updated_at_ms = MAX(history_updated_at_ms, ?3) WHERE key = ?4",
-                params![p, now, activity_ms, key],
-            )?;
-        }
-        Ok(())
+        let later = || Write::Title { title: title.map(str::to_string), preview: preview.map(str::to_string), at_ms: activity_ms };
+        self.keep(key, later, || {
+            let now = Utc::now().to_rfc3339();
+            if let Some(t) = title {
+                self.conn.execute(
+                    "UPDATE rs_sessions SET title = CASE WHEN title = '' THEN ?1 ELSE title END, updated_at = ?2, history_updated_at_ms = MAX(history_updated_at_ms, ?3) WHERE key = ?4",
+                    params![t, now, activity_ms, key],
+                )?;
+            }
+            if let Some(p) = preview {
+                self.conn.execute(
+                    "UPDATE rs_sessions SET preview = ?1, updated_at = ?2, history_updated_at_ms = MAX(history_updated_at_ms, ?3) WHERE key = ?4",
+                    params![p, now, activity_ms, key],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// The title of a session; `None` when there is no such session.
@@ -347,21 +526,24 @@ impl DbStore {
 
     pub fn delete_session(&self, key: &str) -> rusqlite::Result<bool> {
         let changed = self.change(|c| c.execute("DELETE FROM rs_sessions WHERE key = ?1", params![key]))?;
+        self.waiting(|w| w.writes.retain(|(k, _)| k != key));
         Ok(changed > 0)
     }
 
     pub fn append_message(&self, key: &str, msg: &StoredMessage) -> rusqlite::Result<()> {
-        let tc = msg.tool_calls.as_ref().map(|v| v.to_string());
-        let media = msg.media.as_ref().and_then(|v| serde_json::to_string(v).ok());
-        let unseen = msg.unseen.as_ref().filter(|u| !u.is_empty()).and_then(|u| serde_json::to_string(u).ok());
-        self.change(|c| {
-            c.execute(
-                "INSERT INTO rs_messages (session_key, role, content, tool_calls, tool_call_id, name, media, created_at_ms, unseen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![key, msg.role, msg.content, tc, msg.tool_call_id, msg.name, media, msg.created_at_ms, unseen],
-            )
-        })?;
-        Ok(())
+        self.keep(key, || Write::Message(msg.clone()), || {
+            let tc = msg.tool_calls.as_ref().map(|v| v.to_string());
+            let media = msg.media.as_ref().and_then(|v| serde_json::to_string(v).ok());
+            let unseen = msg.unseen.as_ref().filter(|u| !u.is_empty()).and_then(|u| serde_json::to_string(u).ok());
+            self.change(|c| {
+                c.execute(
+                    "INSERT INTO rs_messages (session_key, role, content, tool_calls, tool_call_id, name, media, created_at_ms, unseen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![key, msg.role, msg.content, tc, msg.tool_call_id, msg.name, media, msg.created_at_ms, unseen],
+                )
+            })?;
+            Ok(())
+        })
     }
 
     /// The oldest `upto` messages of a chat are never sent as they are again
@@ -375,17 +557,20 @@ impl DbStore {
     }
 
     pub fn count_messages(&self, key: &str) -> rusqlite::Result<usize> {
-        self.conn.query_row("SELECT COUNT(*) FROM rs_messages WHERE session_key = ?1", params![key], |r| r.get::<_, i64>(0)).map(|n| n as usize)
+        let waits = self.waiting(|w| w.writes.iter().filter(|(k, w)| k == key && matches!(w, Write::Message(_))).count());
+        self.conn.query_row("SELECT COUNT(*) FROM rs_messages WHERE session_key = ?1", params![key], |r| r.get::<_, i64>(0)).map(|n| n as usize + waits)
     }
 
     /// Keeps a note of the app for the model behind the newest message.
     pub fn note_behind(&self, key: &str, text: &str) -> rusqlite::Result<()> {
-        let row = self.conn.query_row("SELECT id, unseen FROM rs_messages WHERE session_key = ?1 ORDER BY id DESC LIMIT 1", params![key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)));
-        let Ok((id, old)) = row else { return Ok(()) };
-        let mut u: Unseen = old.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        u.notes.push(text.to_string());
-        self.conn.execute("UPDATE rs_messages SET unseen = ?2 WHERE id = ?1", params![id, serde_json::to_string(&u).unwrap_or_default()])?;
-        Ok(())
+        self.keep(key, || Write::Note(text.to_string(), Utc::now().timestamp_millis()), || {
+            let row = self.conn.query_row("SELECT id, unseen FROM rs_messages WHERE session_key = ?1 ORDER BY id DESC LIMIT 1", params![key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)));
+            let Ok((id, old)) = row else { return Ok(()) };
+            let mut u: Unseen = old.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            u.notes.push(text.to_string());
+            self.conn.execute("UPDATE rs_messages SET unseen = ?2 WHERE id = ?1", params![id, serde_json::to_string(&u).unwrap_or_default()])?;
+            Ok(())
+        })
     }
 
     pub fn get_messages(&self, key: &str) -> rusqlite::Result<Vec<StoredMessage>> {
@@ -408,22 +593,59 @@ impl DbStore {
                 unseen: unseen.and_then(|s| serde_json::from_str(&s).ok()),
             })
         })?;
-        rows.collect()
+        let mut all = rows.collect::<rusqlite::Result<Vec<StoredMessage>>>()?;
+        self.waiting(|w| {
+            for (_, w) in w.writes.iter().filter(|(k, _)| k == key) {
+                match w {
+                    Write::Message(m) => all.push(m.clone()),
+                    Write::Note(text, _) => {
+                        if let Some(m) = all.last_mut() {
+                            m.unseen.get_or_insert_with(Default::default).notes.push(text.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(all)
     }
 
     pub fn clear_messages_and_events(&self, key: &str) -> rusqlite::Result<()> {
         self.change(|c| c.execute("DELETE FROM rs_messages WHERE session_key = ?1", params![key]))?;
         self.conn.execute("DELETE FROM rs_thread_events WHERE session_key = ?1", params![key])?;
+        self.cut_waiting(key, |_| true);
         Ok(())
     }
 
+    /// `/new`: what was said in a chat goes, with what `forget` takes out of its
+    /// metadata, all of it or nothing. (What waits to be written is part of no
+    /// transaction and would come back later: while there is any the file takes
+    /// nothing anyway.)
+    pub fn start_over(&self, key: &str, forget: impl FnMut(&mut Map<String, Value>)) -> Result<(), String> {
+        if !self.save_again() {
+            return Err(self.waiting(|w| w.why.clone()));
+        }
+        self.atomically(|| {
+            crate::titles::outlived(self, key);
+            // (That one says nothing of an error, and with some of them SQLite ends the
+            // whole transaction: what comes now would then be written by itself.)
+            if self.conn.is_autocommit() {
+                return Err("database or disk is full".into());
+            }
+            self.clear_messages_and_events(key).and_then(|()| self.update_metadata(key, forget)).map_err(|e| e.to_string())
+        })
+    }
+
     pub fn append_thread_event(&self, key: &str, turn_id: Option<&str>, turn_seq: i64, event: &Value, created_at_ms: i64) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "INSERT INTO rs_thread_events (session_key, turn_id, turn_seq, event_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![key, turn_id, turn_seq, event.to_string(), created_at_ms],
-        )?;
-        Ok(())
+        let later = || Write::Event { turn_id: turn_id.map(str::to_string), seq: turn_seq, event: event.clone(), at_ms: created_at_ms };
+        self.keep(key, later, || {
+            self.conn.execute(
+                "INSERT INTO rs_thread_events (session_key, turn_id, turn_seq, event_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![key, turn_id, turn_seq, event.to_string(), created_at_ms],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_thread_events(&self, key: &str, limit: usize) -> rusqlite::Result<(Vec<Value>, Vec<String>, String)> {
@@ -440,23 +662,33 @@ impl DbStore {
             let at: i64 = r.get(3)?;
             Ok((id, ev_s, tid, at))
         })?;
+        let mut show = |mut ev: Value, id: String, tid: Option<String>, at: i64| {
+            if let Some(obj) = ev.as_object_mut() {
+                obj.entry("projection_id").or_insert_with(|| json!(id));
+                // When it happened, so the chat can say how long steps took.
+                obj.entry("created_at_ms").or_insert_with(|| json!(at));
+                if obj.get("event").and_then(|v| v.as_str()) == Some("turn_end") {
+                    if let Some(t) = tid {
+                        completed_turns.push(t);
+                    }
+                }
+            }
+            events.push(ev);
+        };
         for row in rows {
             let (id, ev_s, tid, at) = row?;
             last_id = id;
-            if let Ok(mut ev) = serde_json::from_str::<Value>(&ev_s) {
-                if let Some(obj) = ev.as_object_mut() {
-                    obj.entry("projection_id").or_insert_with(|| json!(format!("ev:{id}")));
-                    // When it happened, so the chat can say how long steps took.
-                    obj.entry("created_at_ms").or_insert_with(|| json!(at));
-                    if obj.get("event").and_then(|v| v.as_str()) == Some("turn_end") {
-                        if let Some(t) = tid {
-                            completed_turns.push(t);
-                        }
-                    }
-                }
-                events.push(ev);
+            if let Ok(ev) = serde_json::from_str::<Value>(&ev_s) {
+                show(ev, format!("ev:{id}"), tid, at);
             }
         }
+        self.waiting(|w| {
+            for (_, w) in w.writes.iter().filter(|(k, _)| k == key) {
+                if let Write::Event { turn_id, seq, event, at_ms } = w {
+                    show(event.clone(), format!("ev:w{at_ms}-{seq}"), turn_id.clone(), *at_ms);
+                }
+            }
+        });
         if events.len() > limit && limit > 0 {
             let start = events.len() - limit;
             events = events.split_off(start);
@@ -610,6 +842,7 @@ impl DbStore {
     pub fn truncate_from_time(&self, key: &str, ts_ms: i64) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM rs_thread_events WHERE session_key = ?1 AND created_at_ms >= ?2", params![key, ts_ms])?;
         self.change(|c| c.execute("DELETE FROM rs_messages WHERE session_key = ?1 AND created_at_ms >= ?2", params![key, ts_ms]))?;
+        self.cut_waiting(key, |w| w.at_ms() >= ts_ms);
         Ok(())
     }
 
@@ -625,8 +858,7 @@ impl DbStore {
         for row in rows {
             let (id, json, stored_at) = row?;
             let Ok(ev) = serde_json::from_str::<Value>(&json) else { continue };
-            let sent = ev.get("created_at_ms").and_then(Value::as_i64).unwrap_or(stored_at);
-            if ev["event"] == "user_message" && sent == at_ms && ev["text"].as_str().unwrap_or("") == text {
+            if is_message(&ev, stored_at, at_ms, text) {
                 return Ok(Some(id));
             }
         }
@@ -636,7 +868,8 @@ impl DbStore {
     /// Whether the message `text` sent at `at_ms` is still in the chat. One that
     /// cannot be looked for now has not gone.
     pub fn has_message(&self, key: &str, at_ms: i64, text: &str) -> bool {
-        !matches!(self.message_event(key, at_ms, text), Ok(None))
+        let waits = |w: &Write| matches!(w, Write::Event { event, at_ms: stored_at, .. } if is_message(event, *stored_at, at_ms, text));
+        self.waiting(|w| w.writes.iter().any(|(k, w)| k == key && waits(w))) || !matches!(self.message_event(key, at_ms, text), Ok(None))
     }
 
     /// Deletes the message `text` sent at `at_ms` and everything after it.
@@ -644,7 +877,10 @@ impl DbStore {
     /// Nothing is touched by an error either: the model would not know what the
     /// chat still shows.
     pub fn truncate_from_message(&self, key: &str, at_ms: i64, text: &str) -> rusqlite::Result<bool> {
-        let Some(event) = self.message_event(key, at_ms, text)? else { return Ok(false) };
+        let Some(event) = self.message_event(key, at_ms, text)? else {
+            // It may still wait to be written.
+            return Ok(self.cut_waiting(key, |w| matches!(w, Write::Event { event, at_ms: stored_at, .. } if is_message(event, *stored_at, at_ms, text))));
+        };
         // Not by the time alone: in an imported chat the turn before ends in the
         // same millisecond, and two messages may have been read in the same one.
         // (Older versions stored what the model gets a moment after the event.)
@@ -659,6 +895,8 @@ impl DbStore {
             both.commit()?;
             Ok(events)
         })?;
+        // Whatever waits was said later.
+        self.cut_waiting(key, |_| true);
         Ok(true)
     }
 
@@ -667,7 +905,8 @@ impl DbStore {
     pub fn group_chats(&self, key: &str) -> Option<Vec<String>> {
         let meta = self.get_metadata(key);
         // (A copy of such a chat that the user made for themselves has its metadata too.)
-        let channel = meta["channel"].as_str().map(|c| format!("{c}:")).filter(|c| meta["channel_group"] == true && key.starts_with(c))?;
+        let group = |c: &&str| meta["channel_group"] == true || crate::channels::read_by_others(c);
+        let channel = meta["channel"].as_str().filter(group).map(|c| format!("{c}:")).filter(|c| key.starts_with(c))?;
         let sql = "SELECT key FROM rs_sessions WHERE substr(key, 1, length(?1)) = ?1 AND json_valid(metadata) AND json_extract(metadata, '$.channel_target.chat_id') = ?2";
         let keys = self.conn.prepare_cached(sql).and_then(|mut stmt| {
             let rows = stmt.query_map(params![channel, meta["channel_target"]["chat_id"].as_str()], |r| r.get(0))?;
@@ -676,33 +915,66 @@ impl DbStore {
         Some(keys.unwrap_or_default())
     }
 
+    /// The session of a chat the platform knows by this id, where the key says
+    /// more than that and ends with it: `discord:<channel>:thread:<id>`.
+    pub fn session_of_chat(&self, channel: &str, chat_id: &str) -> Option<String> {
+        let sql = "SELECT key FROM rs_sessions WHERE substr(key, 1, length(?1)) = ?1 AND substr(key, -length(?2)) = ?2 AND json_valid(metadata) AND json_extract(metadata, '$.channel_target.chat_id') = ?3";
+        self.conn.query_row(sql, params![format!("{channel}:"), format!(":{chat_id}"), chat_id], |r| r.get(0)).ok()
+    }
+
     /// Where a chat stands now, for [`DbStore::rewind`].
     pub fn mark(&self, key: &str) -> Mark {
+        // There may be room again since the last try.
+        self.save_again();
         let last = |table: &str| self.conn.query_row(&format!("SELECT COALESCE(MAX(id), 0) FROM {table}"), [], |r| r.get(0)).unwrap_or(i64::MAX);
         let row = self.conn.query_row("SELECT preview, updated_at, history_updated_at_ms FROM rs_sessions WHERE key = ?1", params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
-        Mark { message: last("rs_messages"), event: last("rs_thread_events"), row: row.ok() }
+        let mut row: Option<(String, String, i64)> = row.ok();
+        let mut at_ms = 0;
+        self.waiting(|w| {
+            for (_, w) in w.writes.iter().filter(|(k, _)| k == key) {
+                at_ms = Utc::now().timestamp_millis();
+                if let (Some((shown, _, active)), Write::Title { preview, at_ms, .. }) = (&mut row, w) {
+                    if let Some(p) = preview {
+                        *shown = p.clone();
+                    }
+                    *active = (*active).max(*at_ms);
+                }
+            }
+        });
+        Mark { message: last("rs_messages"), event: last("rs_thread_events"), row, at_ms }
     }
 
     /// Takes back what a background run wrote into a chat since `mark`: the
     /// task, its steps and its answer. What the `message` tool sent stays. When
     /// the user wrote something meanwhile, or (`keep_work`) tools have done work
     /// the next attempt should know of, only the answers `empty` picks out go.
+    /// Nothing goes that is older than the mark, also when it was written later.
     pub fn rewind(&self, key: &str, mark: &Mark, keep_work: bool, empty: impl Fn(&str) -> bool) -> rusqlite::Result<bool> {
-        let count = |role: &str| self.conn.query_row("SELECT COUNT(*) FROM rs_messages WHERE session_key = ?1 AND id > ?2 AND role = ?3", params![key, mark.message, role], |r| r.get::<_, i64>(0));
+        // (Of what waits to be written, or did by then, the time tells.)
+        let waits = |role: &str| self.waiting(|w| w.writes.iter().filter(|(k, w)| k == key && matches!(w, Write::Message(m) if m.role == role && m.created_at_ms >= mark.at_ms)).count() as i64);
+        let count = |role: &str| self.conn.query_row("SELECT COUNT(*) FROM rs_messages WHERE session_key = ?1 AND id > ?2 AND created_at_ms >= ?3 AND role = ?4", params![key, mark.message, mark.at_ms, role], |r| r.get::<_, i64>(0)).map(|n| n + waits(role));
         let whole = count("user")? <= 1 && !(keep_work && count("tool")? > 0);
+        let goes = |w: &Write| match w {
+            Write::Event { turn_id: None, .. } => false,
+            _ if whole => true,
+            Write::Message(m) => m.role == "assistant" && m.tool_calls.is_none() && empty(&m.content),
+            Write::Event { event, .. } => event["event"] == "stream_end" && event["text"].as_str().is_some_and(&empty),
+            _ => false,
+        };
+        self.waiting(|w| w.writes.retain(|(k, w)| k != key || w.at_ms() < mark.at_ms || !goes(w)));
         if whole {
-            self.change(|c| c.execute("DELETE FROM rs_messages WHERE session_key = ?1 AND id > ?2", params![key, mark.message]))?;
-            self.conn.execute("DELETE FROM rs_thread_events WHERE session_key = ?1 AND id > ?2 AND turn_id IS NOT NULL", params![key, mark.event])?;
+            self.change(|c| c.execute("DELETE FROM rs_messages WHERE session_key = ?1 AND id > ?2 AND created_at_ms >= ?3", params![key, mark.message, mark.at_ms]))?;
+            self.conn.execute("DELETE FROM rs_thread_events WHERE session_key = ?1 AND id > ?2 AND created_at_ms >= ?3 AND turn_id IS NOT NULL", params![key, mark.event, mark.at_ms])?;
         } else {
             let pick = |sql: &str, after: i64| -> rusqlite::Result<Vec<i64>> {
                 let mut stmt = self.conn.prepare(sql)?;
-                let rows = stmt.query_map(params![key, after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?;
+                let rows = stmt.query_map(params![key, after, mark.at_ms], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?;
                 Ok(rows.flatten().filter(|(_, t)| t.as_deref().is_some_and(&empty)).map(|(id, _)| id).collect())
             };
-            for id in pick("SELECT id, content FROM rs_messages WHERE session_key = ?1 AND id > ?2 AND role = 'assistant' AND tool_calls IS NULL", mark.message)? {
+            for id in pick("SELECT id, content FROM rs_messages WHERE session_key = ?1 AND id > ?2 AND created_at_ms >= ?3 AND role = 'assistant' AND tool_calls IS NULL", mark.message)? {
                 self.change(|c| c.execute("DELETE FROM rs_messages WHERE id = ?1", params![id]))?;
             }
-            for id in pick("SELECT id, json_extract(event_json, '$.text') FROM rs_thread_events WHERE session_key = ?1 AND id > ?2 AND json_extract(event_json, '$.event') = 'stream_end'", mark.event)? {
+            for id in pick("SELECT id, json_extract(event_json, '$.text') FROM rs_thread_events WHERE session_key = ?1 AND id > ?2 AND created_at_ms >= ?3 AND json_extract(event_json, '$.event') = 'stream_end'", mark.event)? {
                 self.conn.execute("DELETE FROM rs_thread_events WHERE id = ?1", params![id])?;
             }
         }
@@ -786,10 +1058,14 @@ impl DbStore {
         found
     }
 
+    /// Usage of the last 30 days, today included (UTC, as the Usage page counts
+    /// them), newest first; days without any are left out.
     pub fn usage_payload(&self) -> Value {
+        let today = Utc::now().date_naive();
+        let since = today - chrono::Duration::days(29);
         let mut stmt = match self.conn.prepare(
             "SELECT date, SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), COUNT(*), SUM(duration_ms), SUM(cache_write_tokens), SUM(failed)
-             FROM rs_usage GROUP BY date ORDER BY date DESC LIMIT 30",
+             FROM rs_usage WHERE date BETWEEN ?1 AND ?2 GROUP BY date ORDER BY date DESC",
         ) {
             Ok(s) => s,
             Err(_) => return json!({ "days": [], "total_tokens_30d": 0, "requests_30d": 0 }),
@@ -798,7 +1074,7 @@ impl DbStore {
         let mut total_30d = 0i64;
         let mut req_30d = 0i64;
         let mut failed_30d = 0i64;
-        if let Ok(rows) = stmt.query_map([], |r| {
+        if let Ok(rows) = stmt.query_map(params![since.to_string(), today.to_string()], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -846,6 +1122,31 @@ impl DbStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Thirty days, not thirty days with some use in them: whoever uses PUNI once
+    /// a week reads of five weeks at most.
+    #[test]
+    fn thirty_days_are_thirty_days() {
+        let path = std::env::temp_dir().join(format!("punibot-usage-{}.sqlite3", uuid::Uuid::new_v4().simple()));
+        let db = DbStore::open(&path).unwrap();
+        // (Newest first, as they come back; the first one is of a clock that ran ahead.)
+        for back in [-3, 0, 7, 14, 21, 28, 29, 30, 35, 200] {
+            let day = (Utc::now() - chrono::Duration::days(back)).format("%Y-%m-%d").to_string();
+            db.conn
+                .execute(
+                    "INSERT INTO rs_usage (date, provider, model, source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, failed, duration_ms)
+                     VALUES (?1, 'p', 'm', 'user', 90, 10, 0, 0, ?2, 1)",
+                    params![day, (back == 7) as i64],
+                )
+                .unwrap();
+        }
+        let u = db.usage_payload();
+        assert_eq!((&u["total_tokens_30d"], &u["requests_30d"], &u["failed_requests_30d"]), (&json!(600), &json!(6), &json!(1)));
+        let days: Vec<&str> = u["days"].as_array().unwrap().iter().filter_map(|d| d["date"].as_str()).collect();
+        assert!(days.len() == 6 && days[0] == Utc::now().format("%Y-%m-%d").to_string() && days.windows(2).all(|d| d[0] > d[1]), "{days:?}");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn usage_rows_group_by_day_model_and_source() {
@@ -948,6 +1249,154 @@ mod tests {
         assert!(db.get_thread_events(key, 99).unwrap().0.iter().all(|e| e["text"] != "NO_REPLY"));
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A full drive: the file may not grow any more.
+    fn full(db: &DbStore, full: bool) {
+        let pages = if full { db.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap() } else { 1_000_000i64 };
+        db.conn.execute_batch(&format!("PRAGMA max_page_count = {pages}")).unwrap();
+    }
+
+    fn say(db: &DbStore, key: &str, role: &str, text: &str, at_ms: i64) {
+        let kind = if role == "user" { "user_message" } else { "stream_end" };
+        db.append_thread_event(key, Some("t"), 1, &json!({ "event": kind, "text": text, "created_at_ms": at_ms }), at_ms).unwrap();
+        db.append_message(key, &StoredMessage { role: role.into(), content: text.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: at_ms, unseen: None }).unwrap();
+    }
+
+    fn texts(db: &DbStore, key: &str) -> Vec<String> {
+        db.get_messages(key).unwrap().into_iter().map(|m| m.content).collect()
+    }
+
+    /// Messages and events that are in the file.
+    fn rows(db: &DbStore) -> i64 {
+        db.conn.query_row("SELECT (SELECT COUNT(*) FROM rs_messages) + (SELECT COUNT(*) FROM rs_thread_events)", [], |r| r.get(0)).unwrap()
+    }
+
+    /// What the file does not take waits in its order, and the chats are read
+    /// with it, also one that begins meanwhile. With room again it is written once.
+    #[test]
+    fn what_a_full_drive_does_not_take_is_kept() {
+        let path = std::env::temp_dir().join(format!("punibot-full-{}.sqlite3", uuid::Uuid::new_v4().simple()));
+        let db = DbStore::open(&path).unwrap();
+        let (a, b) = ("websocket:a", "websocket:b");
+        db.ensure_session(a, None, None).unwrap();
+        say(&db, a, "user", "một", 1);
+        full(&db, true);
+        // The short ones would still fit: they wait behind the long one.
+        let long = "hai ".repeat(100_000);
+        say(&db, a, "assistant", &long, 2);
+        say(&db, a, "user", "ba", 3);
+        db.note_behind(a, "[PUNI] ghi chú").unwrap();
+        db.update_metadata(a, |m| {
+            m.insert("goal".into(), json!("g"));
+        })
+        .unwrap();
+        db.ensure_session(b, Some(&WorkspaceScope::new("C:\\x", true)), None).unwrap();
+        say(&db, b, "user", "mới", 4);
+        db.set_title_and_preview(b, Some("Mới"), Some("mới"), 4).unwrap();
+        db.update_metadata(b, |m| {
+            m.insert("todos".into(), json!([1]));
+        })
+        .unwrap();
+
+        let whole = |when: &str| {
+            assert!(texts(&db, a) == ["một", long.as_str(), "ba"] && db.count_messages(a).unwrap() == 3, "{when}");
+            assert_eq!(db.get_messages(a).unwrap()[2].unseen.as_ref().unwrap().notes, ["[PUNI] ghi chú"], "{when}");
+            let events = db.get_thread_events(a, 0).unwrap().0;
+            assert!(events.len() == 3 && events[2]["text"] == "ba" && events[2]["projection_id"].is_string(), "{when}");
+            assert_eq!(db.get_metadata(a)["goal"], "g", "{when}");
+            assert_eq!((texts(&db, b), db.get_thread_events(b, 0).unwrap().0.len(), db.session_exists(b)), (vec!["mới".to_string()], 1, true), "{when}");
+            let meta = db.get_metadata(b);
+            assert!(meta["workspace_scope"]["project_path"] == "C:\\x" && meta["todos"] == json!([1]), "{when}: {meta}");
+        };
+        whole("while it waits");
+        assert_eq!((rows(&db), db.save_again()), (2, false));
+        // Each chat hears of it once.
+        assert_eq!(db.trouble_of(a), Some(("database or disk is full".to_string(), true)));
+        assert_eq!((db.trouble_of(a), db.trouble_of(b).map(|t| t.1)), (None, Some(false)));
+
+        full(&db, false);
+        assert!(db.save_again());
+        assert_eq!((rows(&db), db.trouble_of(a)), (8, None));
+        whole("once it is written");
+        assert_eq!(db.title_of(b).as_deref(), Some("Mới"));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// What is edited, taken back or deleted while it waits is not written later,
+    /// and nothing waits for a chat that is not there.
+    #[test]
+    fn what_waits_can_be_taken_back() {
+        let path = std::env::temp_dir().join(format!("punibot-waits-{}.sqlite3", uuid::Uuid::new_v4().simple()));
+        let db = DbStore::open(&path).unwrap();
+        let (a, b) = ("websocket:a", "websocket:b");
+        db.ensure_session(a, None, None).unwrap();
+        say(&db, a, "user", "một", 1);
+        full(&db, true);
+        let long = "hai ".repeat(100_000);
+        say(&db, a, "assistant", &long, 2);
+        say(&db, a, "user", "ba", 3);
+        say(&db, a, "assistant", "bốn", 4);
+        assert!(db.has_message(a, 3, "ba") && !db.has_message(a, 3, "năm"));
+        assert!(db.truncate_from_message(a, 3, "ba").unwrap() && !db.truncate_from_message(a, 3, "ba").unwrap());
+        assert!(texts(&db, a) == ["một", long.as_str()]);
+        // A run that had nothing to tell.
+        let mark = db.mark(a);
+        say(&db, a, "user", "việc theo lịch", mark.at_ms);
+        say(&db, a, "assistant", "NO_REPLY", mark.at_ms);
+        assert!(db.rewind(a, &mark, false, |t| t == "NO_REPLY").unwrap());
+        assert_eq!(texts(&db, a).len(), 2);
+        db.ensure_session(b, None, None).unwrap();
+        say(&db, b, "user", "mới", 5);
+        db.delete_session(b).unwrap();
+        assert!(!db.session_exists(b) && texts(&db, b).is_empty());
+
+        full(&db, false);
+        assert!(db.save_again());
+        assert!(texts(&db, a) == ["một", long.as_str()] && !db.session_exists(b));
+        assert_eq!(rows(&db), 4);
+        assert!(db.append_thread_event(b, None, 1, &json!({}), 6).is_err());
+        assert!(db.waiting(|w| w.writes.is_empty()));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// An answer that waited for room is written down while a scheduled run goes on,
+    /// or right before it. The run had nothing to tell and takes itself back: the
+    /// answer stays, also in the list of chats.
+    #[test]
+    fn a_run_takes_back_nothing_that_waited() {
+        for (room_before, keep_work) in [(true, false), (true, true), (false, false), (false, true)] {
+            let path = std::env::temp_dir().join(format!("punibot-waited-{}.sqlite3", uuid::Uuid::new_v4().simple()));
+            let db = DbStore::open(&path).unwrap();
+            let a = "websocket:a";
+            db.ensure_session(a, None, None).unwrap();
+            say(&db, a, "user", "một", 1);
+            full(&db, true);
+            let long = "hai ".repeat(100_000);
+            say(&db, a, "assistant", &long, 2);
+            db.set_title_and_preview(a, None, Some("hai"), 2).unwrap();
+            full(&db, !room_before);
+            let mark = db.mark(a);
+            full(&db, false);
+            let now = Utc::now().timestamp_millis();
+            for (role, text) in [("user", "việc theo lịch"), ("tool", "đã xem"), ("assistant", "NO_REPLY")] {
+                say(&db, a, role, text, now);
+            }
+            db.set_title_and_preview(a, None, Some("NO_REPLY"), now).unwrap();
+            assert_eq!(rows(&db), 10, "all of it is in the file");
+            // (Work the next attempt has to know of stays as well: then only the answer goes.)
+            assert_eq!(db.rewind(a, &mark, keep_work, |t| t == "NO_REPLY").unwrap(), !keep_work);
+            let all = ["một", long.as_str(), "việc theo lịch", "đã xem"];
+            let left = if keep_work { 4 } else { 2 };
+            assert!(texts(&db, a) == all[..left], "room before the run: {room_before}, {keep_work}");
+            assert_eq!(db.get_thread_events(a, 0).unwrap().0.len(), left);
+            let row = db.list_sessions(None).unwrap().remove(0);
+            assert!(keep_work || (row.preview.as_str(), row.conversation_activity_ms) == ("hai", Some(2)), "{}", row.preview);
+            drop(db);
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

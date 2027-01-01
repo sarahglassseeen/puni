@@ -589,21 +589,41 @@ async fn video_create(api: &Arc<Api>, req: &Request) -> Reply {
 /// Text fields of a multipart form; a file field `input_reference` is refused.
 fn multipart_fields(req: &Request) -> Result<Value, String> {
     let ct = req.header("content-type").unwrap_or("");
-    let boundary = ct.split(';').find_map(|p| p.trim().strip_prefix("boundary=")).map(|b| b.trim_matches('"').to_string()).ok_or("multipart body without a boundary")?;
+    let boundary = param(ct, "boundary").filter(|b| !b.is_empty()).ok_or("multipart body without a boundary")?;
     let body = String::from_utf8_lossy(&req.body);
     let mut out = Map::new();
     for part in body.split(&format!("--{boundary}")) {
         let Some((head, value)) = part.split_once("\r\n\r\n") else { continue };
-        let name = head.split(';').find_map(|p| p.trim().strip_prefix("name=")).map(|n| n.trim_matches('"').to_string()).unwrap_or_default();
+        // (Not the only line there: OkHttp writes the length of each part too.)
+        let about = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("content-disposition")).map_or("", |(_, v)| v);
+        let name = param(about, "name").unwrap_or_default();
         if name.is_empty() {
             continue;
         }
-        if name == "input_reference" || head.contains("filename=") {
+        if name == "input_reference" || param(about, "filename").or_else(|| param(about, "filename*")).is_some() {
             return Err("input_reference is not supported; only text-to-video is available".into());
         }
         out.insert(name, json!(value.trim_end_matches("\r\n").to_string()));
     }
     Ok(Value::Object(out))
+}
+
+/// One value of a header such as `form-data; name="a;b"`. The names count in any
+/// spelling, and in quotes a `\` stands before a sign that is meant as it is.
+fn param(header: &str, name: &str) -> Option<String> {
+    let mut all = vec![(String::new(), None::<String>)];
+    let mut quoted = false;
+    let mut signs = header.chars();
+    while let Some(c) = signs.next() {
+        let (key, value) = all.last_mut()?;
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => all.push(Default::default()),
+            '=' if !quoted && value.is_none() => *value = Some(String::new()),
+            c => value.as_mut().unwrap_or(key).push(if c == '\\' && quoted { signs.next()? } else { c }),
+        }
+    }
+    all.into_iter().find(|(key, _)| key.trim().eq_ignore_ascii_case(name)).and_then(|(_, value)| value).map(|v| v.trim().to_string())
 }
 
 fn video_list() -> Reply {
@@ -636,5 +656,41 @@ fn video_content(req: &Request, id: &str) -> Reply {
     match jobs::content(id.trim_start_matches("video_")) {
         Ok(j) => Reply::bytes(200, &j.mime(), (*j.data).clone()).with_header("Content-Disposition", &format!("attachment; filename=\"{id}.mp4\"")),
         Err(e) => media_error(Proto::OpenAi, &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_form_is_read_whoever_writes_it() {
+        let read = |kind: &str, parts: &str| {
+            let headers = vec![("content-type".to_string(), format!("multipart/form-data; {kind}"))];
+            multipart_fields(&Request { headers, body: parts.as_bytes().to_vec(), ..Default::default() })
+        };
+        let about = "Content-Disposition: form-data; name=\"prompt\"\r\n";
+        for head in [
+            about.to_string(),
+            // OkHttp 4 (until 0.7.2 "prompt is required"), and one that says the type first.
+            format!("{about}Content-Length: 5\r\n"),
+            format!("{about}Content-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\n"),
+            format!("Content-Type: text/plain; name=other\r\n{about}"),
+            "content-disposition:form-data;Name=prompt\r\n".to_string(),
+        ] {
+            let body = format!("--xyz\r\n{head}\r\na fox\r\n--xyz\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\n1280x720\r\n--xyz--\r\n");
+            for kind in ["boundary=xyz", "charset=utf-8; Boundary=\"xyz\""] {
+                assert_eq!(read(kind, &body).unwrap(), json!({ "prompt": "a fox", "size": "1280x720" }), "{head}");
+            }
+        }
+        // Signs with a meaning of their own, in quotes.
+        assert_eq!(param(r#"form-data; name="a;b=\"c\\"; x"#, "name").as_deref(), Some(r#"a;b="c\"#));
+        assert_eq!((param("form-data; name", "name"), param("", "name")), (None, None));
+        // Files are refused, and a word of the text is no file.
+        let file = "--xyz\r\nContent-Disposition: form-data; name=\"pic\"; filename=\"a.png\"\r\n\r\nPNG\r\n--xyz--";
+        assert!(read("boundary=xyz", file).unwrap_err().contains("input_reference"));
+        let text = "--xyz\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nfilename=a.png\r\n--xyz--";
+        assert_eq!(read("boundary=xyz", text).unwrap(), json!({ "prompt": "filename=a.png" }));
+        assert!(read("charset=utf-8", text).is_err());
     }
 }

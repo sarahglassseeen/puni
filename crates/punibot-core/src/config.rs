@@ -876,6 +876,8 @@ enum Unread {
     /// Empty, or nothing but zeros.
     Blank,
     Json(Arc<serde_json::Error>),
+    /// The JSON is right, and no settings can be made of it.
+    Unfit(Arc<serde_json::Error>),
     /// Something else than settings.
     Other,
 }
@@ -891,6 +893,7 @@ impl Unread {
                 let what = all.split(" at line ").next().unwrap_or("");
                 say!("the JSON is wrong near line {line}, column {column} ({what})", "JSON bị sai ở gần dòng {line}, cột {column} ({what})")
             }
+            Unread::Unfit(e) => say!("no settings can be made of what it holds ({e})", "không ghép được nội dung trong đó thành cài đặt ({e})"),
             Unread::Other => say!("what it holds are no settings", "nội dung trong đó không phải là cài đặt"),
         }
     }
@@ -911,7 +914,7 @@ fn understand(bytes: &[u8]) -> Result<Found, Unread> {
     if !v.is_object() {
         return Err(Unread::Other);
     }
-    let (cfg, dropped) = config_from_value_lenient(v);
+    let (cfg, dropped, _) = read_value(v).map_err(|e| Unread::Unfit(Arc::new(e)))?;
     Ok(Found { cfg, dropped, garbled: matches!(enc, text_file::Encoding::Bytes | text_file::Encoding::Broken) })
 }
 
@@ -1176,12 +1179,43 @@ fn adopt_auto_limits(cfg: &mut Config) {
 /// Settings that `load_config` had to ignore (wrong type, …), for the UI.
 pub static LOAD_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Settings that are read under several names: where they stand, and their names
+/// with PUNI's own first (each `alias` of the structs above).
+const NAMES: &[(&str, &[&str])] = &[("/tools/exec", &["maxRuntime", "max_runtime", "timeout"])];
+
+/// Leaves each of them under PUNI's own name. serde takes a section that holds
+/// two of the names for an error, and the settings PUNI wrote hold its own:
+/// nanobot's `timeout` added by hand once cost all the others.
+fn one_name_each(v: &mut Value) {
+    for (at, names) in NAMES {
+        let Some(section) = v.pointer_mut(at).and_then(Value::as_object_mut) else { continue };
+        let own = names.iter().filter_map(|n| section.remove(*n)).reduce(|own, other| if own.is_null() { other } else { own });
+        if let Some(own) = own {
+            section.insert(names[0].to_string(), own);
+        }
+    }
+}
+
 /// Read a config, keeping everything that parses: a value of the wrong type
 /// (say a string where a number belongs) drops only that value, not the
 /// whole file. Returns the config and the dotted paths that were dropped.
 pub fn config_from_value_lenient(v: Value) -> (Config, Vec<String>) {
+    match read_value(v) {
+        Ok((cfg, dropped, _)) => (cfg, dropped),
+        Err(e) => (Config::default(), vec![e.to_string()]),
+    }
+}
+
+/// [`config_from_value_lenient`], with what was kept of `v`. `Err`: no settings
+/// can be made of it at all. Default ones in their place would pass for what the
+/// file says, and the next save would write them over it.
+fn read_value(mut v: Value) -> Result<(Config, Vec<String>, Value), serde_json::Error> {
+    one_name_each(&mut v);
     if let Ok(c) = serde_json::from_value::<Config>(v.clone()) {
-        return (c, Vec::new());
+        return Ok((c, Vec::new(), v));
+    }
+    fn fits(path: &[String], val: &Value) -> bool {
+        serde_json::from_value::<Config>(wrap(path, val.clone())).is_ok()
     }
     fn wrap(path: &[String], val: Value) -> Value {
         path.iter().rev().fold(val, |acc, k| {
@@ -1191,20 +1225,30 @@ pub fn config_from_value_lenient(v: Value) -> (Config, Vec<String>) {
         })
     }
     fn prune(path: &mut Vec<String>, val: Value, dropped: &mut Vec<String>) -> Option<Value> {
-        if serde_json::from_value::<Config>(wrap(path, val.clone())).is_ok() {
+        if fits(path, &val) {
             return Some(val);
         }
         match val {
-            Value::Object(map) if path.len() < 4 => {
-                let mut kept = serde_json::Map::new();
+            // (Six deep lies a value of one model: `agents.defaults.modelPresets.x.maxTokens`.
+            // An object where a number belongs is wrong as a whole.)
+            Value::Object(map) if path.len() < 6 && fits(path, &Value::Object(Default::default())) => {
+                let mut kept = Value::Object(Default::default());
                 for (k, child) in map {
                     path.push(k.clone());
-                    if let Some(c) = prune(path, child, dropped) {
-                        kept.insert(k, c);
-                    }
+                    let child = prune(path, child, dropped);
                     path.pop();
+                    // Each may be right by itself and wrong beside the others.
+                    if let Some(child) = child {
+                        kept[k.as_str()] = child;
+                        if !fits(path, &kept) {
+                            if let Some(m) = kept.as_object_mut() {
+                                m.remove(&k);
+                            }
+                            dropped.push(path.iter().chain([&k]).cloned().collect::<Vec<_>>().join("."));
+                        }
+                    }
                 }
-                Some(Value::Object(kept))
+                Some(kept)
             }
             _ => {
                 dropped.push(path.join("."));
@@ -1214,7 +1258,7 @@ pub fn config_from_value_lenient(v: Value) -> (Config, Vec<String>) {
     }
     let mut dropped = Vec::new();
     let kept = prune(&mut Vec::new(), v, &mut dropped).unwrap_or(Value::Null);
-    (serde_json::from_value(kept).unwrap_or_default(), dropped)
+    Ok((serde_json::from_value(kept.clone())?, dropped, kept))
 }
 
 /// `~/.nanobot/config.json`, nanobot's own config (same camelCase format).
@@ -1234,7 +1278,7 @@ pub struct ImportPreview {
 }
 
 /// Which parts of nanobot's config to bring over.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImportChoice {
     /// Providers (keys, bases), the default model, model presets, proxy.
     pub models: bool,
@@ -1246,53 +1290,149 @@ pub struct ImportChoice {
     pub workspace: bool,
 }
 
-fn read_other_config(path: &Path) -> Result<Config, String> {
+/// Something is entered in it. nanobot writes down every provider it knows.
+fn set_up(p: &ProviderConfig) -> bool {
+    let text = [&p.api_key, &p.api_base, &p.region, &p.profile].into_iter().any(|v| has_text(v.as_deref()));
+    let maps = [&p.extra_headers, &p.extra_query].into_iter().flatten().any(|m| !m.is_empty());
+    text || maps || p.use_proxy || p.extra_body.clone().and_then(filled).is_some()
+}
+
+/// The same for a channel: it is on, or has all it needs to run.
+fn channel_set_up(name: &str, section: &Value) -> bool {
+    section["enabled"] == true || channel_whole(name, section)
+}
+
+fn channel_whole(name: &str, section: &Value) -> bool {
+    use crate::channels::settings as chs;
+    let (Some(section), Some(m)) = (section.as_object(), chs::manifest(name)) else { return false };
+    !(m.requirements.is_empty() && m.required_fields.is_empty()) && chs::missing_requirements(&m, section).is_empty()
+}
+
+fn server_set_up(srv: &Value) -> bool {
+    ["command", "url"].iter().any(|k| has_text(srv[*k].as_str()))
+}
+
+/// `v` without what is empty in it.
+fn filled(v: Value) -> Option<Value> {
+    match v {
+        Value::Null => None,
+        Value::String(s) if s.trim().is_empty() => None,
+        Value::Array(a) if a.is_empty() => None,
+        Value::Object(m) => {
+            let m: serde_json::Map<String, Value> = m.into_iter().filter_map(|(k, v)| Some((k, filled(v)?))).collect();
+            (!m.is_empty()).then_some(Value::Object(m))
+        }
+        v => Some(v),
+    }
+}
+
+/// nanobot writes `lmStudio` where the registry has `lm_studio`.
+fn registry_name(name: &str) -> String {
+    let snake: String = name.chars().flat_map(|c| c.is_ascii_uppercase().then_some('_').into_iter().chain(c.to_lowercase())).collect();
+    find_provider_spec(name).or_else(|| find_provider_spec(&snake)).map_or_else(|| name.to_string(), |s| s.name.to_string())
+}
+
+/// Puts nanobot's model presets where PUNI has them, `agents.defaults`: nanobot
+/// keeps them at the top of its file, older versions there.
+fn presets_in_place(v: &mut Value) {
+    let mut all = serde_json::Map::new();
+    for at in ["/agents/defaults", ""] {
+        let Some(section) = v.pointer_mut(at).and_then(Value::as_object_mut) else { continue };
+        for key in ["model_presets", "modelPresets"] {
+            if let Some(Value::Object(presets)) = section.remove(key) {
+                all.extend(presets);
+            }
+        }
+    }
+    for preset in all.values_mut().filter_map(Value::as_object_mut) {
+        // What nanobot takes where nothing is said.
+        preset.entry("provider").or_insert_with(|| "auto".into());
+    }
+    if !all.is_empty() {
+        deep_merge(v, serde_json::json!({ "agents": { "defaults": { "modelPresets": all } } }));
+    }
+}
+
+/// nanobot's settings with only those providers, channels, … that are really set
+/// up there, and what its file says (`Config` holds a default for the rest).
+fn read_other_config(path: &Path) -> Result<(Config, Value), String> {
     let text = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not valid JSON: {e}"))?;
-    let mut cfg = config_from_value_lenient(v).0;
+    let mut v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not valid JSON: {e}"))?;
+    presets_in_place(&mut v);
+    let (mut cfg, _, said) = read_value(v).map_err(|e| Unread::Unfit(Arc::new(e)).text())?;
     adopt_auto_limits(&mut cfg);
-    Ok(cfg)
+    cfg.providers = std::mem::take(&mut cfg.providers).into_iter().filter(|(_, p)| set_up(p)).map(|(name, p)| (registry_name(&name), p)).collect();
+    let d = &mut cfg.agents.defaults;
+    d.provider = registry_name(&d.provider);
+    d.model_presets.retain(|_, p| !p.model.trim().is_empty());
+    d.model_presets.values_mut().for_each(|p| p.provider = registry_name(&p.provider));
+    // (`sendProgress` and the like stand beside the channels.)
+    cfg.channels.retain(|name, v| !v.is_object() || channel_set_up(name, v));
+    cfg.tools.mcp_servers.retain(|_, srv| server_set_up(srv));
+    Ok((cfg, said))
 }
 
 pub fn preview_nanobot_import(path: &Path) -> Result<ImportPreview, String> {
-    let n = read_other_config(path)?;
-    let has_key = |p: &ProviderConfig| p.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) || p.api_base.is_some();
+    let (n, said) = read_other_config(path)?;
+    let d = &n.agents.defaults;
+    let main = d.model_preset.as_ref().and_then(|name| d.model_presets.get(name)).map(|p| &p.model);
+    let unnamed = said.pointer("/agents/defaults/model").map(|_| &d.model);
     Ok(ImportPreview {
-        providers: n.providers.iter().filter(|(_, p)| has_key(p)).map(|(k, _)| k.clone()).collect(),
-        model: n.agents.defaults.model.clone(),
-        presets: n.agents.defaults.model_presets.keys().cloned().collect(),
-        channels: n
-            .channels
-            .iter()
-            .filter(|(_, v)| v.get("enabled").and_then(Value::as_bool) == Some(true))
-            .map(|(k, _)| k.clone())
-            .collect(),
+        providers: n.providers.keys().cloned().collect(),
+        model: main.or(unnamed).cloned().unwrap_or_else(|| "—".into()),
+        presets: d.model_presets.keys().cloned().collect(),
+        channels: n.channels.iter().filter(|(_, v)| v.is_object()).map(|(k, _)| k.clone()).collect(),
         mcp_servers: n.tools.mcp_servers.keys().cloned().collect(),
-        workspace: n.agents.defaults.workspace.clone(),
+        workspace: d.workspace.clone(),
     })
 }
 
-/// Merge the chosen parts of nanobot's config into `current`. Values from
-/// nanobot win; settings only punibot has stay.
+/// Merge the chosen parts of nanobot's config into `current`. What is set up in
+/// nanobot goes over what is here ([`import_replaces`] says what that is); what
+/// is empty or switched off there does not, and settings only punibot has stay.
 pub fn import_from_nanobot(path: &Path, current: &Config, choice: ImportChoice) -> Result<Config, String> {
-    let n = read_other_config(path)?;
+    let (n, said) = read_other_config(path)?;
     let mut out = current.clone();
     if choice.models {
-        for (k, p) in &n.providers {
-            out.providers.insert(k.clone(), p.clone());
+        for (name, theirs) in &n.providers {
+            // (`my-gateway` and `my_gateway` are one.)
+            let name = custom_provider(current, name).unwrap_or(name);
+            let ready = |p: &ProviderConfig| (has_text(p.api_key.as_deref()) || has_text(p.api_base.as_deref())) && has_address(find_provider_spec(name), p.api_base.as_deref());
+            // Whole or not at all: a key and an address of two sources would
+            // send the key to somebody else.
+            let loses = current.providers.get(name).is_some_and(|here| has_text(here.api_key.as_deref()) && !has_text(theirs.api_key.as_deref()) || ready(here) && !ready(theirs));
+            if !loses {
+                out.providers.insert(name.clone(), theirs.clone());
+            }
         }
+        if has_text(n.network.proxy.as_deref()) {
+            out.network.proxy = n.network.proxy.clone();
+        }
+        out.network.extra.extend(n.network.extra.clone());
         let d = &n.agents.defaults;
         let o = &mut out.agents.defaults;
-        o.model = d.model.clone();
-        o.provider = d.provider.clone();
-        o.model_preset = d.model_preset.clone();
         o.model_presets.extend(d.model_presets.clone());
-        o.model_call_order = d.model_call_order.clone();
-        o.max_tokens = d.max_tokens;
-        o.context_window_tokens = d.context_window_tokens;
-        o.temperature = d.temperature;
-        o.reasoning_effort = d.reasoning_effort.clone();
-        out.network = n.network.clone();
+        if !d.model_call_order.is_empty() {
+            o.model_call_order = d.model_call_order.clone();
+        }
+        let main = d.model_preset.as_deref().filter(|name| o.model_presets.contains_key(*name));
+        if let Some(name) = main {
+            set_main_model(&mut out, name);
+        } else if has_text(said.pointer("/agents/defaults/model").and_then(Value::as_str)) {
+            // nanobot runs on a model without a name: it gets one here
+            // (`adopt_main_model`), and is the main one unless there is one.
+            let mut with = out.clone();
+            let o = &mut with.agents.defaults;
+            o.model_preset = None;
+            (o.model, o.provider) = (d.model.clone(), d.provider.clone());
+            (o.max_tokens, o.context_window_tokens, o.temperature, o.reasoning_effort) = (d.max_tokens, d.context_window_tokens, d.temperature, d.reasoning_effort.clone());
+            adopt_main_model(&mut with);
+            if main_model(&out).is_none() {
+                out = with;
+            } else {
+                out.agents.defaults.model_presets = with.agents.defaults.model_presets;
+            }
+        }
     }
     if choice.channels {
         for (k, v) in &n.channels {
@@ -1304,20 +1444,128 @@ pub fn import_from_nanobot(path: &Path, current: &Config, choice: ImportChoice) 
                     dm.remove("policy");
                 }
             }
-            out.channels.insert(k.clone(), v);
+            let loses = current.channels.get(k).is_some_and(|here| !v.is_object() || here["enabled"] == true && v["enabled"] != true || channel_whole(k, here) && !channel_whole(k, &v));
+            if !loses {
+                out.channels.insert(k.clone(), v);
+            }
         }
     }
     if choice.tools {
-        out.tools = n.tools.clone();
-        out.tools.mcp_servers = current.tools.mcp_servers.clone();
+        out.tools = joined_tools(&current.tools, &n.tools, said.get("tools").cloned().unwrap_or_default())?;
     }
     if choice.mcp {
-        out.tools.mcp_servers.extend(n.tools.mcp_servers.clone());
+        for (name, srv) in &n.tools.mcp_servers {
+            let loses = current.tools.mcp_servers.get(name).is_some_and(|here| crate::mcp::is_disabled(srv) && !crate::mcp::is_disabled(here));
+            if !loses {
+                out.tools.mcp_servers.insert(name.clone(), srv.clone());
+            }
+        }
     }
     if choice.workspace && !n.agents.defaults.workspace.trim().is_empty() {
         out.agents.defaults.workspace = expand_home(&n.agents.defaults.workspace);
     }
     Ok(out)
+}
+
+/// The tool settings here with those that nanobot's file holds (`said`, read as
+/// `theirs`) over them, key by key: what only PUNI has stays. The MCP servers
+/// are a choice of their own.
+fn joined_tools(here: &ToolsConfig, theirs: &ToolsConfig, said: Value) -> Result<ToolsConfig, String> {
+    let Some(Value::Object(mut said)) = filled(said) else { return Ok(here.clone()) };
+    said.remove("mcpServers");
+    let mut all = serde_json::to_value(here).map_err(|e| e.to_string())?;
+    let d = ExecToolConfig::default();
+    // Its limits of commands that nobody chose: 120 and 600 (`adopt_auto_limits`),
+    // and the 60 seconds of its older versions, in which no build ends.
+    if (theirs.exec.max_runtime, theirs.exec.max_runtime_limit) == (d.max_runtime, d.max_runtime_limit) || theirs.exec.max_runtime == 60 {
+        if let Some(exec) = said.get_mut("exec").and_then(Value::as_object_mut) {
+            exec.remove("maxRuntime");
+            exec.remove("maxRuntimeLimit");
+        }
+    }
+    for (what, on) in [("imageGeneration", here.image_generation.enabled), ("transcription", here.transcription.enabled)] {
+        if on && said.get(what).is_some_and(|s| s["enabled"] == false) {
+            said.remove(what);
+        }
+    }
+    // The search service, its address and its key belong together: a key goes to
+    // no other service than its own.
+    let own = |s: &WebSearchConfig| has_text(s.api_key.as_deref()) || has_text(s.base_url.as_deref());
+    if own(&theirs.web.search) {
+        let search = &mut all["web"]["search"];
+        search["provider"] = theirs.web.search.provider.clone().into();
+        (search["apiKey"], search["baseUrl"]) = (Value::Null, Value::Null);
+    } else if own(&here.web.search) {
+        if let Some(search) = said.get_mut("web").and_then(|w| w.get_mut("search")).and_then(Value::as_object_mut) {
+            search.remove("provider");
+        }
+    }
+    deep_merge(&mut all, Value::Object(said));
+    serde_json::from_value(all).map_err(|e| format!("tools: {e}"))
+}
+
+/// What the owner has set up in `now` and would find changed in `next`, in his
+/// words: said before an import takes its place.
+pub fn import_replaces(now: &Config, next: &Config) -> Vec<String> {
+    fn differ<T: Serialize>(a: &T, b: Option<&T>) -> bool {
+        b.is_some_and(|b| serde_json::to_value(a).ok() != serde_json::to_value(b).ok())
+    }
+    // The values under `now` that were chosen here and are others in `next`.
+    fn changed(path: &str, now: &Value, next: &Value, usual: &Value, out: &mut Vec<String>) {
+        if let (Some(a), Some(b)) = (now.as_object(), next.as_object()) {
+            for (k, v) in a {
+                let path = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                changed(&path, v, b.get(k).unwrap_or(&Value::Null), usual.get(k).unwrap_or(&Value::Null), out);
+            }
+        } else if now != next && (now != usual || path == "restrictToWorkspace") {
+            out.push(path.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for (name, p) in now.providers.iter().filter(|(_, p)| set_up(p)) {
+        if differ(p, next.providers.get(name)) {
+            let name = provider_label(name);
+            out.push(say!("key and address of {name}", "khoá và địa chỉ của {name}"));
+        }
+    }
+    let (d, n) = (&now.agents.defaults, &next.agents.defaults);
+    for (name, p) in &d.model_presets {
+        if differ(p, n.model_presets.get(name)) {
+            out.push(say!("model {name}", "model {name}"));
+        }
+    }
+    if let (Some(old), Some(new)) = (main_model(now), main_model(next)) {
+        if old != new {
+            out.push(say!("main model ({new} instead of {old})", "model chính ({new} thay cho {old})"));
+        }
+    }
+    if has_text(now.network.proxy.as_deref()) && now.network.proxy != next.network.proxy {
+        out.push("proxy".to_string());
+    }
+    for (name, section) in now.channels.iter().filter(|(_, v)| v.is_object()) {
+        let matter = section["enabled"] == true || filled(section.clone()).is_some_and(|s| s.as_object().is_some_and(|s| s.keys().any(|k| k != "enabled")));
+        if matter && differ(section, next.channels.get(name)) {
+            let name = crate::channels::settings::manifest(name).map_or(name.clone(), |m| m.display_name);
+            out.push(say!("channel {name}", "kênh {name}"));
+        }
+    }
+    for (name, srv) in &now.tools.mcp_servers {
+        if differ(srv, next.tools.mcp_servers.get(name)) {
+            out.push(say!("MCP server {name}", "máy chủ MCP {name}"));
+        }
+    }
+    let tools = |t: &ToolsConfig| serde_json::to_value(ToolsConfig { mcp_servers: BTreeMap::new(), ..t.clone() }).unwrap_or_default();
+    let mut keys = Vec::new();
+    changed("", &tools(&now.tools), &tools(&next.tools), &tools(&ToolsConfig::default()), &mut keys);
+    if !keys.is_empty() {
+        let keys = keys.join(", ");
+        out.push(say!("tool settings ({keys})", "cài đặt công cụ ({keys})"));
+    }
+    if d.workspace != n.workspace {
+        let old = &d.workspace;
+        out.push(say!("PUNI's own folder ({old})", "thư mục riêng của PUNI ({old})"));
+    }
+    out
 }
 
 /// `~/x` → the home folder (nanobot configs often use it).
@@ -1463,6 +1711,7 @@ pub struct ResolvedModelRuntime {
     pub chat_fallback: bool,
     pub model: String,
     pub api_key: String,
+    /// Empty while nobody has said where the provider is ([`no_address`]).
     pub api_base: String,
     pub max_tokens: u32,
     pub context_window_tokens: u32,
@@ -1505,9 +1754,74 @@ fn has_text(v: Option<&str>) -> bool {
     v.is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Whether it is known where a provider is: `base`, the address the settings
+/// give it, or the registry's. Named endpoints, Custom, Azure OpenAI and vLLM
+/// are wherever the owner says, and until then nothing is sent, least of all
+/// their key. (Bedrock makes its address from the region.)
+pub fn has_address(spec: Option<&ProviderSpec>, base: Option<&str>) -> bool {
+    has_text(base) || spec.is_some_and(|s| !s.default_api_base.is_empty() || s.backend == "bedrock")
+}
+
+/// What the owner reads instead of an answer while the address is missing, or an
+/// environment variable the settings speak of ([`unset_env`]). Up to 0.7.2 the
+/// requests (and the key) went to OpenAI without an address, which is right for a
+/// key of OpenAI only: whoever had set one up like that is told what to enter.
+pub fn no_address(rt: &ResolvedModelRuntime) -> Option<String> {
+    let known = !rt.api_base.trim().is_empty() || rt.backend == "bedrock";
+    let (provider, model) = (provider_label(&rt.provider_name), rt.model.trim());
+    let maps = rt.extra_headers.values().chain(rt.extra_query.values());
+    let values = [&rt.api_key].into_iter().chain(&rt.region).chain(&rt.profile).chain(maps);
+    if let Some(why) = unset_env(&provider, &rt.api_base, values) {
+        return Some(why);
+    }
+    // An endpoint of the owner's without a key either: mostly one that was
+    // removed while a model of it stayed (up to 0.7.2 Settings left them behind).
+    if !known && rt.api_key.is_empty() && !model.is_empty() && find_provider_spec(&rt.provider_name).is_none() {
+        return Some(say!(
+            "Nothing was sent: the model {model} belongs to {provider}, which is gone from PUNI or has no address yet. Pick another model (the button under the message field, or /model), or enter the address of {provider} in Settings → Providers (add it again if it is gone). The model can be removed there as well, at the top of the page.",
+            "Chưa gửi gì đi: model {model} thuộc {provider}, mà {provider} không còn trong PUNI hoặc chưa có địa chỉ. Hãy chọn model khác (nút model dưới ô chat, hoặc lệnh /model), hoặc nhập địa chỉ của {provider} trong Cài đặt → Nhà cung cấp (thêm lại nếu nó không còn). Model này cũng gỡ được ở đó, ngay đầu trang."
+        ));
+    }
+    (!known).then(|| {
+        say!(
+            "Enter the address first: it is not known where {provider} is, so nothing was sent (Settings → Providers). If its API key comes from OpenAI, the address is https://api.openai.com/v1. Up to PUNI 0.7.2 an empty field meant that.",
+            "Nhập địa chỉ trước: chưa biết {provider} ở đâu nên chưa gửi gì đi (Cài đặt → Nhà cung cấp). Nếu API key là của OpenAI thì địa chỉ là https://api.openai.com/v1. Đến bản PUNI 0.7.2, ô trống được hiểu là địa chỉ này."
+        )
+    })
+}
+
+/// Why a chat cannot be answered before anything is sent: no model is left (the
+/// owner has removed the last one, [`remove_model`]), or what [`no_address`] says.
+/// (That alone is asked for the list of a provider's models, which needs none.)
+pub fn cannot_ask(rt: &ResolvedModelRuntime) -> Option<String> {
+    if rt.model.trim().is_empty() {
+        return Some(say!(
+            "Nothing was sent: no model is chosen. Pick one with the button under the message field, or add one in Settings → Providers.",
+            "Chưa gửi gì đi: chưa có model nào được chọn. Hãy chọn một model bằng nút model dưới ô chat, hoặc thêm model trong Cài đặt → Nhà cung cấp."
+        ));
+    }
+    no_address(rt)
+}
+
+/// The providers that have a key and lack only their address.
+pub fn without_address(cfg: &Config) -> Vec<String> {
+    let lacks = |(name, p): &(&String, &ProviderConfig)| has_text(p.api_key.as_deref()) && !has_address(find_provider_spec(name), p.api_base.as_deref());
+    cfg.providers.iter().filter(lacks).map(|(name, _)| name.clone()).collect()
+}
+
+/// The provider's key in the environment. `base` is the address the settings
+/// give it: without any the key has nowhere to go ([`has_address`]).
+pub fn key_in_env(spec: &ProviderSpec, base: Option<&str>) -> Option<String> {
+    if spec.env_key.is_empty() || !has_address(Some(spec), base) {
+        return None;
+    }
+    std::env::var(spec.env_key).ok().filter(|v| !v.trim().is_empty())
+}
+
 fn provider_key(cfg: &Config, spec: &ProviderSpec) -> bool {
-    has_text(cfg.providers.get(spec.name).and_then(|p| p.api_key.as_deref()))
-        || (!spec.env_key.is_empty() && std::env::var(spec.env_key).is_ok_and(|v| !v.trim().is_empty()))
+    let p = cfg.providers.get(spec.name);
+    let base = p.and_then(|p| p.api_base.as_deref());
+    has_text(p.and_then(|p| p.api_key.as_deref())) && has_address(Some(spec), base) || key_in_env(spec, base).is_some()
 }
 
 /// Config entries that are not registry providers (named OpenAI-compatible endpoints).
@@ -1516,7 +1830,9 @@ fn custom_provider<'a>(cfg: &'a Config, name: &str) -> Option<&'a String> {
     cfg.providers.keys().find(|k| crate::registry::normalize_name(k) == norm && find_provider_spec(k).is_none())
 }
 
-/// Picks the provider for a model, like nanobot's `Config._match_provider`.
+/// Picks the provider for a model, like nanobot's `Config._match_provider`. What
+/// the user has entered goes before a key that is only in the environment: that
+/// may be there for something else, and the chat would go to another company.
 pub fn resolve_provider_name(cfg: &Config, explicit_provider: &str, model: &str) -> String {
     let exp = crate::registry::normalize_name(explicit_provider);
     if !exp.is_empty() && exp != "auto" {
@@ -1531,6 +1847,7 @@ pub fn resolve_provider_name(cfg: &Config, explicit_provider: &str, model: &str)
     let norm_prefix = prefix.replace('-', "_");
     let prefixed = if prefix.is_empty() { None } else { find_provider_spec(&prefix) };
     let base_of = |name: &str| cfg.providers.get(name).and_then(|p| p.api_base.as_deref()).filter(|b| !b.trim().is_empty());
+    let entered = |s: &ProviderSpec| has_text(cfg.providers.get(s.name).and_then(|p| p.api_key.as_deref()));
 
     // An explicit "provider/" prefix wins.
     if let Some(spec) = PROVIDER_SPECS.iter().find(|s| !s.transcription_only && !prefix.is_empty() && s.name == norm_prefix) {
@@ -1543,6 +1860,7 @@ pub fn resolve_provider_name(cfg: &Config, explicit_provider: &str, model: &str)
             return name.clone();
         }
     }
+    let mut hits: Vec<&ProviderSpec> = Vec::new();
     for spec in PROVIDER_SPECS.iter().filter(|s| !s.transcription_only) {
         let hit = spec.keywords.iter().any(|kw| model_lc.contains(kw) || model_norm.contains(&kw.replace('-', "_")));
         if !hit {
@@ -1555,8 +1873,14 @@ pub fn resolve_provider_name(cfg: &Config, explicit_provider: &str, model: &str)
             }
         }
         if spec.is_oauth || spec.is_local || provider_key(cfg, spec) || (spec.is_direct && cfg.providers.contains_key(spec.name)) {
-            return spec.name.to_string();
+            hits.push(spec);
         }
+    }
+    if let Some(first) = hits.first() {
+        // (A keyword may be there by chance: "ark" of VolcEngine in "spark".)
+        let only_in_env = !(first.is_oauth || first.is_local || first.is_direct || entered(first));
+        let own = hits.iter().find(|s| entered(s)).or_else(|| hits.iter().find(|s| base_of(s.name).is_some()));
+        return own.filter(|_| only_in_env).unwrap_or(first).name.to_string();
     }
     // A configured local endpoint serves models without known keywords.
     if prefixed.is_none() {
@@ -1570,12 +1894,13 @@ pub fn resolve_provider_name(cfg: &Config, explicit_provider: &str, model: &str)
     }
     // Key prefix on configured keys (e.g. "sk-or-" is OpenRouter).
     for spec in PROVIDER_SPECS.iter().filter(|s| !s.key_prefix.is_empty()) {
-        if cfg.providers.get(spec.name).and_then(|p| p.api_key.as_deref()).is_some_and(|k| k.trim().starts_with(spec.key_prefix)) {
+        if cfg.providers.get(spec.name).and_then(|p| p.api_key.as_deref()).is_some_and(|k| fill_env(k).trim().starts_with(spec.key_prefix)) {
             return spec.name.to_string();
         }
     }
     // OAuth providers are never fallbacks: they need an explicit model choice.
-    if let Some(spec) = PROVIDER_SPECS.iter().find(|s| !s.is_oauth && !s.transcription_only && provider_key(cfg, s)) {
+    let with_key = |ok: &dyn Fn(&ProviderSpec) -> bool| PROVIDER_SPECS.iter().find(|s| !s.is_oauth && !s.transcription_only && ok(s) && provider_key(cfg, s));
+    if let Some(spec) = with_key(&entered).or_else(|| with_key(&|s| base_of(s.name).is_some())) {
         return spec.name.to_string();
     }
     if let Some((name, _)) = cfg.providers.iter().find(|(n, p)| find_provider_spec(n).is_none() && has_text(p.api_base.as_deref())) {
@@ -1584,7 +1909,8 @@ pub fn resolve_provider_name(cfg: &Config, explicit_provider: &str, model: &str)
     if has_text(base_of("custom")) {
         return "custom".to_string();
     }
-    "openai".to_string()
+    // Of one that lacks only its address the owner hears that ([`no_address`]).
+    without_address(cfg).into_iter().next().unwrap_or_else(|| with_key(&|_| true).map_or("openai", |s| s.name).to_string())
 }
 
 /// Expands `${VAR}` references (used in proxy URLs).
@@ -1608,6 +1934,68 @@ pub(crate) fn expand_env(value: &str) -> String {
     out
 }
 
+/// `text` of a provider's settings with every `${NAME}` in it filled in from the
+/// environment: that is how nanobot's documentation has keys written down. Done
+/// when a request is made, so the value itself is never stored. A variable that
+/// is not set stays as it is written ([`unset_env`] tells the owner).
+pub(crate) fn fill_env(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((at, name)) = env_ref(rest) {
+        let end = at + "${}".len() + name.len();
+        out.push_str(&rest[..at]);
+        match std::env::var(name) {
+            Ok(value) if !value.trim().is_empty() => out.push_str(value.trim()),
+            _ => out.push_str(&rest[at..end]),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first `${NAME}` in a text: where it begins, and the name.
+fn env_ref(text: &str) -> Option<(usize, &str)> {
+    text.match_indices("${").find_map(|(at, _)| {
+        let (name, _) = text[at + 2..].split_once('}')?;
+        let good = !name.starts_with(|c: char| c.is_ascii_digit()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        (good && !name.is_empty()).then_some((at, name))
+    })
+}
+
+/// [`fill_env`] for all texts in a value.
+pub(crate) fn fill_env_in(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = fill_env(s),
+        Value::Array(a) => a.iter_mut().for_each(fill_env_in),
+        Value::Object(m) => m.values_mut().for_each(fill_env_in),
+        _ => {}
+    }
+}
+
+/// What the owner reads when a request to `provider` needs a variable that is not
+/// set: one anywhere in its address `base`, or one that is the whole of another of
+/// its `values` (a key, a header …), also behind "Bearer ". A key may well have
+/// `${ab}` somewhere in the middle and mean just that, as may a text for the model
+/// in `extra_body`: they go out as they are written.
+pub(crate) fn unset_env<'a>(provider: &str, base: &'a str, values: impl IntoIterator<Item = &'a String>) -> Option<String> {
+    let variable = unset_name(base, values)?;
+    Some(say!(
+        "Nothing was sent: the settings of {provider} take a value from the environment variable {variable}, which is not set. Set it and start PUNI again, or enter the value itself in Settings → Providers.",
+        "Chưa gửi gì đi: cài đặt của {provider} lấy giá trị từ biến môi trường {variable}, mà biến này chưa có. Hãy đặt biến đó rồi mở lại PUNI, hoặc nhập thẳng giá trị trong Cài đặt → Nhà cung cấp."
+    ))
+}
+
+/// The variable of [`unset_env`] alone, for what is no provider of models (web search).
+pub(crate) fn unset_name<'a>(base: &'a str, values: impl IntoIterator<Item = &'a String>) -> Option<&'a str> {
+    let whole = |value: &'a String| {
+        let v = value.trim();
+        let v = v.get(..7).filter(|b| b.eq_ignore_ascii_case("bearer ")).map_or(v, |b| v[b.len()..].trim_start());
+        env_ref(v).filter(|(at, name)| *at == 0 && "${}".len() + name.len() == v.len())
+    };
+    env_ref(base).or_else(|| values.into_iter().find_map(whole)).map(|(_, name)| name)
+}
+
 /// The global proxy URL (`network.proxy`), normalized; `None` when unset.
 pub fn network_proxy(cfg: &Config) -> Option<String> {
     let raw = expand_env(cfg.network.proxy.as_deref().unwrap_or("").trim());
@@ -1621,7 +2009,7 @@ pub fn network_proxy(cfg: &Config) -> Option<String> {
 /// whatever model the agent uses; for the local API server.
 pub fn gemini_web_runtime(cfg: &Config) -> ResolvedModelRuntime {
     let pcfg = cfg.providers.get("gemini_web").cloned().unwrap_or_default();
-    let text = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let text = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(fill_env);
     ResolvedModelRuntime {
         preset_name: "gemini_api".into(),
         provider_name: "gemini_web".into(),
@@ -1666,11 +2054,9 @@ pub fn resolve_model_runtime(cfg: &Config, preset_override: Option<&str>) -> Res
 /// for a chat's choice, which fits it to the model first.
 pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, effort: Option<&str>) -> ResolvedModelRuntime {
     let defaults = &cfg.agents.defaults;
-    let chosen = preset_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| defaults.model_preset.as_deref().filter(|s| !s.trim().is_empty()))
-        .and_then(|name| defaults.model_presets.get(name).map(|p| (name, p)));
+    let named = |name: Option<&str>| name.map(str::trim).filter(|s| !s.is_empty()).and_then(|name| defaults.model_presets.get_key_value(name));
+    // A chat whose model was removed goes on with the main one.
+    let chosen = named(preset_override).or_else(|| named(defaults.model_preset.as_deref()));
     let (preset_name, mut p) = match chosen {
         Some((name, p)) => (name.to_string(), p.clone()),
         None => (
@@ -1706,15 +2092,14 @@ pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, e
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| spec.filter(|s| !s.env_key.is_empty()).and_then(|s| std::env::var(s.env_key).ok()).filter(|v| !v.trim().is_empty()))
+        .map(fill_env)
+        .or_else(|| spec.and_then(|s| key_in_env(s, pcfg.api_base.as_deref())))
         .unwrap_or_default();
 
-    let configured_base = pcfg.api_base.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
-    let api_base = configured_base
-        .clone()
-        .or_else(|| spec.map(|s| s.default_api_base.to_string()).filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+    let configured_base = pcfg.api_base.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(fill_env);
+    // Never the address of another company in place of a missing one: that is
+    // where the key and the chat would go.
+    let api_base = configured_base.clone().or_else(|| spec.map(|s| s.default_api_base.to_string())).unwrap_or_default();
 
     let wire_model = match spec {
         Some(sp) => sp.request_model_name(&p.model),
@@ -1760,6 +2145,7 @@ pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, e
     headers.extend(p.extra_headers.clone().unwrap_or_default());
     let mut query = pcfg.extra_query.clone().unwrap_or_default();
     query.extend(p.extra_query.clone().unwrap_or_default());
+    headers.values_mut().chain(query.values_mut()).for_each(|v| *v = fill_env(v));
 
     let mut temperature = p.temperature;
     if let Some(sp) = spec {
@@ -1769,13 +2155,14 @@ pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, e
         }
     }
 
-    let extra_body = match (pcfg.extra_body.clone(), p.extra_body.clone()) {
+    let mut extra_body = match (pcfg.extra_body.clone(), p.extra_body.clone()) {
         (Some(mut a), Some(b)) => {
             deep_merge(&mut a, b);
             Some(a)
         }
         (a, b) => b.or(a),
     };
+    extra_body.iter_mut().for_each(fill_env_in);
 
     let mut rt = ResolvedModelRuntime {
         preset_name,
@@ -1804,8 +2191,8 @@ pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, e
         proxy: if pcfg.use_proxy { network_proxy(cfg) } else { None },
         supports_images: p.supports_images,
         account: pcfg.extra.get("authUser").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string()))).filter(|s| !s.trim().is_empty()),
-        region: pcfg.region.clone(),
-        profile: pcfg.profile.clone(),
+        region: pcfg.region.as_deref().map(fill_env),
+        profile: pcfg.profile.as_deref().map(fill_env),
         window_auto: false,
         output_auto: false,
         no_tool_calls: false,
@@ -1882,11 +2269,16 @@ pub struct ModelChoice {
 impl ModelChoice {
     /// The model's own name, without a "provider/" in front.
     pub fn short(&self) -> &str {
-        let m = self.model.trim();
-        match m.split_once('/') {
-            Some((pre, rest)) if crate::registry::normalize_name(pre) == crate::registry::normalize_name(&self.provider) => rest,
-            _ => m,
-        }
+        own_id(&self.provider, &self.model)
+    }
+}
+
+/// `model` without the "provider/" somebody has put in front.
+pub fn own_id<'a>(provider: &str, model: &'a str) -> &'a str {
+    let m = model.trim();
+    match m.split_once('/') {
+        Some((pre, rest)) if crate::registry::normalize_name(pre) == crate::registry::normalize_name(provider) => rest,
+        _ => m,
     }
 }
 
@@ -1906,18 +2298,29 @@ pub fn provider_label(name: &str) -> String {
     find_provider_spec(name).map(|s| s.label.to_string()).unwrap_or_else(|| name.to_string())
 }
 
+/// A server on this PC that is asked where it always is (Ollama, LM Studio …) and
+/// that a model was chosen for. There is nothing to enter for it, so only the
+/// model tells that the owner has one: else it would stand among what is set up
+/// for everybody.
+pub fn local_in_use(cfg: &Config, spec: &ProviderSpec) -> bool {
+    let d = &cfg.agents.defaults;
+    // (nanobot's main model is only there, before it has a preset here.)
+    let main = || crate::registry::normalize_name(&d.provider) == spec.name && !d.model.trim().is_empty();
+    spec.is_local && has_address(Some(spec), None) && (main() || !models_of(cfg, spec.name).is_empty())
+}
+
 /// The provider can be called: a key or address is set (in the config or the
-/// environment), or it is signed in.
+/// environment), it needs none ([`local_in_use`]), or it is signed in. A key alone
+/// is not enough where the address is the owner's to give ([`has_address`]).
 pub fn provider_ready(cfg: &Config, name: &str) -> bool {
     let spec = find_provider_spec(name);
-    let p = cfg.providers.get(name);
-    let set = |v: Option<&String>| v.is_some_and(|s| !s.trim().is_empty());
-    if p.is_some_and(|p| set(p.api_key.as_ref()) || set(p.api_base.as_ref())) {
-        return true;
+    if let Some(p) = cfg.providers.get(name).filter(|p| has_text(p.api_key.as_deref()) || has_text(p.api_base.as_deref())) {
+        return has_address(spec, p.api_base.as_deref());
     }
     match spec {
         Some(s) if s.is_oauth => crate::oauth::signed_in(name),
-        Some(s) => !s.env_key.is_empty() && std::env::var(s.env_key).is_ok_and(|v| !v.trim().is_empty()),
+        // An address in the settings has counted above.
+        Some(s) => key_in_env(s, None).is_some() || local_in_use(cfg, s),
         None => false,
     }
 }
@@ -1991,12 +2394,15 @@ pub fn add_model(cfg: &mut Config, provider: &str, model: &str) -> String {
         name = format!("{} {n}", name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end());
         n += 1;
     }
-    presets.insert(name.clone(), ModelPresetConfig { model: model.to_string(), provider: provider.to_string(), supports_images: None, ..Default::default() });
+    // `kaiz/deepseek-ai/x` of an API that is called kaiz: the name in front is taken off
+    // when a request is made, and here it belongs to the id.
+    let model = if find_provider_spec(provider).is_none() && own_id(provider, model) != model { format!("{provider}/{model}") } else { model.to_string() };
+    presets.insert(name.clone(), ModelPresetConfig { model, provider: provider.to_string(), supports_images: None, ..Default::default() });
     name
 }
 
 /// Removes a preset and every mention of it. The main model moves to another
-/// preset when it was this one.
+/// preset when it was this one; after the last one there is none.
 pub fn remove_model(cfg: &mut Config, name: &str) {
     let d = &mut cfg.agents.defaults;
     d.model_presets.remove(name);
@@ -2007,9 +2413,82 @@ pub fn remove_model(cfg: &mut Config, name: &str) {
     d.model_call_order.retain(|n| n != name);
     if d.model_preset.as_deref() == Some(name) {
         d.model_preset = None;
-        if let Some(next) = model_choices(cfg).into_iter().next() {
+        // One that answers goes before one whose provider is not set up.
+        let all = model_choices(cfg);
+        if let Some(next) = all.iter().find(|c| provider_ready(cfg, &c.provider)).or(all.first()) {
             set_main_model(cfg, &next.name);
+        } else {
+            // The copy goes too: `adopt_main_model` would bring it back at the next start.
+            cfg.agents.defaults.model.clear();
         }
+    }
+}
+
+/// The models that belong to `provider`: their preset names it, or their id
+/// begins with its name. (One on "auto" that only happens to run there finds
+/// another provider.)
+pub fn models_of(cfg: &Config, provider: &str) -> Vec<String> {
+    let name = crate::registry::normalize_name(provider);
+    let belongs = |p: &ModelPresetConfig| match crate::registry::normalize_name(&p.provider).as_str() {
+        "" | "auto" => p.model.split_once('/').is_some_and(|(pre, _)| crate::registry::normalize_name(pre) == name),
+        own => own == name,
+    };
+    cfg.agents.defaults.model_presets.iter().filter(|(_, p)| belongs(p)).map(|(n, _)| n.clone()).collect()
+}
+
+/// The address somebody typed or pasted for an API, as requests need it: with a
+/// scheme, without the `/chat/completions` that documentation shows. `None`: none.
+pub fn api_address(typed: &str) -> Option<String> {
+    let t = typed.trim().trim_end_matches('/');
+    let t = t.strip_suffix("/chat/completions").unwrap_or(t);
+    // (`${NAME}` is filled in when a request is made.)
+    if t.contains("${") {
+        return Some(t.to_string());
+    }
+    // (A server at home is mostly asked without TLS.)
+    let at_home = || reqwest::Url::parse(&format!("http://{t}")).is_ok_and(|u| u.host_str().is_some_and(|h| !h.contains('.') || h.parse::<std::net::IpAddr>().is_ok()));
+    let t = if t.contains("://") { t.to_string() } else { format!("{}://{t}", if at_home() { "http" } else { "https" }) };
+    let url = reqwest::Url::parse(&t).ok()?;
+    let host = url.host_str().unwrap_or_default();
+    let known = matches!(url.scheme(), "http" | "https") && (host.contains(['.', ':']) || host == "localhost" || url.port().is_some());
+    known.then_some(t)
+}
+
+/// A name for the API at `address` that is not `taken`: `kaiz` for
+/// `https://api.kaiz.vn/v1`, `kaiz_2` for another key of the same place.
+pub fn name_for_api(address: &str, taken: impl Fn(&str) -> bool) -> String {
+    const COMMON: &[&str] = &["api", "apis", "www", "gateway", "gw", "proxy", "llm", "ai", "openai", "chat", "v1", "com", "net", "org", "co", "edu"];
+    let url = reqwest::Url::parse(address).ok();
+    let host = url.as_ref().and_then(|u| u.host_str()).unwrap_or("api").to_lowercase();
+    let plain = |t: &str| t.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("_");
+    let name = if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
+        let port = url.as_ref().and_then(|u| u.port()).map(|p| format!("_{p}")).unwrap_or_default();
+        format!("{}{port}", plain(&host))
+    } else {
+        let mut parts: Vec<&str> = host.split('.').collect();
+        parts.pop();
+        parts.iter().find(|p| !COMMON.contains(*p)).map_or_else(|| plain(&host), |p| plain(p))
+    };
+    // (The name of one of PUNI's own providers is not free.)
+    let name = if find_provider_spec(&name).is_some() || name == "auto" { plain(&host) } else { name };
+    if !taken(&name) {
+        return name;
+    }
+    (2..).map(|n| format!("{name}_{n}")).find(|n| !taken(n)).unwrap_or_default()
+}
+
+/// Removes an endpoint of the owner's with its models: left behind, they stand
+/// in every list and answer nothing any more.
+pub fn remove_endpoint(cfg: &mut Config, provider: &str) {
+    let name = crate::registry::normalize_name(provider);
+    let models = models_of(cfg, provider);
+    cfg.providers.remove(provider);
+    cfg.agents.defaults.fallback_models.retain(|f| f.get("provider").and_then(Value::as_str).is_none_or(|p| crate::registry::normalize_name(p) != name));
+    // (The main one last, so that none of the others takes its place.)
+    let main = main_model(cfg);
+    let (last, first): (Vec<_>, Vec<_>) = models.into_iter().partition(|m| main.as_ref() == Some(m));
+    for model in first.iter().chain(&last) {
+        remove_model(cfg, model);
     }
 }
 
@@ -2125,10 +2604,96 @@ mod model_choice_tests {
         assert_eq!((c.agents.defaults.model.as_str(), c.agents.defaults.provider.as_str()), ("openai/gpt-5-mini", "openrouter"));
         assert_eq!(resolve_model_runtime(&c, None).provider_name, "openrouter");
         assert_eq!(resolve_model_runtime(&c, Some(&a)).provider_name, "openai");
+        // A chat that has a model which is gone runs on the main one.
+        assert_eq!(resolve_model_runtime(&c, Some("gone")).preset_name, b);
         c.agents.defaults.utility_model = b.clone();
         remove_model(&mut c, &b);
         assert_eq!(main_model(&c).as_deref(), Some(a.as_str()), "the main model moves on");
         assert!(c.agents.defaults.utility_model.is_empty());
+    }
+
+    /// Ollama at its usual address: there is nothing to enter for it.
+    #[test]
+    fn a_server_on_this_pc_counts_once_a_model_is_chosen_for_it() {
+        let ready = |c: &Config, name: &str| PROVIDER_SPECS.iter().find(|s| s.name == name).is_some_and(|s| local_in_use(c, s));
+        // (OpenVINO has no key in the environment that could make it ready.)
+        for name in ["ollama", "lm_studio", "atomic_chat", "ovms"] {
+            let mut c = Config::default();
+            assert!(!ready(&c, name), "{name}: nobody has touched it");
+            let model = add_model(&mut c, name, "qwen3:8b");
+            assert!(ready(&c, name) && provider_ready(&c, name), "{name}");
+            set_main_model(&mut c, &model);
+            let rt = resolve_model_runtime(&c, None);
+            assert_eq!((rt.provider_name.as_str(), rt.api_base.as_str()), (name, find_provider_spec(name).unwrap().default_api_base));
+            assert!(no_address(&rt).is_none());
+            // The others are still nobody's.
+            assert!(!["ollama", "lm_studio", "atomic_chat", "ovms"].iter().any(|other| *other != name && ready(&c, other)));
+            // Its last model is removed: so it is again, also after the next start.
+            remove_model(&mut c, &model);
+            let mut c: Config = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+            assert!(!ready(&c, name) && !adopt_main_model(&mut c) && model_choices(&c).is_empty(), "{name}");
+        }
+        // The same for a service whose key is still there; one of two leaves the other.
+        let mut c = Config::default();
+        with_key(&mut c, "openai");
+        let (big, small) = (add_model(&mut c, "openai", "big"), add_model(&mut c, "openai", "small"));
+        set_main_model(&mut c, &big);
+        remove_model(&mut c, &big);
+        assert_eq!((main_model(&c), c.agents.defaults.model.as_str()), (Some(small.clone()), "small"));
+        assert!(cannot_ask(&resolve_model_runtime(&c, None)).is_none());
+        remove_model(&mut c, &small);
+        assert!(!adopt_main_model(&mut c) && main_model(&c).is_none());
+        // A chat then hears that there is no model, whatever its provider would say.
+        let rt = resolve_model_runtime(&c, Some(&small));
+        assert!(no_address(&rt).is_none() && cannot_ask(&rt).is_some_and(|why| why.contains("model")));
+        assert!(!provider_ready(&Config::default(), "ovms"));
+        // nanobot's main model, which has no preset yet: it is no longer lost.
+        let mut old = Config::default();
+        (old.agents.defaults.provider, old.agents.defaults.model) = ("ovms".into(), "llama3".into());
+        assert!(adopt_main_model(&mut old) && main_model(&old).as_deref() == Some("llama3"));
+        // Where vLLM and a cloud service are a model does not tell.
+        for name in ["vllm", "groq"] {
+            let mut c = Config::default();
+            add_model(&mut c, name, "m");
+            assert!(!ready(&c, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_goes_with_its_models() {
+        let mut c = Config::default();
+        c.providers.insert("my-gateway".into(), ProviderConfig { api_base: Some("http://10.0.0.5:8000/v1".into()), ..Default::default() });
+        // Its name comes before those of the others, and nobody has set it up.
+        let asleep = add_model(&mut c, "anthropic", "claude-x");
+        let (big, small) = (add_model(&mut c, "my-gateway", "big"), add_model(&mut c, "my_gateway", "small"));
+        let preset = |model: &str| ModelPresetConfig { model: model.into(), provider: "auto".into(), ..Default::default() };
+        c.agents.defaults.model_presets.insert("prefixed".into(), preset("my-gateway/third"));
+        // It runs there only because nothing else is set up.
+        c.agents.defaults.model_presets.insert("anywhere".into(), preset("some-model"));
+        with_key(&mut c, "openai");
+        let kept = add_model(&mut c, "openai", "gpt-5-mini");
+        set_main_model(&mut c, &big);
+        c.agents.defaults.utility_model = small.clone();
+        c.agents.defaults.fallback_models = vec![serde_json::json!("prefixed"), serde_json::json!({ "provider": "my_gateway", "model": "x" }), serde_json::json!({ "provider": "openai", "model": "y" })];
+        assert_eq!(models_of(&c, "my-gateway"), [big.clone(), "prefixed".into(), small.clone()]);
+        remove_endpoint(&mut c, "my-gateway");
+        let d = &c.agents.defaults;
+        assert_eq!(d.model_presets.keys().collect::<Vec<_>>(), ["anywhere", asleep.as_str(), kept.as_str()]);
+        let main = main_model(&c).unwrap();
+        assert!(provider_ready(&c, &resolve_model_runtime(&c, None).provider_name), "one that answers takes over: {main}");
+        assert_eq!((d.utility_model.as_str(), d.fallback_models.len()), ("", 1));
+        // The chat that was on it, and the settings themselves.
+        assert_eq!(resolve_model_runtime(&c, Some(&big)).provider_name, "openai");
+        assert!(!c.providers.contains_key("my-gateway"));
+        // The last ones of all: no model is left, and nothing goes out.
+        let mut only = Config::default();
+        only.providers.insert("gw".into(), ProviderConfig { api_base: Some("http://10.0.0.5:8000/v1".into()), ..Default::default() });
+        let model = add_model(&mut only, "gw", "m");
+        set_main_model(&mut only, &model);
+        remove_endpoint(&mut only, "gw");
+        let rt = resolve_model_runtime(&only, None);
+        assert!(main_model(&only).is_none() && no_address(&rt).is_some() && cannot_ask(&rt).is_some_and(|why| !why.contains("api.openai.com")));
+        assert!(!adopt_main_model(&mut only), "nor does it come back with the next start");
     }
 
     #[test]
@@ -2203,6 +2768,212 @@ mod runtime_tests {
         let rt = resolve_model_runtime(&c, None);
         assert_eq!(rt.model, "some-model");
         assert_eq!(rt.api_base, "https://gw.example/v1");
+    }
+
+    /// Runs the test `name` of this module once more, in a process that has only
+    /// `keys` of all the variables providers read: set in this one, they would
+    /// reach the tests beside it. True in that process.
+    fn alone_with(name: &str, keys: &[(&str, &str)]) -> bool {
+        const ALONE: &str = "PUNI_TEST_ALONE_WITH_KEYS";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let test = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        for s in PROVIDER_SPECS.iter().filter(|s| !s.env_key.is_empty()) {
+            cmd.env_remove(s.env_key);
+        }
+        let out = cmd.args([test.as_str(), "--exact"]).env(ALONE, "1").envs(keys.iter().copied()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        false
+    }
+
+    /// What `model_list::list_models` asks `provider` with.
+    fn asked(cfg: &Config, provider: &str) -> ResolvedModelRuntime {
+        let mut c = cfg.clone();
+        c.agents.defaults.provider = provider.into();
+        c.agents.defaults.model = String::new();
+        resolve_model_runtime(&c, None)
+    }
+
+    #[test]
+    fn openais_key_in_the_environment_goes_to_openai_only() {
+        if !alone_with("openais_key_in_the_environment_goes_to_openai_only", &[("OPENAI_API_KEY", "not-a-key")]) {
+            return;
+        }
+        let cfg = Config::default();
+        for s in PROVIDER_SPECS {
+            let own = s.name == "openai";
+            assert_eq!(asked(&cfg, s.name).api_key, if own { "not-a-key" } else { "" }, "{}", s.name);
+            // What the model menu goes by when it lists the models of all providers.
+            assert!(s.is_oauth || provider_ready(&cfg, s.name) == own, "{}", s.name);
+        }
+        // Until 0.7.2 the first gave AiHubMix, the second VolcEngine ("ark" in "spark").
+        for model in ["o4-mini", "gpt-5.3-codex-spark", "gpt-4o-mini", "some-model"] {
+            assert_eq!(resolve_provider_name(&cfg, "auto", model), "openai", "{model}");
+        }
+        let set = |rows: Vec<Value>| rows.iter().filter(|r| r["configured"] == true).map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(set(crate::media_ai::image_gen_providers_payload(&cfg)), ["ollama", "openai"], "Ollama needs no key");
+        assert_eq!(set(crate::media_ai::transcription_providers_payload(&cfg)), ["openai"]);
+        // A key typed in Settings works beside it as ever.
+        for name in ["aihubmix", "siliconflow", "volcengine", "volcengine_coding_plan", "byteplus", "byteplus_coding_plan", "skywork"] {
+            let typed = cfg_with(&[(name, "typed", "")], "m");
+            assert!(provider_ready(&typed, name), "{name}");
+            let rt = asked(&typed, name);
+            assert_eq!((rt.api_key.as_str(), rt.api_base.as_str()), ("typed", find_provider_spec(name).unwrap().default_api_base));
+            assert_eq!(resolve_provider_name(&typed, "auto", &format!("{name}/some-model")), name);
+            assert_eq!(asked(&typed, "openai").api_key, "not-a-key");
+        }
+    }
+
+    #[test]
+    fn every_key_in_the_environment_goes_to_its_own_provider() {
+        // Each variable holds its own name: a request then tells where its key is from.
+        let keys: Vec<_> = PROVIDER_SPECS.iter().filter(|s| !s.env_key.is_empty()).map(|s| (s.env_key, s.env_key)).collect();
+        if !alone_with("every_key_in_the_environment_goes_to_its_own_provider", &keys) {
+            return;
+        }
+        let cfg = Config::default();
+        for (name, key, base) in [
+            ("openai", "OPENAI_API_KEY", "https://api.openai.com/"),
+            ("aihubmix", "AIHUBMIX_API_KEY", "https://aihubmix.com/"),
+            ("siliconflow", "SILICONFLOW_API_KEY", "https://api.siliconflow.cn/"),
+            ("volcengine", "VOLCENGINE_API_KEY", "https://ark.cn-beijing.volces.com/"),
+            ("volcengine_coding_plan", "VOLCENGINE_API_KEY", "https://ark.cn-beijing.volces.com/"),
+            ("byteplus", "BYTEPLUS_API_KEY", "https://ark.ap-southeast.bytepluses.com/"),
+            ("byteplus_coding_plan", "BYTEPLUS_API_KEY", "https://ark.ap-southeast.bytepluses.com/"),
+            ("skywork", "APIFREE_API_KEY", "https://api.apifree.ai/"),
+            ("minimax_anthropic", "MINIMAX_API_KEY", "https://api.minimax.io/"),
+            // Its address is made from the region later.
+            ("bedrock", "AWS_BEARER_TOKEN_BEDROCK", ""),
+        ] {
+            assert!(provider_ready(&cfg, name), "{name}");
+            let rt = asked(&cfg, name);
+            assert_eq!(rt.api_key, key, "{name}");
+            assert!(rt.api_base.starts_with(base), "{name}: {}", rt.api_base);
+        }
+        let typed = cfg_with(&[("siliconflow", "typed", "")], "m");
+        assert_eq!(asked(&typed, "siliconflow").api_key, "typed", "Settings go before the environment");
+        // vLLM runs wherever the user says; before he has, its key goes nowhere.
+        assert!(!provider_ready(&cfg, "vllm"));
+        assert_eq!(asked(&cfg, "vllm").api_key, "");
+        let own = cfg_with(&[("vllm", "", "http://10.0.0.5:8000/v1")], "m");
+        assert!(provider_ready(&own, "vllm"));
+        let rt = asked(&own, "vllm");
+        assert_eq!((rt.api_key.as_str(), rt.api_base.as_str()), ("HOSTED_VLLM_API_KEY", "http://10.0.0.5:8000/v1"));
+    }
+
+    /// `"apiKey": "${OPENROUTER_API_KEY}"`, as nanobot's documentation has it.
+    #[test]
+    fn a_value_from_the_environment_is_filled_in_for_a_request() {
+        if !alone_with("a_value_from_the_environment_is_filled_in_for_a_request", &[("PUNI_TEST_KEY", "sk-or-mine "), ("PUNI_TEST_HOST", "gw.example")]) {
+            return;
+        }
+        let mut cfg = cfg_with(&[("openrouter", "${PUNI_TEST_KEY}", ""), ("my-gw", "typed", "https://${PUNI_TEST_HOST}/v1")], "some-model");
+        let gw = cfg.providers.get_mut("my-gw").unwrap();
+        gw.extra_headers = Some(HashMap::from([("X-Key".to_string(), "k=${PUNI_TEST_KEY}".to_string())]));
+        gw.extra_body = Some(serde_json::json!({ "from": ["${PUNI_TEST_HOST}", 1], "say": "Hello ${WHO_IS_NOT_SET}" }));
+        let rt = asked(&cfg, "openrouter");
+        assert_eq!((rt.api_key.as_str(), no_address(&rt)), ("sk-or-mine", None));
+        let rt = asked(&cfg, "my-gw");
+        assert_eq!((rt.api_base.as_str(), rt.api_key.as_str(), rt.extra_headers["X-Key"].as_str()), ("https://gw.example/v1", "typed", "k=sk-or-mine"));
+        assert_eq!((rt.extra_body.clone(), no_address(&rt)), (Some(serde_json::json!({ "from": ["gw.example", 1], "say": "Hello ${WHO_IS_NOT_SET}" })), None));
+        // OpenRouter is known by its keys, however they are written down. (Bedrock
+        // would come first else.)
+        assert_eq!(resolve_provider_name(&cfg_with(&[("openrouter", "${PUNI_TEST_KEY}", ""), ("bedrock", "typed", "")], "m"), "auto", "some-model"), "openrouter");
+        // One that is not set is named, and nothing goes out with its name for a key.
+        for cfg in [cfg_with(&[("openrouter", "${PUNI_NOT_SET}", "")], "m"), cfg_with(&[("openrouter", "typed", "https://${PUNI_NOT_SET}/v1")], "m")] {
+            let why = no_address(&asked(&cfg, "openrouter")).unwrap();
+            assert!(why.contains("PUNI_NOT_SET") && why.contains("OpenRouter"), "{why}");
+        }
+        // What only looks a little like it is a key as any other, and so is one with
+        // such a piece in it that somebody has made up.
+        for key in ["pa$$w0rd", "a${", "${}", "${b c}", "$HOME", "${1}", "p${ab}9x", "${ab}9x", "p${ab}", "${ab}${cd}", "Bearer p${ab}", "ếẾ${ab}"] {
+            let rt = asked(&cfg_with(&[("openrouter", key, "")], "m"), "openrouter");
+            assert_eq!((rt.api_key.as_str(), no_address(&rt)), (key, None));
+        }
+        // Headers and the query go the same way.
+        for (value, named) in [("${PUNI_NOT_SET}", true), ("Bearer ${PUNI_NOT_SET}", true), (" bearer  ${PUNI_NOT_SET} ", true), ("p${ab}9x", false), ("Bearer p${ab}9x", false), ("Bearer ", false), ("", false)] {
+            for in_query in [false, true] {
+                let mut cfg = cfg_with(&[("my-gw", "typed", "https://gw.example/v1")], "m");
+                let (gw, map) = (cfg.providers.get_mut("my-gw").unwrap(), Some(HashMap::from([("X-Key".to_string(), value.to_string())])));
+                *(if in_query { &mut gw.extra_query } else { &mut gw.extra_headers }) = map;
+                let rt = asked(&cfg, "my-gw");
+                assert_eq!(no_address(&rt).is_some_and(|why| why.contains("PUNI_NOT_SET")), named, "{value}");
+                assert!(named || no_address(&rt).is_none() && rt.extra_headers.values().chain(rt.extra_query.values()).any(|v| v == value), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_user_entered_goes_before_keys_in_the_environment() {
+        // Somebody may have set them for the microphone or another program.
+        let keys = [("SILICONFLOW_API_KEY", "not-a-key"), ("VOLCENGINE_API_KEY", "not-a-key")];
+        if !alone_with("what_the_user_entered_goes_before_keys_in_the_environment", &keys) {
+            return;
+        }
+        let gateway = ("siliconflow", "", "https://api.siliconflow.cn/v1");
+        let cases: &[(&[(&str, &str, &str)], &str, &str)] = &[
+            (&[("openai", "typed", "")], "o4-mini", "openai"),
+            (&[("custom", "", "http://10.0.0.5:8000/v1")], "my-model", "custom"),
+            (&[("my-gw", "", "http://10.0.0.5:9000/v1")], "my-model", "my-gw"),
+            // "ark" is in it.
+            (&[("openai", "typed", "")], "gpt-5.3-codex-spark", "openai"),
+            // An address without a key counts, but less than a key.
+            (&[("volcengine", "", "https://ark.example/v3")], "my-model", "volcengine"),
+            (&[gateway, ("openai", "typed", "")], "o4-mini", "openai"),
+            // The other side: the environment is asked where nothing else fits.
+            (&[], "my-model", "siliconflow"),
+            (&[], "gpt-5.3-codex-spark", "volcengine"),
+            (&[("openai", "typed", "")], "volcengine/some-model", "volcengine"),
+            (&[("openai", "typed", "")], "siliconflow-model", "siliconflow"),
+            (&[("siliconflow", "typed", ""), ("openai", "typed", "")], "my-model", "siliconflow"),
+        ];
+        for &(entered, model, provider) in cases {
+            assert_eq!(resolve_provider_name(&cfg_with(entered, model), "auto", model), provider, "{model} with {entered:?}");
+        }
+    }
+
+    /// A key is pasted before the address: until 0.7.2 it went to OpenAI.
+    #[test]
+    fn a_key_goes_nowhere_before_there_is_an_address() {
+        for name in ["my-gw", "custom", "azure_openai", "vllm"] {
+            let key_only = cfg_with(&[(name, "typed", "")], "m");
+            let rt = asked(&key_only, name);
+            assert_eq!(rt.api_base, "", "{name}");
+            assert!(no_address(&rt).is_some_and(|why| why.contains("https://api.openai.com/v1")), "{name}");
+            assert!(!provider_ready(&key_only, name) && without_address(&key_only) == [name], "{name}");
+            // The model menu shows such a model still, and the chat says what is missing.
+            assert_eq!(resolve_provider_name(&key_only, "auto", "my-model"), name);
+            // (A blank is no address.)
+            assert!(!provider_ready(&cfg_with(&[(name, "typed", " ")], "m"), name));
+            let own = cfg_with(&[(name, "typed", "https://gw.example/v1")], "m");
+            let rt = asked(&own, name);
+            assert_eq!((rt.api_base.as_str(), rt.api_key.as_str(), no_address(&rt)), ("https://gw.example/v1", "typed", None));
+            assert!(provider_ready(&own, name) && without_address(&own).is_empty(), "{name}");
+        }
+        // An endpoint that was removed while a model of it stayed: the chat went there, too.
+        assert!(no_address(&asked(&Config::default(), "removed-gw")).is_some());
+        let mut orphan = Config::default();
+        let model = add_model(&mut orphan, "removed-gw", "house-model");
+        set_main_model(&mut orphan, &model);
+        for preset in [None, Some("house-model"), Some("gone, too")] {
+            let rt = resolve_model_runtime(&orphan, preset);
+            assert_eq!((rt.api_base.as_str(), rt.api_key.as_str()), ("", ""), "{preset:?}");
+            let why = no_address(&rt).unwrap();
+            assert!(why.contains("house-model") && why.contains("/model") && !why.contains("openai"), "{why}");
+        }
+        // All the others have an address of their own, or make one (Bedrock).
+        for s in PROVIDER_SPECS.iter().filter(|s| !["custom", "azure_openai", "vllm"].contains(&s.name)) {
+            let cfg = cfg_with(&[(s.name, "typed", "")], "m");
+            let rt = asked(&cfg, s.name);
+            assert_eq!((rt.api_base.as_str(), no_address(&rt)), (s.default_api_base, None), "{}", s.name);
+            assert!(provider_ready(&cfg, s.name) && without_address(&cfg).is_empty(), "{}", s.name);
+        }
+        // "Automatic" takes one that can be asked before one that cannot.
+        let both = cfg_with(&[("custom", "typed", ""), ("openai", "typed", "")], "my-model");
+        assert_eq!(resolve_provider_name(&both, "auto", "my-model"), "openai");
     }
 
     #[test]
@@ -2445,6 +3216,64 @@ mod compat_tests {
     use super::*;
     use serde_json::json;
 
+    /// `timeout` is nanobot's name for `maxRuntime`, which PUNI has written into
+    /// the file: until 0.7.2 the two together cost every key and model.
+    #[test]
+    fn a_setting_may_stand_under_two_names() {
+        let limit = |exec: Value| {
+            let (cfg, dropped) = config_from_value_lenient(json!({ "providers": { "openai": { "apiKey": "k" } }, "tools": { "exec": exec } }));
+            assert!(cfg.providers.contains_key("openai") && dropped.is_empty(), "{dropped:?}");
+            cfg.tools.exec.max_runtime
+        };
+        assert_eq!(limit(json!({ "maxRuntime": 7200, "timeout": 900 })), 7200, "PUNI's own goes first");
+        assert_eq!(limit(json!({ "maxRuntime": null, "max_runtime": 800, "timeout": 900 })), 800);
+        assert_eq!((limit(json!({ "timeout": 900 })), limit(json!({ "max_runtime": 900 }))), (900, 900));
+        // Whoever gives a field another name puts it into `NAMES`.
+        let aliases = include_str!("config.rs").lines().filter(|l| l.trim_start().starts_with("#[serde(") && l.contains("alias =")).flat_map(|l| l.split("alias = \"").skip(1)).filter_map(|a| a.split('"').next());
+        let known: Vec<&str> = NAMES.iter().flat_map(|(_, names)| names[1..].iter().copied()).collect();
+        for alias in aliases {
+            assert!(known.contains(&alias), "{alias}");
+        }
+    }
+
+    /// Whatever is wrong in the file: the rest of it counts, and it is never
+    /// taken for whole.
+    #[test]
+    fn what_cannot_be_read_never_passes_for_whole() {
+        let dir = std::env::temp_dir().join(format!("punibot-config-odd-{}", uuid::Uuid::new_v4().simple()));
+        let path = dir.join("config.json");
+        let odd = [
+            ("/tools/exec/maxRuntime", json!({ "a": 1 })),
+            ("/tools/exec", json!([1])),
+            ("/tools", json!("x")),
+            ("/gateway", json!({ "port": { "a": { "b": 1 } }, "heartbeat": 3 })),
+            ("/agents/defaults/fallbackModels", json!({ "a": 1 })),
+            ("/agents/defaults/modelPresets/m/maxTokens", json!("auto")),
+            ("/network", json!([])),
+        ];
+        for (at, wrong) in odd {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut v = json!({
+                "agents": { "defaults": { "autoLimits": true, "fallbackModels": [], "modelPresets": { "m": { "model": "x", "provider": "openai", "maxTokens": 5 } } } },
+                "providers": { "openai": { "apiKey": "sk-mine" } }, "tools": { "exec": { "maxRuntime": 1 } }, "gateway": {}, "network": {}
+            });
+            *v.pointer_mut(at).unwrap() = wrong;
+            fs::write(&path, v.to_string()).unwrap();
+            let (found, trouble) = load_from(&path);
+            assert_eq!(found.cfg.providers["openai"].api_key.as_deref(), Some("sk-mine"), "{at}");
+            assert_eq!(found.cfg.agents.defaults.model_presets["m"].model, "x", "{at}");
+            assert!(trouble.is_some() && !found.dropped.is_empty(), "{at}");
+            assert!(!last_good(&path).exists(), "{at}: it is no good one");
+            save_to(&path, &found.cfg).unwrap();
+            let kept = fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("config.broken-")).any(|e| fs::read(e.path()).unwrap() == v.to_string().into_bytes());
+            assert!(kept, "{at}: a copy is there before the save loses it");
+        }
+        // Nothing of it can be used: that is no settings with their defaults.
+        assert!(read_value(json!([1])).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn unknown_keys_survive_a_round_trip() {
         let v = json!({
@@ -2524,7 +3353,8 @@ mod compat_tests {
                 "providers": { "anthropic": { "apiKey": "sk-x" }, "empty": {} },
                 "channels": {
                     "telegram": { "enabled": true, "token": "t" },
-                    "slack": { "enabled": false, "groupPolicy": "mention", "dm": { "enabled": true, "policy": "open", "allowFrom": [] } }
+                    "discord": { "enabled": false, "token": "" },
+                    "slack": { "enabled": true, "groupPolicy": "mention", "dm": { "enabled": true, "policy": "open", "allowFrom": [] } }
                 },
                 "tools": { "mcpServers": { "fs": { "command": "npx" } }, "exec": { "enable": false } }
             })
@@ -2533,7 +3363,7 @@ mod compat_tests {
         .unwrap();
         let preview = preview_nanobot_import(&path).unwrap();
         assert_eq!(preview.providers, vec!["anthropic".to_string()]);
-        assert_eq!(preview.channels, vec!["telegram".to_string()]);
+        assert_eq!(preview.channels, vec!["slack".to_string(), "telegram".to_string()]);
         assert_eq!(preview.mcp_servers, vec!["fs".to_string()]);
         let mut current = Config::default();
         current.agents.defaults.workspace = "C:/pb/ws".into();
@@ -2546,10 +3376,133 @@ mod compat_tests {
         assert!(out.tools.mcp_servers.contains_key("fs") && out.tools.mcp_servers.contains_key("mine"));
         assert!(out.tools.exec.enable, "tools not chosen, exec stays");
         assert_eq!(out.channels["telegram"], json!({ "enabled": true, "token": "t" }));
-        let slack = json!({ "enabled": false, "groupPolicy": "mention", "dm": { "enabled": true, "allowFrom": [] } });
+        let slack = json!({ "enabled": true, "groupPolicy": "mention", "dm": { "enabled": true, "allowFrom": [] } });
         assert_eq!(out.channels["slack"], slack, "a default of nanobot opens no door");
+        assert!(!out.channels.contains_key("discord") && !out.providers.contains_key("empty"), "nobody has set these up");
         let ws = import_from_nanobot(&path, &current, ImportChoice { models: false, channels: false, mcp: false, tools: false, workspace: true }).unwrap();
         assert!(ws.agents.defaults.workspace.ends_with("workspace") && !ws.agents.defaults.workspace.starts_with('~'));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const ALL: ImportChoice = ImportChoice { models: true, channels: true, mcp: true, tools: true, workspace: false };
+
+    /// The settings `mine` after nanobot's `theirs` were brought over them, and
+    /// what is said to be replaced.
+    fn imported(theirs: Value, mine: Value) -> (Config, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("punibot-import-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, theirs.to_string()).unwrap();
+        let (mine, dropped) = config_from_value_lenient(mine);
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let out = import_from_nanobot(&path, &mine, ALL).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        let replaced = import_replaces(&mine, &out);
+        (out, replaced)
+    }
+
+    /// nanobot writes down every provider, channel and setting it knows.
+    #[test]
+    fn what_is_empty_in_nanobot_replaces_nothing_here() {
+        let theirs = json!({
+            "providers": {
+                "openai": { "apiKey": "sk-nano", "apiBase": null }, "deepseek": { "apiKey": null, "apiBase": null, "useProxy": false },
+                "groq": { "apiKey": null, "apiBase": "https://api.groq.com/openai/v1" }, "lmStudio": { "apiKey": null, "apiBase": "http://localhost:1234/v1" }
+            },
+            "channels": { "sendProgress": false, "telegram": { "enabled": false, "token": "" }, "discord": { "enabled": true, "token": "" }, "matrix": { "enabled": false } },
+            "network": { "proxy": null },
+            "tools": {
+                "restrictToWorkspace": true, "web": { "search": { "provider": "tavily", "apiKey": "", "maxResults": 9 } }, "exec": { "timeout": 120, "maxRuntimeLimit": 600, "pathAppend": "" },
+                "imageGeneration": { "enabled": false }, "mcpServers": { "fs": { "command": "npx", "disabled": true }, "blank": { "command": "", "url": "" } }
+            }
+        });
+        let mine = json!({
+            "providers": { "deepseek": { "apiKey": "sk-mine" }, "groq": { "apiKey": "gsk-mine" } },
+            "channels": { "sendProgress": true, "telegram": { "enabled": true, "token": "bot-mine" }, "discord": { "enabled": true, "token": "d-mine" } },
+            "network": { "proxy": "http://127.0.0.1:1" },
+            "tools": {
+                "coding": { "approval": "ask" }, "skills": { "otherClis": false }, "web": { "search": { "provider": "brave", "apiKey": "b-mine" } }, "exec": { "maxRuntime": 7200 },
+                "imageGeneration": { "enabled": true }, "mcpServers": { "fs": { "command": "mine" } }
+            }
+        });
+        let (out, replaced) = imported(theirs.clone(), mine.clone());
+        let key = |name: &str| out.providers.get(name).and_then(|p| p.api_key.as_deref());
+        assert_eq!((key("deepseek"), key("groq"), key("openai")), (Some("sk-mine"), Some("gsk-mine"), Some("sk-nano")));
+        assert_eq!(out.providers["lm_studio"].api_base.as_deref(), Some("http://localhost:1234/v1"), "under the name PUNI knows it by");
+        assert_eq!((&out.channels["telegram"], &out.channels["discord"]), (&mine["channels"]["telegram"], &mine["channels"]["discord"]));
+        assert!(out.channels["sendProgress"] == true && !out.channels.contains_key("matrix"));
+        assert_eq!(out.network.proxy.as_deref(), Some("http://127.0.0.1:1"));
+        let t = &out.tools;
+        assert_eq!((t.coding.approval.as_str(), t.skills.other_clis, t.exec.max_runtime, t.image_generation.enabled), ("ask", false, 7200, true));
+        assert_eq!((t.web.search.provider.as_str(), t.web.search.api_key.as_deref(), t.web.search.max_results), ("brave", Some("b-mine"), 9), "a key stays with its service");
+        assert_eq!(t.mcp_servers.iter().map(|(k, v)| (k.as_str(), v["command"].as_str().unwrap())).collect::<Vec<_>>(), [("fs", "mine")]);
+        assert!(replaced.is_empty(), "{replaced:?}");
+        let (old, _) = imported(json!({ "tools": { "exec": { "timeout": 60 } } }), mine);
+        assert_eq!(old.tools.exec.max_runtime, 7200, "what older versions of nanobot write down");
+        // Into settings of a first start all of it goes that is set up there.
+        let (out, replaced) = imported(theirs, json!({}));
+        assert_eq!(out.providers.keys().collect::<Vec<_>>(), ["groq", "lm_studio", "openai"]);
+        assert!(out.channels["sendProgress"] == false && out.channels.contains_key("discord") && out.tools.mcp_servers.contains_key("fs"));
+        assert_eq!((out.tools.exec.max_runtime, out.tools.exec.max_runtime_limit), (3600, 86400));
+        assert!(replaced.is_empty(), "{replaced:?}");
+    }
+
+    /// The other side: what is really set up there comes over, and what it takes
+    /// the place of is said beforehand.
+    #[test]
+    fn what_an_import_replaces_is_named() {
+        let theirs = json!({
+            "providers": { "openai": { "apiKey": "sk-nano" } }, "channels": { "telegram": { "enabled": true, "token": "bot-nano" } },
+            "tools": { "restrictToWorkspace": false, "web": { "search": { "provider": "tavily", "apiKey": "t-nano" } }, "exec": { "timeout": 900 }, "mcpServers": { "fs": { "command": "npx" } } }
+        });
+        let mine = json!({
+            "providers": { "openai": { "apiKey": "sk-mine", "apiBase": "https://gate.example/v1" }, "deepseek": { "apiKey": "sk-d" } },
+            "channels": { "telegram": { "enabled": true, "token": "bot-mine" }, "slack": { "enabled": false } },
+            "tools": { "web": { "search": { "provider": "searxng", "baseUrl": "http://10.0.0.5" } }, "mcpServers": { "fs": { "command": "mine" } } }
+        });
+        let (out, replaced) = imported(theirs, mine);
+        assert_eq!((out.providers["openai"].api_key.as_deref(), out.providers["openai"].api_base.as_deref()), (Some("sk-nano"), None), "the key goes to no address of another");
+        assert_eq!((out.channels["telegram"]["token"].as_str(), out.tools.exec.max_runtime), (Some("bot-nano"), 900));
+        assert_eq!((out.tools.web.search.provider.as_str(), out.tools.web.search.base_url.as_deref()), ("tavily", None));
+        let said = replaced.join("; ");
+        for word in ["OpenAI", "Telegram", "fs", "restrictToWorkspace", "web.search.provider"] {
+            assert!(said.contains(word), "{word}: {said}");
+        }
+        assert!(!said.contains("DeepSeek") && !said.contains("Slack") && !said.contains("exec"), "{said}");
+    }
+
+    /// nanobot keeps its presets at the top of the file, older versions in
+    /// `agents.defaults`.
+    #[test]
+    fn nanobots_models_come_over_wherever_they_stand() {
+        let presets = json!({ "primary": { "provider": "openrouter", "model": "anthropic/claude-opus-4.5", "maxTokens": "auto", "contextWindowTokens": 65536 }, "local": { "model": "qwen3" } });
+        let providers = json!({ "openrouter": { "apiKey": "sk-or-x" } });
+        let own = json!({ "agents": { "defaults": { "modelPreset": "mine", "modelPresets": { "mine": { "model": "gpt-5-mini", "provider": "openai" } } } }, "providers": { "openai": { "apiKey": "sk-mine" } } });
+        for theirs in [
+            json!({ "providers": providers, "modelPresets": presets, "agents": { "defaults": { "modelPreset": "primary" } } }),
+            json!({ "providers": providers, "model_presets": presets, "agents": { "defaults": { "modelPreset": "primary" } } }),
+            json!({ "providers": providers, "agents": { "defaults": { "modelPreset": "primary", "modelPresets": presets } } }),
+        ] {
+            let (out, replaced) = imported(theirs, own.clone());
+            assert_eq!(main_model(&out).as_deref(), Some("primary"));
+            let rt = resolve_model_runtime(&out, None);
+            assert_eq!((rt.provider_name.as_str(), rt.model.as_str(), rt.context_window_tokens), ("openrouter", "anthropic/claude-opus-4.5", 65536));
+            let d = &out.agents.defaults;
+            assert_eq!((d.model_presets["local"].provider.as_str(), d.model.as_str(), d.model_presets.len()), ("auto", "anthropic/claude-opus-4.5", 3));
+            assert_eq!(replaced.len(), 1, "the main model: {replaced:?}");
+        }
+        // It names a main model that is nowhere, or none: the one here stays, and
+        // the model nanobot runs on is one more to pick.
+        for name in [json!("gone"), Value::Null] {
+            let (out, replaced) = imported(json!({ "providers": providers, "agents": { "defaults": { "model": "anthropic/claude-opus-4.5", "modelPreset": name } } }), own.clone());
+            assert_eq!((main_model(&out).as_deref(), out.agents.defaults.model_presets["mine"].model.as_str()), (Some("mine"), "gpt-5-mini"));
+            assert!(find_model_choice(&out, "openrouter/anthropic/claude-opus-4.5").is_some() && replaced.is_empty(), "{replaced:?}");
+        }
+        // Without a main model here it becomes that one.
+        let (out, _) = imported(json!({ "providers": providers, "agents": { "defaults": { "model": "anthropic/claude-opus-4.5", "provider": "auto" } } }), json!({}));
+        assert_eq!((main_model(&out).is_some(), resolve_model_runtime(&out, None).provider_name.as_str()), (true, "openrouter"));
+        // A file that names no model at all brings none.
+        let (out, _) = imported(json!({ "providers": providers }), own);
+        assert_eq!((main_model(&out).as_deref(), out.agents.defaults.model_presets.len()), (Some("mine"), 1));
     }
 }

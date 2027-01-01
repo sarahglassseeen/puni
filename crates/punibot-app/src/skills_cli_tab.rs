@@ -168,7 +168,7 @@ impl CliTab {
                     let message = match action.as_str() {
                         "install" => t.done_install.replace("{name}", &name),
                         "update" => t.done_update.replace("{name}", &name),
-                        "uninstall" => t.done_uninstall.replace("{name}", &name),
+                        "uninstall" => t.done_uninstall.replace("{name}", &name) + last.get("note").and_then(Value::as_str).unwrap_or(""),
                         _ => last.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
                     };
                     LastAction {
@@ -393,13 +393,13 @@ impl CliTab {
             ui.add_space(6.0);
             ui.label(RichText::new(t.cmd_from.replace("{source}", source_name(&plan.source))).small().color(p.muted_fg));
             if !plan.registry_url.is_empty() && ui.link(RichText::new(&plan.registry_url).small()).clicked() {
-                platform::open(&plan.registry_url);
+                platform::open_url(&plan.registry_url);
             }
             if !plan.homepage.is_empty() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{}:", t.homepage)).small().color(p.muted_fg));
                     if ui.link(RichText::new(&plan.homepage).small()).clicked() {
-                        platform::open(&plan.homepage);
+                        platform::open_url(&plan.homepage);
                     }
                 });
             }

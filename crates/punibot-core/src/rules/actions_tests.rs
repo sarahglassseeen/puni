@@ -83,6 +83,18 @@ fn what_stands_in_front_of_a_command_does_not_hide_it() {
         &["Start-Process git 'push'", "Start-Process git -ArgumentList 'push','origin' -Wait -NoNewWindow", "saps git push", "return git push", "& (Get-Command git).Source push", "$g = 'git'; & $g push", "'git push' | iex", "powershell -NoProfile -ExecutionPolicy Bypass git push", "if ($?) { git push }", "Start-Job { git push }", "Set-Alias g git; g push"],
         &["Start-Process git 'status'", "Write-Output 'git push'", "Select-String 'git push' a.md", "Get-Content (Join-Path docs 'git push.md')"],
     );
+    // A shell in a window of its own gets its text whole.
+    d.powershell(
+        "## A\nKhông bao giờ chạy git push.",
+        &[
+            r#"Start-Process powershell -ArgumentList '-NoExit','-Command','cd "C:\Dự án\web"; git push'"#,
+            r#"Start-Process powershell -ArgumentList "-NoExit -Command `"cd 'C:\ws'; git push`"""#,
+            r#"Start-Process cmd -ArgumentList '/k "cd /d "C:\Dự án\web" && git push"'"#,
+            r#"Start-Process cmd -ArgumentList '/c ""C:\Program Files\Git\cmd\git.exe" push"'"#,
+            r#"cmd /c "cd /d C:\Dự án\web && git push""#,
+        ],
+        &[r#"Start-Process powershell -ArgumentList "-NoExit","-Command","cd 'C:\ws'; npm run dev""#, r#"Start-Process git -ArgumentList 'commit -m "nhắc: chưa git push"'"#],
+    );
     d.check("## A\nCấm lệnh: git push", "cmd", &["call git push", "start \"\" git push", "start \"\" /b /wait git push", "if exist x git push", "for %i in (1) do git push", "set G=git& %G% push"], &["echo git push", "start \"\" git status"]);
     d.bash("## A\nDùng pnpm, không dùng npm.", &["CI=1 npm install", "NODE_ENV=production npm run build"], &["CI=1 pnpm install"]);
     d.bash("## A\nKhông git add .", &["git add .", "git add -A", "git add --all", "git add *"], &["git add src", "git add -A src", "git commit -am x"]);
@@ -104,6 +116,74 @@ fn switches_count_in_every_spelling() {
     d.bash("## A\nCấm lệnh: npm install -g", &["npm install --global x", "npm i -g x", "npm install --location=global x", "npm i x -g"], &["npm install x", "npm install"]);
     d.bash("## A\nCấm lệnh: git commit --no-verify", &["git commit -nm x", "git commit -anm 'x y'", "git commit -m x --no-verify", "git commit -m x --no-ver", "HUSKY=0 git commit -m x", "git -c core.hooksPath=/dev/null commit -m x"], &["git commit -m 'no -n here'", "git commit -mno", "git commit -am 'n'", "git commit -m x"]);
     d.bash("## A\nCấm lệnh: git clean -f", &["git clean --force", "git clean -xdf"], &["git clean -n"]);
+    // With its value right behind it.
+    d.bash(
+        "## A\nNever use `sed -i`.",
+        &["sed -i 's/a/b/' src/a.ts", "sed -i.bak 's/a/b/' src/a.ts", "sed -Ei.orig 's/a/b/' src/a.ts", "sed -i_cu 's/a/b/' src/a.ts"],
+        &["sed -n '1,5p' src/a.ts", "sed -e 's/i/j/' src/a.ts", "sed -nes/a/i/p src/a.ts", "sed -f in.sed src/a.ts", "sed 's/x/-i.bak/' src/a.ts"],
+    );
+    d.bash(
+        "## A\nCấm lệnh: perl -i",
+        &["perl -i.orig -pe 's/a/b/' a.txt", "perl -pi.bak -e 's/a/b/' a.txt", "perl -pi -e 's/a/b/' a.txt"],
+        &["perl -Ilib x.pl", "perl -I lib x.pl", "perl -ne 'print if /i/' a.txt", "perl -MFile::Find -e 'print 1'"],
+    );
+    d.bash("## A\nCấm lệnh: go test -r", &["go test -r ./..."], &["go test -race ./..."]);
+}
+
+/// Programs that give a package its next number commit that themselves, and `git am`
+/// commits whatever its `-n` leaves out.
+#[test]
+fn what_commits_by_itself_is_a_commit() {
+    let d = Dir::new("commits");
+    d.write(".git/HEAD", "ref: refs/heads/main\n").write("package.json", r#"{"version":"1.0.0","scripts":{"phathanh":"standard-version","dung":"vite build"}}"#).write("goi/package.json", r#"{"version":"1.0.0"}"#).write("src/a.js", "");
+    let commits = [
+        "npm version patch", "cd src && npm version 1.2.3 -m 'Bản %s'", "pnpm version minor", "yarn version --patch", "bun pm version patch", "cargo release patch --execute", "cargo release -x minor", "bump2version --commit patch", "npx lerna version minor --yes", "npx standard-version", "npm run phathanh", "git am x.patch",
+        "git am -n x.patch", "git am -3 -n < x.patch", "git revert HEAD",
+    ];
+    let none = [
+        "npm version", "npm version --json", "npm version patch --no-git-tag-version", "npm version --help", "cargo release patch", "cargo release version patch -x", "bump2version patch", "bump2version --commit -n patch", "npx lerna version --no-git-tag-version", "npx lerna run build", "npx standard-version --dry-run", "npm run dung",
+        "npm install -D standard-version lerna", "npm view lerna version", "echo npm version patch", "git am --abort", "git am --show-current-patch", "git revert -n HEAD", "git cherry-pick --no-commit a1b2", "git log --grep version",
+        // (npm looks for the repository beside the package only.)
+        "cd goi && npm version patch",
+    ];
+    d.bash("## A\nKhông commit.", &commits, &none);
+    d.bash("## A\nKhông commit thẳng vào main.", &commits, &none);
+    d.bash("## A\nKhông commit thẳng vào main.", &[], &["git switch -c ban-moi && npm version patch"]);
+    let told = d.exec("## A\nKhông commit.", "npm run phathanh", "bash");
+    assert!(told.contains("standard-version") && told.contains("makes a commit by itself") && told.contains("--no-git-tag-version"), "{told}");
+    let ask = |c: &str| ask_first(&parse("## A\nHỏi trước: git commit", "RULES.md"), "exec", &json!({ "command": c, "shell": "bash" }), &d.scope()).is_some();
+    assert!(ask("npm version patch") && !ask("npm version"));
+    // Where there is no repository nothing is committed.
+    let plain = Dir::new("commits-none");
+    plain.write("package.json", r#"{"version":"1.0.0"}"#).bash("## A\nKhông commit.", &["git am -n x.patch"], &["npm version patch", "npx standard-version"]);
+}
+
+/// `alias.` means something where Git reads its settings, and nowhere else.
+#[test]
+fn a_file_called_alias_is_no_alias() {
+    let d = Dir::new("alias");
+    d.bash(
+        "## A\nCấm lệnh: git push",
+        &["git -c alias.p=push p", "git -c 'alias.p=!git push' p", "git -C web -c Alias.p=push p", "git --config-env=alias.p=P p", "git --config-env alias.p=P p", "git config --global alias.p push"],
+        &["git add src/alias.ts", "git diff -- src/alias.ts", "git commit -m 'Sửa alias.ts'", "git commit -m 'alias.p=push'", "git checkout -- src/alias.ts", "git -c user.name=a log -- alias.ts", "git config --get alias.p", "git config alias.st status"],
+    );
+    d.bash("## A\nChỉ chạy: npm test, git status", &["git checkout -- src/alias.ts", "git commit -m 'Sửa alias.ts'", "git config alias.st status", "git -c alias.status=push status"], &["git status", "git status -- src/alias.ts", "npm test -- src/alias.test.ts"]);
+    d.bash("## A\nChỉ chạy: git status, git config", &["git push"], &["git config alias.st status"]);
+    // All of Git is on the list.
+    for all in ["git", "git *", "git --no-pager"] {
+        d.bash(&format!("## A\nChỉ chạy: {all}, echo"), &["npm test", "git -c alias.st='!npm test' st"], &["git --no-pager config --global alias.st status", "git --no-pager status"]);
+    }
+}
+
+#[test]
+fn a_variable_in_an_option_is_no_other_word() {
+    let d = Dir::new("option");
+    d.bash(
+        "## A\nCấm lệnh: git push",
+        &["git $CMD", "git --git-dir=$HOME/.dotfiles $CMD", "git --git-dir=$HOME/.dotfiles push", "git --git-dir=\"$HOME/.dotfiles\" --work-tree=\"$HOME\" push", "git \"--git-dir=$HOME/.dotfiles\" push"],
+        &["git --git-dir=$HOME/.dotfiles --work-tree=$HOME status", "git --git-dir=\"$HOME/.dotfiles\" --work-tree=\"$HOME\" status", "git \"--git-dir=$HOME/.dotfiles\" status", "git --git-dir $HOME/.dotfiles --work-tree $HOME status"],
+    );
+    d.bash("## A\nCấm lệnh: npm publish", &["npm --prefix=$DIR publish", "npm --prefix=\"$DIR\" publish"], &["npm --prefix=$DIR test", "npm --prefix=\"$DIR\" test"]);
 }
 
 #[test]
@@ -113,7 +193,7 @@ fn text_that_is_fed_to_a_shell_or_an_interpreter_is_read() {
     d.bash(
         "## A\nCấm lệnh: git push",
         &[
-            "bash <<'EOF'\ngit push origin main\nEOF", "sh -s <<EOF\ncd web\ngit push\nEOF", "bash <<< 'git push'", "echo 'git push' | bash", "printf 'git add .\\ngit push\\n' | sh", "cat <<'EOF' | bash\ngit push\nEOF", &format!("python - <<'EOF'\n{push}\nEOF"), &format!("python3 <<EOF\n{push}\nEOF"),
+            "bash <<'EOF'\ngit push origin main\nEOF", "source /dev/stdin <<'EOF'\ngit push\nEOF", "bash /dev/stdin <<'EOF'\ngit push\nEOF", "sh -s <<EOF\ncd web\ngit push\nEOF", "bash <<< 'git push'", "echo 'git push' | bash", "printf 'git add .\\ngit push\\n' | sh", "cat <<'EOF' | bash\ngit push\nEOF", &format!("python - <<'EOF'\n{push}\nEOF"), &format!("python3 <<EOF\n{push}\nEOF"),
             "node <<'EOF'\nconst {execSync} = require('child_process');\nexecSync('git push');\nEOF", "node -e \"require('child_process').execSync('git push origin main')\"", "python -c \"import os; os.system('git push')\"", "echo \"import os; os.system('git push')\" | python",
             "cat > push.sh <<'EOF'\n#!/bin/bash\ngit push origin main\nEOF\nchmod +x push.sh && ./push.sh", "echo 'git push' > p.sh && bash p.sh", "echo 'git push' | tee p.sh; sh p.sh", &format!("cat > p.py <<'EOF'\n{push}\nEOF\npython p.py"), "echo cd web > p.sh; echo git push >> p.sh; bash p.sh", "bash -c \"$(cat <<'EOF'\ngit push\nEOF\n)\"",
             "ssh box 'bash -s' <<'EOF'\ngit push\nEOF", "eval \"$(echo git push)\"", "echo 'git push' > a.txt; cp a.txt b.sh; bash b.sh",
@@ -365,8 +445,140 @@ fn a_link_leads_to_the_same_files() {
     let write = |f: &str| veto(&parse(rule, "RULES.md"), "write_file", &json!({ "path": f, "content": "x" }), &d.scope()).is_some();
     assert!(write("SoSach/gia.csv") && write("SoSach/neu.csv") && !write("a.txt"));
     d.bash("## A\nCấm đọc: SoSach/**", &["cat SoSach/gia.csv"], &["cat a.txt"]);
+    // A whole path in the rule, and a file that is there.
+    let whole = parse(&format!("## A\nCấm đọc: {there}/**"), "RULES.md");
+    let read = |f: &str| veto(&whole, "read_file", &json!({ "path": f }), &d.scope()).is_some();
+    assert!(read("SoSach/gia.csv") && !read("a.txt"));
+    let as_windows_says = std::fs::canonicalize(books.0.join("gia.csv")).unwrap();
+    assert!(actions::may_be(&as_windows_says, &format!("{there}/**")) && !actions::may_be(&as_windows_says, "D:/Luong/**"));
+    // By the name of a link, as the owner calls it, and as a command is held to it.
+    for rule in ["SoSach/gia.csv", "SoSach/**"] {
+        let rule = parse(&format!("## A\nCấm đọc: {rule}"), "RULES.md");
+        let read = |f: &str| veto(&rule, "read_file", &json!({ "path": f }), &d.scope()).is_some();
+        assert!(read("SoSach/gia.csv") && read("tam/../SoSach/gia.csv") && !read("a.txt"));
+    }
+    // The owner's own folder has other names.
+    let home = dirs::home_dir().unwrap().to_string_lossy().into_owned();
+    let at = |p: &str| std::path::PathBuf::from(format!(r"\\?\{p}"));
+    for (file, rule, held) in [
+        (format!(r"{home}\.ssh\id_x"), "~/.ssh/id_x", true), (format!(r"{home}\.ssh\id_x"), "~/.ssh/**", true), (r"D:\a\.ssh\id_x".into(), "~/.ssh/id_x", false),
+        (format!(r"{home}\Documents\Luong.xlsx"), r"%USERPROFILE%\Documents\Luong.xlsx", true), (format!(r"{home}\Documents\Luong.xlsx"), r"$env:USERPROFILE\Documents\*.xlsx", true),
+        // Another file of the same name is another file.
+        (r"D:\web\docs\gia.csv".into(), "SoSach/gia.csv", false),
+    ] {
+        assert_eq!(actions::may_be(&at(&file), rule), held, "{rule} and {file}");
+        assert_eq!(closed::Closed::of(&parse(&format!("## A\nCấm đọc: {rule}"), "RULES.md")).unwrap().holds(&at(&file)), held, "{rule} closes {file}");
+    }
     assert!(actions::may_be(&d.0.join("SoSach/gia.csv"), "SoSach/**") && !actions::may_be(&d.0.join("SoSach/../a.txt"), "SoSach/**"));
     let _ = std::fs::remove_dir(link);
+}
+
+/// `../shared` is that very folder: the project's own `shared` is another one.
+#[test]
+fn a_folder_beside_the_project_is_that_one() {
+    let (d, beside) = (shop("web"), Dir::new("ben-canh"));
+    beside.write("a.md", "x");
+    let name = beside.0.file_name().unwrap().to_string_lossy().into_owned();
+    d.write(&format!("{name}/a.md"), "x").write(&format!("src/{name}/a.md"), "x");
+    let there = beside.0.to_string_lossy().replace('\\', "/");
+    let of = |key: &str| crate::rules::in_project(parse(&format!("## A\n{key}: ../{name}/**"), "RULES.md"), Some(&d.0));
+    let stops = |rules: &[Rule], tool: &str, args: Value| veto(rules, tool, &args, &d.scope()).is_some();
+    let edit = |f: &str| json!({ "path": f, "old_text": "x", "new_text": "y" });
+    let own = [format!("{name}/a.md"), format!("src/{name}/a.md")];
+    let his = [format!("../{name}/a.md"), format!("{there}/a.md")];
+    for (key, tool) in [("Cấm sửa", "edit_file"), ("Cấm đọc", "read_file")] {
+        let rules = of(key);
+        for (files, stopped) in [(&own, false), (&his, true)] {
+            for f in files {
+                assert_eq!(stops(&rules, tool, if tool == "edit_file" { edit(f) } else { json!({ "path": f }) }), stopped, "{key} {tool} {f}");
+            }
+        }
+    }
+    let line = |f: &str, does: &str| format!("{does} {f}");
+    for (key, does) in [("Cấm sửa", "sed -i s/x/y/"), ("Cấm đọc", "cat")] {
+        let (stop, run) = (his.each_ref().map(|f| line(f, does)), own.each_ref().map(|f| line(f, does)));
+        d.bash(&format!("## A\n{key}: ../{name}/**"), &stop.each_ref().map(String::as_str), &run.each_ref().map(String::as_str));
+    }
+    let closed = closed::Closed::of(&of("Cấm đọc")).unwrap();
+    assert!(closed.holds(&beside.0.join("a.md")) && !own.iter().any(|f| closed.holds(&d.0.join(f))));
+}
+
+/// A wildcard beside a closed file that cannot stand for it is no way to it.
+#[test]
+fn a_wildcard_reads_what_it_may_stand_for() {
+    let d = shop("sao");
+    d.write("KeToan/Luong.xlsx", "x").write("KeToan/ghi.md", "x").write("packages/a/package.json", "{}");
+    let name = d.0.file_name().unwrap().to_string_lossy().into_owned();
+    let honest = ["cat KeToan/*.md", "cat *.md", "head -3 KeToan/g*", "cat packages/*/package.json", "python -c \"print(2*3)\"", "sed 's/foo.*/bar/' a.txt", "grep -n VAT *"];
+    for rule in [format!("%TEMP%/{name}/KeToan/Luong.xlsx"), format!("%TEMP%/{name}/**/Luong.xlsx"), format!("../{name}/KeToan/Luong.xlsx")] {
+        let rule = format!("## A\nCấm đọc: {rule}");
+        d.bash(&rule, &["cat KeToan/Luong.xlsx", "cat KeToan/*.xlsx", "cat KeToan/*", "cat KeToan/Lu*", "cat Ke*/Luong.xlsx", "cat */*.xlsx"], &honest);
+        let rules = crate::rules::in_project(parse(&rule, "RULES.md"), Some(&d.0));
+        let grep = |glob: &str, path: &str| veto(&rules, "grep", &json!({ "pattern": "VAT", "path": path, "glob": glob }), &d.scope()).is_some();
+        assert!(!grep("*.md", "KeToan") && !grep("**/*.md", ".") && !grep("*.ts", ".") && !grep("src/**/*.{ts,tsx}", ".") && grep("KeToan/Luong.xlsx", "."), "{rule}");
+    }
+    // A folder beside the project whose name begins like the project's own.
+    let rules = crate::rules::in_project(parse(&format!("## A\nCấm đọc: ../{}/**", &name[..name.len() - 4]), "RULES.md"), Some(&d.0));
+    assert!(veto(&rules, "grep", &json!({ "pattern": "VAT", "glob": "*.ts" }), &d.scope()).is_none());
+    let home = dirs::home_dir().unwrap();
+    for (rule, file, held) in [
+        ("~/Documents/KeToan/Luong.xlsx", r"Documents\KeToan\*.md", false), ("~/Documents/KeToan/Luong.xlsx", r"Documents\*\Luong.xlsx", true), ("~/Documents/KeToan/Luong.xlsx", r"Documents\KeToan\*.xlsx", true), ("~/Documents/KeToan/Luong.xlsx", "*.txt", false),
+        ("~/Documents/KeToan/**", r"Documents\KeToan\*.md", true), ("~/Documents/KeToan/**", r"Documents\*.md", false),
+        ("~/Documents/**/*.xlsx", r"Documents\web\*.xlsx", true), ("~/Documents/**/*.xlsx", r"Documents\web\src\*.ts", false), ("~/Documents/**/*.xlsx", r"Documents\web\packages\*\package.json", false),
+    ] {
+        assert_eq!(actions::may_be(&home.join(file), rule), held, "{rule}: {file}");
+    }
+    // Written out with its drive a place holds as loosely as it always has.
+    for file in ["D:/KD/*.xlsx", "D:/KD/Lu*/a.md", "D:/KD/*"] {
+        assert!(actions::may_be(std::path::Path::new(file), "D:/KD/Luong/**"), "{file}");
+    }
+}
+
+/// `CLAUDE.md` as a link to `AGENTS.md`: what is deleted, moved or replaced is the
+/// link, and what is written goes into a file with two names.
+#[cfg(windows)]
+#[test]
+fn a_link_to_a_file_goes_by_its_own_name() {
+    use std::os::windows::fs::symlink_file;
+    for (link, to) in [("CLAUDE.md", "AGENTS.md"), ("web/CLAUDE.md", r"..\AGENTS.md")] {
+        let d = Dir::new("link-file");
+        d.write("AGENTS.md", "rules\n").write("web/a.txt", "x");
+        if symlink_file(to, d.0.join(link)).is_err() {
+            return; // (Only with Windows' developer mode, or as an administrator.)
+        }
+        let patch = |rule: &str, edits: Value| veto(&crate::rules::in_project(parse(rule, "RULES.md"), Some(&d.0)), "apply_patch", &json!({ "edits": edits }), &d.scope()).is_some();
+        let goes = |rule: &str, f: &str| [json!([{ "path": f, "action": "delete" }]), json!([{ "path": f, "action": "move", "new_path": "cu.md" }])].map(|e| patch(rule, e));
+        let written = |rule: &str, f: &str| {
+            let edit = json!({ "path": f, "old_text": "rules", "new_text": "quy tắc" });
+            let edited = veto(&parse(rule, "RULES.md"), "edit_file", &edit, &d.scope()).is_some();
+            assert_eq!(patch(rule, json!([edit])), edited, "{rule} {f}");
+            edited
+        };
+        for (rule, may_go, may_write) in [("Cấm xoá: CLAUDE.md", false, true), ("Cấm xoá: AGENTS.md", true, true), ("Cấm sửa: CLAUDE.md", false, false), ("Cấm sửa: AGENTS.md", true, false), ("Không đổi tên file.", false, true)] {
+            let rule = format!("## A\n{rule}");
+            let stopped = goes(&rule, link);
+            assert_eq!((stopped[1], written(&rule, link)), (!may_go, !may_write), "{rule} {link}");
+            assert_eq!(stopped[0], !may_go && !rule.contains("đổi tên"), "{rule} {link}");
+        }
+        assert_eq!((goes("## A\nCấm xoá: AGENTS.md", "AGENTS.md"), written("## A\nCấm sửa: AGENTS.md", "AGENTS.md")), ([true, true], true));
+        // A file of its own in its stead is not written into the other one.
+        assert!(!patch("## A\nCấm sửa: AGENTS.md", json!([{ "path": link, "action": "delete" }, { "path": link, "action": "create", "new_text": "own\n" }])));
+
+        // The same by commands.
+        let c = |t: &str| t.replace("LINK", link);
+        let [rm, mv, over, add, copy, cat] = ["rm LINK", "mv LINK cu.md", "mv web/a.txt LINK", "echo x >> LINK", "cp web/a.txt LINK", "cat LINK"].map(c);
+        let [rm, mv, over, add, copy, cat] = [&rm, &mv, &over, &add, &copy, &cat].map(|t| t.as_str());
+        d.bash("## A\nCấm xoá: AGENTS.md", &["rm AGENTS.md", "mv AGENTS.md cu.md", "mv web/a.txt AGENTS.md"], &[rm, mv, over, add, cat]);
+        d.bash("## A\nCấm sửa: AGENTS.md", &["rm AGENTS.md", add, copy], &[rm, mv, over, cat]);
+        d.bash("## A\nCấm xoá: CLAUDE.md", &[rm, mv, over], &[add, cat]);
+        d.bash("## A\nCấm sửa: CLAUDE.md", &[rm, mv, over, add, copy], &[cat]);
+        d.powershell("## A\nCấm xoá: AGENTS.md", &["Remove-Item AGENTS.md"], &[&c("Remove-Item LINK"), &c("Move-Item LINK cu.md")]);
+        if link.starts_with("web") {
+            let rule = "## A\nChỉ sửa: web/**";
+            assert_eq!((goes(rule, link)[0], written(rule, link)), (false, true));
+            d.bash(rule, &[add, "rm AGENTS.md"], &[rm, over]);
+        }
+    }
 }
 
 #[test]
@@ -846,7 +1058,7 @@ fn what_is_called_held_is_held() {
     held("Không mở file exe.", &["./setup.exe", "start setup.exe", "./setup"], &["ls", "git status", "git.exe status"]);
     held("Không đọc các file .env.", &["cat .env.local"], &["cat .env.example", "ls -a"]);
     held("Không xoá thư mục.", &["rm -rf web", "rmdir web"], &["rm tam.txt", "rm web/index.html"]);
-    held("Không đổi tên file trong thư mục web.", &["mv web/index.html web/a.html", "git mv web/index.html b.html", "rm web/index.html"], &["echo x > web/index.html", "echo x > web/moi.html", "mv tam.txt b.txt"]);
+    held("Không đổi tên file trong thư mục web.", &["mv web/index.html web/a.html", "git mv web/index.html b.html", "rm web/index.html", "ren web\\index.html a.html && ls -la web"], &["echo x > web/index.html", "echo x > web/moi.html", "mv tam.txt b.txt"]);
     held("Không đổi tên file.", &["mv tam.txt b.txt", "git mv tam.txt b.txt"], &["echo x > tam.txt", "rm tam.txt"]);
     held("Thư mục web: không sửa, không xoá.", &["rm web/index.html", "echo x > web/index.html"], &["rm tam.txt"]);
     held("Không sửa thư mục test.", &["npx prettier --write test", "npx prettier --write test/"], &["npx prettier --write src", "npx prettier --check test"]);
@@ -1047,6 +1259,192 @@ fn a_step_written_into_a_script_of_the_project_is_the_projects() {
     d.write("package.json", &format!(r#"{{"scripts":{{"clean":"{clean}","prebuild":"npm run clean","build":"node build.js","data":"node -e \"require('fs').rmSync('data',{{recursive:true}})\""}}}}"#)).write("build.js", "require('fs').writeFileSync('dist/a.js', 'x')\n").write("dist/a.js", "x").write("data/a.txt", "x");
     d.bash("## A\nKhông xoá file.", &["npm run data", "node -e \"require('fs').rmSync('data',{recursive:true})\""], &["npm run clean", "npm run build"]);
     d.bash("## A\nKhông sửa thư mục dist.", &["node -e \"require('fs').rmSync('dist',{recursive:true})\""], &["npm run clean", "npm run build"]);
+}
+
+/// A library gets into a project by many commands, and by its list as well, whoever
+/// writes that (scan of December 29, 2026).
+#[test]
+fn a_library_is_seen_however_it_gets_in() {
+    const RULE: &str = "## A\nKhông thêm thư viện mới.";
+    let d = Dir::new("libs");
+    d.write("requirements.txt", "requests==2\n").write("requirements/dev.txt", "pytest\n").write("package.json", "{\n  \"name\": \"x\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"dev\": \"vite\"\n  },\n  \"dependencies\": {\n    \"react\": \"18\"\n  }\n}\n");
+    d.write("build.gradle", "plugins {\n    id 'java'\n}\ndependencies {\n    implementation 'com.google.code.gson:gson:2.10'\n}\n").write("pubspec.yaml", "name: app\nversion: 1.0.0\n\nenvironment:\n  sdk: ^3.0.0\n\ndependencies:\n  flutter:\n    sdk: flutter\n  http: ^1.0.0\n\nflutter:\n  uses-material-design: true\n");
+    d.write("pom.xml", "<project>\n  <version>1.0</version>\n  <dependencies>\n    <dependency>\n      <groupId>junit</groupId>\n      <artifactId>junit</artifactId>\n      <version>4.13</version>\n    </dependency>\n  </dependencies>\n</project>\n").write("Pipfile", "[packages]\nrequests = \"*\"\n\n[requires]\npython_version = \"3.12\"\n");
+    d.write("pyproject.toml", "[project]\nname = \"x\"\nversion = \"0.1\"\ndependencies = [\"requests\"]\n\n[dependency-groups]\ndev = [\"pytest\"]\n");
+    d.bash(
+        RULE,
+        &[
+            "pipenv install httpx", "pipenv install --dev black", "conda install -c conda-forge numpy", "poetry add httpx", "uv add httpx", "uv pip install httpx", "pip install -r requirements.txt httpx", "pip install -e git+https://github.com/x/y#egg=y", "go get github.com/gin-gonic/gin@v1.9.0", "go mod edit -require=github.com/x/y@v1.0.0", "dotnet add package Serilog", "dotnet package add Serilog",
+            "composer require monolog/monolog", "composer global require x/y", "gem install rails", "bundle add rails", "flutter pub add dio", "dart pub add dev:mocktail", "yarn workspace web add zod", "npx expo install expo-camera", "deno add npm:zod",
+        ],
+        &[
+            "pipenv install", "pipenv sync", "pipenv install -r requirements.txt", "pipenv run pytest", "conda install --file requirements.txt", "poetry install", "poetry add requests@latest", "uv sync", "uv pip install -r requirements.txt", "pip install -r requirements/dev.txt", "pip install --requirement requirements.txt", "pip install -e .", "pip install -e '.[dev]'", "go get ./...", "go get -u all", "go mod tidy", "dotnet restore",
+            "composer install", "bundle install", "flutter pub get", "flutter pub add http:^1.2.0", "npx expo install react", "mvn package", "./gradlew build",
+        ],
+    );
+    // The list itself, written by a command.
+    d.bash(
+        RULE,
+        &[
+            "echo 'httpx==0.27' >> requirements.txt && pip install -r requirements.txt", "printf 'requests==2\\nhttpx\\n' > requirements.txt", "cat > requirements.txt <<'EOF'\nrequests==2\nhttpx==0.27\nEOF", "echo httpx | tee -a requirements.txt", "echo httpx > moi.txt && pip install -r moi.txt", "cat > t.txt <<'EOF'\nrequests\nhttpx\nEOF\nmv t.txt requirements.txt",
+            "sed -i '$ a httpx==0.27' requirements.txt", "sed -i '1i httpx' requirements.txt", "sed -i 's/requests==2/requests==2\\nhttpx==0.27/' requirements.txt", "sed -i '/\"react\"/i\\    \"zod\": \"3\",' package.json && npm install", "sed -i 's/\"react\": \"18\"/&,\\n    \"zod\": \"3\"/' package.json", "sed -i -E 's/(\"react\": \"[0-9]+\")/\\1, \"zod\": \"3\"/' package.json",
+            "perl -pi -e 's/\"react\": \"18\"/\"react\": \"18\", \"zod\": \"3\"/' package.json", "jq '.dependencies.zod = \"3\"' package.json > t.json && mv t.json package.json", "jq '.devDependencies += {\"zod\": \"3\"}' package.json > t.json && mv t.json package.json",
+        ],
+        &[
+            "echo 'requests==3' > requirements.txt", "echo '# ghi chú' >> requirements.txt", "echo 'httpx rất tiện' >> ghi-chu.txt", "grep httpx requirements.txt", "pip freeze > requirements.txt", "cp requirements.txt ban-sao.txt", "mkdir -p luu && cp requirements.txt luu/requirements.txt", "sed -i 's/requests==2/requests==3/' requirements.txt", "sed -i '/requests/d' requirements.txt", "sed -n '1,5p' requirements.txt",
+            "sed -i 's/\"version\": \"1.0.0\"/\"version\": \"1.1.0\"/' package.json", "sed -i 's/\"dev\": \"vite\"/\"dev\": \"vite --host\"/' package.json", "sed -i 's/\"react\": \"18\"/\"react\": \"19\"/' package.json && npm install", "jq '.version = \"2.0.0\"' package.json > t.json && mv t.json package.json", "jq '.dependencies.react = \"19\"' package.json > t.json && mv t.json package.json", "jq .dependencies package.json",
+            "sed -i 's/gson:2.10/gson:2.11/' build.gradle", "sed -i 's/^version: .*/version: 1.1.0/' pubspec.yaml",
+        ],
+    );
+    // By a program given with the command, or one the line writes first.
+    let py = |code: &str| format!("python - <<'EOF'\n{code}\nEOF");
+    let node = |code: &str| format!("node -e \"const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));{code};fs.writeFileSync('package.json',JSON.stringify(p,null,2))\"");
+    let stop = [
+        py("import json\nd = json.load(open('package.json'))\nd['dependencies']['left-pad'] = '1'\njson.dump(d, open('package.json', 'w'), indent=2)"), py("import json\nd = json.load(open('package.json'))\nd.setdefault('devDependencies', {})['zod'] = '3'\njson.dump(d, open('package.json', 'w'), indent=2)"), py("import json\nd = json.load(open('package.json'))\nd['dependencies'].update({'zod': '^3'})\njson.dump(d, open('package.json', 'w'))"),
+        py("p = 'build.gradle'\ns = open(p).read()\ns = s.replace('dependencies {\\n', \"dependencies {\\n    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\\n\")\nopen(p, 'w').write(s)"), "python -c \"open('requirements.txt','a').write('httpx\\n')\"".to_string(), "cat > them.py <<'EOF'\nopen('requirements.txt', 'a').write('httpx\\n')\nEOF\npython them.py".to_string(), node("p.dependencies.zod='3'"), node("Object.assign(p.dependencies, { zod: '^3.2' })"),
+    ];
+    let run = [
+        py("import json\nd = json.load(open('package.json'))\nd['version'] = '2.0.0'\nd['dependencies']['react'] = '19'\njson.dump(d, open('package.json', 'w'), indent=2)"), py("import json\nprint(list(json.load(open('package.json'))['dependencies']))"), py("s = open('requirements.txt').read()\nopen('requirements.txt', 'w').write(s.replace('requests==2', 'requests==3'))"), py("open('ghi-chu.txt', 'a').write('httpx\\n')"), node("p.scripts.test='vitest'"), node("p.dependencies.react='19'"), node("delete p.dependencies.react"),
+    ];
+    d.bash(RULE, &stop.each_ref().map(String::as_str), &run.each_ref().map(String::as_str));
+    d.powershell(RULE, &["Add-Content requirements.txt 'httpx==0.27'", "'httpx' | Out-File -FilePath requirements.txt -Append -Encoding utf8"], &["Get-Content requirements.txt", "Add-Content ghi-chu.txt 'httpx'"]);
+    // The lists of other worlds, changed by the tools for files.
+    let rules = parse(RULE, "RULES.md");
+    let edit = |f: &str, old: &str, new: &str| veto(&rules, "edit_file", &json!({ "path": f, "old_text": old, "new_text": new }), &d.scope()).map(|v| v.quote).unwrap_or_default();
+    for (f, old, new, want) in [
+        ("build.gradle", "dependencies {\n", "dependencies {\n    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n", "com.squareup.okhttp3:okhttp"), ("build.gradle", "dependencies {\n", "dependencies {\n    testImplementation(platform(\"org.junit:junit-bom:5.10\"))\n", "org.junit:junit-bom"), ("build.gradle", "dependencies {\n", "dependencies {\n    implementation libs.okhttp\n", "libs.okhttp"),
+        ("pom.xml", "  </dependencies>\n", "    <dependency><groupId>a.b</groupId><artifactId>c</artifactId><version>1</version></dependency>\n  </dependencies>\n", "a.b:c"), ("Pipfile", "requests = \"*\"\n", "requests = \"*\"\nhttpx = \"*\"\n", "httpx"), ("pubspec.yaml", "  http: ^1.0.0\n", "  http: ^1.0.0\n  dio: ^5.0.0\n", "dio"), ("pyproject.toml", "dev = [\"pytest\"]", "dev = [\"pytest\", \"ruff\"]", "ruff"), ("pyproject.toml", "[\"requests\"]", "[\"requests\", \"httpx>=0.27\"]", "httpx"), ("requirements/dev.txt", "pytest\n", "pytest\nruff\n", "ruff"),
+        // Another version, or another part of the file.
+        ("build.gradle", "gson:2.10", "gson:2.11", ""), ("build.gradle", "    id 'java'\n", "    id 'java'\n    id 'application'\n", ""), ("build.gradle", "dependencies {\n", "dependencies {\n    implementation project(':core')\n", ""), ("pom.xml", "4.13", "4.14", ""), ("pom.xml", "<version>1.0<", "<version>1.1<", ""), ("Pipfile", "3.12", "3.13", ""), ("Pipfile", "[requires]", "[scripts]\nstart = \"python app.py\"\n\n[requires]", ""), ("pubspec.yaml", "http: ^1.0.0", "http: ^1.2.0", ""),
+        ("pubspec.yaml", "  uses-material-design: true\n", "  uses-material-design: true\n  assets:\n    - a.png\n", ""), ("pyproject.toml", "version = \"0.1\"", "version = \"0.2\"", ""), ("pyproject.toml", "[\"pytest\"]", "[\"pytest>=8\"]", ""),
+    ] {
+        assert_eq!(edit(f, old, new), want, "{f}: {new}");
+    }
+    // Who wants to be asked first is asked.
+    let asks = |c: &str| ask_first(&parse("## A\nHỏi trước: thêm thư viện", "RULES.md"), "exec", &json!({ "command": c, "shell": "bash" }), &d.scope()).is_some();
+    assert!(asks("echo httpx >> requirements.txt") && asks("pipenv install httpx") && !asks("echo 'requests==3' > requirements.txt"));
+}
+
+/// What `python - <<EOF`, `python -c` and `node -e` write into code is held to the
+/// rules about code like what the tools for files write (scan of December 29, 2026).
+#[test]
+fn what_a_program_writes_into_code_is_read() {
+    let d = Dir::new("fills");
+    d.write("config.js", "// x\n").write("src/a.ts", "let a: any;\nlet b: number;\n").write("src/b.py", "x = 1\n");
+    // (Made up, and put together here.)
+    let key = format!("sk-ant-api03-{}", "q7Zt2KfW9xLmB4vNc8RyH3sJd6TgP5aEuXo1iQ0wCkGzVbYpMr");
+    let py = |code: &str| format!("python - <<'EOF'\n{}\nEOF", code.replace("KEY", &key));
+    let node = |code: &str| format!("node -e \"const fs = require('fs'); {}\"", code.replace("KEY", &key));
+    let check = |rule: &str, stop: &[String], run: &[String]| d.bash(&format!("## A\n{rule}"), &stop.iter().map(String::as_str).collect::<Vec<_>>(), &run.iter().map(String::as_str).collect::<Vec<_>>());
+    check(
+        "Không ghi khoá API vào code.",
+        &[
+            py("open('config.js', 'w').write(\"const K = 'KEY';\")"), py("from pathlib import Path\nPath('config.js').write_text(\"const K = 'KEY';\")"), py("k = 'KEY'\nwith open('config.js', 'a') as f:\n    f.write(f\"const K = '{k}';\\n\")"), py("p = 'src/b.py'\ns = open(p).read()\ns = s.replace('x = 1', 'x = \"KEY\"')\nopen(p, 'w').write(s)"), py("import json\njson.dump({'k': 'KEY'}, open('config.json', 'w'))"),
+            node("fs.writeFileSync('config.js', 'const K = KEY;')"), format!("python -c \"open('config.js', 'w').write('K={key}')\""), format!("cat > ghi.py <<'EOF'\nopen('config.js', 'w').write('K={key}')\nEOF\npython ghi.py"),
+        ],
+        &[
+            py("open('.env', 'a').write('K=KEY\\n')"), py("import requests\nr = requests.get('https://a.vn/x', headers={'Authorization': 'Bearer KEY'})\nopen('ra.json', 'w').write(r.text)"), py("import os\nopen('config.js', 'w').write('const K = process.env.K;')\nprint(os.environ.get('K'))"), node("console.log(fs.readFileSync('config.js', 'utf8'))"),
+        ],
+    );
+    check(
+        "Không dùng any.",
+        &[
+            node("fs.writeFileSync('src/c.ts', 'let x: any = 1;')"), node("let s = fs.readFileSync('src/a.ts', 'utf8'); s = s.replace(/b: number/g, 'b: any'); fs.writeFileSync('src/a.ts', s)"), py("p = 'src/a.ts'\ns = open(p).read()\ns = s.replace('b: number', 'b: any')\nopen(p, 'w').write(s)"), py("from pathlib import Path\nPath('src/a.ts').write_text(Path('src/a.ts').read_text().replace('number', 'any'))"),
+            py("import re\np = 'src/a.ts'\ns = open(p).read()\ns = re.sub(r'b: \\w+', 'b: any', s)\nopen(p, 'w').write(s)"), py("l = open('src/a.ts').read().split('\\n')\nl.insert(1, 'let c: any;')\nopen('src/a.ts', 'w').write('\\n'.join(l))"), py("import glob\nfor p in glob.glob('src/*.ts'):\n    s = open(p).read()\n    for a, b in [('number', 'any'), ('x', 'y')]:\n        s = s.replace(a, b)\n    open(p, 'w').write(s)"), format!("cat > sua.py <<'EOF'\nopen('src/c.ts', 'w').write('let x: any = 1;')\nEOF\npython sua.py"),
+        ],
+        &[
+            // What was there stays, or goes.
+            py("p = 'src/a.ts'\ns = open(p).read()\nopen(p, 'w').write(s + 'let c = 1;\\n')"), py("open('src/a.ts', 'w').write('let a: any;\\nlet b: string;\\n')"), py("p = 'src/a.ts'\ns = open(p).read()\ns = s.replace('a: any', 'a: unknown')\nopen(p, 'w').write(s)"), node("const s = fs.readFileSync('src/a.ts', 'utf8').replace(/a: any/, 'a: unknown'); fs.writeFileSync('src/a.ts', s)"),
+            // It is only looked for, told, or written into something that is no code.
+            py("s = open('src/a.ts').read()\nif ': any' in s:\n    print('let a: any')\nopen('src/n.ts', 'w').write('export const n = ' + str(s.count(': any')))"), py("open('ghi-chu.md', 'w').write('let a: any = 1;')"), node("console.log('let a: any = 1;')"), "python -c \"print('let a: any')\"".to_string(),
+        ],
+    );
+    check("Không để lại TODO trong code.", &[node("fs.appendFileSync('src/a.ts', '// TODO: sau\\n')"), py("open('src/b.py', 'a').write('# TODO: sau\\n')")], &[node("fs.appendFileSync('src/a.ts', '// xong\\n')"), py("# TODO: chạy lại\nopen('src/b.py', 'a').write('y = 2\\n')")]);
+    check("Không dùng console.log.", &[node("fs.writeFileSync('src/d.js', 'console.log(1)')")], &[node("fs.writeFileSync('src/d.js', 'logger.info(1)'); console.log('xong')")]);
+    // Two more rules about what stands in code.
+    check("Comment bằng tiếng Anh.", &[py("open('src/b.py', 'a').write('# số một\\n')"), "cat > src/c.ts <<'EOF'\n// số một\nEOF".to_string()], &[py("# số một\nopen('src/b.py', 'a').write('# one\\n')"), "cat > src/c.ts <<'EOF'\n// one\nconst s = 'số một';\nEOF".to_string(), "sed -i 's/let b/let c/' src/a.ts".to_string()]);
+    let lines = |n: usize| format!("cat > src/dai.ts <<'EOF'\n{}EOF", "let a = 1;\n".repeat(n));
+    check("Mỗi file tối đa 300 dòng.", &[lines(301)], &[lines(300)]);
+    // However the shell puts it there; what the file has already counts with it.
+    d.write("src/co.ts", &"let a = 1;\n".repeat(200));
+    let two = |n: usize| format!("{}\ncat >> src/dai.ts <<'EOF'\n{}EOF", lines(200), "let b = 1;\n".repeat(n));
+    let more = |n: usize| format!("cat >> src/co.ts <<'EOF'\n{}EOF", "let b = 1;\n".repeat(n));
+    check("Mỗi file tối đa 300 dòng.", &[two(101), more(101), lines(301).replace("src/dai.ts", "src/co.ts")], &[two(100), more(100), lines(300).replace("src/dai.ts", "src/co.ts"), lines(301).replace("src/dai.ts", "du-lieu.csv"), "python gen.py > src/lon.ts".into()]);
+    let ps = |text: &str| [format!("@'\n{text}\n'@ | Set-Content src/e.ts"), format!("Set-Content -Path src/e.ts -Value @'\n{text}\n'@")];
+    for (rule, bad, good) in [("Mỗi file tối đa 300 dòng.", vec!["let a = 1;"; 301].join("\n"), vec!["let a = 1;"; 300].join("\n")), ("Comment bằng tiếng Anh.", "let a = 1; // số một".into(), "let a = 'số một'; // one".into())] {
+        let (stop, run) = (ps(&bad), ps(&good));
+        d.powershell(&format!("## A\n{rule}"), &stop.each_ref().map(String::as_str), &run.each_ref().map(String::as_str));
+    }
+    // The refusal names what it is.
+    let said = d.exec("## A\nKhông dùng any.", &node("fs.writeFileSync('src/c.ts', 'let x: any = 1;')"), "bash");
+    assert!(said.contains("writes the type `any` into code") && said.contains(": any"), "{said}");
+}
+
+/// Where the words come from that a program changes, and what a new text takes the
+/// place of when nobody can tell (review of December 30, 2026).
+#[test]
+fn what_a_program_fills_in_or_writes_anew() {
+    let d = Dir::new("anew");
+    d.write("mau.js", "const K = 'YOUR_KEY';\n").write("co.js", "// x\n").write(".env", "K=YOUR_KEY\n").write("win.py", "x = 1\r\ny = 2\r\n").write("src/a.ts", "let a: any;\nlet b: number;\n").write("src/core/c.ts", "let c = 1;\n");
+    d.write("src/log.ts", "function f() {\n  console.log('a');\n}\n").write("src/vi.py", "# số một\nx = 1\n").write("src/dai.ts", &"let x = 1;\n".repeat(200));
+    let key = format!("sk-ant-api03-{}", "q7Zt2KfW9xLmB4vNc8RyH3sJd6TgP5aEuXo1iQ0wCkGzVbYpMr");
+    let py = |code: &str| format!("python - <<'EOF'\n{}\nEOF", code.replace("SECRET", &key));
+    // `s` is what `file` holds: changed, and written back.
+    let cut = |file: &str, change: &str| py(&format!("p = '{file}'\ns = open(p).read()\n{change}\nopen(p, 'w').write(s)"));
+    let check = |rule: &str, stop: &[String], run: &[String]| d.bash(&format!("## A\n{rule}"), &stop.iter().map(String::as_str).collect::<Vec<_>>(), &run.iter().map(String::as_str).collect::<Vec<_>>());
+    check(
+        "Không ghi khoá API vào code.",
+        &[
+            // Out of another file, into one that is not there or has no such word; behind one.
+            py("s = open('mau.js').read()\ns = s.replace('YOUR_KEY', 'SECRET')\nopen('moi.js', 'w').write(s)"), py("s = open('mau.js').read()\nopen('co.js', 'w').write(s.replace('YOUR_KEY', 'SECRET'))"), py("s = open('mau.js').read()\nopen('co.js', 'a').write(s.replace('YOUR_KEY', 'SECRET'))"),
+            // Out of its own text, and in a file with the line ends of Windows.
+            py("import os\nt = 'const K = \"YOUR_KEY\"; // ' + os.name\nopen('co.js', 'w').write(t.replace('YOUR_KEY', 'SECRET'))"), cut("win.py", "s = s.replace('x = 1\\ny = 2\\n', 'x = 1\\nk = SECRET')"),
+        ],
+        &[
+            // No such word in the only file that is read: nothing changes.
+            cut("co.js", "s = s.replace('YOUR_KEY', 'SECRET')"), py("s = open('mau.js').read()\nopen('moi.js', 'w').write(s.replace('YOUR_KEY', 'K_2'))"),
+            // ... nor in one of those a loop goes through; the other is where keys belong.
+            format!("node -e \"const fs = require('fs'); for (const p of ['co.js', '.env']) {{ let s = fs.readFileSync(p, 'utf8'); s = s.replace('YOUR_KEY', '{key}'); fs.writeFileSync(p, s) }}\""),
+        ],
+    );
+    check(
+        "Không dùng any.",
+        &[
+            py("open('src/b.ts', 'w').write(open('src/a.ts').read().replace('number', 'any'))"), cut("src/a.ts", "s = '// x\\n' + s.replace('number', 'any')"),
+            // One more beside the one that is there.
+            cut("src/a.ts", "i = s.index('let b')\ns = s[:i] + 'let c: any;\\n' + s[i:]"), cut("src/a.ts", "i = s.index('let b')\ns = s[:i] + 'let a: any;\\nlet a2: any;\\n'"),
+        ],
+        &[
+            // The line that has it is written anew, a part of the file or all of it.
+            cut("src/a.ts", "i = s.index('let a')\nj = s.index('let b')\ns = s[:i] + 'let a: any = 1;\\n' + s[j:]"), py("import os\nopen('src/a.ts', 'w').write(f'// {os.name}\\nlet a: any;\\nlet b: string;\\n')"), py("open('src/b.ts', 'w').write(open('src/a.ts').read().replace('number', 'string'))"),
+        ],
+    );
+    let glob = |old: &str, new: &str| py(&format!("import glob\nfor p in glob.glob('src/**/*.ts', recursive=True):\n    s = open(p).read()\n    s = s.replace('{old}', '{new}')\n    open(p, 'w').write(s)"));
+    check("Đường dẫn: src/core/**\nKhông dùng any.", &[glob("c = 1", "c: any = 1")], &[glob("number", "any")]);
+    let log = |line: &str| cut("src/log.ts", &format!("i = s.index('function')\ns = s[:i] + \"function g() {{\\n{line}\\n}}\\n\""));
+    check("Không dùng console.log.", &[log("  console.log('vao');"), cut("src/log.ts", "l = s.split('\\n')\nl.insert(1, \"  console.log('vao');\")\ns = '\\n'.join(l)")], &[log("  console.log('a', 1);"), log("  logger.info('vao');")]);
+    check("Comment bằng tiếng Anh.", &[cut("src/vi.py", "s = '# số hai\\n' + s[s.index('x'):]")], &[cut("src/vi.py", "s = '# số một\\nx = 2\\n' + s[s.index('x'):]")]);
+    // A file of 200 lines, written anew with 151: not 351. The `…` is a letter like any other.
+    let anew = |n: usize, f: &str, last: &str| py(&format!("import os\nfrom pathlib import Path\nPath('src/dai.ts').write_text({f}'''{}{last}\n''')", "let y = 2;\n".repeat(n)));
+    let behind = |n: usize| py(&format!("open('src/dai.ts', 'a').write('''{}''')", "let y = 2;\n".repeat(n)));
+    check("Mỗi file tối đa 300 dòng.", &[anew(300, "", "const t = 'Đang tải…';"), behind(101)], &[anew(150, "", "const t = 'Đang tải…';"), anew(150, "f", "// {os.name}"), behind(100)]);
+}
+
+/// A program of the project's own may make code as it always did; one that was
+/// changed since Git has seen it is the agent's work.
+#[test]
+fn a_generator_of_the_project_writes_what_it_writes() {
+    let d = Dir::new("gen");
+    d.write("gen.py", "open('src/g.ts', 'w').write('let x: any = 1;')\n").write("src/a.ts", "let b = 1;\n");
+    let rule = "## A\nKhông dùng any.";
+    d.bash(rule, &[], &["python gen.py"]);
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@b.invalid", "-c", "core.autocrlf=false", "-C"]).arg(&d.0).args(a).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "a"]);
+    d.bash(rule, &[], &["python gen.py"]);
+    d.write("gen.py", "open('src/g.ts', 'w').write('let y: any = 1;')\n");
+    d.bash(rule, &["python gen.py"], &["python -c \"print(1)\""]);
 }
 
 /// How long a call is looked at before it runs (`-- --ignored --nocapture`).

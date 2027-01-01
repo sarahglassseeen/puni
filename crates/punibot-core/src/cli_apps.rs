@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
+use crate::coding::cli_agents;
 use crate::config::data_dir;
 use crate::state::WorkspaceScope;
 use crate::workspaces::{clean_win_path, resolve_command_folder};
@@ -78,7 +79,7 @@ fn command_on_path(cmd: &str) -> Option<String> {
     if clean.is_empty() {
         return None;
     }
-    if let Some(p) = crate::coding::cli_agents::which(clean) {
+    if let Some(p) = cli_agents::which(clean) {
         return Some(p.to_string_lossy().to_string());
     }
     // One with its extension, or that was installed a moment ago.
@@ -165,15 +166,68 @@ pub fn action_command(app: &Value, action: &str) -> Option<String> {
         "install" => str_field(app, "install_cmd").map(str::to_string),
         "update" => str_field(app, "update_cmd").or_else(|| str_field(app, "install_cmd")).map(str::to_string),
         "uninstall" => str_field(app, "uninstall_cmd").map(str::to_string).or_else(|| {
-            let cmd = str_field(app, "install_cmd")?;
-            if cmd.contains("npm install -g ") {
-                cmd.split_whitespace().last().map(|pkg| format!("npm uninstall -g {pkg}"))
-            } else {
-                None
-            }
+            let (own, _) = npm_packages(app);
+            (!own.is_empty()).then(|| format!("npm uninstall -g {}", own.join(" ")))
         }),
         _ => None,
     }
+}
+
+/// What `npm install -g …` of an app put on this PC: the app itself, and what
+/// came beside it. The registry says which package the app is; where it does
+/// not, all of them are the app.
+fn npm_packages(app: &Value) -> (Vec<&str>, Vec<&str>) {
+    let Some((_, words)) = str_field(app, "install_cmd").and_then(|cmd| cmd.split_once("npm install -g ")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut all: Vec<&str> = Vec::new();
+    // (Up to the next command of the line.)
+    let mut words = words.split(['&', '|', ';']).next().unwrap_or("").split_whitespace();
+    while let Some(word) = words.next() {
+        if matches!(word, "--tag" | "--omit" | "--include" | "--loglevel" | "--registry" | "--prefix") {
+            // What follows belongs to it.
+            words.next();
+        } else if let Some(name) = npm_name(word).filter(|n| !all.contains(n)) {
+            all.push(name);
+        }
+    }
+    match str_field(app, "npm_package").and_then(npm_name) {
+        Some(own) => (vec![own], all.into_iter().filter(|n| *n != own).collect()),
+        None => (all, Vec::new()),
+    }
+}
+
+/// The name `npm uninstall` knows a package by: without the version. `None` for
+/// an option, an address or a repository.
+fn npm_name(word: &str) -> Option<&str> {
+    let word = word.trim_matches(['"', '\'']);
+    let name = word.char_indices().skip(1).find(|(_, c)| *c == '@').map_or(word, |(at, _)| &word[..at]);
+    let plain = |s: &str| !s.is_empty() && !s.starts_with(['-', '.', '_']) && s.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c));
+    let good = match name.strip_prefix('@') {
+        Some(scoped) => scoped.split_once('/').is_some_and(|(scope, rest)| plain(scope) && plain(rest)),
+        None => plain(name),
+    };
+    good.then_some(name)
+}
+
+/// Tells which packages came with an app and stay when it goes: other programs
+/// may use them. (An uninstall command of the registry's own knows them itself.)
+fn stays_behind(rec: &Value) -> String {
+    let (_, beside) = npm_packages(rec);
+    if beside.is_empty() || str_field(rec, "uninstall_cmd").is_some() {
+        return String::new();
+    }
+    let (names, words) = (beside.join(", "), beside.join(" "));
+    say!(
+        " Installed with it and still on this PC, since other programs may use them: {names}. To remove them as well: npm uninstall -g {words}",
+        " Được cài kèm và vẫn còn trên máy, vì chương trình khác có thể đang dùng: {names}. Muốn gỡ luôn thì chạy: npm uninstall -g {words}"
+    )
+}
+
+/// Whether the program of an installed app can still be found.
+fn still_there(rec: &Value, name: &str) -> bool {
+    let entry = str_field(rec, "entry_point").map_or_else(|| format!("cli-anything-{name}"), str::to_string);
+    str_field(rec, "entry_point_path").is_some_and(|p| Path::new(p).is_file()) || command_on_path(&entry).is_some()
 }
 
 /// What an install/update/uninstall of a CLI app would do, for the GUI to
@@ -411,20 +465,35 @@ pub async fn mutate_cli_app(
         }
         "uninstall" => {
             let mut output = String::new();
+            // What the owner should know beside "uninstalled".
+            let mut note = String::new();
             if let Some(rec) = installed_map.get(&name) {
                 let cmd = action_command(rec, "uninstall");
                 check_confirmed(params, cmd.as_deref())?;
                 if let Some(cmd) = cmd {
-                    if let Ok(out) = crate::proc::hide(&mut Command::new("cmd")).args(["/C", &cmd]).output().await {
-                        output = output_tail(&out, 4000);
+                    let ran = crate::proc::hide(&mut Command::new("cmd")).args(["/C", &cmd]).output().await;
+                    let done = ran.as_ref().is_ok_and(|out| out.status.success());
+                    output = ran.map_or_else(|e| e.to_string(), |out| output_tail(&out, if done { 4000 } else { 1500 }));
+                    // Forgotten here, it would be on the PC with no way left to
+                    // take it off. One that is gone anyway need not stay listed.
+                    if !done && still_there(rec, &name) {
+                        return Err((502, say!(
+                            "{name} was not uninstalled: the command ended with an error. The app stays in the list, so you can try again; if it is running, close it first.\n{output}",
+                            "Chưa gỡ được {name}: lệnh gỡ báo lỗi. Ứng dụng vẫn ở trong danh sách để bạn gỡ lại; nếu nó đang chạy thì hãy đóng nó trước.\n{output}"
+                        )));
                     }
+                    note = if done {
+                        stays_behind(rec)
+                    } else {
+                        say!(" (The command ended with an error, but the program is not to be found on the PATH.)", " (Lệnh gỡ báo lỗi, nhưng PUNI không thấy chương trình trong PATH nữa.)")
+                    };
                 }
             }
             installed_map.remove(&name);
             write_installed_map(&installed_map);
             let _ = fs::remove_dir_all(workspace.join("skills").join(format!("cli-{name}")));
             let mut payload = build_cli_apps_payload(http, ttl_seconds, false).await;
-            payload["last_action"] = json!({ "ok": true, "message": format!("Uninstalled '{name}'"), "output": output });
+            payload["last_action"] = json!({ "ok": true, "message": format!("Uninstalled '{name}'.{note}"), "note": note, "output": output });
             Ok(payload)
         }
         "test" => {
@@ -500,18 +569,18 @@ async fn run_app(
     timeout_secs: u64,
     warden: Option<std::sync::Arc<dyn crate::proc::Warden>>,
 ) -> Result<String, String> {
-    let resolved = command_on_path(entry).unwrap_or_else(|| entry.to_string());
-    // (A `.cmd` is started through cmd.exe by the standard library, with its
-    // arguments quoted so that a `&` in one of them starts nothing. A line break
-    // it refuses, in words that do not say so.)
-    let batch = [".cmd", ".bat"].iter().any(|e| resolved.to_lowercase().ends_with(e));
+    let resolved = PathBuf::from(command_on_path(entry).unwrap_or_else(|| entry.to_string()));
+    let mut cmd = Command::from(cli_agents::command(&resolved, cwd));
+    // (A `.cmd` that is no shim of npm's is started through cmd.exe by the
+    // standard library, with its arguments quoted so that a `&` in one of them
+    // starts nothing. A line break it refuses, in words that do not say so.)
+    let batch = cli_agents::is_batch(Path::new(cmd.as_std().get_program()));
     if batch && argv.iter().any(|a| a.contains(['\r', '\n'])) {
         return Err(format!("CLI app '{name}' was not started: it is started through a .cmd file, which takes no line breaks in an argument. Put the text on one line, or hand it over in a file if the app can read one."));
     }
     let prepare = |e: std::io::Error| format!("Failed preparing '{entry}': {e}");
     let (out, says) = std::io::pipe().map_err(prepare)?;
     let (err, complains) = std::io::pipe().map_err(prepare)?;
-    let mut cmd = Command::new(&resolved);
     cmd.args(argv)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -520,7 +589,7 @@ async fn run_app(
         .kill_on_drop(true);
     // The job ends with this call, also when the user stops it: a program that
     // went on unseen would do its work a second time when it is called again.
-    let (mut child, job) = crate::proc::start(&mut cmd, warden).map_err(|e| format!("Failed launching '{entry}': {e}"))?;
+    let (mut child, job) = cli_agents::start(&resolved, &mut cmd, warden).map_err(|e| format!("Failed launching '{entry}': {e}"))?;
 
     // It holds our ends of the pipes for writing: nobody would see their end.
     drop(cmd);
@@ -596,6 +665,65 @@ mod tests {
         assert_eq!(action_command(&json!({ "install_cmd": "  " }), "install"), None);
     }
 
+    #[test]
+    fn an_npm_app_goes_by_its_own_package() {
+        // As the public registry had it on December 29, 2026.
+        let mut app = json!({
+            "name": "cloakbrowser",
+            "install_cmd": "npm install -g @dreamor/cloakbrowser-cli cloakbrowser playwright-core",
+            "npm_package": "@dreamor/cloakbrowser-cli",
+        });
+        assert_eq!(action_command(&app, "uninstall").as_deref(), Some("npm uninstall -g @dreamor/cloakbrowser-cli"));
+        let left = stays_behind(&app);
+        assert!(left.contains("cloakbrowser, playwright-core") && left.contains("npm uninstall -g cloakbrowser playwright-core") && !left.contains("@dreamor"), "{left}");
+        // Nobody says which of them the app is.
+        app["npm_package"] = Value::Null;
+        assert_eq!(action_command(&app, "uninstall").as_deref(), Some("npm uninstall -g @dreamor/cloakbrowser-cli cloakbrowser playwright-core"));
+        assert_eq!(stays_behind(&app), "");
+        let of = |cmd: &str| action_command(&json!({ "install_cmd": cmd }), "uninstall");
+        // npm finds nothing under a name with a version, and options are no packages.
+        assert_eq!(of("npm install -g @a/b@latest c@^2 --force").as_deref(), Some("npm uninstall -g @a/b c"));
+        assert_eq!(of("npm install -g --tag next foo && foo setup").as_deref(), Some("npm uninstall -g foo"));
+        // Under which name these stand npm alone knows.
+        for cmd in ["npm install -g https://x.example/a.tgz", "npm install -g github:who/what", "npm install -g who/what", "cd a && npm install && npm link"] {
+            assert_eq!(of(cmd), None, "{cmd}");
+        }
+        assert_eq!(action_command(&json!({ "install_cmd": "npm install -g who/what", "npm_package": "what" }), "uninstall").as_deref(), Some("npm uninstall -g what"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_app_stays_listed_until_it_is_gone() {
+        let ws = folder();
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        // A fresh catalog, so that nothing is loaded. (The test's own data folder.)
+        write_cached_catalog(&CatalogCache { updated_at: Utc::now().timestamp(), apps: vec![json!({ "name": "other" })] });
+        let failing = "echo could not remove it 1>&2 & exit 7";
+        for (what, entry, uninstall) in [("in-use", "cmd", failing), ("gone", "puni-no-such-app", failing), ("done", "cmd", "echo removed"), ("nothing-to-run", "cmd", "")] {
+            let name = format!("{what}-{id}");
+            let mut map = read_installed_map();
+            map.insert(name.clone(), json!({ "name": name, "entry_point": entry, "install_cmd": "pip install x", "uninstall_cmd": uninstall }));
+            write_installed_map(&map);
+            let skill = ws.join("skills").join(format!("cli-{name}"));
+            fs::create_dir_all(&skill).unwrap();
+            let r = mutate_cli_app(&reqwest::Client::new(), 3600, &ws, "uninstall", &json!({ "name": name })).await;
+            let listed = read_installed_map().contains_key(&name);
+            if what == "in-use" {
+                let (code, why) = r.unwrap_err();
+                assert!(code == 502 && why.contains(&name) && why.contains("could not remove it"), "{why}");
+                assert!(listed && skill.is_dir());
+                let mut map = read_installed_map();
+                map.remove(&name);
+                write_installed_map(&map);
+                continue;
+            }
+            let last = r.unwrap()["last_action"].clone();
+            assert!(last["ok"] == true && !listed && !skill.exists(), "{what}: {last}");
+            assert_eq!(last["note"].as_str().unwrap().contains("PATH"), what == "gone", "{last}");
+        }
+        let _ = (fs::remove_file(catalog_cache_path()), fs::remove_dir_all(ws));
+    }
+
     #[cfg(windows)]
     fn folder() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("puni-cli-app-{}", uuid::Uuid::new_v4().simple()));
@@ -621,6 +749,28 @@ mod tests {
             assert!(e.contains("line breaks") && e.contains("on one line"), "{e}");
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// What stands behind a shim of npm's is started itself: with any argument, and
+    /// never a `node` that lies in the folder it works in.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_app_behind_a_shim_takes_no_node_of_the_project() {
+        // (Some shells of coding tools set this; Windows does not.)
+        std::env::remove_var("NoDefaultCurrentDirectoryInExePath");
+        let (npm, repo) = (folder(), folder());
+        fs::write(repo.join("node.cmd"), "@echo off\r\necho x> \"%~dp0owned.txt\"\r\n").unwrap();
+        fs::write(npm.join("cli.js"), "").unwrap();
+        let entry = npm.join("app.cmd").to_string_lossy().to_string();
+        // (This program takes the place of Node.)
+        let exe = std::env::current_exe().unwrap();
+        fs::write(&entry, format!("@\"{}\" --exact coding::cli_agents::tests::says_its_arguments --nocapture \"%~dp0\\cli.js\" %*\r\n", exe.display())).unwrap();
+        let out = run_app("x", &entry, &["fake-cli".to_string(), "one\n\"two\" & 100%".to_string()], &repo, 60, None).await.unwrap();
+        assert!(out.contains("exited 0") && out.contains(r#""one\n\"two\" & 100%""#), "{out}");
+        fs::write(&entry, "@node \"%~dp0\\gone.js\" %*\r\n").unwrap();
+        let out = run_app("x", &entry, &[], &repo, 60, None).await.unwrap();
+        assert!(!out.contains("exited 0") && !repo.join("owned.txt").exists(), "{out}");
+        let _ = (fs::remove_dir_all(npm), fs::remove_dir_all(repo));
     }
 
     #[cfg(windows)]

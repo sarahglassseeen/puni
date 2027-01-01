@@ -80,7 +80,7 @@ impl AgentDef {
             return None;
         }
         let harmless = match tool {
-            "exec" => runs_checks(get("command").unwrap_or("")),
+            "exec" => runs_checks(crate::tools::shell::command_of(args).unwrap_or("")),
             // Waiting for its own command is looking; typing into one is not.
             // Its older form can also start a command.
             "exec_session" if get("action") == Some("start") => return self.refuses(state, "exec", &json!({ "command": get("command") })),

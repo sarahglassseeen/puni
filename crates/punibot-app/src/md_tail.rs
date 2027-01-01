@@ -163,7 +163,7 @@ fn row_inner(line: &str) -> &str {
     t.strip_suffix('|').unwrap_or(t)
 }
 
-fn is_delimiter_row(line: &str) -> bool {
+pub(crate) fn is_delimiter_row(line: &str) -> bool {
     let inner = row_inner(line);
     !inner.trim().is_empty()
         && inner.split('|').all(|cell| {
@@ -174,7 +174,7 @@ fn is_delimiter_row(line: &str) -> bool {
         })
 }
 
-fn cells(line: &str) -> usize {
+pub(crate) fn cells(line: &str) -> usize {
     let mut n = 1;
     let mut escaped = false;
     for b in row_inner(line).bytes() {

@@ -143,6 +143,7 @@ async fn fake_ilink(image: Vec<u8>, image_key: [u8; 16]) -> Fake {
                         next.unwrap_or_else(|| json!({ "ret": 0, "msgs": [], "get_updates_buf": "buf-1" }))
                     }
                     "/ilink/bot/getconfig" => json!({ "ret": 0, "typing_ticket": "ticket-1" }),
+                    "/ilink/bot/getuploadurl" if body["rawsize"] == 7 => json!({ "ret": 1, "errmsg": "not allowed" }),
                     "/ilink/bot/getuploadurl" => json!({ "ret": 0, "upload_param": "up-1" }),
                     "/upload" => {
                         uploads.lock().unwrap().push(req.body.clone());
@@ -150,6 +151,11 @@ async fn fake_ilink(image: Vec<u8>, image_key: [u8; 16]) -> Fake {
                         return;
                     }
                     "/download" => {
+                        // (Whoever is the first to ask for this one waits in vain.)
+                        let first = calls(&log.lock().unwrap(), "/download").len() == 1;
+                        if first && req.path.ends_with("=slow") {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
                         let enc = crypto::aes_ecb_encrypt(&image, &image_key);
                         respond(&mut sock, "application/octet-stream", "", &enc).await;
                         return;
@@ -204,8 +210,68 @@ fn update(from: &str, ctx: &str, id: u64, items: Value) -> Value {
     }]})
 }
 
+/// The data folder is one for the whole program: the tests take turns.
+static HOME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// PUNI is closed while it loads a file somebody has sent. What it had not read by
+/// then comes again at the next start, and what it had is not answered twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_not_read_yet_comes_again() {
+    let _turn = HOME.lock().await;
+    let root = std::env::temp_dir().join(format!("punibot-weixin-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(root.join("workspace")).unwrap();
+    std::env::set_var("PUNIBOT_HOME", root.join("home"));
+    let fake = fake_ilink(b"a file".to_vec(), [7; 16]).await;
+    let base = format!("http://127.0.0.1:{}", fake.port);
+    let mut cfg = Config::default();
+    cfg.agents.defaults.workspace = root.join("workspace").to_string_lossy().to_string();
+    cfg.agents.defaults.model = "fake-model".into();
+    cfg.agents.defaults.provider = "custom".into();
+    cfg.providers.insert("custom".into(), ProviderConfig { api_base: Some(fake_llm("**done**", Log::default()).await), api_key: Some("k".into()), ..Default::default() });
+    let dir = root.join("wx");
+    let section = json!({ "enabled": true, "token": "t", "baseUrl": base, "cdnBaseUrl": base, "allowFrom": ["alice@im.wechat"], "stateDir": dir.to_string_lossy() });
+    cfg.channels.insert("weixin".into(), section);
+    let state = AppState::new(cfg.clone(), DbStore::open(&root.join("s.sqlite3")).unwrap());
+    channels::register_driver(Arc::new(punibot_channels::weixin::Factory));
+    let saved = || -> Value { serde_json::from_str(&std::fs::read_to_string(dir.join("account.json")).unwrap()).unwrap() };
+
+    let text = |t: &str| json!([{ "type": 1, "text_item": { "text": t } }]);
+    let file = json!([{ "type": 4, "file_item": { "file_name": "big.zip", "aeskey": crypto::hex(&[7; 16]), "media": { "encrypt_query_param": "slow" } } }]);
+    let msgs: Vec<Value> = (1..).zip([text("hello"), file, text("and a question")]).map(|(id, items)| update("alice@im.wechat", "ctx-a", id, items)["msgs"][0].clone()).collect();
+    let batch = json!({ "ret": 0, "get_updates_buf": "behind", "msgs": msgs });
+    fake.updates.send(batch.clone()).unwrap();
+    state.channels.sync_channel(&state, &cfg, "weixin").await;
+    wait_for(&fake.log, "the download and an answer", |l| !calls(l, "/download").is_empty() && !texts_to(l, "alice@im.wechat").is_empty()).await;
+    state.channels.stop_all().await;
+    wait_for(&fake.log, "the end", |l| !calls(l, "/ilink/bot/msg/notifystop").is_empty()).await;
+    assert_eq!((&saved()["get_updates_buf"], &saved()["handled"]), (&json!(""), &json!(["1"])));
+
+    // WeChat gives out again what lies behind the place it is asked for.
+    fake.updates.send(batch).unwrap();
+    state.channels.sync_channel(&state, &cfg, "weixin").await;
+    let places = |l: &[Value]| calls(l, "/ilink/bot/getupdates").iter().map(|r| r["body"]["get_updates_buf"].clone()).collect::<Vec<_>>();
+    let log = wait_for(&fake.log, "all of it to be read", |l| places(l).contains(&json!("behind"))).await;
+    assert_eq!(places(&log)[..3], ["", "", "behind"]);
+    assert!(saved().get("handled").is_none(), "nothing lies behind the new place");
+    let key = "weixin:alice@im.wechat";
+    for _ in 0..400 {
+        if !punibot_core::sessions::is_running(&state, key).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let said: Vec<String> = state.db.lock().unwrap().get_messages(key).unwrap().into_iter().filter(|m| m.role == "user").map(|m| m.content).collect();
+    let said = said.join("\n");
+    for words in ["hello", "[file: big.zip]", "and a question"] {
+        assert_eq!(said.matches(words).count(), 1, "{words}: {said}");
+    }
+    state.channels.stop_all().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn weixin_end_to_end() {
+    let _turn = HOME.lock().await;
     let root = std::env::temp_dir().join(format!("punibot-weixin-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(root.join("workspace")).unwrap();
     let home = root.join("home");
@@ -222,7 +288,7 @@ async fn weixin_end_to_end() {
     cfg.agents.defaults.provider = "custom".into();
     cfg.providers
         .insert("custom".into(), ProviderConfig { api_base: Some(fake_llm("**done**", llm_log.clone()).await), api_key: Some("k".into()), ..Default::default() });
-    let section = json!({ "enabled": true, "baseUrl": base, "cdnBaseUrl": base, "allowFrom": ["alice@im.wechat"] });
+    let section = json!({ "enabled": true, "baseUrl": base, "cdnBaseUrl": base, "allowFrom": ["alice@im.wechat", "carol@im.wechat"] });
     cfg.channels.insert("weixin".into(), section.clone());
     let state = AppState::new(cfg.clone(), DbStore::open(&root.join("s.sqlite3")).unwrap());
     channels::register_driver(Arc::new(punibot_channels::weixin::Factory));
@@ -326,6 +392,33 @@ async fn weixin_end_to_end() {
     assert_eq!(item["media"]["aes_key"], b64_key);
     assert_eq!(crypto::parse_aes_key(&b64_key).unwrap(), key);
     assert_eq!(texts_to(&log, "alice@im.wechat").last().unwrap(), "here");
+
+    // Files that cannot go: the words are there, once, and whoever sent them
+    // hears what is missing. The chat says nothing of it.
+    let refused = root.join("refused.pdf");
+    std::fs::write(&refused, "refused").unwrap();
+    let files = [refused, root.join("gone.pdf")];
+    let e = channels::send_outbound(&state, "weixin", "alice@im.wechat", "the report", &files, &[]).await.unwrap_err();
+    assert!(e.starts_with("The message went out, but without refused.pdf (WeChat error 1: not allowed), gone.pdf (cannot be read"), "{e}");
+    let texts = texts_to(&fake.log.lock().unwrap(), "alice@im.wechat");
+    assert_eq!(texts[texts.len() - 2..], ["here", "the report"]);
+    let e = channels::send_outbound(&state, "weixin", "alice@im.wechat", "", &files[1..], &[]).await.unwrap_err();
+    assert!(e.starts_with("Nothing was sent: gone.pdf ("), "{e}");
+    assert_eq!(texts_to(&fake.log.lock().unwrap(), "alice@im.wechat").len(), texts.len());
+
+    // A message that has to wait for the user goes out when nobody listens any
+    // more: then the chat says which file is missing.
+    let e = channels::send_outbound(&state, "weixin", "carol@im.wechat", "for later", &files[1..], &[]).await.unwrap_err();
+    assert!(e.contains("kept and sent then"), "{e}");
+    fake.updates.send(update("carol@im.wechat", "ctx-c", 5, json!([{ "type": 1, "text_item": { "text": "hi" } }]))).unwrap();
+    let log = wait_for(&fake.log, "what was kept", |l| texts_to(l, "carol@im.wechat").len() >= 3).await;
+    assert_eq!(texts_to(&log, "carol@im.wechat"), ["[Failed to send: gone.pdf]", "for later", "**done**"]);
+
+    // A command is one as well when it answers a message.
+    let stop = json!([{ "type": 1, "text_item": { "text": "/stop" }, "ref_msg": { "title": "Alice", "message_item": { "type": 1, "text_item": { "text": "hello" } } } }]);
+    fake.updates.send(update("alice@im.wechat", "ctx-a3", 6, stop)).unwrap();
+    let log = wait_for(&fake.log, "the reply to /stop", |l| texts_to(l, "alice@im.wechat").len() > texts.len()).await;
+    assert_ne!(texts_to(&log, "alice@im.wechat").last().unwrap(), "**done**");
 
     // The token stops working: the channel fails and asks for a new sign-in.
     fake.updates.send(json!({ "ret": -14, "errmsg": "session timeout" })).unwrap();

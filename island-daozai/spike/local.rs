@@ -1885,7 +1885,11 @@ impl LocalPlugins {
     }
 
     /// Refresh a plugin now, reading its source afresh (PUNI's page changed).
+    /// Nothing happens when the user has uninstalled it: `next` holds no id without a record.
     pub(crate) fn refresh_soon(&mut self, id: &str) {
+        if !self.records.contains_key(id) {
+            return;
+        }
         #[cfg(windows)]
         if let Some(fetch) = self.source_fetch.get_mut(id) {
             fetch.expire();
@@ -2047,7 +2051,7 @@ impl LocalPlugins {
             self.codex_snapshot = Default::default();
         } else if let Some(snapshot) = changed {
             self.codex_snapshot = snapshot;
-            self.next.retain(|id, _| !active(&self.records[id]));
+            self.next.retain(|id, _| !self.records.get(id).is_some_and(active));
         }
     }
 
@@ -2286,7 +2290,6 @@ impl LocalPlugins {
                     let _ = notice;
                     // 切页前受理的动作和事件照常生效，页面由新入口的刷新绘制。
                     if stale_view { continue; }
-                    self.interactions.forms.remove(&id);
                     self.errors.remove(&id);
                     let Some(manifest) = self
                         .records
@@ -2320,9 +2323,11 @@ impl LocalPlugins {
                             Surface::StatusPage => match &status {
                                 Some(status) => {
                                     self.interactions.revision += 1;
+                                    self.interactions.renew_form(&id, &status.fields, job.is_action);
                                     self.status.insert(id.clone(), Ok((self.interactions.revision, status.clone())));
                                 }
                                 None => {
+                                    self.interactions.renew_form(&id, &[], job.is_action);
                                     self.status.remove(&id);
                                 }
                             },
@@ -2353,9 +2358,10 @@ impl LocalPlugins {
                 }
                 _ if stale_view => {}
                 Ok(None) if preserve_status => {}
+                // The form outlives an outage: the page comes back with the next good
+                // refresh, and what was typed into it with the page.
                 Ok(None) => {
                     self.errors.remove(&id);
-                    self.interactions.forms.remove(&id);
                     self.pinned.set_output(&id, None);
                     self.status.insert(id, Err(StatusHealth::Offline));
                 }
@@ -2375,7 +2381,6 @@ impl LocalPlugins {
                     self.markers.remove(&id);
                     self.quota.remove(&id);
                     self.status.remove(&id);
-                    self.interactions.forms.remove(&id);
                     self.pinned.set_output(&id, None);
                     self.errors.insert(id, e);
                 }

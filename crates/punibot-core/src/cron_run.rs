@@ -227,6 +227,10 @@ fn kept(text: &str) -> String {
 
 /// Runs a check command, guarded like a command of the model.
 pub(crate) async fn run_check(state: &AppState, cfg: &Config, scope: &WorkspaceScope, command: &str) -> Check {
+    // (The model asks for this one: it hears what a command of its own would hear.)
+    if let Some(why) = shell::outside(command, None, scope, None) {
+        return Check::Failed { why, passing: false };
+    }
     check_and_tell(state, cfg, scope, command, &mut Vec::new()).await
 }
 
@@ -237,6 +241,13 @@ async fn check_and_tell(state: &AppState, cfg: &Config, scope: &WorkspaceScope, 
     let lasting = |why: String| Check::Failed { why, passing: false };
     if !cfg.tools.exec.enable {
         return lasting(say!("shell commands are switched off in the settings", "lệnh shell đang bị tắt trong Cài đặt"));
+    }
+    // Until 0.7.2 such a check ran: the owner of the job has to know what to do.
+    if let Some(place) = shell::place_outside(command, None, scope, None) {
+        return lasting(say!(
+            "its check goes to {place}, outside the working folder of its chat, and that chat is \"Restricted\". Open the chat and switch it to \"Full access\" (under the message field), or change the check.",
+            "lệnh kiểm tra đụng tới {place}, nằm ngoài thư mục làm việc của cuộc trò chuyện chứa tác vụ này, mà cuộc trò chuyện đó đang ở chế độ \"Giới hạn\". Hãy mở nó và đổi sang \"Toàn quyền\" (dưới ô nhập tin nhắn), hoặc sửa lệnh kiểm tra."
+        ));
     }
     if let Some(refused) = shell::guard_command(cfg, scope, command, None, None, false).await {
         return lasting(refused);
@@ -906,14 +917,19 @@ mod tests {
         let state = AppState::new(cfg.clone(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
         let scope = WorkspaceScope::from_default(&cfg);
         let log = root.join("workspace").join("app.log");
-        let mut lines = (0..2_000).map(|i| format!("{i:05} dịch vụ vẫn chạy")).collect::<Vec<_>>();
+        // (Few long lines: PowerShell takes its time for each.)
+        let mut lines = (0..200).map(|i| format!("{i:05} dịch vụ vẫn chạy{}", ", vẫn chạy".repeat(20))).collect::<Vec<_>>();
         let mut printed = Vec::new();
         for new in ["", "LỖI: ổ đĩa đầy", ""] {
             if !new.is_empty() {
                 lines.push(new.into());
             }
             std::fs::write(&log, lines.join("\r\n")).unwrap();
-            let Check::Said(text) = run_check(&state, &cfg, &scope, "Get-Content app.log -Encoding UTF8").await else { panic!() };
+            let text = match run_check(&state, &cfg, &scope, "Get-Content app.log -Encoding UTF8").await {
+                Check::Said(text) => text,
+                Check::Nothing(text) => panic!("nothing: {text}"),
+                Check::Failed { why, .. } => panic!("failed: {why}"),
+            };
             assert!(text.chars().count() < CHECK_CHARS + 200 && text.starts_with("00000 dịch vụ"));
             printed.push(text);
         }
@@ -1019,6 +1035,23 @@ mod tests {
         let mut off = cfg.clone();
         off.tools.exec.enable = false;
         assert!(matches!(run_check(&state, &off, &scope, "echo hi").await, Check::Failed { passing: false, .. }));
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A check that was made before commands were held in the folder.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_owner_hears_in_his_words_that_a_check_goes_elsewhere() {
+        let (cfg, root) = config();
+        let state = AppState::new(cfg.clone(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let (held, open) = (WorkspaceScope::new(&cfg.agents.defaults.workspace, true), WorkspaceScope::new(&cfg.agents.defaults.workspace, false));
+        let look = "Get-ChildItem C:\\Users\\Public -Filter *.pdf | Select-Object Name";
+        let Check::Failed { why, passing: false } = check_and_tell(&state, &cfg, &held, look, &mut Vec::new()).await else { panic!() };
+        assert!(why.contains(r"C:\Users\Public") && (why.contains("\"Toàn quyền\"") || why.contains("\"Full access\"")) && !why.contains("tell the user"), "{why}");
+        // The model that makes such a job is told as the model is.
+        assert!(matches!(run_check(&state, &cfg, &held, look).await, Check::Failed { why, passing: false } if why.contains("tell the user")));
+        assert!(!matches!(run_check(&state, &cfg, &open, look).await, Check::Failed { .. }));
         drop(state);
         let _ = std::fs::remove_dir_all(root);
     }

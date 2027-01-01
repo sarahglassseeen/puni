@@ -298,6 +298,12 @@ impl Rule {
         self.raw.iter().find(|l| l.contains(value.trim())).cloned().unwrap_or(line)
     }
 
+    /// Whether the words of an entry the model is told are looked for, too: see
+    /// [`Key::Forbid`] in [`directive`].
+    fn looks_for(&self, key: Key, entry: &str) -> bool {
+        key == Key::Forbid && self.forbidden.iter().any(|f| f == entry.trim_end_matches(['.', ',', ';', ':']).trim())
+    }
+
     /// What its directive lines say, as checks.
     fn directives(&self) -> Vec<Item> {
         let quoted = |p: &str| format!("\"{}\"", p.trim());
@@ -443,6 +449,9 @@ impl Rule {
                 Check::Create(p) => Check::Create(both(p, glob)),
                 Check::Read(p) => Check::Read(both(p, glob)),
                 Check::Move(p) => Check::Move(both(p, glob)),
+                Check::Rows(p) => Check::Rows(both(p, glob)),
+                Check::Into(p) => Check::Into(both(p, glob)),
+                Check::OutOf(p) => Check::OutOf(both(p, glob)),
                 Check::Open(p) => Check::Open(both(p, glob)),
                 Check::KeepOut(p) if p != checks::SECRETS => Check::KeepOut(both(p, glob)),
                 _ => return None,
@@ -488,8 +497,16 @@ impl Rule {
             }
         }
         for (line, entry) in &self.unread {
-            let hint = key_value(line).and_then(|(k, _)| key_of(&k)).map(|k| names_nothing(k, entry)).unwrap_or_default();
-            match out.iter_mut().find(|l| l.text == *line) {
+            let hint = match key_value(line).and_then(|(k, _)| key_of(&k)) {
+                Some(k) if self.looks_for(k, entry) => say!(
+                    "PUNI stops only the very words “{entry}”, said in another way the AI has to keep to it by itself: if these words are all you mean, put them in quotation marks",
+                    "PUNI chỉ tự chặn đúng những chữ “{entry}”, nói cách khác thì AI phải tự giữ: nếu bạn chỉ muốn cấm đúng những chữ này thì đặt chúng trong dấu ngoặc kép"
+                ),
+                k => k.map(|k| names_nothing(k, entry)).unwrap_or_default(),
+            };
+            // ("**Cấm:** …" is that line, too.)
+            let same = |t: &str| t == line || key_value(t).is_some_and(|(k, v)| format!("{}: {}", k.trim(), v.trim()) == *line);
+            match out.iter_mut().find(|l| same(&l.text)) {
                 Some(l) => (l.reading, l.hint) = (if l.items.is_empty() { l.reading } else { Reading::Partly }, hint),
                 None => out.push(Line { text: line.clone(), reading: Reading::Told(Why::Meaning), items: Vec::new(), hint, under: String::new(), opening: String::new() }),
             }
@@ -1598,14 +1615,20 @@ fn heading(line: &str) -> Option<usize> {
     ((1..=6).contains(&n) && t[n..].starts_with([' ', '\t'])).then_some(n)
 }
 
+const QUOTES: [char; 7] = ['"', '“', '”', '„', '«', '»', '`'];
+
 /// The parts of a list. Commas and semicolons separate them (`words`: "và",
 /// "hoặc", "and", "or" too), but not inside quotation marks; of a part with
 /// something in quotation marks that is what counts, unless it says what to
 /// use instead (`npm` -> `pnpm`).
 fn listed(value: &str, words: bool) -> Vec<String> {
+    marked(value, words).into_iter().map(|(_, t)| t).collect()
+}
+
+/// [`listed`], each with whether it stood in quotation marks.
+fn marked(value: &str, words: bool) -> Vec<(bool, String)> {
     static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\s*[,;]\s*|\s+(?:và|hoặc|hay|and|or)\s+").expect("list"));
     static SIGNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\s*[,;]\s*").expect("list"));
-    const QUOTES: [char; 7] = ['"', '“', '”', '„', '«', '»', '`'];
     // One mark too many: none of them counts.
     let marked = value.chars().filter(|c| QUOTES.contains(c)).count() % 2 == 0;
     let mut parts: Vec<Vec<(bool, String)>> = vec![Vec::new()];
@@ -1624,12 +1647,12 @@ fn listed(value: &str, words: bool) -> Vec<String> {
     let mut out = Vec::new();
     for part in parts {
         if part.iter().any(|(q, t)| !q && t.contains("->")) || !part.iter().any(|(q, _)| *q) {
-            out.push(part.into_iter().map(|(_, t)| t).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "));
+            out.push((false, part.into_iter().map(|(_, t)| t).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")));
         } else {
-            out.extend(part.into_iter().filter(|(q, _)| *q).map(|(_, t)| t));
+            out.extend(part.into_iter().filter(|(q, _)| *q));
         }
     }
-    out.retain(|p| !p.is_empty());
+    out.retain(|(_, p)| !p.is_empty());
     out
 }
 
@@ -1651,14 +1674,35 @@ fn scope_of(value: &str) -> Option<&'static str> {
     }
 }
 
-/// Phrases in quotation marks only: "Cấm: hứa giao hàng trong ngày" is a
-/// sentence of the rule, not a phrase to look for.
-fn quoted_phrases(value: &str) -> Vec<String> {
-    let quotes = ['"', '“', '”', '„', '«', '»', '`'];
-    if !value.chars().any(|c| quotes.contains(&c)) {
-        return Vec::new();
+/// The phrases in quotation marks, and what else the line names. "Cấm: hứa giao
+/// hàng trong ngày" is a sentence of the rule, not a phrase to look for, and beside
+/// one in "Bắt buộc" it is none either: as words every answer has to hold, "ghi rõ
+/// số hoá đơn" would stand under each of them. The model is told it.
+fn quoted_apart(value: &str) -> (Vec<String>, Vec<String>) {
+    match value.chars().filter(|c| QUOTES.contains(c)).count() {
+        0 => return Default::default(),
+        // One mark too many: nobody can tell which words it holds.
+        n if n % 2 == 1 => return (phrases(value), Vec::new()),
+        _ => {}
     }
-    phrases(value).into_iter().map(|p| p.trim_end_matches(['.', ',', ';', ':']).trim().to_string()).filter(|p| !p.is_empty()).collect()
+    let mut found: Vec<String> = marked(value, true).into_iter().filter(|(quoted, _)| *quoted).map(|(_, t)| t).collect();
+    let mut rest = Vec::new();
+    for p in compile::entries::parts(unpolite(value)) {
+        // "“rẻ nhất” (bị phạt, mất uy tín)": a remark names nothing.
+        let raw = match p.raw.rfind(" (") {
+            Some(i) if p.raw.ends_with(')') && !p.raw[i..].contains(QUOTES) => &p.raw[..i],
+            _ => &p.raw[..],
+        };
+        // ("hứa tặng quà và giảm giá" is one instruction, "“rẻ nhất” và …" two things.)
+        let bare = marked(raw, raw.contains(QUOTES)).into_iter().filter(|(quoted, t)| !quoted && t.chars().any(char::is_alphanumeric)).map(|(_, t)| t);
+        // ('rẻ nhất')
+        if raw.len() > 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+            found.extend(bare);
+        } else {
+            rest.extend(bare);
+        }
+    }
+    (found, rest)
 }
 
 /// A canonical output format name; anything else is not a format directive.
@@ -1912,35 +1956,53 @@ fn directive(r: &mut Rule, key: &str, value: &str, late: bool) -> bool {
             None => return false,
         },
         Key::Forbid => {
-            let mut found = quoted_phrases(value);
-            if found.is_empty() && names_words(plainly(&folded(key))) {
+            let (mut found, mut rest) = quoted_apart(value);
+            let word = |p: &String| p.split_whitespace().count() <= 5 && compile::sayable(p) && !compile::has_condition(p);
+            // (The label says itself that words follow.)
+            let words = names_words(plainly(&folded(key)));
+            if !found.is_empty() {
+                // "Cấm: "rẻ nhất", tốt nhất": beside a phrase a few words between commas
+                // are meant as one, too, or say what not to do ("hứa giao nhanh"). To look
+                // for them costs nothing, and the model is told them as well. Not so the
+                // halves of "hứa tặng quà và giảm giá": honest answers say "giảm giá", too.
+                if words {
+                    rest = rest.iter().flat_map(|p| listed(p, true)).collect();
+                }
+                let alone = |p: &String| words || compile::entries::parts(unpolite(value)).iter().any(|q| listed(without_remark(&q.raw), true) == [p.as_str()]);
+                found.extend(rest.iter().filter(|p| word(p) && alone(p)).cloned());
+                rest.retain(|p| !(words && word(p)));
+            } else if words {
                 let list: Vec<String> = phrases(value).into_iter().map(|p| p.trim_end_matches('.').trim().to_string()).filter(|p| !p.is_empty()).collect();
-                if list.iter().all(|p| p.split_whitespace().count() <= 5 && compile::sayable(p) && !compile::has_condition(p)) {
-                    found = list;
+                if list.iter().all(word) {
+                    (found, rest) = (list, Vec::new());
                 }
             }
+            let found: Vec<String> = found.iter().map(|p| p.trim_end_matches(['.', ',', ';', ':']).trim().to_string()).filter(|p| !p.is_empty()).collect();
             if found.is_empty() {
                 return false;
             }
             r.forbidden.extend(found);
+            r.unread.extend(nothing(rest));
         }
         Key::Require => {
-            let quoted = quoted_phrases(value);
+            let (quoted, rest) = quoted_apart(value);
             // Without quotation marks a word each: "Required: Node 20+" tells
             // what a project needs, "ghi rõ thuế suất" what is to be done.
             let word = |p: &String| p.split_whitespace().count() == 1 && !p.chars().any(|c| c.is_ascii_digit());
-            let found = if quoted.is_empty() { phrases(value) } else { quoted.clone() };
-            if found.is_empty() || quoted.is_empty() && (late || !found.iter().all(word)) {
+            let bare = quoted.is_empty();
+            let found = if bare { phrases(value) } else { quoted };
+            if found.is_empty() || bare && (late || !found.iter().all(word)) {
                 return false;
             }
             // As it is written: "Nguồn: ..." is a blank, "Nguồn" were none.
-            let (found, blank): (Vec<String>, Vec<String>) = phrases(value).into_iter().partition(|p| compile::sayable(p));
+            let (found, blank): (Vec<String>, Vec<String>) = found.into_iter().partition(|p| compile::sayable(p));
             if found.is_empty() {
                 return false;
             }
             let ends = |p: String| p.trim_end_matches(['.', ',', ';', ':']).trim().to_string();
             r.required.extend(found.into_iter().map(ends).filter(|p| !p.is_empty()));
             r.unread.extend(nothing(blank));
+            r.unread.extend(nothing(if bare { Vec::new() } else { rest }));
         }
         Key::Format => match format_of(without_remark(value)) {
             Some(f) => r.format = Some(f.to_string()),
@@ -2093,14 +2155,12 @@ fn directive(r: &mut Rule, key: &str, value: &str, late: bool) -> bool {
         Key::Starts | Key::Ends => {
             // Only words in quotation marks: "chào khách bằng tên" says what
             // to do, and would stand in front of every answer.
-            let Some(text) = quoted_phrases(value).into_iter().next() else { return false };
-            // The dot belongs to the line: "Trân trọng."
-            let text = phrases(value).into_iter().next().filter(|p| p.starts_with(&text)).unwrap_or(text);
-            if !compile::sayable(&text) {
-                return false;
-            }
+            // (The dot belongs to the line: "Trân trọng.")
+            let (found, rest) = quoted_apart(value);
+            let Some(text) = found.into_iter().next().filter(|t| compile::sayable(t)) else { return false };
             let at = if k == Key::Ends { At::End } else { At::Start };
             r.more.extend(items(vec![Check::Need { text, at }]));
+            r.unread.extend(nothing(rest));
         }
         Key::Max => {
             let Some(c) = compile::entries::limit(value) else { return false };
@@ -2171,7 +2231,8 @@ fn directive_line(line: &str) -> String {
 fn key_value(line: &str) -> Option<(String, String)> {
     let item = directive_line(line);
     let (k, v) = item.split_once(':')?;
-    Some((k.trim_end_matches(['*', '_']).to_string(), v.trim_start_matches(['*', '_']).to_string()))
+    // (Behind the list's "- " the stars in front are still there.)
+    Some((k.trim_matches(['*', '_']).to_string(), v.trim_start_matches(['*', '_']).to_string()))
 }
 
 /// Why code can do nothing with an entry of a line, and how to write it; ""
@@ -2197,7 +2258,11 @@ fn names_nothing(key: Key, entry: &str) -> String {
             "“{entry}” holds a blank to fill in, which only the AI can do: code adds only words that are the same every time",
             "“{entry}” có chỗ trống phải điền nên chỉ AI viết được: PUNI chỉ tự thêm những chữ lúc nào cũng giống nhau"
         ),
-        Key::Starts | Key::Ends | Key::Require => say!("put the words of “{entry}” in quotation marks, exactly as they should be read", "hãy đặt đúng các chữ cần có của “{entry}” trong dấu ngoặc kép"),
+        // (Quotation marks around an instruction would put it under every answer.)
+        Key::Starts | Key::Ends | Key::Require => say!(
+            "“{entry}” is told to the AI as an instruction: only words that have to stand in every answer exactly as they are written belong in quotation marks",
+            "“{entry}” được nhắc cho AI như một lời dặn: chỉ đặt trong dấu ngoặc kép những chữ phải có nguyên văn trong mọi câu trả lời"
+        ),
         Key::Ask => say!("“{entry}” is nothing code can recognise, so the AI is told to ask", "máy không nhận ra được “{entry}”, nên chỉ nhắc AI tự hỏi"),
         Key::Forbid => {
             let each = entry.split([',', ';']).map(str::trim).filter(|w| !w.is_empty()).map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", ");
@@ -2294,7 +2359,8 @@ pub fn lint(text: &str) -> Vec<String> {
             }
         }
         for (line, entry) in &r.unread {
-            if let Some(key) = key_value(line).and_then(|(k, _)| key_of(&k)).filter(|k| *k != Key::Ask) {
+            // (Words that are looked for all the same do what they say.)
+            if let Some(key) = key_value(line).and_then(|(k, _)| key_of(&k)).filter(|k| *k != Key::Ask && !r.looks_for(*k, entry)) {
                 out.push(at(&r.title, names_nothing(key, entry) + "."));
             }
         }

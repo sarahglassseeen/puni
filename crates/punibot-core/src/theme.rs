@@ -31,6 +31,23 @@ const MAX_WALLPAPER_OPACITY: f32 = 0.60;
 const DEFAULT_WALLPAPER_OPACITY: f32 = 0.15;
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 
+/// Whether the app can show a picture. This crate has no decoders of its own.
+static CAN_SHOW: std::sync::OnceLock<fn(&str) -> bool> = std::sync::OnceLock::new();
+
+/// Set by the app when it starts: `ui_theme` says so when a wallpaper cannot be shown.
+pub fn pictures_are_tried_by(can_show: fn(&str) -> bool) {
+    let _ = CAN_SHOW.set(can_show);
+}
+
+/// The half of a theme on the screen: 1 light, 2 dark, 0 as long as the app has not said.
+static ON_SCREEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Told by the app: where Windows decides between light and dark, only it knows which
+/// one the owner sees.
+pub fn on_screen(dark: bool) {
+    ON_SCREEN.store(1 + u8::from(dark), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Complete 25-token RGB/RGBA palette for one polarity (light or dark).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemePalette {
@@ -87,7 +104,8 @@ pub struct ResolvedTheme {
     pub font_scale: Option<f32>,
     /// `4..=20`, default `12`.
     pub corner_radius: u8,
-    /// `Some(Some((path, opacity)))` = set, `Some(None)` = clear, `None` = keep.
+    /// `Some(Some((path, opacity)))` = set, `Some(None)` = clear, `None` = keep
+    /// (no theme has brought one, so what is there is the owner's own).
     pub wallpaper: Option<Option<(String, f32)>>,
 }
 
@@ -129,8 +147,13 @@ struct ActiveState {
     font_scale: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     corner_radius: Option<u8>,
+    /// The picture a theme or `ui_theme` brought in. One the owner chose in
+    /// Settings is not known here ([`picture_is_the_owners`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wallpaper: Option<WallpaperState>,
+    /// It was taken away since, or `clear_wallpaper` was asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wallpaper_cleared: bool,
 }
 
 fn default_theme_id() -> String {
@@ -145,6 +168,7 @@ impl Default for ActiveState {
             font_scale: None,
             corner_radius: Some(DEFAULT_CORNER_RADIUS),
             wallpaper: None,
+            wallpaper_cleared: false,
         }
     }
 }
@@ -1113,6 +1137,8 @@ fn seed_rgba(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Result<Opti
 /// `sidebar`, `card`, `bubble`, `secondary`, `border`, `borderStrong`/`border_strong`,
 /// `body`, `mutedForeground`/`muted_fg`, `link`, `success`/`ok`, `warning`/`warn`,
 /// `error`/`danger`, `dangerBg`/`danger_bg`, `rail`, `shadow`, plus sidebar variants).
+/// The name a theme's file uses counts last: [`change_palette`] lays what is asked
+/// for over the colours of the file.
 pub fn derive_palette(seeds: &Value, dark: bool) -> Result<ThemePalette, String> {
     let obj = seeds.as_object().ok_or_else(|| "seeds must be a JSON object".to_string())?;
     let base = if dark { BUILTINS[0].dark } else { BUILTINS[0].light };
@@ -1172,15 +1198,15 @@ pub fn derive_palette(seeds: &Value, dark: bool) -> Result<ThemePalette, String>
     let sidebar = seed_rgb(obj, &["sidebar"])?.unwrap_or(sidebar_d);
     let border = seed_rgb(obj, &["border"])?.unwrap_or(border_d);
     let danger = seed_rgb(obj, &["error", "danger"])?.unwrap_or(danger_d);
-    let primary_fg = seed_rgb(obj, &["primaryForeground", "primary_foreground", "primary_fg", "primaryFg"])?.unwrap_or_else(|| best_ink(primary));
+    let primary_fg = seed_rgb(obj, &["primaryForeground", "primary_foreground", "primaryFg", "primary_fg"])?.unwrap_or_else(|| best_ink(primary));
 
     Ok(ThemePalette {
         bg,
         fg,
         body: seed_rgb(obj, &["body"])?.unwrap_or(body_d),
-        muted_fg: seed_rgb(obj, &["mutedForeground", "muted_foreground", "muted_fg", "mutedFg"])?.unwrap_or(muted_d),
+        muted_fg: seed_rgb(obj, &["mutedForeground", "muted_foreground", "mutedFg", "muted_fg"])?.unwrap_or(muted_d),
         sidebar,
-        sidebar_fg: seed_rgb(obj, &["sidebarForeground", "sidebar_foreground", "sidebar_fg", "sidebarFg"])?.unwrap_or(sidebar_fg_d),
+        sidebar_fg: seed_rgb(obj, &["sidebarForeground", "sidebar_foreground", "sidebarFg", "sidebar_fg"])?.unwrap_or(sidebar_fg_d),
         sidebar_muted: seed_rgb(obj, &["sidebarMuted", "sidebar_muted"])?.unwrap_or(sidebar_muted_d),
         sidebar_selected: seed_rgb(obj, &["sidebarSelected", "sidebar_selected"])?.unwrap_or_else(|| {
             if dark {
@@ -1210,9 +1236,28 @@ pub fn derive_palette(seeds: &Value, dark: bool) -> Result<ThemePalette, String>
         ok: seed_rgb(obj, &["success", "ok"])?.unwrap_or(ok_d),
         warn: seed_rgb(obj, &["warning", "warn"])?.unwrap_or(warn_d),
         danger,
-        danger_bg: seed_rgb(obj, &["dangerBg", "danger_bg", "errorBg", "error_bg"])?.unwrap_or(danger_bg_d),
+        danger_bg: seed_rgb(obj, &["dangerBg", "errorBg", "error_bg", "danger_bg"])?.unwrap_or(danger_bg_d),
         shadow: seed_rgba(obj, &["shadow"])?.unwrap_or(shadow_d),
     })
+}
+
+/// A primary or accent colour for the other half of its theme: paler in a dark one,
+/// deeper in a light one.
+fn turned(color: [u8; 3], dark: bool) -> [u8; 3] {
+    if dark {
+        mix(color, [255, 255, 255], 0.14)
+    } else {
+        mix(color, [0, 0, 0], 0.18)
+    }
+}
+
+/// `color` so that it is seen on the usual background of that half.
+fn seen_on(color: [u8; 3], dark: bool) -> [u8; 3] {
+    if dark {
+        ensure_min_contrast(color, [0x1B, 0x1D, 0x22], 3.0, [0xE5, 0xE7, 0xEB])
+    } else {
+        ensure_min_contrast(color, [0xFA, 0xFA, 0xF9], 3.0, [0x18, 0x18, 0x1B])
+    }
 }
 
 /// Builds a harmonious opposite-polarity palette from a single seed palette.
@@ -1223,11 +1268,7 @@ fn counterpart_palette(seeds: &Value, source_dark: bool) -> Result<ThemePalette,
     let accent = obj
         .and_then(|o| seed_rgb(o, &["accent"]).ok().flatten())
         .unwrap_or(source.accent);
-    let primary = if target_dark {
-        ensure_min_contrast(mix(source.primary, [255, 255, 255], 0.14), [0x1B, 0x1D, 0x22], 3.0, [0xE5, 0xE7, 0xEB])
-    } else {
-        ensure_min_contrast(mix(source.primary, [0, 0, 0], 0.18), [0xFA, 0xFA, 0xF9], 3.0, [0x18, 0x18, 0x1B])
-    };
+    let primary = seen_on(turned(source.primary, target_dark), target_dark);
     let (bg, fg) = if target_dark {
         (mix([0x18, 0x19, 0x1D], source.primary, 0.05), [0xF3, 0xF4, 0xF6])
     } else {
@@ -1237,7 +1278,7 @@ fn counterpart_palette(seeds: &Value, source_dark: bool) -> Result<ThemePalette,
         "background": format_hex(bg),
         "foreground": format_hex(fg),
         "primary": format_hex(primary),
-        "accent": format_hex(if target_dark { mix(accent, [255, 255, 255], 0.14) } else { mix(accent, [0, 0, 0], 0.18) }),
+        "accent": format_hex(turned(accent, target_dark)),
     });
     derive_palette(&pair, target_dark)
 }
@@ -1264,6 +1305,98 @@ fn resolve_pair(
         }
         (None, None, None) => Ok((BUILTINS[0].light, BUILTINS[0].dark, None)),
     }
+}
+
+/// Whether `seeds` names the three colours all others can follow from.
+fn is_whole(seeds: &Value) -> bool {
+    let named = |k: &str| seeds.get(k).is_some_and(|v| !v.is_null());
+    (named("background") || named("bg")) && (named("foreground") || named("fg")) && named("primary")
+}
+
+/// The palette `old` with the colours `seeds` names. The others stay as they were,
+/// but for those that only follow from one that changes (the words on a button,
+/// links, a surface mixed from the background). A whole set makes a new palette.
+fn change_palette(old: &ThemePalette, seeds: &Value, dark: bool) -> Result<ThemePalette, String> {
+    const CORE: [&str; 3] = ["bg", "fg", "primary"];
+    // These follow from the core, and others from them.
+    const NEXT: [&str; 3] = ["accent", "sidebar", "border"];
+    let named = seeds.as_object().ok_or_else(|| "seeds must be a JSON object".to_string())?;
+    if is_whole(seeds) {
+        return derive_palette(seeds, dark);
+    }
+    let file = palette_to_hex_json(old);
+    let from = |keys: &[&str]| {
+        let some: serde_json::Map<String, Value> = keys.iter().map(|k| (k.to_string(), file[*k].clone())).collect();
+        derive_palette(&Value::Object(some), dark).map(|p| palette_to_hex_json(&p))
+    };
+    let (first, then) = (from(&CORE)?, from(&[CORE, NEXT].concat())?);
+    // (The half a theme got from its other one may have an accent a shade off.)
+    let accent_follows = seeds.get("primary").is_some_and(|v| !v.is_null()) && seen_on(old.accent, dark) == old.primary;
+    let mut all = serde_json::Map::new();
+    for (key, color) in file.as_object().into_iter().flatten() {
+        let key = key.as_str();
+        let follows = if NEXT.contains(&key) { &first[key] } else { &then[key] };
+        if CORE.contains(&key) || follows != color && !(key == "accent" && accent_follows) {
+            all.insert(key.to_string(), color.clone());
+        }
+    }
+    // Words that were chosen for the old button stay while they can be read on the new one.
+    if seed_rgb(named, &["primary"])?.is_some_and(|new| contrast_ratio(old.primary_fg, new) < 3.0) {
+        all.remove("primary_fg");
+    }
+    all.extend(named.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())));
+    derive_palette(&Value::Object(all), dark)
+}
+
+/// `(light, dark)` of a theme that is there, with the colours a call names: what it
+/// leaves out stays. `mode` is the one the theme is seen in. The last value is the
+/// mode they ask for (dark: `true`): that of a whole set, or of a background that
+/// would not be seen in this one.
+fn change_pair(old: &CustomTheme, mode: &str, seeds: Option<&Value>, light_seeds: Option<&Value>, dark_seeds: Option<&Value>) -> Result<(ThemePalette, ThemePalette, Option<bool>), String> {
+    let (mut light, mut dark, mut asks) = (old.light, old.dark, None);
+    match seeds.filter(|_| light_seeds.is_none() || dark_seeds.is_none()) {
+        Some(s) if is_whole(s) => (light, dark, asks) = resolve_pair(Some(s), None, None)?,
+        Some(s) => {
+            let obj = s.as_object().ok_or_else(|| "seeds must be a JSON object".to_string())?;
+            let is_dark = |keys: &[&str]| seed_rgb(obj, keys).map(|c| c.map(|c| relative_luminance(c) < 0.35));
+            let background = is_dark(&["background", "bg"])?;
+            let seen = match mode {
+                "light" => Some(false),
+                "dark" => Some(true),
+                _ => match ON_SCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => None,
+                    half => Some(half == 2),
+                },
+            };
+            // Without a background it is about the half that is seen. Where nobody knows
+            // which one that is, pale words and dark surfaces are for the dark one.
+            let words = is_dark(&["foreground", "fg", "body"])?.map(|d| !d);
+            let surface = is_dark(&["sidebar", "card", "bubble", "secondary"])?;
+            let in_dark = background.or(seen).or(words).or(surface).unwrap_or(false);
+            asks = background.filter(|d| seen != Some(*d));
+
+            let (half, other) = if in_dark { (&mut dark, &mut light) } else { (&mut light, &mut dark) };
+            let was = half.primary;
+            *half = change_palette(half, s, in_dark)?;
+            // Buttons and marks change by day and by night, as in a new theme.
+            let mut both = json!({});
+            if half.primary != was {
+                both["primary"] = json!(format_hex(seen_on(turned(half.primary, !in_dark), !in_dark)));
+            }
+            if let Some(accent) = seed_rgb(obj, &["accent"])? {
+                both["accent"] = json!(format_hex(turned(accent, !in_dark)));
+            }
+            *other = change_palette(other, &both, !in_dark)?;
+        }
+        None => {}
+    }
+    if let Some(l) = light_seeds {
+        light = change_palette(&light, l, false)?;
+    }
+    if let Some(d) = dark_seeds {
+        dark = change_palette(&dark, d, true)?;
+    }
+    Ok((light, dark, asks))
 }
 
 // ------------------------------------------------------------ validation & paths
@@ -1433,6 +1566,21 @@ fn read_active() -> ActiveState {
         }
     }
     state
+}
+
+impl ActiveState {
+    /// Brings in a picture, or takes away the one that is there.
+    fn set_wallpaper(&mut self, picture: Option<WallpaperState>) {
+        self.wallpaper_cleared = picture.is_none();
+        self.wallpaper = picture;
+    }
+
+    /// Takes away a picture that came with a theme; the owner's own stays.
+    fn drop_wallpaper(&mut self) {
+        if self.wallpaper.is_some() {
+            self.set_wallpaper(None);
+        }
+    }
 }
 
 fn write_active(state: &ActiveState) -> Result<(), String> {
@@ -1619,7 +1767,10 @@ pub fn has_theme(id: &str) -> bool {
 pub fn resolved_active() -> ResolvedTheme {
     let active = read_active();
     let mode = active.mode.clone();
-    let wp = active.wallpaper.as_ref().map(|w| (w.path.clone(), w.opacity));
+    let wallpaper = match &active.wallpaper {
+        Some(w) => Some(Some((w.path.clone(), w.opacity))),
+        None => active.wallpaper_cleared.then_some(None),
+    };
     let active_id = active.active.to_ascii_lowercase();
 
     if let Some(b) = find_builtin(&active_id) {
@@ -1632,12 +1783,13 @@ pub fn resolved_active() -> ResolvedTheme {
             mode: mode.or_else(|| Some(b.mode.to_string())),
             font_scale: active.font_scale,
             corner_radius: clamp_corner_radius(active.corner_radius.unwrap_or(DEFAULT_CORNER_RADIUS)),
-            wallpaper: Some(wp),
+            wallpaper,
         };
     }
 
     if let Some(c) = load_custom_by_id(&active_id) {
-        let resolved_wp = wp.or_else(|| c.wallpaper.as_ref().map(|w| (w.path.clone(), w.opacity)));
+        // (Its picture and text size went into `active` when it was applied. What
+        // the owner has changed since does not come back from its file.)
         return ResolvedTheme {
             id: c.id,
             label: c.label,
@@ -1645,9 +1797,9 @@ pub fn resolved_active() -> ResolvedTheme {
             light: c.light,
             dark: c.dark,
             mode: mode.or(Some(c.mode)),
-            font_scale: active.font_scale.or(c.font_scale),
+            font_scale: active.font_scale,
             corner_radius: clamp_corner_radius(active.corner_radius.or(c.corner_radius).unwrap_or(DEFAULT_CORNER_RADIUS)),
-            wallpaper: Some(resolved_wp),
+            wallpaper,
         };
     }
 
@@ -1661,7 +1813,39 @@ pub fn resolved_active() -> ResolvedTheme {
         mode: mode.or_else(|| Some(d.mode.to_string())),
         font_scale: active.font_scale,
         corner_radius: clamp_corner_radius(active.corner_radius.unwrap_or(DEFAULT_CORNER_RADIUS)),
-        wallpaper: Some(wp),
+        wallpaper,
+    }
+}
+
+/// The background picture is the owner's own from now on: he has chosen, changed
+/// or removed it in Settings. No theme takes it away or brings the old one back.
+pub fn picture_is_the_owners() {
+    the_owner_changed(|active| {
+        active.wallpaper = None;
+        active.wallpaper_cleared = false;
+    });
+}
+
+/// The same for the text size.
+pub fn text_size_is_the_owners() {
+    the_owner_changed(|active| active.font_scale = None);
+}
+
+/// `shown` is the picture the app shows when it starts. Until 0.7.2 a change in
+/// Settings was not told here: another picture than that one would come back.
+pub fn settle_picture(shown: Option<&str>) {
+    let theirs = read_active().wallpaper;
+    if theirs.is_some_and(|w| !shown.is_some_and(|s| s.eq_ignore_ascii_case(&w.path))) {
+        picture_is_the_owners();
+    }
+}
+
+fn the_owner_changed(change: impl FnOnce(&mut ActiveState)) {
+    // Without the file no theme has brought anything.
+    if active_path().is_file() {
+        let mut active = read_active();
+        change(&mut active);
+        let _ = write_active(&active);
     }
 }
 
@@ -1673,23 +1857,30 @@ pub fn apply_theme(state: Option<&AppState>, id: &str, mode: Option<&str>) -> Re
         _ => None,
     };
     let mut active = read_active();
+    // Named again to change one thing, the theme in use keeps the text size and
+    // the corners that were asked for beside it.
+    let same = active.active.eq_ignore_ascii_case(&target);
 
     let summary = if let Some(b) = find_builtin(&target) {
         active.active = b.id.to_string();
         active.mode = mode_override.or_else(|| Some(b.mode.to_string()));
+        if !same {
+            // (One without a text size of its own brings the owner's back, and one
+            // without corners the usual ones.)
+            active.font_scale = None;
+            active.corner_radius = None;
+        }
         write_active(&active)?;
         builtin_summary(b, b.id)
     } else if let Some(c) = load_custom_by_id(&target) {
         active.active = c.id.clone();
         active.mode = mode_override.or_else(|| Some(c.mode.clone()));
-        if active.font_scale.is_none() {
+        if !same {
             active.font_scale = c.font_scale;
-        }
-        if let Some(r) = c.corner_radius {
-            active.corner_radius = Some(clamp_corner_radius(r));
+            active.corner_radius = c.corner_radius;
         }
         if c.wallpaper.is_some() {
-            active.wallpaper = c.wallpaper.clone();
+            active.set_wallpaper(c.wallpaper.clone());
         }
         write_active(&active)?;
         custom_summary(&c, &c.id)
@@ -1711,9 +1902,13 @@ pub fn set_mode(state: Option<&AppState>, mode: &str) -> Result<String, String> 
     Ok(normalized)
 }
 
-/// Resets theme, mode, font scale, corner radius, and wallpaper back to PUNI defaults.
+/// Resets theme, mode and corner radius back to PUNI defaults, and takes away a
+/// text size and a wallpaper that came with a theme: the app shows the owner's
+/// own size again.
 pub fn reset(state: Option<&AppState>) -> Result<(), String> {
-    write_active(&ActiveState::default())?;
+    let mut old = read_active();
+    old.drop_wallpaper();
+    write_active(&ActiveState { wallpaper_cleared: old.wallpaper_cleared, ..Default::default() })?;
     notify(state);
     Ok(())
 }
@@ -1734,7 +1929,9 @@ pub fn delete_theme(state: Option<&AppState>, id: &str) -> Result<(), String> {
     if active.active.eq_ignore_ascii_case(&slug) {
         active.active = default_theme_id();
         active.mode = Some("system".to_string());
-        active.wallpaper = None;
+        active.font_scale = None;
+        active.corner_radius = None;
+        active.drop_wallpaper();
         write_active(&active)?;
         notify(state);
     }
@@ -1756,7 +1953,7 @@ pub fn tool_definition() -> Value {
                     "action": {
                         "type": "string",
                         "enum": ["list", "get", "save", "create", "apply", "delete", "reset"],
-                        "description": "Operation to perform."
+                        "description": "Operation to perform. save on a custom theme that exists keeps what the call leaves out."
                     },
                     "id": {
                         "type": "string",
@@ -1777,23 +1974,23 @@ pub fn tool_definition() -> Value {
                     },
                     "seeds": {
                         "type": "object",
-                        "description": "Core/partial seed colors (hex #rgb/#rrggbb/#rrggbbaa): background, foreground, primary, primaryForeground, accent, accentSoft, sidebar, card, bubble, secondary, border, borderStrong, body, mutedForeground, link, success, warning, error."
+                        "description": "Seed colors (hex #rgb/#rrggbb/#rrggbbaa): background, foreground, primary, primaryForeground, accent, accentSoft, sidebar, card, bubble, secondary, border, borderStrong, body, mutedForeground, link, success, warning, error. A new theme should name at least background, foreground and primary. On a custom theme that exists these three together make both palettes anew; with fewer, only the colors named here change (primary and accent in both palettes)."
                     },
                     "light_seeds": {
                         "type": "object",
-                        "description": "Optional explicit seed colors for the light palette."
+                        "description": "Optional explicit seed colors for the light palette. Alone, they leave the dark one of a theme that exists as it is."
                     },
                     "dark_seeds": {
                         "type": "object",
-                        "description": "Optional explicit seed colors for the dark palette."
+                        "description": "Optional explicit seed colors for the dark palette. Alone, they leave the light one of a theme that exists as it is."
                     },
                     "font_scale": {
                         "type": "number",
-                        "description": "Optional UI font scale multiplier (clamped to 0.80..=1.40)."
+                        "description": "Optional UI font scale multiplier (clamped to 0.80..=1.40). A new theme without one shows the user's own text size; one that is saved or applied again keeps the size it had."
                     },
                     "corner_radius": {
                         "type": "integer",
-                        "description": "Optional card/control corner radius in pixels (clamped to 4..=20, default 12)."
+                        "description": "Optional card/control corner radius in pixels (clamped to 4..=20, default 12). Another theme brings its own or the default."
                     },
                     "wallpaper_path": {
                         "type": "string",
@@ -1805,7 +2002,7 @@ pub fn tool_definition() -> Value {
                     },
                     "clear_wallpaper": {
                         "type": "boolean",
-                        "description": "When true, clears the wallpaper."
+                        "description": "When true, removes the background picture, also one the user chose in Settings. Only when the user asks for that."
                     },
                     "apply": {
                         "type": "boolean",
@@ -1860,6 +2057,9 @@ fn parse_wallpaper_arg(args: &Value) -> Result<Option<Option<WallpaperState>>, S
     }
     if let Some(raw_path) = args.get("wallpaper_path").and_then(Value::as_str) {
         let path = validate_wallpaper_path(raw_path)?;
+        if CAN_SHOW.get().is_some_and(|can_show| !can_show(&path)) {
+            return Err(format!("PUNI cannot open this picture as a wallpaper, so nothing was changed: '{path}' (is it damaged, far too large, or another format than its name says?). Convert it to PNG or JPEG, or take another one."));
+        }
         let opacity = match args.get("wallpaper_opacity").and_then(Value::as_f64) {
             Some(v) => clamp_opacity(v as f32)?,
             None => DEFAULT_WALLPAPER_OPACITY,
@@ -1867,6 +2067,14 @@ fn parse_wallpaper_arg(args: &Value) -> Result<Option<Option<WallpaperState>>, S
         return Ok(Some(Some(WallpaperState { path, opacity })));
     }
     Ok(None)
+}
+
+/// Another opacity without a picture is for the one that is there.
+fn set_opacity(args: &Value, picture: &mut Option<WallpaperState>) -> Result<(), String> {
+    if let (Some(w), Some(op)) = (picture, args.get("wallpaper_opacity").and_then(Value::as_f64)) {
+        w.opacity = clamp_opacity(op as f32)?;
+    }
+    Ok(())
 }
 
 /// Executes the `ui_theme` tool.
@@ -1926,13 +2134,15 @@ pub fn tool(state: &AppState, args: &Value) -> Result<String, String> {
                     is_active,
                     &c.light,
                     &c.dark,
-                    if is_active { active.font_scale.or(c.font_scale) } else { c.font_scale },
+                    // (What is in use: the owner may have set another size, or taken
+                    // the picture away, since its file was written.)
+                    if is_active { active.font_scale } else { c.font_scale },
                     if is_active {
                         active.corner_radius.or(c.corner_radius).unwrap_or(DEFAULT_CORNER_RADIUS)
                     } else {
                         c.corner_radius.unwrap_or(DEFAULT_CORNER_RADIUS)
                     },
-                    if is_active { active.wallpaper.as_ref().or(c.wallpaper.as_ref()) } else { c.wallpaper.as_ref() },
+                    if is_active { active.wallpaper.as_ref() } else { c.wallpaper.as_ref() },
                 )
             } else {
                 return Err(format!("unknown theme '{requested}'"));
@@ -1951,38 +2161,51 @@ pub fn tool(state: &AppState, args: &Value) -> Result<String, String> {
             if is_builtin(&slug) {
                 return Err(format!("cannot overwrite built-in theme '{slug}'; choose a custom id"));
             }
-            let label = label_in.unwrap_or(&slug).to_string();
-            let description = args.get("description").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+            // Saved once more, say with better colours, it keeps what the call does
+            // not name: in its file, for the day it is chosen again, and on the
+            // screen (below).
+            let old = load_custom_by_id(&slug);
+            let label = label_in.or(old.as_ref().map(|c| c.label.as_str())).unwrap_or(&slug).to_string();
+            let description = args.get("description").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let description = description.or(old.as_ref().map(|c| c.description.as_str())).unwrap_or("").to_string();
 
             let seeds = args.get("seeds").filter(|v| !v.is_null());
             let light_seeds = args.get("light_seeds").or_else(|| args.get("lightSeeds")).filter(|v| !v.is_null());
             let dark_seeds = args.get("dark_seeds").or_else(|| args.get("darkSeeds")).filter(|v| !v.is_null());
-            if seeds.is_none() && light_seeds.is_none() && dark_seeds.is_none() {
+            let asked_mode = args.get("mode").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(normalize_mode).transpose()?;
+            let (light, dark, inferred_dark) = if let Some(c) = &old {
+                // (The one in use may have been switched to light or dark since.)
+                let in_use = Some(read_active()).filter(|a| a.active.eq_ignore_ascii_case(&slug)).and_then(|a| a.mode);
+                let seen = asked_mode.as_deref().or(in_use.as_deref()).unwrap_or(&c.mode);
+                change_pair(c, seen, seeds, light_seeds, dark_seeds)?
+            } else if seeds.is_some() || light_seeds.is_some() || dark_seeds.is_some() {
+                resolve_pair(seeds, light_seeds, dark_seeds)?
+            } else {
                 return Err("save requires 'seeds', 'light_seeds', or 'dark_seeds'".to_string());
-            }
-
-            let (light, dark, inferred_dark) = resolve_pair(seeds, light_seeds, dark_seeds)?;
-            let mode = match args.get("mode").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                Some(m) => normalize_mode(m)?,
+            };
+            let mode = match &asked_mode {
+                Some(m) => m.clone(),
                 None => match inferred_dark {
                     Some(true) => "dark".to_string(),
                     Some(false) => "light".to_string(),
-                    None => "system".to_string(),
+                    None => old.as_ref().map_or("system", |c| c.mode.as_str()).to_string(),
                 },
             };
-            let font_scale = match args.get("font_scale").and_then(Value::as_f64) {
+            let asked_size = match args.get("font_scale").and_then(Value::as_f64) {
                 Some(v) => Some(clamp_font_scale(v as f32)?),
                 None => None,
             };
-            let corner_radius = args
+            let font_scale = asked_size.or(old.as_ref().and_then(|c| c.font_scale));
+            let asked_radius = args
                 .get("corner_radius")
                 .and_then(Value::as_u64)
                 .map(|v| clamp_corner_radius(v.min(u8::MAX as u64) as u8));
+            let corner_radius = asked_radius.or(old.as_ref().and_then(|c| c.corner_radius));
             let wp_change = parse_wallpaper_arg(args)?;
-            let wp_saved = match &wp_change {
-                Some(Some(w)) => Some(w.clone()),
-                _ => None,
-            };
+            let mut wallpaper = wp_change.clone().unwrap_or_else(|| old.and_then(|c| c.wallpaper));
+            if wp_change.is_none() {
+                set_opacity(args, &mut wallpaper)?;
+            }
 
             let mut file_json = json!({
                 "id": slug,
@@ -1998,7 +2221,7 @@ pub fn tool(state: &AppState, args: &Value) -> Result<String, String> {
             if let Some(r) = corner_radius {
                 file_json["cornerRadius"] = json!(r);
             }
-            if let Some(w) = &wp_saved {
+            if let Some(w) = &wallpaper {
                 file_json["wallpaper"] = json!({ "path": w.path, "opacity": w.opacity });
             }
             let bytes = serde_json::to_vec_pretty(&file_json).map_err(|e| e.to_string())?;
@@ -2008,16 +2231,23 @@ pub fn tool(state: &AppState, args: &Value) -> Result<String, String> {
             let do_apply = args.get("apply").and_then(Value::as_bool).unwrap_or(true);
             if do_apply {
                 let mut active = read_active();
+                let same = active.active.eq_ignore_ascii_case(&slug);
+                if asked_size.is_some() || !same {
+                    active.font_scale = font_scale;
+                }
+                if asked_radius.is_some() || !same {
+                    active.corner_radius = corner_radius;
+                }
+                // (Colours that are seen only in light or only in dark ask for that mode.)
+                if asked_mode.is_some() || inferred_dark.is_some() || !same {
+                    active.mode = Some(mode.clone());
+                }
                 active.active = slug.clone();
-                active.mode = Some(mode.clone());
-                if let Some(fs_val) = font_scale {
-                    active.font_scale = Some(fs_val);
-                }
-                if let Some(r) = corner_radius {
-                    active.corner_radius = Some(r);
-                }
-                if let Some(wc) = wp_change {
-                    active.wallpaper = wc;
+                match wp_change {
+                    Some(wc) => active.set_wallpaper(wc),
+                    None if same => set_opacity(args, &mut active.wallpaper)?,
+                    None if wallpaper.is_some() => active.set_wallpaper(wallpaper.clone()),
+                    None => {}
                 }
                 write_active(&active)?;
                 notify(Some(state));
@@ -2034,7 +2264,7 @@ pub fn tool(state: &AppState, args: &Value) -> Result<String, String> {
                 &dark,
                 font_scale,
                 corner_radius.unwrap_or(DEFAULT_CORNER_RADIUS),
-                wp_saved.as_ref(),
+                wallpaper.as_ref(),
             );
             detail["saved"] = json!(true);
             detail["applied"] = json!(do_apply);
@@ -2070,15 +2300,9 @@ pub fn tool(state: &AppState, args: &Value) -> Result<String, String> {
             if let Some(r) = corner_radius {
                 active.corner_radius = Some(r);
             }
-            if let Some(wc) = wp_change {
-                active.wallpaper = wc;
-            }
-            if args.get("wallpaper_path").is_none() && args.get("clear_wallpaper").is_none() {
-                if let Some(op_raw) = args.get("wallpaper_opacity").and_then(Value::as_f64) {
-                    if let Some(w) = active.wallpaper.as_mut() {
-                        w.opacity = clamp_opacity(op_raw as f32)?;
-                    }
-                }
+            match wp_change {
+                Some(wc) => active.set_wallpaper(wc),
+                None => set_opacity(args, &mut active.wallpaper)?,
             }
             write_active(&active)?;
             notify(Some(state));

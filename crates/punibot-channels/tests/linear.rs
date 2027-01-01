@@ -66,15 +66,15 @@ async fn respond(sock: &mut TcpStream, status: u16, body: &str) {
     let _ = sock.shutdown().await;
 }
 
-async fn fake_openai() -> String {
+async fn fake_openai(asked: Arc<Mutex<Vec<String>>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
+            let asked = asked.clone();
             tokio::spawn(async move {
-                if read_request(&mut sock).await.is_none() {
-                    return;
-                }
+                let Some(r) = read_request(&mut sock).await else { return };
+                asked.lock().unwrap().push(String::from_utf8_lossy(&r.body).to_string());
                 let mut body = String::new();
                 for c in [
                     json!({"choices": [{"delta": {"content": "pong"}}]}),
@@ -140,7 +140,7 @@ async fn fake_linear() -> FakeLinear {
                         } else if q.contains("team(id") {
                             f.member_lookups.lock().unwrap().push(vars.clone());
                             let user = vars.pointer("/filter/id/eq").and_then(Value::as_str).unwrap_or("");
-                            let nodes = if user == "user-1" || user == "user-2" { json!([{ "id": user, "name": "Member", "active": true, "app": false }]) } else { json!([]) };
+                            let nodes = if user == "user-1" || user == "user-2" { json!([{ "id": user, "name": "An Nguyen", "active": true, "app": false }]) } else { json!([]) };
                             json!({ "data": { "team": { "members": { "nodes": nodes, "pageInfo": { "hasNextPage": false, "endCursor": null } } } } })
                         } else if q.contains("agentActivityCreate") {
                             f.activities.lock().unwrap().push((auth, vars["input"].clone()));
@@ -212,6 +212,13 @@ async fn wait_for<T>(what: &str, mut pred: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// Linear sends the browser back to `port` with this answer to the sign-in at `url`.
+async fn browser(port: u16, url: &str, answer: &str) -> (u16, String) {
+    let state = url.split(['?', '&']).find_map(|kv| kv.strip_prefix("state=")).unwrap();
+    let page = reqwest::get(format!("http://127.0.0.1:{port}/linear/oauth/callback?state={state}&{answer}")).await.unwrap();
+    (page.status().as_u16(), page.text().await.unwrap())
+}
+
 fn app_state(cfg: &Config) -> Arc<AppState> {
     let root = std::env::temp_dir().join(format!("punibot-linear-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&root).unwrap();
@@ -224,7 +231,8 @@ fn app_state(cfg: &Config) -> Arc<AppState> {
 async fn webhooks_become_agent_activities() {
     init_home();
     let fake = fake_linear().await;
-    let api = fake_openai().await;
+    let asked: Arc<Mutex<Vec<String>>> = Default::default();
+    let api = fake_openai(asked.clone()).await;
     let port = free_port();
     let ws = std::env::temp_dir().join(format!("punibot-linear-ws-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&ws).unwrap();
@@ -232,6 +240,7 @@ async fn webhooks_become_agent_activities() {
     cfg.agents.defaults.workspace = ws.to_string_lossy().to_string();
     cfg.agents.defaults.model = "fake-model".into();
     cfg.agents.defaults.provider = "custom".into();
+    cfg.agents.defaults.auto_title = false;
     cfg.providers.insert("custom".into(), ProviderConfig { api_base: Some(api), api_key: Some("test".into()), ..Default::default() });
     cfg.channels.insert("linear".into(), section(&fake, port));
     let state = app_state(&cfg);
@@ -281,6 +290,21 @@ async fn webhooks_become_agent_activities() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    // Signing in once more while the channel runs: that is who hears the browser.
+    let login = Login::default();
+    let task = {
+        let (login, ctx) = (login.clone(), ChannelContext::new(state.clone(), "linear", section(&fake, port).as_object().unwrap().clone(), &cfg2));
+        tokio::spawn(async move { punibot_channels::linear::Factory.login(&ctx, login).await })
+    };
+    let url = wait_for("authorize url", || match login.step() {
+        LoginStep::OpenUrl { url, .. } => Some(url),
+        _ => None,
+    })
+    .await;
+    let (status, page) = browser(port, &url, "error=access_denied").await;
+    assert!(status == 200 && page.contains("Authorization not completed"), "{status} {page}");
+    assert_eq!(task.await.unwrap().unwrap_err(), "Linear authorization was cancelled.");
+
     // Bad signature, stale timestamp, other app: rejected.
     let ev = agent_event("session-1", "created", "user-1", "please investigate this issue");
     assert_eq!(post_webhook(port, &ev, "wrong-secret", "d-bad").await, 401);
@@ -299,6 +323,9 @@ async fn webhooks_become_agent_activities() {
     let (auth, resp) = wait_for("response", || fake.bodies("session-1").into_iter().find(|(_, i)| i["content"]["type"] == "response")).await;
     assert_eq!(resp["content"]["body"], "pong");
     assert_eq!(auth, "Bearer access-2", "the expired token was refreshed");
+    // Others read along under an issue: the model has to know who writes.
+    let prompt = asked.lock().unwrap()[0].clone();
+    assert!(prompt.contains("[from An Nguyen] "), "{prompt}");
     let started: Vec<_> = fake.bodies("session-1").into_iter().filter(|(_, i)| i["content"]["body"] == "Starting…").collect();
     assert_eq!(started.len(), 1, "duplicate delivery processed once");
     assert_eq!(started[0].1["ephemeral"], true);
@@ -310,6 +337,53 @@ async fn webhooks_become_agent_activities() {
     let follow = agent_event("session-1", "prompted", "user-1", "continue the work");
     assert_eq!(post_webhook(port, &follow, "webhook-secret", "d-2").await, 200);
     wait_for("second response", || (fake.bodies("session-1").into_iter().filter(|(_, i)| i["content"]["type"] == "response").count() >= 2).then_some(())).await;
+
+    // A chat that was begun anew, or deleted in PUNI, knows nothing of the issue: it
+    // is told with the next message, and not again with the one behind that.
+    let key = "linear:org-1:session-1";
+    let say = async |text: &str, id: &str| {
+        wait_for("the end of the turn", || state.active_turns.try_read().ok().filter(|t| t.is_empty()).map(|_| ())).await;
+        assert_eq!(post_webhook(port, &agent_event("session-1", "prompted", "user-1", text), "webhook-secret", id).await, 200);
+    };
+    let told = async |text: &str| {
+        let prompt = wait_for(text, || asked.lock().unwrap().iter().find(|p| p.contains(text)).cloned()).await;
+        prompt.matches("Current Linear issue").count()
+    };
+    assert_eq!(told("continue the work").await, 0, "its first event has told it");
+    say("/new", "d-2a").await;
+    wait_for("an empty chat", || (state.db.lock().unwrap().count_messages(key).unwrap() == 0).then_some(())).await;
+    say("fix this bug", "d-2b").await;
+    assert_eq!(told("fix this bug").await, 1);
+    say("and test it", "d-2c").await;
+    assert_eq!(told("and test it").await, 1);
+    wait_for("the end of the turn", || state.active_turns.try_read().ok().filter(|t| t.is_empty()).map(|_| ())).await;
+    punibot_core::sessions::delete(&state, key).await.unwrap();
+    say("look once more", "d-2d").await;
+    assert_eq!(told("look once more").await, 1);
+    // (Five answers and the reply to `/new`.)
+    wait_for("the last answer", || (fake.bodies("session-1").into_iter().filter(|(_, i)| i["content"]["type"] == "response").count() >= 6).then_some(())).await;
+
+    // What PUNI sends there of its own accord (a file, a report) finds its way:
+    // by the key of the session and by the id Linear has for it.
+    for id in ["org-1:session-1", "session-1"] {
+        punibot_core::channels::send_outbound(&state, "linear", id, &format!("to {id}"), &[], &[]).await.unwrap();
+        assert!(fake.bodies("session-1").iter().any(|(_, i)| i["content"]["body"] == format!("to {id}")), "{id}");
+    }
+
+    // A file that cannot go (Linear refuses it here, the other one is not there):
+    // the words are there, once, and whoever sent them hears it.
+    let refused = ws.join("refused.pdf");
+    std::fs::write(&refused, "x").unwrap();
+    let files = [refused, ws.join("gone.pdf")];
+    let (none, yes): (Vec<Vec<String>>, Vec<Vec<String>>) = (Vec::new(), vec![vec!["Yes".to_string()]]);
+    for (text, buttons) in [("the report", &none), ("take it?", &yes)] {
+        let e = punibot_core::channels::send_outbound(&state, "linear", "org-1:session-1", text, &files, buttons).await.unwrap_err();
+        assert!(e.starts_with("The message went out, but without refused.pdf (") && e.contains("gone.pdf ("), "{e}");
+        assert_eq!(fake.bodies("session-1").iter().filter(|(_, i)| i["content"]["body"] == text).count(), 1, "{text}");
+    }
+    let before = fake.bodies("session-1").len();
+    let e = punibot_core::channels::send_outbound(&state, "linear", "org-1:session-1", "", &files, &[]).await.unwrap_err();
+    assert!(e.starts_with("Nothing was sent: refused.pdf (") && fake.bodies("session-1").len() == before, "{e}");
 
     // An unknown member gets a pairing code (no "Starting…", no turn).
     let stranger = agent_event("session-2", "created", "user-2", "hi");
@@ -339,6 +413,54 @@ async fn webhooks_become_agent_activities() {
     assert_eq!(post_webhook(port, &new, "webhook-secret", &id).await, 200);
     wait_for("revocation", || store.installation("org-1").is_none().then_some(())).await;
 
+    state.channels.stop_all().await;
+}
+
+/// A sign-in begun anew listens itself once the one before has let go of the port,
+/// also when the channel is switched on but has failed for want of a workspace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_second_sign_in_is_heard() {
+    init_home();
+    let fake = fake_linear().await;
+    let port = free_port();
+    let mut sec = section(&fake, port);
+    sec["clientId"] = json!("client-without-workspace");
+    let mut cfg = Config::default();
+    cfg.channels.insert("linear".into(), sec.clone());
+    let state = app_state(&cfg);
+    state.channels.sync_channel(&state, &cfg, "linear").await;
+    for _ in 0..400 {
+        if state.channels.status("linear").await.state == ChannelState::Failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(state.channels.status("linear").await.state, ChannelState::Failed);
+
+    let click = || state.channels.start_login(&state, "linear", sec.as_object().unwrap().clone()).unwrap();
+    let url = || match state.channels.login_step("linear") {
+        Some(LoginStep::OpenUrl { url, .. }) => Some(url),
+        _ => None,
+    };
+    let failed = || match state.channels.login_step("linear") {
+        Some(LoginStep::Failed(e)) => Some(e),
+        _ => None,
+    };
+    click();
+    wait_for("the first address", url).await;
+    click();
+    let second = wait_for("the second address", url).await;
+    // (Long enough for the first to be gone.)
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, page) = browser(port, &second, "error=access_denied").await;
+    assert!(status == 200 && page.contains("Authorization not completed"), "{status} {page}");
+    assert_eq!(wait_for("the end of the sign-in", failed).await, "Linear authorization was cancelled.");
+
+    // Another program has the port: that is said, instead of waiting for nothing.
+    let _taken = wait_for("the port", || std::net::TcpListener::bind(("127.0.0.1", port)).ok()).await;
+    click();
+    let why = wait_for("the reason", failed).await;
+    assert!(why.starts_with("Cannot listen on 127.0.0.1:"), "{why}");
     state.channels.stop_all().await;
 }
 

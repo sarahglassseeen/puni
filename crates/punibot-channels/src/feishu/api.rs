@@ -17,6 +17,8 @@ const TOKEN_CODES: &[i64] = &[99991661, 99991663, 99991664, 99991665, 99991668];
 /// Rate limits and transient server errors.
 const RETRY_CODES: &[i64] = &[99991400, 11232, 11233];
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// For a file on its way there: 30 MB need more than that on many lines.
+pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub struct Api {
     pub http: reqwest::Client,
@@ -85,10 +87,10 @@ impl Api {
 
     /// Send a request built by `make(token)` (called again once when the
     /// token was rejected) and return the JSON answer with `code == 0`.
-    pub async fn send(&self, what: &str, make: impl Fn(&str) -> Result<RequestBuilder, SendError>) -> Result<Value, SendError> {
+    pub async fn send(&self, what: &str, time: Duration, make: impl Fn(&str) -> Result<RequestBuilder, SendError>) -> Result<Value, SendError> {
         for attempt in 0..2 {
             let token = self.tenant_token().await?;
-            let resp = make(&token)?.timeout(TIMEOUT).send().await?;
+            let resp = make(&token)?.timeout(time).send().await?;
             let status = resp.status().as_u16();
             let body: Value = resp.json().await.unwrap_or(Value::Null);
             let (code, msg) = code_msg(&body);
@@ -107,7 +109,7 @@ impl Api {
     /// A JSON call; `body` is sent as JSON when given.
     pub async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, SendError> {
         let url = self.url(path);
-        self.send(path, |token| {
+        self.send(path, TIMEOUT, |token| {
             let req = self.http.request(method.clone(), &url).bearer_auth(token);
             Ok(match &body {
                 Some(b) => req.json(b),

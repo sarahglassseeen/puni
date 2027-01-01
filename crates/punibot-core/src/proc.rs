@@ -124,6 +124,17 @@ fn tell_arguments(cmd: &mut tokio::process::Command) {
     cmd.env("MSYS", format!("{had} wincmdln").trim());
 }
 
+/// Ends PUNI itself at once, whoever holds it up: `exit` would wait for others
+/// first. Windows closes all it has open, and every [`Job`] with that.
+pub fn end_self() -> ! {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0)
+}
+
 /// The folder a process stands in, read out of its memory. A virus scanner may
 /// keep that closed for the first milliseconds of its life.
 pub fn folder(pid: u32) -> Option<PathBuf> {

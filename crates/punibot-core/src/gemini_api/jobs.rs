@@ -182,3 +182,55 @@ pub fn delete(id: &str) -> Result<(), MediaError> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gemini_api::http::{Reply, Request};
+    use crate::gemini_api::{gemini, Api, Settings};
+
+    #[tokio::test]
+    async fn a_finished_video_lies_where_the_client_asked() {
+        let (state, _chat, root) = crate::ask_user::tests::state_with_chat();
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let now = chrono::Utc::now().timestamp();
+        let job = Job {
+            id: id.clone(),
+            prompt: "a fox".into(),
+            model: "veo".into(),
+            aspect: Aspect::default(),
+            status: "completed",
+            created_at: now,
+            started: Instant::now(),
+            completed_at: Some(now),
+            conversation_id: String::new(),
+            video: None,
+            data: Arc::new(Vec::new()),
+            error: None,
+            message: String::new(),
+        };
+        JOBS.lock().unwrap().insert(id.clone(), job);
+        for (host, asked, base) in [
+            // Until 0.7.2 this one was sent to its own machine.
+            ("0.0.0.0", Some("192.168.1.7:4981"), "http://192.168.1.7:4981"),
+            ("0.0.0.0", Some("my-pc:4981"), "http://my-pc:4981"),
+            ("::", Some("[fd00::7]:4981"), "http://[fd00::7]:4981"),
+            // One that names no place, and a server only this PC reaches.
+            ("0.0.0.0", None, "http://127.0.0.1:4981"),
+            ("0.0.0.0", Some("evil.example/x?"), "http://127.0.0.1:4981"),
+            ("127.0.0.1", Some("other:4981"), "http://127.0.0.1:4981"),
+            ("::1", Some("other:4981"), "http://[::1]:4981"),
+        ] {
+            let settings = Settings { enabled: true, host: host.into(), ..Settings::default() };
+            let api = Arc::new(Api { state: state.clone(), settings, limiter: Default::default(), client: Default::default() });
+            let headers = asked.iter().map(|h| ("host".to_string(), h.to_string())).collect();
+            let req = Request { method: "GET".into(), headers, ..Default::default() };
+            let Some(Reply::Full { status: 200, body, .. }) = gemini::route(&api, &req, &format!("/models/veo/operations/{id}")).await else { panic!("no operation") };
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let uri = v.pointer("/response/generateVideoResponse/generatedSamples/0/video/uri").and_then(|u| u.as_str()).unwrap();
+            assert_eq!(uri, format!("{base}/gemini/v1beta/files/{id}:download?alt=media"));
+        }
+        JOBS.lock().unwrap().remove(&id);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

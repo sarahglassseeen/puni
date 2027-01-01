@@ -7,6 +7,10 @@
 //!   from a trusted `Authentication-Results` header, `allowFrom`); only accepted
 //!   mail is fetched whole. Delivered mail is marked `\Seen` and then deleted or
 //!   moved when `postAction` says so.
+//! - A mail that is too large, or whose download has failed twice, is read only
+//!   as far as its beginning, so that it does not hold up those behind it; what
+//!   is not kept of a mail (`allowedAttachmentTypes`, `maxAttachmentSize`) is
+//!   named to the model, with the reason.
 //! - The mail of strangers stays unread for the owner, whose normal mailbox
 //!   this often is. A stranger gets the pairing code by mail (core sends it),
 //!   but no second mail while that code is good, a few strangers an hour at
@@ -14,7 +18,8 @@
 //! - Outbound: one plain-text mail per answer (progress and tool hints are
 //!   not mailed), threaded with `In-Reply-To`/`References`, attachments as
 //!   multipart/mixed. `autoReplyEnabled: false` makes the channel receive
-//!   only: replies to people who wrote in are refused.
+//!   only: nothing is mailed but what was ordered with the `message` tool, and
+//!   reports to the owner himself.
 //!
 //! The reply target is the sender's address; its `meta` holds the last
 //! mail's `message_id`, `references` and `subject`.
@@ -26,17 +31,26 @@ mod net;
 pub mod smtp;
 mod state;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop};
+use punibot_core::{goals, say, sessions};
 use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::util;
+
+/// So much of a mail that is not read whole: its words come first.
+const BEGINNING: &str = "BODY.PEEK[]<0.262144>";
+const BEGINNING_BYTES: usize = 262_144;
+/// So often a mail is asked for whole, and then so often for its beginning.
+const TRIES: u8 = 2;
+/// So many files of a mail are named.
+const NAMED_MAX: usize = 20;
 
 pub struct Factory;
 
@@ -246,13 +260,23 @@ fn reference_chain(references: &str, message_id: &str) -> Vec<String> {
     ids.split_off(skip)
 }
 
-/// The text for the agent, as nanobot words it.
-fn agent_text(sender: &str, subject: &str, date: &str, body: &str, max_body: usize, saved: &[PathBuf]) -> String {
+/// The text for the agent, as nanobot words it. `missing`: what of the mail was
+/// not read or kept, and why.
+fn agent_text(sender: &str, subject: &str, date: &str, body: &str, max_body: usize, saved: &[PathBuf], missing: &[String]) -> String {
     let body = if body.is_empty() { "(empty email body)" } else { body };
     let mut text = format!("[EMAIL-CONTEXT] Email received.\nFrom: {sender}\nSubject: {subject}\nDate: {date}\n\n{}", cap_chars(body, max_body));
     for p in saved {
         let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         text.push_str(&format!("\n[attachment: {name} — saved to {}]", p.display()));
+    }
+    for line in missing.iter().take(NAMED_MAX) {
+        text.push_str(&format!("\n[{line}]"));
+    }
+    if missing.len() > NAMED_MAX {
+        text.push_str(&format!("\n[and {} more]", missing.len() - NAMED_MAX));
+    }
+    if !missing.is_empty() {
+        text.push_str("\n[What is named here came with the mail, but you do not have it. Do not say that there was no attachment: tell the sender that you could not read it, and why. Settings of the email channel are changed by the owner of PUNI only, under Settings → Channels → Email.]");
     }
     text
 }
@@ -268,20 +292,42 @@ struct Email {
 #[derive(Default)]
 struct PollState {
     /// Which mail was handled already (delivered or skipped), also before a
-    /// restart, and who got the pairing text.
+    /// restart, what is still to be done with it, and who got the pairing text.
     book: state::Book,
     /// Mail of allowed people that failed the check of its sender. Perhaps only
     /// the settings are wrong: the next start looks at it again, this run does not.
     refused: HashSet<u32>,
-    /// Delivered, but marking `\Seen` failed: retried every poll.
-    pending_seen: BTreeSet<String>,
-    /// Waiting for their post-action (after `\Seen` succeeded).
-    deferred: BTreeSet<String>,
+    /// The thread each sender's last mail belonged to that went to PUNI.
+    threads: HashMap<String, String>,
+    /// Polls that failed, since the last one that did not.
+    failures: u32,
+    /// The credentials were refused, and no login has worked since.
+    wrong_login: bool,
+}
+
+impl PollState {
+    /// A poll has failed: how long to wait before the next one, when mail is
+    /// looked for `every` so often. `None`: there is no use in another.
+    fn after(&mut self, fail: &Fail, every: Duration) -> Option<Duration> {
+        self.failures += 1;
+        match fail {
+            // Once is not enough: a server in trouble says it of the right password too.
+            Fail::Fatal(_) => {
+                let again = std::mem::replace(&mut self.wrong_login, true);
+                (!again).then_some(Duration::from_secs(60))
+            }
+            // (Many servers shut out whoever comes too often with a login they refuse.)
+            Fail::Refused(_) => Some(Duration::from_secs((60u64 << (self.failures - 1).min(4)).min(900))),
+            Fail::Retry(_) => Some(util::backoff(self.failures).max(Duration::from_secs(5)).min(every.max(Duration::from_secs(60)))),
+        }
+    }
 }
 
 enum Fail {
-    /// Credentials refused: stop the channel.
+    /// Credentials refused: stop the channel when it happens again.
     Fatal(String),
+    /// The login was refused, but perhaps not because of the credentials.
+    Refused(String),
     Retry(String),
 }
 
@@ -289,6 +335,7 @@ impl From<imap::Error> for Fail {
     fn from(e: imap::Error) -> Self {
         match e {
             imap::Error::Auth(_) => Fail::Fatal(e.to_string()),
+            imap::Error::Refused(_) => Fail::Refused(e.to_string()),
             _ => Fail::Retry(e.to_string()),
         }
     }
@@ -311,6 +358,7 @@ impl Email {
     async fn poll(self: &Arc<Self>, st: &mut PollState) -> Result<(), Fail> {
         let s = &self.s;
         let (mut im, opened) = imap_session(s, false).await?;
+        st.wrong_login = false;
         self.ctx.set_connected(Some(s.imap_user.clone()));
         let result = self.poll_session(&mut im, opened, st).await;
         st.book.save();
@@ -334,17 +382,11 @@ impl Email {
         if st.book.open(validity, next) {
             // A mailbox never seen before, or a new UID epoch: old UIDs mean nothing now.
             st.refused.clear();
-            st.pending_seen.clear();
-            st.deferred.clear();
             st.book.save();
         }
 
-        // Retry acknowledgements that failed last time.
-        for uid in st.pending_seen.clone() {
-            if im.uid_store_flag(&uid, "\\Seen").await? {
-                st.pending_seen.remove(&uid);
-            }
-        }
+        // What the last look could not mark any more.
+        mark_read(im, &mut st.book, s.mark_seen).await?;
 
         let mut found = im.uid_search(&format!("UID {}:* UNSEEN", st.book.mark())).await;
         if matches!(found, Err(imap::Error::Server(_))) {
@@ -352,12 +394,25 @@ impl Email {
             found = im.uid_search("UNSEEN").await;
         }
         // (`*` stands for the newest mail, also when that lies below the mark.)
-        let unread: BTreeSet<u32> = found?.iter().filter_map(|u| u.parse().ok()).collect();
+        let uids = |found: Vec<String>| found.iter().filter_map(|u| u.parse().ok()).collect::<BTreeSet<u32>>();
+        let unread = uids(found?);
+        // Those that wait for their turn are answered also when the owner has read them
+        // meanwhile, but not once they are gone.
+        let waiting = st.book.waiting();
+        if !waiting.is_empty() {
+            match im.uid_search(&format!("UID {waiting} UNDELETED")).await {
+                // (It does not say: then they stay.)
+                Err(imap::Error::Server(_)) => {}
+                there => st.book.still_there(&uids(there?)),
+            }
+        }
         let mut new = st.book.new_among(&unread);
         new.retain(|n| !st.refused.contains(n));
+        // One whose download has failed waits until those behind it are read.
+        new.sort_by_key(|n| st.book.failures(*n));
 
-        let mut delivered = Vec::new();
-        let mut skipped = Vec::new();
+        let leave = s.post_action.is_some();
+        let leave_skipped = leave && !s.ignore_skipped;
         for n in new {
             let uid = n.to_string();
             let Some(head) = im.uid_fetch(&uid, "BODY.PEEK[HEADER]").await? else {
@@ -375,17 +430,14 @@ impl Email {
             if s.self_addresses.contains(&sender) || allowed && is_auto_generated(&headers) {
                 eprintln!("email: ignoring mail from {sender} (own address or automatic reply)");
                 st.book.settle(n);
-                if s.mark_seen {
-                    im.uid_store_flag(&uid, "\\Seen").await?;
-                }
-                skipped.push(uid);
+                st.book.owe_skipped(n, s.mark_seen, leave_skipped);
                 continue;
             }
             // A stranger's mail is the owner's to read: it is never marked.
             let now = chrono::Utc::now().timestamp();
             if !allowed && (expects_no_answer(&headers, &sender) || !st.book.may_write_to(&sender, now)) {
                 st.book.settle(n);
-                skipped.push(uid);
+                st.book.owe_skipped(n, false, leave_skipped);
                 continue;
             }
             if s.verify_spf || s.verify_dkim {
@@ -399,7 +451,7 @@ impl Email {
                     } else {
                         st.book.settle(n);
                     }
-                    skipped.push(uid);
+                    st.book.owe_skipped(n, false, leave_skipped);
                     continue;
                 }
             }
@@ -427,62 +479,79 @@ impl Email {
                 self.ctx.receive(me, inbound(String::new(), Vec::new(), meta)).await;
                 st.book.wrote_to(&sender, now, self.pairing_sent.load(Ordering::SeqCst));
                 st.book.settle(n);
+                st.book.owe_skipped(n, false, leave_skipped);
                 st.book.save();
-                skipped.push(uid);
                 continue;
             }
 
-            let raw = match im.uid_fetch(&uid, "BODY.PEEK[]").await? {
-                Some(raw) => raw,
-                None => match im.uid_fetch(&uid, "RFC822").await? {
-                    Some(raw) => raw,
-                    None => {
-                        st.book.look_again(n);
-                        continue;
-                    }
-                },
+            // An answer goes to one thread. A mail of another one is not read along with
+            // it: it stays in the mailbox as it is until the sender has his answer, also
+            // when PUNI is closed before. (With very many, one answer for several is
+            // better than none.)
+            let thread = thread_of(&headers).unwrap_or_else(|| uid.clone());
+            if st.threads.get(&sender) != Some(&thread) && st.book.has_room(n) && self.answers(&sender).await {
+                st.book.wait(n);
+                continue;
+            }
+
+            let (raw, cut) = match fetch_mail(im, &uid, &head, st.book.failures(n)).await {
+                Ok(Some(mail)) => mail,
+                // (Deleted meanwhile, or the server refuses to give it out.)
+                Ok(None) => {
+                    st.book.failed(n);
+                    continue;
+                }
+                Err(e) => {
+                    // The connection is of no use any more: what was read before
+                    // is marked at the next look.
+                    st.book.failed(n);
+                    return Err(e.into());
+                }
             };
             let msg = mime::parse(&raw);
             let date = msg.header("Date").unwrap_or("").trim().to_string();
             let body = mime::extract_text(&msg);
-            let saved = if s.allowed_types.is_empty() { Vec::new() } else { self.save_attachments(&msg, &uid) };
+            let (saved, mut missing) = self.save_attachments(&msg, &uid, cut.is_none());
+            let in_part = cut.is_some();
+            missing.extend(cut);
             let mut meta = meta;
             meta["uid"] = json!(uid);
             meta["date"] = json!(date);
-            let text = agent_text(&sender, &subject, &date, &body, s.max_body, &saved);
+            let text = agent_text(&sender, &subject, &date, &body, s.max_body, &saved, &missing);
             let me: Arc<dyn Channel> = self.clone();
             if !self.ctx.receive(me, inbound(text, saved, meta)).await {
                 st.book.look_again(n);
                 continue;
             }
-            // At once: what is being answered must not be answered again after a restart.
+            // At once: what is being answered must not be answered again after a restart,
+            // and is marked even when this look ends here. (One that was read only in
+            // part is never deleted or moved: the rest of it is nowhere else.)
             st.book.settle(n);
+            st.book.owe(n, s.mark_seen, leave && !in_part);
             st.book.save();
-            delivered.push(uid);
+            st.threads.insert(sender.clone(), thread);
         }
         st.book.read_up_to(next);
 
-        if s.mark_seen {
-            for uid in &delivered {
-                if !im.uid_store_flag(uid, "\\Seen").await.unwrap_or(false) {
-                    st.pending_seen.insert(uid.clone());
-                }
-            }
-        }
-        if s.post_action.is_some() {
-            st.deferred.extend(delivered);
-            if !s.ignore_skipped {
-                st.deferred.extend(skipped);
-            }
-            // Never remove a message whose \Seen is still pending.
-            let ready: Vec<String> = st.deferred.iter().filter(|u| !st.pending_seen.contains(*u)).cloned().collect();
-            for uid in ready {
-                // Not retried: MOVE/COPY may have worked even when the reply was lost.
-                st.deferred.remove(&uid);
-                self.post_action(im, &uid).await?;
+        mark_read(im, &mut st.book, s.mark_seen).await?;
+        for n in st.book.leaving() {
+            // (It may have been noted before the owner has changed the settings.)
+            let goes = if st.book.was_skipped(n) { leave_skipped } else { leave };
+            // Not retried: MOVE/COPY may have worked even when the reply was lost.
+            st.book.left(n);
+            st.book.save();
+            if goes {
+                self.post_action(im, &n.to_string()).await?;
             }
         }
         Ok(())
+    }
+
+    /// Whether PUNI is at work on an answer for this sender. (Nobody waits for the end
+    /// of a goal, which may go on for hours: that reads what comes in between.)
+    async fn answers(&self, sender: &str) -> bool {
+        let (state, session) = (&self.ctx.state, format!("{}:{sender}", self.ctx.name));
+        sessions::is_running(state, &session).await && goals::read_goal(state, &session).is_none_or(|g| g.status != "active")
     }
 
     async fn post_action(&self, im: &mut imap::Imap, uid: &str) -> Result<(), imap::Error> {
@@ -513,48 +582,124 @@ impl Email {
         Ok(())
     }
 
-    fn save_attachments(&self, msg: &mime::Part, uid: &str) -> Vec<PathBuf> {
+    /// Keeps the files the settings allow, and names the others with the reason:
+    /// whoever answers the mail must not believe that there were none. `whole`:
+    /// this is all of the mail.
+    fn save_attachments(&self, msg: &mime::Part, uid: &str, whole: bool) -> (Vec<PathBuf>, Vec<String>) {
         let s = &self.s;
         let dir = self.ctx.media_dir();
-        let mut saved = Vec::new();
+        let (mut saved, mut missing) = (Vec::new(), Vec::new());
         for part in mime::attachments(msg) {
-            if saved.len() >= s.max_attachments {
-                break;
-            }
             let ctype = part.content_type().0;
-            if !s.allowed_types.iter().any(|p| glob_match(p, &ctype)) {
+            let allowed = s.allowed_types.iter().any(|p| glob_match(p, &ctype));
+            // (The seal of a signed mail is a file only for its program.)
+            if !allowed && ctype.ends_with("-signature") {
                 continue;
             }
             let data = part.decoded();
-            if data.len() as u64 > s.max_attachment_size {
-                eprintln!("email: attachment skipped: {} bytes is over maxAttachmentSize", data.len());
-                continue;
-            }
             let name = part.filename().unwrap_or_else(|| "attachment".into());
-            match util::save_bytes(&dir, &format!("{uid}_{name}"), &data) {
-                Ok(p) => saved.push(p),
-                Err(e) => eprintln!("email: {e}"),
-            }
+            let why = if !whole {
+                "the mail was not read whole".to_string()
+            } else if s.allowed_types.is_empty() {
+                "the setting \"Allowed attachment types\" (allowedAttachmentTypes) names no types, so no attachments are kept".into()
+            } else if !allowed {
+                "its type is not among the \"Allowed attachment types\" (allowedAttachmentTypes)".into()
+            } else if data.len() as u64 > s.max_attachment_size {
+                format!("the setting \"Max attachment size\" (maxAttachmentSize) allows {}", util::size_text(s.max_attachment_size))
+            } else if saved.len() >= s.max_attachments {
+                format!("the setting \"Max attachments per email\" (maxAttachmentsPerEmail) allows {}", s.max_attachments)
+            } else {
+                match util::save_bytes(&dir, &format!("{uid}_{name}"), &data) {
+                    Ok(p) => {
+                        saved.push(p);
+                        continue;
+                    }
+                    Err(e) => e,
+                }
+            };
+            let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+            let size = if whole { format!(", {}", util::size_text(data.len() as u64)) } else { String::new() };
+            missing.push(format!("attachment: {name} ({ctype}{size}) — not kept: {why}"));
         }
-        saved
+        (saved, missing)
     }
 
-    fn attachment(&self, path: &Path, used: usize) -> Result<mime::Attachment, String> {
+    /// Reads a file to send along. The error says why it stays behind: in a word
+    /// for whoever gets the mail, and in full for whoever sent it.
+    fn attachment(&self, path: &Path, used: usize) -> Result<mime::Attachment, (&'static str, String)> {
+        let s = &self.s;
+        let unread = |e: std::io::Error| ("not sent", format!("cannot be read: {e}"));
+        if used >= s.max_attachments {
+            return Err(("too many attachments", format!("the setting maxAttachmentsPerEmail of the email channel allows {}", s.max_attachments)));
+        }
+        let meta = std::fs::metadata(path).map_err(unread)?;
+        if !meta.is_file() {
+            return Err(("not sent", "it is not a file".into()));
+        }
+        if s.max_attachment_size == 0 || meta.len() > s.max_attachment_size {
+            let (size, most) = (util::size_text(meta.len()), util::size_text(s.max_attachment_size));
+            return Err(("too large", format!("it has {size}, and the setting maxAttachmentSize of the email channel allows {most}")));
+        }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "attachment".into());
-        if used >= self.s.max_attachments {
-            return Err(format!("[attachment: {name} - too many attachments]"));
-        }
-        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file()).ok_or_else(|| format!("[attachment: {name} - send failed]"))?;
-        if self.s.max_attachment_size == 0 || meta.len() > self.s.max_attachment_size {
-            return Err(format!("[attachment: {name} - too large]"));
-        }
-        let data = std::fs::read(path).map_err(|_| format!("[attachment: {name} - send failed]"))?;
+        let data = std::fs::read(path).map_err(unread)?;
         Ok(mime::Attachment { name, mime: util::mime_for(path).to_string(), data })
     }
 }
 
+/// What a mail belongs to: the first mail of its thread, by the ids it names.
+fn thread_of(headers: &mime::Part) -> Option<String> {
+    let first = |name: &str| headers.header(name).and_then(|h| h.split_whitespace().find(|s| s.starts_with('<') && s.ends_with('>'))).map(str::to_string);
+    first("References").or_else(|| first("In-Reply-To")).or_else(|| first("Message-ID"))
+}
+
+/// Marks as read what was dealt with. A mail the server refuses to mark is tried
+/// again at the next look. `wanted`: the settings still say so.
+async fn mark_read(im: &mut imap::Imap, book: &mut state::Book, wanted: bool) -> Result<(), imap::Error> {
+    for n in book.unmarked() {
+        if !wanted || im.uid_store_flag(&n.to_string(), "\\Seen").await? {
+            book.marked(n);
+        }
+    }
+    Ok(())
+}
+
+/// The mail with this UID, or as much of it as can be had, and why that is not
+/// all of it. One that is too large, or whose download has `failed` twice, is
+/// asked only for its beginning, which is all of a small one; when that fails as
+/// well, the `head` has to do, which is here already. `None`: the server has none
+/// for us.
+async fn fetch_mail(im: &mut imap::Imap, uid: &str, head: &[u8], failed: u8) -> Result<Option<(Vec<u8>, Option<String>)>, imap::Error> {
+    if failed >= 2 * TRIES {
+        return Ok(Some((head.to_vec(), Some("this mail could not be downloaded, in several tries: its text and its attachments are missing".into()))));
+    }
+    let size = im.uid_size(uid).await?;
+    let why = match size {
+        Some(n) if n > imap::MAX_LITERAL as u64 => format!("this mail is too large to be read: it has {}, and PUNI reads at most {}", util::size_text(n), util::size_text(imap::MAX_LITERAL as u64)),
+        _ if failed >= TRIES => format!("the download of this mail{} has failed {failed} times", size.map(|n| format!(" ({})", util::size_text(n))).unwrap_or_default()),
+        _ => {
+            let raw = match im.uid_fetch(uid, "BODY.PEEK[]").await? {
+                Some(raw) => Some(raw),
+                None => im.uid_fetch(uid, "RFC822").await?,
+            };
+            return Ok(raw.map(|raw| (raw, None)));
+        }
+    };
+    let raw = match im.uid_fetch(uid, BEGINNING).await? {
+        // (Less than was asked for, and the server speaks of no more: that is the end.)
+        Some(raw) if (head.len()..BEGINNING_BYTES).contains(&raw.len()) && size.is_none_or(|n| n <= BEGINNING_BYTES as u64) => return Ok(Some((raw, None))),
+        Some(raw) => raw,
+        None => head.to_vec(),
+    };
+    Ok(Some((raw, Some(format!("{why}; only its beginning was read, and none of its attachments was kept. The sender can send them in smaller mails, or as a link")))))
+}
+
 #[async_trait]
 impl Channel for Email {
+    /// `Lan <lan@x.com>` is the chat of that address.
+    async fn chat_of(&self, to: &str, _buttons: bool) -> Option<String> {
+        Some(normalize_address(to)).filter(|a| !a.is_empty())
+    }
+
     async fn run(self: Arc<Self>, mut stop: Stop) -> Result<(), String> {
         let s = &self.s;
         if !s.verify_spf && !s.verify_dkim {
@@ -562,7 +707,6 @@ impl Channel for Email {
         }
         let mailbox = format!("{}@{}/{}", s.imap_user.to_lowercase(), s.imap_host.to_lowercase(), s.mailbox);
         let mut st = PollState { book: state::Book::load(state::path(), &mailbox), ..Default::default() };
-        let mut failures = 0;
         loop {
             let result = tokio::select! {
                 r = self.poll(&mut st) => r,
@@ -570,15 +714,16 @@ impl Channel for Email {
             };
             let wait = match result {
                 Ok(()) => {
-                    failures = 0;
+                    st.failures = 0;
                     s.poll
                 }
-                Err(Fail::Fatal(e)) => return Err(e),
-                Err(Fail::Retry(e)) => {
+                Err(fail) => {
+                    let wait = st.after(&fail, s.poll);
+                    let (Fail::Fatal(e) | Fail::Refused(e) | Fail::Retry(e)) = fail;
+                    let Some(wait) = wait else { return Err(e) };
                     eprintln!("email: {e}");
                     self.ctx.set_reconnecting(&e);
-                    failures += 1;
-                    util::backoff(failures).max(Duration::from_secs(5)).min(s.poll.max(Duration::from_secs(60)))
+                    wait
                 }
             };
             if !stop.sleep(wait).await {
@@ -598,17 +743,23 @@ impl Channel for Email {
         }
         let t = &msg.target;
         let in_reply_to = t.meta_str("message_id").map(str::to_string);
-        let is_reply = in_reply_to.is_some() || t.meta_str("subject").is_some();
-        if is_reply && !s.auto_reply && !msg.proactive {
-            return Err(SendError::fatal("Email autoReplyEnabled is false: replies are not sent"));
+        // (Also what a job, a trigger or another chat has PUNI say there, and to
+        // people whose mail had no subject or who never wrote.)
+        if !s.auto_reply && !msg.ordered {
+            return Err(SendError::fatal(say!("\"Auto reply enabled\" is off in the settings of the channel", "mục \"Auto reply enabled\" đang tắt trong cài đặt của kênh")));
         }
 
+        let mut parts = util::Parts::new();
         let mut attachments = Vec::new();
         let mut notes = Vec::new();
         for p in &msg.media {
             match self.attachment(p, attachments.len()) {
                 Ok(a) => attachments.push(a),
-                Err(note) => notes.push(note),
+                Err((note, why)) => {
+                    let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                    notes.push(format!("[attachment: {name} - {note}]"));
+                    parts.leave_out(p, why);
+                }
             }
         }
         let mut body = msg.text.trim_end().to_string();
@@ -616,6 +767,9 @@ impl Channel for Email {
             body.push_str(&format!("\n{}", row.iter().map(|b| format!("[{b}]")).collect::<Vec<_>>().join(" ")));
         }
         if !notes.is_empty() {
+            if body.trim().is_empty() && attachments.is_empty() {
+                return parts.end();
+            }
             body = if body.trim().is_empty() { notes.join("\n") } else { format!("{body}\n\n{}", notes.join("\n")) };
         }
 
@@ -646,8 +800,11 @@ impl Channel for Email {
         }
         result.map_err(|e| match e {
             smtp::Error::Temp(m) => SendError::retry(format!("email to {to}: {m}")),
+            smtp::Error::Unknown(_) => util::unknown(&say!("The mail server", "Máy chủ gửi thư")),
             e => SendError::fatal(format!("email to {to}: {e}")),
-        })
+        })?;
+        parts.brought();
+        parts.end()
     }
 }
 
@@ -698,6 +855,212 @@ impl ChannelFactory for Factory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// The line breaks in the middle of the answer.
+    const BREAKS: &str = "";
+
+    /// A mailbox with the unread mails 10 and 11 of one thread, and the commands it got. What a
+    /// command that begins so gets instead of its answer, once each: `faults`.
+    async fn mailbox(mut faults: Vec<(&'static str, &'static str)>) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                let _ = w.write_all(b"* OK ready\r\n").await;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let (tag, cmd) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                    let looks = {
+                        let mut log = log.lock().unwrap();
+                        log.push(cmd.to_string());
+                        log.iter().filter(|c| c.starts_with("SELECT")).count()
+                    };
+                    let uid = cmd.split(' ').nth(2).unwrap_or("");
+                    let mail = format!("From: a@x.example\r\nSubject: hi\r\nMessage-ID: <{uid}@x.example>\r\nReferences: <1@x.example>\r\n\r\nHello {uid}\r\n");
+                    let fault = faults.iter().position(|(c, _)| cmd.starts_with(c)).map(|i| faults.remove(i).1);
+                    let reply = if fault == Some(BREAKS) {
+                        let _ = w.write_all(format!("* 1 FETCH (UID {uid} BODY[] {{50000}}\r\nFrom: a@x").as_bytes()).await;
+                        break;
+                    } else if let Some(says) = fault {
+                        format!("{tag} {says}\r\n")
+                    } else if cmd.starts_with("SELECT") {
+                        // (Both came just when the channel was switched on.)
+                        let next = if looks == 1 { 10 } else { 12 };
+                        format!("* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT {next}] ok\r\n{tag} OK done\r\n")
+                    } else if cmd.starts_with("UID SEARCH") {
+                        format!("* SEARCH 10 11\r\n{tag} OK done\r\n")
+                    } else if cmd == "UID FETCH 12 (RFC822.SIZE)" {
+                        format!("* 1 FETCH (UID 12 RFC822.SIZE 9000000)\r\n{tag} OK done\r\n")
+                    } else if cmd.starts_with("UID FETCH 13 ") {
+                        format!("{tag} NO not now\r\n")
+                    } else if cmd.starts_with("UID FETCH") {
+                        format!("* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n{mail})\r\n{tag} OK done\r\n", mail.len())
+                    } else {
+                        format!("{tag} OK done\r\n")
+                    };
+                    if w.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, asked)
+    }
+
+    /// The channel that reads this mailbox, and the folder of the test.
+    fn reader(port: u16) -> (Arc<Email>, PathBuf) {
+        let root = std::env::temp_dir().join(format!("punibot-email-slow-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        let mut cfg = punibot_core::config::Config::default();
+        cfg.agents.defaults.workspace = root.join("workspace").to_string_lossy().to_string();
+        let app = punibot_core::state::AppState::new(cfg.clone(), punibot_core::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let section = json!({
+            "consentGranted": true, "imapHost": "127.0.0.1", "imapPort": port, "imapUsername": "me@x.example", "imapPassword": "pw", "imapUseSsl": false,
+            "smtpHost": "127.0.0.1", "smtpPort": port, "smtpUsername": "me@x.example", "smtpPassword": "pw", "autoReplyEnabled": false,
+            "verifyDkim": false, "verifySpf": false, "allowFrom": ["a@x.example"],
+        });
+        let ctx = ChannelContext::new(app, "email", section.as_object().unwrap().clone(), &cfg);
+        let s = Settings::load(&ctx).unwrap();
+        (Arc::new(Email { ctx, s, pairing_sent: AtomicBool::new(false) }), root)
+    }
+
+    /// PUNI starts: what it knows of the mailbox stands in the file.
+    fn start(root: &Path) -> PollState {
+        PollState { book: state::Book::load(root.join("box.json"), "m"), ..Default::default() }
+    }
+
+    /// A mail whose download fails goes behind the others, and after two tries
+    /// only its beginning is asked for, also when PUNI was started anew meanwhile.
+    #[tokio::test]
+    async fn a_mail_that_does_not_come_holds_up_no_other() {
+        let (port, asked) = mailbox(vec![("UID FETCH 10 (BODY.PEEK[])", BREAKS); 2]).await;
+        let (me, root) = reader(port);
+        let start = || start(&root);
+        let fetched = |uid: u32, item: &str| asked.lock().unwrap().iter().filter(|c| **c == format!("UID FETCH {uid} ({item})")).count();
+
+        assert!(matches!(me.poll(&mut start()).await, Err(Fail::Retry(_))));
+        assert_eq!((fetched(10, "BODY.PEEK[]"), fetched(11, "BODY.PEEK[]")), (1, 0));
+        let mut st = start();
+        assert!(matches!(me.poll(&mut st).await, Err(Fail::Retry(_))));
+        assert_eq!((fetched(10, "BODY.PEEK[]"), fetched(11, "BODY.PEEK[]")), (2, 1), "11 first");
+        for _ in 0..2 {
+            assert!(me.poll(&mut st).await.is_ok());
+            assert_eq!((fetched(10, "BODY.PEEK[]"), fetched(11, "BODY.PEEK[]"), fetched(10, BEGINNING)), (2, 1, 1));
+        }
+        for uid in [10, 11] {
+            assert!(asked.lock().unwrap().contains(&format!("UID STORE {uid} +FLAGS (\\Seen)")), "{uid} is marked");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The line breaks at the mail behind one that was delivered: that one is
+    /// marked and moved at the next look, once, also after a restart.
+    #[tokio::test]
+    async fn what_was_delivered_is_marked_although_the_look_broke_off() {
+        let (port, asked) = mailbox(vec![("UID FETCH 11 (BODY.PEEK[HEADER])", BREAKS)]).await;
+        let (me, root) = reader(port);
+        let mut me = Arc::into_inner(me).unwrap();
+        me.s.post_action = Some(PostAction::Move);
+        me.s.move_mailbox = "Done".into();
+        let me = Arc::new(me);
+        let to_10 = || asked.lock().unwrap().iter().filter(|c| !c.contains("FETCH") && c.contains(" 10 ")).cloned().collect::<Vec<_>>();
+
+        assert!(matches!(me.poll(&mut start(&root)).await, Err(Fail::Retry(_))));
+        assert!(to_10().is_empty(), "the line is gone");
+        let mut st = start(&root);
+        for _ in 0..2 {
+            assert!(me.poll(&mut st).await.is_ok());
+            assert_eq!(to_10(), ["UID STORE 10 +FLAGS (\\Seen)", "UID COPY 10 \"Done\"", "UID STORE 10 +FLAGS (\\Deleted)"]);
+        }
+        let log = asked.lock().unwrap().clone();
+        assert_eq!(log.iter().filter(|c| *c == "UID FETCH 10 (BODY.PEEK[])").count(), 1, "it is not read again: {log:?}");
+        assert!(log.iter().any(|c| c == "UID COPY 11 \"Done\""), "{log:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The look breaks off behind a mail that was skipped, and the owner changes the
+    /// settings meanwhile: what they say now is what happens to it.
+    #[tokio::test]
+    async fn a_skipped_mail_goes_only_when_the_settings_still_say_so() {
+        let (seen, moved) = ("UID STORE 10 +FLAGS (\\Seen)", ["UID COPY 10 \"Done\"", "UID STORE 10 +FLAGS (\\Deleted)"]);
+        for (stays, mark, expected) in [(false, true, vec![seen, moved[0], moved[1]]), (true, true, vec![seen]), (false, false, moved.to_vec()), (true, false, vec![])] {
+            let (port, asked) = mailbox(vec![("UID FETCH 11 (BODY.PEEK[HEADER])", BREAKS)]).await;
+            let (me, root) = reader(port);
+            let mut me = Arc::into_inner(me).unwrap();
+            me.s.post_action = Some(PostAction::Move);
+            me.s.move_mailbox = "Done".into();
+            me.s.ignore_skipped = false;
+            // Whoever writes from the channel's own address is skipped.
+            me.s.self_addresses.insert("a@x.example".into());
+            let me = Arc::new(me);
+            assert!(matches!(me.poll(&mut start(&root)).await, Err(Fail::Retry(_))));
+
+            let mut me = Arc::into_inner(me).unwrap();
+            me.s.ignore_skipped = stays;
+            me.s.mark_seen = mark;
+            assert!(Arc::new(me).poll(&mut start(&root)).await.is_ok());
+            let to_10: Vec<String> = asked.lock().unwrap().iter().filter(|c| !c.contains("FETCH") && c.contains(" 10 ")).cloned().collect();
+            assert_eq!(to_10, expected, "stays: {stays}, mark: {mark}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// Gmail with too many programs in the mailbox is asked again soon, one that
+    /// does not say why seldom, and only a wrong password that is refused twice
+    /// ends the channel.
+    #[tokio::test]
+    async fn a_refused_login_is_no_wrong_password() {
+        let wrong = "NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)";
+        // What the server says to each login, and after how many seconds the next one comes.
+        let logins = [
+            ("NO [ALERT] Too many simultaneous connections. (Failure)", Some(5)),
+            ("NO LOGIN failed.", Some(120)),
+            ("NO LOGIN failed.", Some(240)),
+            (wrong, Some(60)),
+            // (Then the password was right after all.)
+            ("OK logged in", Some(0)),
+            (wrong, Some(60)),
+            ("NO [UNAVAILABLE] Temporary System Error", Some(60)),
+            (wrong, None),
+        ];
+        let (port, _) = mailbox(logins.iter().map(|(says, _)| ("LOGIN", *says)).collect()).await;
+        let (me, root) = reader(port);
+        let mut st = start(&root);
+        for (says, wait) in logins {
+            let next = match me.poll(&mut st).await {
+                Ok(()) => Some(Duration::ZERO),
+                Err(fail) => st.after(&fail, Duration::from_secs(30)),
+            };
+            assert_eq!(next, wait.map(Duration::from_secs), "{says}");
+        }
+        // However long it goes on, somebody looks again within a quarter of an hour.
+        let mut st = PollState { failures: 40, ..Default::default() };
+        assert_eq!(st.after(&Fail::Refused("no".into()), Duration::from_secs(30)), Some(Duration::from_secs(900)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The beginning of a small mail is all of it, and so are its attachments.
+    #[tokio::test]
+    async fn a_small_mail_is_whole_after_failed_downloads() {
+        let (port, _) = mailbox(Vec::new()).await;
+        let mut im = imap::Imap::connect("127.0.0.1", port, false).await.unwrap();
+        let head = b"From: a@x.example\r\n\r\n";
+        // 12: the server says that there is more. 13: it gives out nothing at all.
+        for (uid, whole, there) in [("10", true, "Hello 10"), ("12", false, "Hello 12"), ("13", false, "From: a@x.example")] {
+            let (raw, cut) = fetch_mail(&mut im, uid, head, TRIES).await.unwrap().unwrap();
+            assert!(cut.is_none() == whole && String::from_utf8_lossy(&raw).contains(there), "{uid}: {cut:?}");
+            if let Some(why) = cut {
+                assert!(why.contains("has failed 2 times"), "{why}");
+            }
+        }
+        // Only the head was read.
+        assert!(fetch_mail(&mut im, "10", head, 2 * TRIES).await.unwrap().unwrap().1.is_some());
+    }
 
     #[test]
     fn helpers() {
@@ -709,8 +1072,12 @@ mod tests {
         assert_eq!(cap_chars("héllo", 2), "hé");
         assert_eq!(reference_chain("<a@x> junk <b@x>", "<c@x>"), ["<a@x>", "<b@x>", "<c@x>"]);
         assert_eq!(reference_chain("<a@x>", "<a@x>"), ["<a@x>"]);
-        let t = agent_text("a@x", "Hi", "today", "", 100, &[]);
-        assert!(t.starts_with("[EMAIL-CONTEXT] Email received.\nFrom: a@x\nSubject: Hi\nDate: today\n\n(empty email"));
+        let t = agent_text("a@x", "Hi", "today", "", 100, &[], &[]);
+        assert!(t.starts_with("[EMAIL-CONTEXT] Email received.\nFrom: a@x\nSubject: Hi\nDate: today\n\n(empty email") && t.ends_with(')'), "{t}");
+        // Files nobody kept are named, but not hundreds of them.
+        let missing: Vec<String> = (0..25).map(|n| format!("attachment: {n}.pdf")).collect();
+        let t = agent_text("a@x", "Hi", "today", "Hi", 100, &[], &missing);
+        assert!(t.contains("\n[attachment: 19.pdf]\n[and 5 more]\n[What is named here") && !t.contains("20.pdf"), "{t}");
     }
 
     #[test]

@@ -13,18 +13,19 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, watch};
 
+use crate::channels::{company, Company};
 use crate::config::{Config, ResolvedModelRuntime};
 use crate::context::{self, Archive, Compact, Keep, Live, Meter};
 use crate::db::StoredMessage;
 use crate::goals::{self, Goal};
 use crate::model_limits;
-use crate::prompt::note;
+use crate::prompt::{note, Memory};
 use crate::rules::proof::{self, ended_well, goes_on_in, Proofs, Question};
 use crate::providers::{ErrorKind, LlmResponse, LlmUsage, ProviderError, StreamChunk};
-use crate::runner::{call_with_recovery, model_chain_for};
+use crate::runner::{call_for_turn, model_chain_for, Begins};
 use crate::state::{ActiveTurn, AppState, WorkspaceScope};
 use crate::subagents::{Brief, Spawn};
 use crate::tools::{format_tool_hint, tool_definitions_for_scope, ToolExecutionResult};
@@ -97,6 +98,9 @@ pub struct TurnInput {
     /// Given with `/goal` while a turn ran ([`register`] says so): the user
     /// wants it recorded as a goal, and the text no longer shows it.
     pub starts_goal: bool,
+    /// From another chat: what comes back for something this one has written
+    /// there in a turn that may ask the user, or the word that nothing does.
+    pub comes_back: bool,
 }
 
 impl TurnInput {
@@ -113,6 +117,7 @@ impl TurnInput {
             ended: None,
             began_ms: 0,
             starts_goal: false,
+            comes_back: false,
         }
     }
 
@@ -129,6 +134,7 @@ impl TurnInput {
             ended: None,
             began_ms: 0,
             starts_goal: false,
+            comes_back: false,
         }
     }
 
@@ -289,7 +295,8 @@ fn take_waited(chat_id: &str) -> Duration {
 
 /// Takes a message of the user back before the running turn has read it
 /// (to change it, or not to send it at all). `None` when the turn read it
-/// already.
+/// already. Everybody who shows the chat hears of it: the window and each phone
+/// have a card of their own for what waits.
 pub fn unqueue(state: &AppState, chat_id: &str, input_id: &str) -> Option<TurnInput> {
     let mut pending = state.pending.lock().unwrap();
     let queue = pending.get_mut(chat_id)?;
@@ -298,7 +305,23 @@ pub fn unqueue(state: &AppState, chat_id: &str, input_id: &str) -> Option<TurnIn
     if queue.is_empty() {
         pending.remove(chat_id);
     }
+    drop(pending);
+    no_longer_waits(state, chat_id, input_id);
     Some(input)
+}
+
+/// Tells every screen that no turn will read this message: its card goes.
+fn no_longer_waits(state: &AppState, chat_id: &str, input_id: &str) {
+    let payload = json!({ "event": "input_unqueued", "chat_id": chat_id, "input_id": input_id });
+    let _ = state.events.send(crate::events::BusEvent { chat_id: Some(chat_id.to_string()), payload });
+}
+
+/// The conversation is over, and what waited in it goes with it.
+pub(crate) fn drop_queue(state: &AppState, chat_id: &str) {
+    let waited = state.pending.lock().unwrap().remove(chat_id).unwrap_or_default();
+    for input in waited.iter().filter(|i| i.origin == InputOrigin::User) {
+        no_longer_waits(state, chat_id, &input.input_id);
+    }
 }
 
 fn take_pending(state: &AppState, chat_id: &str) -> Vec<TurnInput> {
@@ -322,6 +345,7 @@ pub struct LeftCheck {
     id: String,
     command: String,
     cwd: PathBuf,
+    began: SystemTime,
     files: Vec<PathBuf>,
 }
 
@@ -403,6 +427,48 @@ impl Emitter {
             }
         }
         self.state.send_to_chat(&self.chat_id, &event).await;
+        if persist {
+            self.tell_unsaved().await;
+        }
+    }
+
+    /// The database takes nothing at the moment (the drive is full): said once in
+    /// each chat until it does again. The chat goes on from memory meanwhile.
+    async fn tell_unsaved(&self) {
+        // PUNI's own sessions and temporary chats are nothing to be kept.
+        if self.temporary || self.session_key.starts_with("system:") {
+            return;
+        }
+        let trouble = self.state.db.lock().unwrap().trouble_of(&self.session_key);
+        let Some((why, first)) = trouble else { return };
+        if first {
+            keep_saving(&self.state);
+        }
+        let folder = crate::config::data_dir();
+        let drive = folder.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+        if !crate::rules::in_app(&self.session_key) {
+            // Whoever writes in a chat channel may be a customer: the owner hears of
+            // it in a chat of the app. (Nobody waits for that: a scheduled run may be
+            // at work there, and here somebody waits for an answer.)
+            let channel = self.session_key.split(':').next().unwrap_or_default();
+            let text = say!(
+                "What is said in the chats of your channels ({channel}) could not be saved ({why}). PUNI goes on answering there: it keeps everything in memory and saves it as soon as that works again. Mostly the drive is full: free some space on {drive} before you quit PUNI, or what was said since then is lost.",
+                "Chưa lưu được các cuộc trò chuyện trên kênh chat ({channel}): {why}. PUNI vẫn trả lời ở đó, giữ mọi thứ trong bộ nhớ và tự lưu ngay khi ghi lại được. Thường là do ổ đĩa đầy: hãy dọn bớt chỗ trên ổ {drive} trước khi thoát PUNI, nếu không phần nói từ lúc đó sẽ mất."
+            );
+            let state = self.state.clone();
+            tokio::spawn(async move { crate::automation::tell_owner(&state, &text, "unsaved").await });
+            return;
+        }
+        let text = say!(
+            "This chat could not be saved ({why}). You can go on: PUNI keeps it in memory and saves it as soon as that works again. Mostly the drive is full: free some space on {drive} before you quit PUNI, or what was said since then is lost.",
+            "Chưa lưu được cuộc trò chuyện này ({why}). Bạn cứ trò chuyện tiếp: PUNI giữ trong bộ nhớ và tự lưu ngay khi ghi lại được. Thường là do ổ đĩa đầy: hãy dọn bớt chỗ trên ổ {drive} trước khi thoát PUNI, nếu không phần nói từ lúc đó sẽ mất."
+        );
+        let (seq, at) = (self.seq.fetch_add(1, Ordering::SeqCst) + 1, now_ms());
+        let event = json!({ "event": "message", "kind": "notice", "turn_phase": "activity", "text": text, "chat_id": self.chat_id, "turn_id": self.turn_id, "turn_seq": seq, "created_at_ms": at });
+        if self.record {
+            let _ = self.state.db.lock().unwrap().append_thread_event(&self.session_key, Some(&self.turn_id), seq, &event, at);
+        }
+        self.state.send_to_chat(&self.chat_id, &event).await;
     }
 
     async fn notice(&self, text: &str) {
@@ -438,6 +504,7 @@ impl Emitter {
             }
         } else {
             let _ = self.state.db.lock().unwrap().append_message(&self.session_key, &msg);
+            self.tell_unsaved().await;
         }
     }
 
@@ -452,6 +519,24 @@ impl Emitter {
             let _ = self.state.db.lock().unwrap().note_behind(&self.session_key, text);
         }
     }
+}
+
+/// Tries now and then to write down what waits for the database, also when
+/// nobody says anything any more.
+fn keep_saving(state: &Arc<AppState>) {
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let Some(state) = state.upgrade() else { return };
+            let saved = state.db.lock().unwrap().save_again();
+            if saved {
+                // A chat that began meanwhile stands in the list from now on.
+                state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
+                return;
+            }
+        }
+    });
 }
 
 fn now_ms() -> i64 {
@@ -492,9 +577,37 @@ async fn emit_pieces(em: &Emitter, stream_id: &str, pieces: Vec<crate::mood::Pie
     }
 }
 
+/// Which signs of a reply do something: those the model was asked for. `[wait]`
+/// and `[bye]` answer a spoken message (`tts::voice_note`), `[speak]` belongs to
+/// the chats of the app where answers can be heard (`tts::voice_prompt`). A
+/// typed message or a chat channel must not open the microphone.
+#[derive(Clone, Copy, Default)]
+struct Signs {
+    spoken: bool,
+    heard: bool,
+}
+
+impl Signs {
+    fn count(self, cue: &crate::mood::Cue) -> bool {
+        use crate::mood::Cue;
+        match cue {
+            Cue::Mood { .. } => true,
+            Cue::Wait | Cue::Bye => self.spoken,
+            Cue::Speak => self.heard,
+        }
+    }
+
+    /// The reply may be this sign and nothing else.
+    fn is_answer(self, cue: &crate::mood::Cue) -> bool {
+        use crate::mood::Cue;
+        matches!(cue, Cue::Wait | Cue::Bye) && self.count(cue)
+    }
+}
+
 /// What of a reply is on the screen while it arrives.
 #[derive(Default)]
 struct OnScreen {
+    signs: Signs,
     text: String,
     /// The thoughts of the try that runs.
     thoughts: String,
@@ -507,6 +620,9 @@ struct OnScreen {
 impl OnScreen {
     async fn show(&mut self, em: &Emitter, stream_id: &str, pieces: Vec<crate::mood::Piece>) {
         for p in pieces {
+            if matches!(&p, crate::mood::Piece::Cue(c) if !self.signs.count(c)) {
+                continue;
+            }
             if let crate::mood::Piece::Text(t) = &p {
                 if let Some(new) = &mut self.anew {
                     new.push_str(t);
@@ -682,6 +798,25 @@ fn owner_says(session_key: &str, words: &str) {
     all.insert(session_key.to_string(), words.to_string());
 }
 
+/// Chats that wrote to another one last in a turn that may ask the user.
+static ASKING: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether the user is asked about what comes back for a message of this chat to
+/// another one: when he is in the turn that sends it. (A scheduled job may write
+/// to another chat as well, and nobody is there when it goes on.)
+pub(crate) fn asks_on(session_key: &str) -> bool {
+    ASKING.lock().unwrap_or_else(|p| p.into_inner()).contains(session_key)
+}
+
+fn set_asking(session_key: &str, asks: bool) {
+    let mut all = ASKING.lock().unwrap_or_else(|p| p.into_inner());
+    if asks {
+        all.insert(session_key.to_string());
+    } else {
+        all.remove(session_key);
+    }
+}
+
 /// Work nobody has just asked for.
 fn is_scheduled(origin: InputOrigin) -> bool {
     matches!(origin, InputOrigin::Cron | InputOrigin::Trigger | InputOrigin::Heartbeat)
@@ -771,6 +906,9 @@ struct Turn {
     unfinished: Option<Unfinished>,
     /// The conversation says already where this turn was stopped.
     stop_told: bool,
+    /// False from the moment the agent calls its goal complete until that was
+    /// looked at ([`goals::judge`]).
+    reviewed: bool,
     /// Tools not offered with every request: found with `tool_search`, called
     /// by name or through `call_tool` (`tools::offer`).
     deferred: Vec<Value>,
@@ -832,6 +970,12 @@ impl Turn {
         prompt + if model_limits::refused(&self.chain[at]).contains("tools") { 0 } else { tools }
     }
 
+    /// The signs that count in its replies.
+    fn signs(&self) -> Signs {
+        let local = self.brief.is_none() && self.req.session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
+        Signs { spoken: local && self.spoken, heard: local && crate::tts::can_speak(&self.cfg.tts) }
+    }
+
     fn size(&self) -> usize {
         self.size_for(0)
     }
@@ -854,14 +998,10 @@ impl Turn {
         !self.req.temporary || self.brief.is_some()
     }
 
-    /// A scheduled run: nobody watches it, and it may end with nothing to tell.
+    /// A scheduled run, or the look at what there may be to do now and then:
+    /// nobody watches it, and it may end with nothing to tell.
     fn unattended(&self) -> bool {
-        self.brief.is_none() && !self.joined && self.req.input.as_ref().is_some_and(|i| i.origin == InputOrigin::Cron)
-    }
-
-    /// ... also the look at what there may be to do now and then.
-    fn may_say_nothing(&self) -> bool {
-        self.unattended() || self.brief.is_none() && !self.joined && self.req.input.as_ref().is_some_and(|i| i.origin == InputOrigin::Heartbeat)
+        self.brief.is_none() && !self.joined && self.req.input.as_ref().is_some_and(|i| matches!(i.origin, InputOrigin::Cron | InputOrigin::Heartbeat))
     }
 
     /// Who a usage row belongs to.
@@ -943,6 +1083,10 @@ impl Turn {
             self.away = false;
             self.spoken = input.spoken;
             self.can_ask = self.req.session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
+        } else if input.comes_back && !self.req.input.as_ref().is_some_and(|i| is_scheduled(i.origin)) {
+            // It goes on with the user's own work, as the report of a command
+            // does: whoever allowed the message has not allowed what follows.
+            self.can_ask = self.req.session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
         }
         self.waiting.extend(input.ended.clone());
         self.hear(input);
@@ -989,7 +1133,7 @@ impl Turn {
         if input.spoken {
             added.push(crate::tts::voice_note(&self.cfg.tts));
         }
-        if !self.req.temporary && self.brief.is_none() {
+        if !self.req.temporary && self.brief.is_none() && company(&self.state, &self.cfg, &self.req.session_key) != Company::Group {
             added.extend(crate::memory::vault::recall_note(Path::new(&self.cfg.agents.defaults.workspace), &input.text));
         }
         let unseen = crate::db::Unseen { added: added.join("\n\n"), pictures: context::picture_marks(&input.attachments), ..Default::default() };
@@ -1162,12 +1306,19 @@ impl Turn {
     /// whole turn with it; and how it ends is reported.
     async fn running_check(&self, behind: &Behind, changes: u32) -> Option<LeftCheck> {
         let project = Path::new(&self.req.scope.project_path);
-        for (id, (command, cwd, before)) in &behind.0 {
+        for (id, (command, cwd, before, began)) in &behind.0 {
             if *before == changes && crate::workspaces::path_is_within(project, cwd) && crate::coding::verify::is_check_command(command) && self.state.exec_sessions.works(id).await {
-                return Some(LeftCheck { id: id.clone(), command: command.clone(), cwd: cwd.clone(), files: Vec::new() });
+                return Some(LeftCheck { id: id.clone(), command: command.clone(), cwd: cwd.clone(), began: *began, files: Vec::new() });
             }
         }
         None
+    }
+
+    /// 1 when a helper has changed files this turn does not know of yet: the one
+    /// `report` is about, or any that is done. They count as changed from here on
+    /// (`file_changes`), so a check begun before has not seen them.
+    async fn helper_changes(&self, report: Option<&str>) -> u32 {
+        self.state.subagents.changed_files(&self.req.session_key, report).await as u32
     }
 
     /// What the model has to know about plan mode now and the conversation does
@@ -1491,8 +1642,8 @@ impl Turn {
 
     /// Asks the model, shortening the conversation when it turns out to be too
     /// long. `closing`: no more tools, only an answer. `quiet`: nothing of the
-    /// reply is shown while it arrives.
-    async fn ask(&mut self, closing: bool, quiet: bool) -> Result<Reply, ProviderError> {
+    /// reply is shown while it arrives. `files`: the user has just sent some.
+    async fn ask(&mut self, closing: bool, quiet: bool, files: bool) -> Result<Reply, ProviderError> {
         let request_id = uuid::Uuid::new_v4().simple().to_string();
         self.em
             .emit(
@@ -1506,7 +1657,7 @@ impl Turn {
         let mut tries = 0;
         // The size a server refused without saying how much it takes, and whose it is.
         let mut refused: Option<(usize, usize)> = None;
-        let mut on_screen = OnScreen::default();
+        let mut on_screen = OnScreen { signs: self.signs(), ..Default::default() };
         let (res, saw_text, saw_reasoning, passed) = loop {
             let size = self.size();
             let mut chain = self.chain.clone();
@@ -1593,7 +1744,7 @@ impl Turn {
                 let thought = thought_from.map(|from| thought_to.unwrap_or_else(Instant::now).duration_since(from));
                 (saw_text, saw_reasoning, thought, passed, screen)
             });
-            let res = call_with_recovery(
+            let res = call_for_turn(
                 &self.state.http,
                 &self.state.model_health,
                 &chain,
@@ -1602,6 +1753,12 @@ impl Turn {
                 &self.sent(&self.wire),
                 &self.tools,
                 &self.deferred,
+                self.signs().spoken,
+                match tries {
+                    0 if self.sequence == 0 => Begins::Turn,
+                    0 if files => Begins::File,
+                    _ => Begins::Nothing,
+                },
                 chunk_tx,
                 self.cancel.clone(),
             )
@@ -1687,7 +1844,7 @@ impl Turn {
                     // shorter prompt when that is what stands in the way.
                     self.learn_refused_size(at, size);
                 }
-                let OnScreen { text, thoughts, anew } = on_screen;
+                let OnScreen { text, thoughts, anew, .. } = on_screen;
                 if !text.is_empty() {
                     let by = context::thinks_as(&self.chain[e.at.min(self.chain.len() - 1)]).filter(|_| anew.is_none() && !thoughts.is_empty());
                     self.unfinished = Some(Unfinished { stream_id, text, thoughts: by.map(|by| (by, thoughts)) });
@@ -1891,7 +2048,8 @@ impl Turn {
         if !cues.is_empty() {
             r.resp.content = clean;
             if !r.saw_text && !hidden {
-                emit_pieces(&self.em, &r.stream_id, cues.into_iter().map(crate::mood::Piece::Cue).collect()).await;
+                let signs = self.signs();
+                emit_pieces(&self.em, &r.stream_id, cues.into_iter().filter(|c| signs.count(c)).map(crate::mood::Piece::Cue).collect()).await;
             }
         }
         // What was on screen of an answer that is not shown goes again.
@@ -2019,6 +2177,8 @@ struct TurnHost<'a> {
     owner: &'a str,
     /// See [`Turn::matter`].
     matter: String,
+    /// When each call began, by its id.
+    began: std::sync::Mutex<std::collections::HashMap<String, SystemTime>>,
 }
 
 impl TurnHost<'_> {
@@ -2082,11 +2242,16 @@ impl Host for TurnHost<'_> {
         if let Some(p) = self.proof() {
             p.begins(id, crate::rules::acts(&self.em.state, name, args)).await;
         }
+        self.began.lock().unwrap().insert(id.to_string(), SystemTime::now());
     }
 
     async fn finished(&self, d: &Done) {
         if !d.file_edits.is_empty() {
             self.em.emit(json!({ "event": "file_edit", "turn_phase": "activity", "edits": d.file_edits }), true).await;
+        }
+        // What a helper's command has changed no event tells: its chat checks that too.
+        if let Some(b) = self.brief.filter(|_| !d.touched.is_empty()) {
+            self.em.state.subagents.touched(&b.task_id, &d.touched).await;
         }
         // Stopped before it ran, or something of it while it ran.
         let refused = !d.ran && d.output.starts_with(crate::rules::REFUSED) || !d.told.broke.is_empty();
@@ -2116,6 +2281,11 @@ impl Host for TurnHost<'_> {
                     goals::publish(&self.em.state, &self.em.chat_id, g.as_ref()).await;
                 }
                 Some(if is_error { ToolExecutionResult::error(out) } else { crate::tools::ok(out) })
+            }
+            // (The tool itself does not know this turn.)
+            "send_session_message" => {
+                set_asking(&self.em.session_key, self.can_ask);
+                None
             }
             "ask_user" | "present_plan" if self.brief.is_none() && (!self.can_ask || name == "ask_user" && self.is_away()) => {
                 Some(crate::tools::err("Nobody sits in front of this chat now. Decide it yourself: take the sensible choice and say in your answer which one."))
@@ -2256,10 +2426,11 @@ impl TurnHost<'_> {
 }
 
 /// What is told at the start of a turn although nobody asked: results that
-/// came while nothing ran, files that changed since they were read.
-fn opening_note(state: &AppState, session_key: &str) -> Option<String> {
+/// came while nothing ran, files that changed since `reader` has read them
+/// ([`Turn::reader`]: a helper that is asked again hears of them as well).
+fn opening_note(state: &AppState, session_key: &str, reader: &str) -> Option<String> {
     let mut parts = state.take_notes(session_key);
-    let changed = crate::tools::file_state::changed_elsewhere(session_key);
+    let changed = crate::tools::file_state::changed_elsewhere(reader);
     if !changed.is_empty() {
         let names: Vec<String> = changed.iter().take(20).map(|p| format!("- {}", crate::workspaces::clean_win_path(p))).collect();
         parts.push(format!("These files changed on disk since you read them. Read them again before you edit or quote them:\n{}", names.join("\n")));
@@ -2322,7 +2493,7 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
         task: Some(id.clone()),
         starts: Default::default(),
     };
-    let chat_preset = state.db.lock().unwrap().get_metadata(&brief.session_key).get("model_preset").and_then(Value::as_str).map(str::to_string);
+    let chat_preset = crate::chat_model::of_chat(&state, &brief.session_key);
     // A helper thinks as its chat does, as far as its model takes that level.
     let chat_effort = crate::effort::of_chat(&state, &brief.session_key);
     let mut chain = model_chain_for(&cfg, Some(brief.model.as_str()).filter(|m| !m.is_empty()).or(chat_preset.as_deref()), chat_effort.as_deref());
@@ -2392,6 +2563,7 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
         rejected: Vec::new(),
         unfinished: None,
         stop_told: false,
+        reviewed: true,
         // A helper's tools are few already: all of them are offered.
         deferred: Vec::new(),
         req,
@@ -2447,23 +2619,19 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     let mut first_turn = false;
     if !req.temporary {
         remember_project(&req.scope.project_path);
-        {
-            let db = state.db.lock().unwrap();
-            first_turn = !db.session_exists(&req.session_key);
-            let _ = db.ensure_session(&req.session_key, Some(&req.scope), req.model_preset.as_deref());
-        }
-        // (What was chosen before the chat had a row moves into it here.)
-        let stored = crate::chat_model::of_chat(&state, &req.session_key);
         let db = state.db.lock().unwrap();
-        // The model the user picked for this chat stays with it: its helpers,
-        // titles and context view go by this.
-        if let Some(p) = req.model_preset.as_deref().filter(|p| cfg.agents.defaults.model_presets.contains_key(*p)) {
-            if stored.as_deref() != Some(p) {
-                let _ = db.update_metadata(&req.session_key, |m| {
-                    m.insert("model_preset".into(), json!(p));
-                });
-            }
-        }
+        first_turn = !db.session_exists(&req.session_key);
+        let _ = db.ensure_session(&req.session_key, Some(&req.scope), req.model_preset.as_deref());
+    }
+    // The model the user picked for this chat stays with it: its helpers, titles
+    // and context view go by this. (Of a temporary chat it is kept in memory.)
+    if let Some(p) = req.model_preset.as_deref().filter(|p| cfg.agents.defaults.model_presets.contains_key(*p)) {
+        crate::chat_model::keep(&state, &req.session_key, p);
+    }
+    // (What was chosen before the chat had a row moves into it here.)
+    let session_preset = crate::chat_model::of_chat(&state, &req.session_key);
+    if !req.temporary {
+        let db = state.db.lock().unwrap();
         if let Some(input) = req.input.as_ref().filter(|i| i.origin == InputOrigin::User) {
             let snippet = crate::sessions::short_name(&input.text, crate::titles::SNIPPET);
             // One row, not the whole list of sessions on every turn.
@@ -2472,7 +2640,6 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
             let _ = db.set_title_and_preview(&req.session_key, title, Some(&snippet), now_ms());
         }
     }
-    let session_preset = crate::chat_model::of_chat(&state, &req.session_key);
     // Whoever read the list of chats when the turn began did not find it there.
     if first_turn {
         state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
@@ -2500,7 +2667,9 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         let idle_ms = cfg.agents.defaults.session_ttl_minutes as i64 * 60_000;
         if last.is_some_and(|t| now_ms() - t > idle_ms) {
             let keep = Keep::Tail((context::input_budget(&primary) / 8).clamp(2_000, 12_000));
-            let _ = context::compact_session(&state, &req.session_key, &primary, keep, "").await;
+            // (Stop ends it with the turn, which then finds that it was stopped.)
+            let c = Compact { session_key: &req.session_key, temporary: None, keep, live: None, focus: "", cancel: cancel.clone() };
+            let _ = context::compact(&state, &primary, c).await;
         }
     }
 
@@ -2518,20 +2687,33 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     let planning = local && matches!(origin, InputOrigin::User | InputOrigin::Subagent | InputOrigin::Command) && req.chat_id != crate::island::chat_id() && crate::plan_mode::is_on(&state, &req.session_key);
     // The report of a command or a helper goes on with the user's own work, and
     // he may well sit there: what he wants to be asked about is asked. Not in
-    // scheduled work, nor for what another chat sends.
+    // scheduled work, nor for what another chat sends of its own accord (what
+    // comes back from one: `Turn::accept`).
     let can_ask = local && matches!(origin, InputOrigin::User | InputOrigin::Subagent | InputOrigin::Command);
     let temp = req.temporary.then_some(req.chat_id.as_str());
-    let (history, archive) = context::load(&state, &req.session_key, temp).await;
+    let (mut history, archive) = context::load(&state, &req.session_key, temp).await;
     for m in &history {
         crate::workspaces::allow_reading(m.media.as_deref().unwrap_or_default());
+    }
+    // The memory is the owner's. Where several people read the answers nothing of
+    // it is told, and nobody there puts anything into it.
+    let company = company(&state, &cfg, &req.session_key);
+    if company == Company::Group {
+        crate::memory::known::leave_out(&mut history);
     }
     // (Not the reports of helpers and commands, not what a job or a trigger
     // brought: nobody asked for anything there.)
     let typed = |t: &str| !context::automatic(t) && !["[Scheduled task \"", "[Local trigger '"].iter().any(|b| t.starts_with(b));
-    let mut asked = history.iter().rev().filter(|m| m.role == "user" && typed(m.content.trim_start())).map(|m| m.content.clone());
+    // (Without the name a message of a group is stored with: a rule about prices
+    // does not begin to hold because somebody is called Gia Bao.)
+    let said = |text: &str| if company == Company::Group { crate::channels::relay::unsigned(text).to_string() } else { text.to_string() };
+    let mut asked = history.iter().rev().filter(|m| m.role == "user" && typed(m.content.trim_start())).map(|m| said(&m.content));
     let (asked, asked_before) = (asked.next().unwrap_or_default(), asked.take(ASKED_BEFORE).collect());
 
     let mut tools = tool_definitions_for_scope(&state, &cfg, Some(&req.scope)).await;
+    if company == Company::Group {
+        tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str) != Some("memory"));
+    }
     if !req.temporary {
         tools.extend(goals::tool_definitions());
     }
@@ -2573,10 +2755,12 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     // What changes in the memory is told behind the chat, not in front of it.
     let (memory, news) = if req.temporary {
         (None, None)
+    } else if company == Company::Group {
+        (Some(Memory::Group), None)
     } else {
         let now = crate::memory::prompt_block(Path::new(&cfg.agents.defaults.workspace));
         let (shown, news) = crate::memory::known::for_chat(&state.memory_known, &req.session_key, now, (archive.upto, history.len()), &crate::memory::known::own_calls(&history));
-        (Some(shown), news)
+        (Some(if company == Company::Person { Memory::Shared(shown) } else { Memory::Known(shown) }), news)
     };
     let new_chat = history.is_empty() && archive.upto == 0;
     let archive = archive.sent_to(&primary);
@@ -2671,6 +2855,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         rejected: Vec::new(),
         unfinished: None,
         stop_told: false,
+        reviewed: true,
         deferred: offer.deferred,
         req,
     }
@@ -2680,7 +2865,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
 /// Returns the outcome, the last answer and the error, if it failed.
 async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     let mut final_text = String::new();
-    if let Some(text) = opening_note(&t.state, &t.req.session_key) {
+    if let Some(text) = opening_note(&t.state, &t.req.session_key, t.reader()) {
         if let Some(p) = t.proofs() {
             p.told(&text).await;
         }
@@ -2716,6 +2901,8 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     // A step of the last round has failed; something was done since the list
     // was written last; and the app has ticked its last item off.
     let (mut failed_last, mut done_since_list, mut ticked) = (false, false, false);
+    // Something else has come up since then: an answer may be about that alone.
+    let mut aside = false;
     let mut record = crate::coding::claims::Record::default();
     let mut claim_poked = false;
     // An answer that only announced the next step is asked about once; which
@@ -2738,6 +2925,8 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     let (mut rounds, mut file_changes) = (0u32, 0u32);
     let mut log = goals::WorkLog::default();
     let mut behind = Behind::default();
+    // (What helpers have changed before this turn is no change in it.)
+    t.helper_changes(None).await;
     if let Some(input) = t.req.input.clone().filter(|i| i.origin == InputOrigin::Command) {
         behind.heard(&t.state, &t.req.session_key, &input, 0, &mut record, &mut edits, &mut log);
     }
@@ -2746,8 +2935,6 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
     // What was asked for: behind a command stands a longer text than was typed.
     let request_text = t.req.input.as_ref().map(|i| i.model_text.clone().unwrap_or_else(|| i.text.clone())).unwrap_or_default();
     log.input(true, &request_text);
-    // Reviewed once for every time it was declared complete.
-    let mut reviewed = true;
     // Answers sent back because they broke one of the owner's rules, in a row;
     // the last of them, and what stands of it in the conversation.
     let mut rewrites = 0u32;
@@ -2776,8 +2963,10 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             t.take_back(&q);
             *(if q.step { &mut asked_step } else { &mut asked_if_done }) = false;
         }
+        let files = arrived.iter().any(|i| i.origin == InputOrigin::User && !i.attachments.is_empty());
         for input in arrived {
             (answered, wrapped, spoken_for) = (false, false, false);
+            aside = true;
             inputs += 1;
             worked &= input.origin != InputOrigin::User;
             // The user says something new: the model may act on it, and knows what
@@ -2792,6 +2981,9 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             log.input(input.origin == InputOrigin::User, &input.text);
             if input.origin == InputOrigin::Command {
                 behind.heard(&t.state, &t.req.session_key, &input, file_changes, &mut record, &mut edits, &mut log);
+            }
+            if input.origin == InputOrigin::Subagent {
+                file_changes += t.helper_changes(input.model_text.as_deref()).await;
             }
             ledger.new_input();
         }
@@ -2818,7 +3010,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         let was_quiet = quiet.take();
         let spoke = std::mem::take(&mut spoken_for);
         t.chain.iter_mut().for_each(|rt| rt.may_be_silent = spoke);
-        let reply = if ended { Ok(Reply::none()) } else { t.ask(closing, was_quiet.is_some() || t.unattended()).await };
+        let reply = if ended { Ok(Reply::none()) } else { t.ask(closing, was_quiet.is_some() || t.unattended(), files).await };
         let mut r = match reply {
             Ok(r) => r,
             Err(e) if e.kind == ErrorKind::Cancelled || t.stopped() => {
@@ -2851,7 +3043,8 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 if let Some(said) = t.keep_unfinished(true).await {
                     final_text = said;
                 }
-                // A scheduled run is tried again; `cron_run` tells the user when that is no use.
+                // A scheduled run is tried again; `cron_run` tells the user when that is
+                // no use, and `automation` when the heartbeat fails.
                 if !t.unattended() {
                     t.em.emit(json!({ "event": "message", "turn_phase": "answer", "text": text, "render_as": "text" }), true).await;
                 }
@@ -2898,10 +3091,11 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         }
         // Nothing to add to an answer that was shown already, or the same one once
         // more: that one stands. (A model that says nothing then has not failed.)
+        let signs = t.signs();
         let nothing = answered && !stands && !has_tools && !last_try && {
             let (said, cues) = crate::mood::strip(&r.resp.content);
             let n = said.trim().chars().count();
-            !cues.iter().any(|c| matches!(c, crate::mood::Cue::Wait | crate::mood::Cue::Bye)) && (n == 0 || n < 60 && crate::coding::claims::stands(&said) || crate::coding::claims::says_again(&said, &final_text))
+            !cues.iter().any(|c| signs.is_answer(c)) && (n == 0 || n < 60 && crate::coding::claims::stands(&said) || crate::coding::claims::says_again(&said, &final_text))
         };
         if nothing {
             r.resp.content.clear();
@@ -2922,7 +3116,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             // A run nobody watches may end with nothing to tell (`NO_REPLY`):
             // that is no answer, and an opening in front of it would make it
             // one. What a longer report says is looked at without the mark.
-            let silent = !has_tools && t.may_say_nothing() && match crate::automation::report(&r.resp.content).map(str::to_string) {
+            let silent = !has_tools && t.unattended() && match crate::automation::report(&r.resp.content).map(str::to_string) {
                 Some(told) => {
                     r.resp.content = told;
                     false
@@ -2948,7 +3142,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 // at: while there is one, none are.
                 let j = reply::judge(&r.resp.content, &g.rules, asked, Spot::Aside);
                 let dropped = !j.wrong.is_empty() || asked.outside && !matches!(t.showing(), crate::rules::Show::Free);
-                r.resp.content = if dropped { String::new() } else { r.passed.clone().filter(|_| r.saw_text).unwrap_or(j.text) };
+                r.resp.content = if dropped { String::new() } else { r.passed.clone().filter(|_| r.saw_text).map(|p| reply::hiding(&p, &g.rules, asked, Spot::Aside)).unwrap_or(j.text) };
                 if dropped && r.saw_text {
                     t.em.emit(json!({ "event": "stream_reset", "stream_ids": [r.stream_id] }), false).await;
                 }
@@ -2986,7 +3180,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         // "[wait]", "[bye]": the sign is the whole reply, and it is given.
         let sign = !has_tools && {
             let (words, cues) = crate::mood::strip(&r.resp.content);
-            words.trim().is_empty() && cues.iter().chain(&r.cues).any(|c| matches!(c, crate::mood::Cue::Wait | crate::mood::Cue::Bye))
+            words.trim().is_empty() && cues.iter().chain(&r.cues).any(|c| signs.is_answer(c))
         };
         // The whole answer, and beside it only notes to keep: it is shown as one.
         let last = has_tools && !t.unattended() && t.brief.is_none() && !t.checks_rules() && prepared.iter().all(|p| p.error.is_none()) && {
@@ -3078,7 +3272,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 }
                 t.em.notice(&breaks_off_here()).await;
                 t.em.emit(json!({ "event": "message", "turn_phase": "answer", "text": why, "render_as": "text" }), true).await;
-                if t.may_say_nothing() && e.ends_there() {
+                if t.unattended() && e.ends_there() {
                     // The report is there as far as it goes, and the next run would
                     // get no further: this one has not failed.
                     t.leave_unchecked(&edits, checked_by.as_ref()).await;
@@ -3101,11 +3295,15 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             if t.brief.is_some() {
                 return ("completed", whole_report(first_report, final_text), None);
             }
-            let left = take_left_over(&t.state, &t.req.session_key).await.into_iter().flat_map(|l| l.files);
-            for p in t.state.subagents.take_edits(&t.req.session_key).await.into_iter().chain(left) {
-                edits.record_edit(&p, "");
+            // (A check this turn has run since a file was changed counts for it: what an
+            // earlier turn has left is older than all of this one.)
+            let left = take_left_over(&t.state, &t.req.session_key).await.into_iter().flat_map(|l| l.files).map(|p| (p, SystemTime::UNIX_EPOCH));
+            for (p, since) in t.state.subagents.take_edits(&t.req.session_key).await.into_iter().chain(left) {
+                edits.handed_over(&p, since);
                 log.edited(&p);
             }
+            // (Of one that was stopped there is no report.)
+            file_changes += t.helper_changes(None).await;
             // Verify gate: the turn edited code; run the project's check and the
             // tests of those files before it ends.
             let writing = t.state.subagents.writing_for(&t.req.session_key).await;
@@ -3135,8 +3333,10 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             }
             // The plan this turn wrote still has open items: one reminder.
             if coding.todo && todos_written && !todo_poked && !closing {
-                // (With a goal an answer ends only a stretch of the work.)
-                let at_rest = amiss.is_empty() && done_since_list && !failed_last && !writing && checked_by.is_none() && !has_goal;
+                // (With a goal an answer ends only a stretch of the work. One to a
+                // question that came in the middle ends none of it, whatever was
+                // looked up for it: a request more costs less than the work.)
+                let at_rest = amiss.is_empty() && done_since_list && !aside && !failed_last && !writing && checked_by.is_none() && !has_goal;
                 if at_rest && !text.trim_end().ends_with('?') && !crate::thrift::leaves_something(&text) && !t.background().await {
                     ticked |= t.finish_last_todo().await;
                 }
@@ -3157,7 +3357,13 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             if has_pending(&t.state, &t.req.chat_id) {
                 continue;
             }
-            if coding.double_check && !asked_if_done && !closing && !writing && checked_by.is_none() && !has_goal && file_changes >= 3 && rounds >= 6 && !request_text.trim().is_empty() && edits.needs_second_look(&request_text, todos_written && !ticked && t.list_is_done()) {
+            // Scheduled work does not take up what the user has on hold.
+            let goal = if t.req.temporary || !t.plans() { None } else { goals::read_goal(&t.state, &t.req.session_key) };
+            // The agent does not have the last word on its own goal, however the
+            // turn has come to its end. (Its "OK" to the question below ends it, so
+            // that is not asked where the judge looks anyway.)
+            let to_judge = goal.clone().filter(|g| g.status == "complete" && !t.reviewed);
+            if coding.double_check && !asked_if_done && !closing && !writing && checked_by.is_none() && !has_goal && to_judge.is_none() && file_changes >= 3 && rounds >= 6 && !request_text.trim().is_empty() && edits.needs_second_look(&request_text, todos_written && !ticked && t.list_is_done()) {
                 asked_if_done = true;
                 let request: String = request_text.chars().take(2_000).collect();
                 let q = note(&format!(
@@ -3167,17 +3373,15 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 quiet = Some(Quiet { note: q, step: false });
                 continue;
             }
-            // Scheduled work does not take up what the user has on hold.
-            let goal = if t.req.temporary || !t.plans() { None } else { goals::read_goal(&t.state, &t.req.session_key) };
-            // The agent does not have the last word on its own goal.
-            if let Some(mut g) = goal.clone().filter(|g| g.status == "complete" && !reviewed && !closing) {
-                reviewed = true;
+            if let Some(mut g) = to_judge {
                 t.em.notice(&say!("Checking whether the goal is reached", "Đang kiểm tra xem mục tiêu đã đạt chưa")).await;
                 let checks = edits.report();
                 let judged = goals::judge(&t.state, &t.chain, &g, &log.evidence(&final_text, &checks), t.cancel.clone()).await;
                 if t.stopped() {
                     return ("cancelled", final_text, None);
                 }
+                // Once for every time it was declared complete.
+                t.reviewed = true;
                 let settled = goals::settle(&mut g, judged.as_ref());
                 goals::write_goal(&t.state, &t.req.session_key, Some(&g));
                 goals::publish(&t.state, &t.req.chat_id, Some(&g)).await;
@@ -3242,11 +3446,12 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
 
         // The name each call has in the history (`call_tool` for a held-back tool).
         let wire_names: std::collections::HashMap<String, String> = r.resp.tool_calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
-        let host = TurnHost { em: &t.em, hint_len: t.cfg.agents.defaults.tool_hint_max_length as usize, brief: t.brief.as_ref(), can_ask: t.can_ask, away: t.away.into(), spoken: t.spoken, aloud: t.spoken && crate::tts::can_speak(&t.cfg.tts) && !crate::tts::wants_file(&t.asked), plans: t.plans(), presents: t.presents(), scope: &t.req.scope, cancel: &t.cancel, deferred: &t.deferred, guard: t.guard.as_ref(), rules_local: t.rules_local, rules_seen: std::sync::Mutex::new(t.rules_seen.clone()), rules_now: Default::default(), proofs: t.proofs(), workspace: &t.cfg.agents.defaults.workspace, questions: Default::default(), owner: &t.owner, matter: t.matter() };
+        let host = TurnHost { em: &t.em, hint_len: t.cfg.agents.defaults.tool_hint_max_length as usize, brief: t.brief.as_ref(), can_ask: t.can_ask, away: t.away.into(), spoken: t.spoken, aloud: t.spoken && crate::tts::can_speak(&t.cfg.tts) && !crate::tts::wants_file(&t.asked), plans: t.plans(), presents: t.presents(), scope: &t.req.scope, cancel: &t.cancel, deferred: &t.deferred, guard: t.guard.as_ref(), rules_local: t.rules_local, rules_seen: std::sync::Mutex::new(t.rules_seen.clone()), rules_now: Default::default(), proofs: t.proofs(), workspace: &t.cfg.agents.defaults.workspace, questions: Default::default(), owner: &t.owner, matter: t.matter(), began: Default::default() };
         let done = turn_tools::run_round(&t.worker(&prompt), &host, &r.resp.tool_calls, &prepared, &t.cancel).await;
         // (The model hears of new ones before its next step, `refresh_rules`.)
         let (now, seen) = (host.now(), host.rules_seen.lock().map(|s| s.clone()).unwrap_or_default());
         let away = host.is_away();
+        let began = std::mem::take(&mut *host.began.lock().unwrap());
         drop(host);
         // (Else his permissions are refused at once, and nothing says why.)
         if away && !t.away && t.brief.is_none() && !crate::tools::shell::user_waits(&t.state, &t.req.chat_id) {
@@ -3263,7 +3468,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         // the item it has just ticked off.)
         for d in done.iter().filter(|d| !d.is_error) {
             match d.name.as_str() {
-                "todo_write" => done_since_list = false,
+                "todo_write" => (done_since_list, aside) = (false, false),
                 "memory" => {}
                 _ => done_since_list = true,
             }
@@ -3290,6 +3495,9 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             if !d.file_edits.is_empty() || !d.touched.is_empty() {
                 file_changes += 1;
             }
+            if d.name == "spawn" {
+                file_changes += t.helper_changes(Some(&d.output)).await;
+            }
             let edited = d.file_edits.iter().filter_map(|e| e.get("path").and_then(Value::as_str)).map(PathBuf::from);
             edited.chain(d.touched.iter().cloned()).for_each(|p| record.edited_file(&p));
             if !d.is_error {
@@ -3297,10 +3505,11 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
                 record.used(&d.name);
             }
             if let Some(well) = Some(d).filter(|d| d.name == "exec").and_then(|d| ended_well(&d.output)) {
-                record.ran(d.args.get("command").and_then(Value::as_str).unwrap_or(""), well);
+                record.ended(d.args.get("command").and_then(Value::as_str).unwrap_or(""), well, &d.output);
             }
+            let began = began.get(&d.id).copied().unwrap_or(SystemTime::UNIX_EPOCH);
             if d.name == "exec" {
-                behind.started(d, &t.req.scope, file_changes);
+                behind.started(d, &t.req.scope, file_changes, began);
             } else if d.name == "exec_session" {
                 behind.ended(d.args.get("session_id").and_then(Value::as_str).unwrap_or(""), &d.output, file_changes, &mut record, &mut edits);
             }
@@ -3322,10 +3531,20 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
             }
             log.call(&d.name, &d.args, &d.output, d.is_error);
             if d.name == "update_goal" && !d.is_error {
-                reviewed = false;
+                t.reviewed = false;
             }
             if !d.is_error {
-                note_coding_tool(&t.em, &t.req.scope, d, &mut edits, &mut todos_written).await;
+                note_coding_tool(&t.em, &t.req.scope, d, began, &mut edits, &mut todos_written).await;
+            }
+        }
+        // Pictures that were there when the user pressed Stop: they may have been paid
+        // for, and nobody sends them to him any more. (In a chat channel nothing comes
+        // after Stop; the model knows of them when he asks.)
+        if t.stopped() && t.em.record && t.brief.is_none() {
+            let made: Vec<PathBuf> = done.iter().filter(|d| d.name == "generate_image").flat_map(|d| crate::media_ai::pictures_in(&d.output)).collect();
+            if !made.is_empty() {
+                let text = say!("Painted before you pressed Stop:", "Đã vẽ xong trước khi bạn bấm Dừng:");
+                t.em.emit(crate::channels::local_message(&text, &made, &[]), true).await;
             }
         }
         // The decision about a plan may have ended plan mode: that is said in a
@@ -3395,9 +3614,14 @@ fn whole_report(first: Option<String>, last: String) -> String {
 
 /// Events, bookkeeping and the next turn, if something is waiting.
 async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Option<String>) -> TurnResult {
-    let quiet = t.unattended() && (failure.is_some() || crate::automation::report(&final_text).is_none());
+    // (What the heartbeat has found is announced by the chat it is posted into,
+    // once the gate has let it through: its own session is no chat of the user.)
+    let heartbeat = t.req.input.as_ref().is_some_and(|i| i.origin == InputOrigin::Heartbeat);
+    let quiet = t.unattended() && (heartbeat || failure.is_some() || crate::automation::report(&final_text).is_none());
     // A scheduled run does not work on the goal, so stopping one says nothing about it.
     let pauses_goal = outcome == "cancelled" && t.plans() && !t.req.temporary;
+    // Stop or a failed request came between "it is done" and the look at that.
+    let unreviewed = !t.reviewed && t.plans() && !t.req.temporary;
     let Turn { state, req, cfg, em, chain, started, total, round_usages, waiting, stop_told, .. } = t;
     let chat_id = req.chat_id.clone();
     if outcome == "cancelled" {
@@ -3405,13 +3629,16 @@ async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Opt
         state.exec_sessions.set_report(&req.session_key, crate::exec_sessions::Report::Hold).await;
         state.subagents.cancel_session(&state, &req.session_key).await;
         if pauses_goal {
-            goals::pause(&state, &chat_id, &req.session_key).await;
+            goals::pause(&state, &chat_id, &req.session_key, false).await;
         }
         // It stands behind what there is of the turn, and goes with it when the
         // user sends an earlier message anew.
         if !stop_told {
             em.keep_note(note(STOPPED)["content"].as_str().unwrap_or_default()).await;
         }
+    }
+    if unreviewed && goals::pause(&state, &chat_id, &req.session_key, true).await {
+        em.notice(&say!("The goal is on hold: PUNI called it done, but the turn ended before that was checked. Write \"go on\" to have it checked.", "Mục tiêu tạm dừng: PUNI báo đã xong nhưng lượt này dừng trước khi được kiểm tra lại. Nhắn \"làm tiếp\" để PUNI kiểm tra.")).await;
     }
     // The chat gets a name of its own once it has an answer.
     if outcome == "completed" && !req.temporary {
@@ -3463,7 +3690,11 @@ async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Opt
         let starts_goal = std::mem::take(&mut first.starts_goal);
         let rest: Vec<TurnInput> = inputs.collect();
         if !rest.is_empty() {
-            state.pending.lock().unwrap().insert(chat_id.clone(), rest);
+            // (In front of what has come just now, if anything has.)
+            let mut pending = state.pending.lock().unwrap();
+            let queue = pending.entry(chat_id.clone()).or_default();
+            let since = std::mem::replace(queue, rest);
+            queue.extend(since);
         }
         // The chat may have been given another model while this turn ran.
         let chosen = crate::chat_model::of_chat(&state, &req.session_key);
@@ -3474,8 +3705,7 @@ async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Opt
             input: Some(first),
             scope: req.scope.clone(),
             temporary: req.temporary,
-            // (Of a temporary chat the one it began with is not stored.)
-            model_preset: chosen.or_else(|| req.model_preset.clone().filter(|_| req.temporary)),
+            model_preset: chosen,
             record_events: req.record_events,
             goal_start_requested: starts_goal,
         };
@@ -3493,16 +3723,16 @@ async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Opt
 }
 
 /// Commands of this turn that went on in the background, so that a test run
-/// counts when its result comes later: what ran, where, and how many files had
-/// been changed by then.
+/// counts when its result comes later: what ran, where, how many files had been
+/// changed by then, and when it began.
 #[derive(Default)]
-struct Behind(std::collections::HashMap<String, (String, PathBuf, u32)>);
+struct Behind(std::collections::HashMap<String, (String, PathBuf, u32, SystemTime)>);
 
 impl Behind {
-    fn started(&mut self, d: &Done, scope: &WorkspaceScope, changes: u32) {
+    fn started(&mut self, d: &Done, scope: &WorkspaceScope, changes: u32, began: SystemTime) {
         if let Some(id) = goes_on_in(&d.output).filter(|_| ended_well(&d.output).is_none()) {
             let command = d.args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
-            self.0.insert(id.to_string(), (command, command_folder(d, scope), changes));
+            self.0.insert(id.to_string(), (command, command_folder(d, scope), changes, began));
         }
     }
 
@@ -3515,24 +3745,24 @@ impl Behind {
         let id = text.split("\nsession_id: ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("");
         for l in take_left(state, session_key, |l| l.id == id) {
             for p in &l.files {
-                edits.record_edit(p, "");
+                edits.handed_over(p, SystemTime::UNIX_EPOCH);
                 record.edited_file(p);
                 log.edited(p);
             }
-            self.0.insert(l.id, (l.command, l.cwd, 0));
+            self.0.insert(l.id, (l.command, l.cwd, 0, l.began));
         }
         self.ended(id, text, changes, record, edits);
     }
 
     fn ended(&mut self, id: &str, output: &str, changes: u32, record: &mut crate::coding::claims::Record, edits: &mut crate::coding::verify::EditLog) {
         let Some(well) = ended_well(output) else { return };
-        let Some((command, cwd, before)) = self.0.remove(id) else { return };
+        let Some((command, cwd, before, began)) = self.0.remove(id) else { return };
         if before != changes {
             return;
         }
-        record.ran(&command, well);
+        record.ended(&command, well, output);
         if well {
-            edits.note_command(&cwd, &command);
+            edits.note_command(&cwd, &command, began);
         }
     }
 }
@@ -3543,9 +3773,9 @@ fn command_folder(d: &Done, scope: &WorkspaceScope) -> PathBuf {
     given.and_then(|d| crate::workspaces::resolve_scoped_path(d, scope).ok()).unwrap_or_else(|| PathBuf::from(&scope.project_path))
 }
 
-/// Bookkeeping after a successful tool call: plan events, and shell commands
-/// that already checked the code.
-async fn note_coding_tool(em: &Emitter, scope: &WorkspaceScope, d: &Done, edits: &mut crate::coding::verify::EditLog, todos_written: &mut bool) {
+/// Bookkeeping after a successful tool call that `began` then: plan events, and
+/// shell commands that already checked the code.
+async fn note_coding_tool(em: &Emitter, scope: &WorkspaceScope, d: &Done, began: SystemTime, edits: &mut crate::coding::verify::EditLog, todos_written: &mut bool) {
     match d.name.as_str() {
         "todo_write" => {
             if let Ok(items) = crate::coding::todo::parse(&d.args) {
@@ -3556,7 +3786,7 @@ async fn note_coding_tool(em: &Emitter, scope: &WorkspaceScope, d: &Done, edits:
         "exec" => {
             let cmd = d.args.get("command").and_then(Value::as_str).unwrap_or("");
             if ended_well(&d.output) == Some(true) {
-                edits.note_command(&command_folder(d, scope), cmd);
+                edits.note_command(&command_folder(d, scope), cmd, began);
             }
         }
         _ => {}
@@ -3728,6 +3958,7 @@ mod queue_tests {
         let cron = TurnInput::background(InputOrigin::Cron, "nhắc việc".into(), "nhắc việc".into());
         let (mine_id, cron_id) = (mine.input_id.clone(), cron.input_id.clone());
         state.pending.lock().unwrap().insert("c".into(), vec![mine, cron]);
+        let mut bus = state.subscribe();
         // Not someone else's input, not twice.
         assert!(unqueue(&state, "c", &cron_id).is_none());
         // With all of it: the files are attached again when it is changed.
@@ -3735,6 +3966,10 @@ mod queue_tests {
         assert_eq!((back.text.as_str(), back.attachments), ("sửa lại câu này", vec!["C:\\ảnh.png".to_string()]));
         assert!(unqueue(&state, "c", &mine_id).is_none());
         assert_eq!(state.pending.lock().unwrap().get("c").map(Vec::len), Some(1));
+        // The other screens hear of it, once.
+        let told = bus.try_recv().unwrap();
+        assert_eq!((told.chat_id.as_deref(), told.payload), (Some("c"), json!({ "event": "input_unqueued", "chat_id": "c", "input_id": mine_id })));
+        assert!(bus.try_recv().is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

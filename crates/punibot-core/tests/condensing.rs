@@ -233,7 +233,7 @@ impl Waiting {
 async fn a_summary_ends_with_its_conversation() {
     for temporary in [false, true] {
         let w = summary_under_way("ended", temporary).await;
-        punibot_core::commands::reset_session(&w.state, "condensing", KEY, temporary).await;
+        punibot_core::commands::reset_session(&w.state, "condensing", KEY, temporary).await.unwrap();
         // It does not wait for the model any more, and nobody is told.
         let done = tokio::time::timeout(Duration::from_secs(20), w.summary).await.expect("the call was stopped").unwrap();
         assert_eq!(done, Err(String::new()));

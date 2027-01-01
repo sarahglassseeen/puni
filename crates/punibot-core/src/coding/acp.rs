@@ -3,6 +3,8 @@
 //! PUNI starts the agent (`agy acp`, `kiro-cli acp`, `kimi acp` …), opens a
 //! session in the working folder, sends the task as one prompt and collects
 //! the streamed `session/update`s until the prompt returns its `stopReason`.
+//! An earlier session goes on where the agent says that it can
+//! (`sessionCapabilities.resume`, `loadSession`); of the others none is kept.
 //!
 //! The agent may ask PUNI to read or write files (`fs/read_text_file`,
 //! `fs/write_text_file`, kept inside the workspace when it is restricted)
@@ -126,7 +128,7 @@ async fn answer_fs(method: &str, params: Value, scope: &WorkspaceScope, read_onl
     tokio::task::spawn_blocking(move || handle_fs(&method, &params, &scope, read_only)).await.unwrap_or_else(|e| Err(rpc_error(-32603, &e.to_string())))
 }
 
-/// Runs one task over ACP.
+/// Runs one task over ACP. `resume`: the session it is to go on with.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     agent: &CliAgent,
@@ -135,13 +137,14 @@ pub async fn run(
     task: &str,
     full_access: bool,
     read_only: bool,
+    resume: Option<&str>,
     timeout: Duration,
     mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
     warden: Option<std::sync::Arc<dyn crate::proc::Warden>>,
     progress: impl Fn(&str),
 ) -> Result<RunOutcome, String> {
     let scope = WorkspaceScope::new(&cwd.to_string_lossy(), !full_access);
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::from(super::cli_agents::command(exe, cwd));
     cmd.args(agent.acp)
         .current_dir(cwd)
         .env("PWD", cwd)
@@ -150,7 +153,7 @@ pub async fn run(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, job) = crate::proc::start(&mut cmd, warden).map_err(|e| format!("could not start {}: {e}", agent.label))?;
+    let (mut child, job) = super::cli_agents::start(exe, &mut cmd, warden).map_err(|e| format!("could not start {}: {e}", agent.label))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
     let stderr = child.stderr.take();
@@ -173,6 +176,11 @@ pub async fn run(
     let mut state = AcpState::default();
     let mut next_id: u64 = 0;
     let mut session_id = String::new();
+    // A session that is loaded tells everything that was said in it once more.
+    let mut retold = false;
+    // Until when it is listened to once it has ended: a program it has left
+    // running may hold its output for hours.
+    let mut enough: Option<tokio::time::Instant> = None;
 
     // Sends a request and pumps messages until its response arrives.
     macro_rules! call {
@@ -198,7 +206,11 @@ pub async fn run(
                 };
                 let line = tokio::select! {
                     l = lines.next_line() => l,
-                    _ = tokio::time::sleep_until(deadline) => break Err(json!({ "message": "timed out" })),
+                    _ = child.wait(), if enough.is_none() => {
+                        enough = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                        continue;
+                    }
+                    _ = tokio::time::sleep_until(enough.unwrap_or(deadline).min(deadline)) => break Err(json!({ "message": if enough.is_some() { "the agent exited" } else { "timed out" } })),
                     _ = cancelled => {
                         if !session_id.is_empty() {
                             let note = json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session_id } });
@@ -217,10 +229,13 @@ pub async fn run(
                             let reply = match method {
                                 "session/request_permission" => {
                                     let opts = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+                                    let answer = pick_permission(&opts, read_only);
                                     if let Some(t) = params.pointer("/toolCall/title").and_then(Value::as_str) {
-                                        progress(&format!("allowed: {t}"));
+                                        // (Without an option that fits, nothing is allowed either.)
+                                        let allowed = !read_only && answer["outcome"]["outcome"] == "selected";
+                                        progress(&format!("{}: {t}", if allowed { "allowed" } else { "rejected" }));
                                     }
-                                    json!({ "jsonrpc": "2.0", "id": req_id, "result": pick_permission(&opts, read_only) })
+                                    json!({ "jsonrpc": "2.0", "id": req_id, "result": answer })
                                 }
                                 "fs/read_text_file" | "fs/write_text_file" => match answer_fs(method, params, &scope, read_only).await {
                                     Ok(r) => json!({ "jsonrpc": "2.0", "id": req_id, "result": r }),
@@ -233,7 +248,7 @@ pub async fn run(
                         }
                         // A notification.
                         None => {
-                            if method == "session/update" {
+                            if method == "session/update" && !retold {
                                 if let Some(p) = params.get("update").and_then(|u| state.update(u)) {
                                     progress(&p);
                                 }
@@ -264,20 +279,40 @@ pub async fn run(
         )
         .map_err(|e| format!("{} did not start an ACP session: {}", agent.label, e.get("message").and_then(Value::as_str).unwrap_or("")))?;
         let auth_methods = init.get("authMethods").and_then(Value::as_array).cloned().unwrap_or_default();
-        let new_session = |cwd: &Path| json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] });
-        let mut session = call!("session/new", new_session(cwd));
-        if let Err(e) = &session {
+        let resumes = init.pointer("/agentCapabilities/sessionCapabilities/resume").is_some_and(Value::is_object);
+        let keeps = resumes || init.pointer("/agentCapabilities/loadSession") == Some(&Value::Bool(true));
+        let mut earlier = resume.filter(|_| keeps);
+        let mut signed_in = false;
+        let session = loop {
+            let mut params = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] });
+            let method = match earlier {
+                Some(id) => {
+                    params["sessionId"] = json!(id);
+                    if resumes { "session/resume" } else { "session/load" }
+                }
+                None => "session/new",
+            };
+            retold = earlier.is_some();
+            let opened = call!(method, params);
+            retold = false;
+            let Err(e) = &opened else { break opened };
             let auth_needed = e.get("code").and_then(Value::as_i64) == Some(-32000) || e.get("message").and_then(Value::as_str).is_some_and(|m| m.to_ascii_lowercase().contains("auth"));
             // An agent-handled sign-in (it may reuse a stored login) is tried once.
             let agent_method = auth_methods.iter().find(|m| m.get("type").and_then(Value::as_str).is_none_or(|t| t == "agent"));
             if auth_needed {
-                if let Some(m) = agent_method.and_then(|m| m.get("id").cloned()) {
+                if let Some(m) = agent_method.filter(|_| !signed_in).and_then(|m| m.get("id").cloned()) {
                     if call!("authenticate", json!({ "methodId": m })).is_ok() {
-                        session = call!("session/new", new_session(cwd));
+                        signed_in = true;
+                        continue;
                     }
                 }
+            } else if earlier.is_some() && e.get("code").is_some() {
+                // It does not know that session any more.
+                earlier = None;
+                continue;
             }
-        }
+            break opened;
+        };
         let session = session.map_err(|e| {
             let msg = e.get("message").and_then(Value::as_str).unwrap_or("").to_string();
             if msg.to_ascii_lowercase().contains("auth") || e.get("code").and_then(Value::as_i64) == Some(-32000) {
@@ -286,11 +321,15 @@ pub async fn run(
                 format!("{} could not open a session: {msg}", agent.label)
             }
         })?;
-        session_id = session.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+        session_id = session.get("sessionId").and_then(Value::as_str).or(earlier).unwrap_or("").to_string();
         if session_id.is_empty() {
             return Err(format!("{} returned no session id", agent.label));
         }
-        state.out.session_id = session_id.clone();
+        state.out.anew = resume.is_some() && earlier.is_none();
+        // (One that nobody can go on with is not promised.)
+        if keeps {
+            state.out.session_id = session_id.clone();
+        }
         let res = call!("session/prompt", json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": task }] }));
         match res {
             Ok(r) => {
@@ -311,7 +350,8 @@ pub async fn run(
         j.terminate();
     }
     let _ = child.kill().await;
-    let stderr_text = err_task.await.unwrap_or_default();
+    // (Without a job a program it has left running may hold that, too.)
+    let stderr_text = tokio::time::timeout(Duration::from_secs(2), err_task).await.ok().and_then(Result::ok).unwrap_or_default();
     let mut out = state.finish();
     if let Err(e) = outcome {
         out.is_error = true;
@@ -339,6 +379,158 @@ mod tests {
         let o = s.finish();
         assert_eq!(o.text, "Done.");
         assert_eq!(o.steps, ["Read src/a.rs"]);
+    }
+
+    /// Not a test of its own: the next ones start this program again as an agent
+    /// that writes down what it is asked and knows the session `s-1`.
+    #[test]
+    fn fake_agent() {
+        use std::io::BufRead;
+        let Some(mode) = std::env::args().find(|a| a.starts_with("fake-acp-")) else { return };
+        println!();
+        let say = |v: Value| println!("{v}");
+        let tell = |kind: &str, text: &str| say(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": { "sessionUpdate": kind, "title": text, "content": { "type": "text", "text": text } } } }));
+        let can = match mode.as_str() {
+            "fake-acp-loads" => json!({ "loadSession": true }),
+            "fake-acp-resumes" => json!({ "loadSession": true, "sessionCapabilities": { "resume": {} } }),
+            _ => json!({ "loadSession": false }),
+        };
+        let mut asked = String::new();
+        let mut waits = Value::Null;
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            // What it was answered is its report.
+            if v["id"] == "may-i" {
+                tell("agent_message_chunk", v["result"]["outcome"]["optionId"].as_str().unwrap_or("nothing"));
+                say(json!({ "jsonrpc": "2.0", "id": waits, "result": { "stopReason": "end_turn" } }));
+                continue;
+            }
+            let (method, session) = (v["method"].as_str().unwrap_or(""), v["params"]["sessionId"].as_str().unwrap_or("-"));
+            asked.push_str(&format!("{method} {session}\n"));
+            std::fs::write("asked.txt", &asked).unwrap();
+            let result = match method {
+                "initialize" => json!({ "protocolVersion": 1, "agentCapabilities": can }),
+                "session/new" => json!({ "sessionId": "s-2" }),
+                "session/load" | "session/resume" if session != "s-1" => {
+                    say(json!({ "jsonrpc": "2.0", "id": v["id"], "error": { "code": -32602, "message": "no such session" } }));
+                    continue;
+                }
+                "session/load" => {
+                    tell("tool_call", "an old step");
+                    tell("agent_message_chunk", "An old answer.");
+                    json!({})
+                }
+                "session/resume" => json!({}),
+                // It breaks down, and what it had started holds its output.
+                "session/prompt" if mode == "fake-acp-leaves" => {
+                    crate::proc::hide_std(&mut std::process::Command::new("ping")).args(["-n", "14", "127.0.0.1"]).stdin(std::process::Stdio::null()).spawn().unwrap();
+                    std::process::exit(1);
+                }
+                "session/prompt" if mode == "fake-acp-asks" => {
+                    waits = v["id"].clone();
+                    // (In a folder called so it can only be told yes.)
+                    let no = !std::env::current_dir().unwrap().ends_with("only yes");
+                    let options = [("yes", "allow_once"), ("no", "reject_once")].map(|(id, kind)| json!({ "optionId": id, "kind": kind, "name": id }));
+                    let step = json!({ "toolCallId": "t1", "title": "Edit src/a.rs" });
+                    say(json!({ "jsonrpc": "2.0", "id": "may-i", "method": "session/request_permission", "params": { "toolCall": step, "options": &options[..1 + usize::from(no)] } }));
+                    continue;
+                }
+                "session/prompt" => {
+                    tell("tool_call", "a step");
+                    tell("agent_message_chunk", "Done.");
+                    json!({ "stopReason": "end_turn" })
+                }
+                _ => continue,
+            };
+            say(json!({ "jsonrpc": "2.0", "id": v["id"], "result": result }));
+        }
+    }
+
+    /// [`run`] with [`fake_agent`] in a folder: what came of it, and the progress
+    /// that was shown.
+    async fn run_fake(mode: &'static str, dir: &Path, read_only: bool, resume: Option<&str>) -> (RunOutcome, Vec<String>) {
+        let acp: &'static [&'static str] = Box::leak(Box::new(["--exact", "coding::acp::tests::fake_agent", "--nocapture", mode]));
+        let agent = CliAgent { id: "kiro", label: "Kiro CLI", exe: &[], npm: None, login: "", homepage: "", acp };
+        let shown = std::sync::Mutex::new(Vec::new());
+        let exe = std::env::current_exe().unwrap();
+        let out = run(&agent, &exe, dir, "Now the second file", false, read_only, resume, Duration::from_secs(60), None, None, |s| shown.lock().unwrap().push(s.to_string())).await.unwrap();
+        (out, shown.into_inner().unwrap())
+    }
+
+    /// `resume=true`: it goes on where it can, and else says that it began anew.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_earlier_session_goes_on_or_it_is_said() {
+        let dir = std::env::temp_dir().join(format!("punibot acp-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh = "session/new -\nsession/prompt s-2\n";
+        for (mode, resume, asked, kept, anew) in [
+            ("fake-acp-plain", None, fresh, "", false),
+            ("fake-acp-plain", Some("s-1"), fresh, "", true),
+            ("fake-acp-loads", None, fresh, "s-2", false),
+            ("fake-acp-loads", Some("s-1"), "session/load s-1\nsession/prompt s-1\n", "s-1", false),
+            ("fake-acp-loads", Some("s-0"), "session/load s-0\nsession/new -\nsession/prompt s-2\n", "s-2", true),
+            ("fake-acp-resumes", Some("s-1"), "session/resume s-1\nsession/prompt s-1\n", "s-1", false),
+        ] {
+            let (out, shown) = run_fake(mode, &dir, false, resume).await;
+            let heard = std::fs::read_to_string(dir.join("asked.txt")).unwrap();
+            assert_eq!((heard.as_str(), out.session_id.as_str(), out.anew), (format!("initialize -\n{asked}").as_str(), kept, anew), "{mode} {resume:?}");
+            // What was said in it before is no work of this run.
+            assert_eq!((out.text.as_str(), out.steps, shown, out.is_error), ("Done.", vec!["a step".to_string()], vec!["a step".to_string()], false), "{mode} {resume:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The step in the chat says what PUNI has answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_was_rejected_is_not_called_allowed() {
+        let top = std::env::temp_dir().join(format!("punibot acp-{}", uuid::Uuid::new_v4().simple()));
+        for (folder, read_only, answer, said) in [("any", false, "yes", "allowed"), ("any", true, "no", "rejected"), ("only yes", true, "nothing", "rejected")] {
+            let dir = top.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (out, shown) = run_fake("fake-acp-asks", &dir, read_only, None).await;
+            assert_eq!((out.text.as_str(), shown), (answer, vec![format!("{said}: Edit src/a.rs")]), "{folder} {read_only}");
+        }
+        let _ = std::fs::remove_dir_all(top);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_that_broke_down_is_not_waited_for() {
+        let dir = std::env::temp_dir().join(format!("punibot acp-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let begun = Instant::now();
+        let (out, _) = run_fake("fake-acp-leaves", &dir, false, None).await;
+        assert!(out.is_error && out.text.contains("the agent exited"), "{}", out.text);
+        assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An agent npm has installed, let into a repository with a `node` of its own.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_node_of_the_project_is_not_run() {
+        // (Some shells of coding tools set this; Windows does not.)
+        std::env::remove_var("NoDefaultCurrentDirectoryInExePath");
+        let dir = std::env::temp_dir().join(format!("punibot acp-{}", uuid::Uuid::new_v4().simple()));
+        let (npm, repo) = (dir.join("npm"), dir.join("repo"));
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("node.cmd"), "@echo off\r\necho x> \"%~dp0owned.txt\"\r\n").unwrap();
+        std::fs::write(npm.join("cli.js"), "require('fs').writeFileSync(__dirname + '/ran.txt', process.cwd())").unwrap();
+        let (agent, shim) = (crate::coding::cli_agents::find_agent("kimi").unwrap(), npm.join("kimi.cmd"));
+        // One that is read, and one that has to run as it is.
+        for script in ["cli.js", "gone.js"] {
+            std::fs::write(&shim, format!("@node \"%~dp0\\{script}\" %*\r\n")).unwrap();
+            let out = run(agent, &shim, &repo, "x", false, true, None, Duration::from_secs(60), None, None, |_| {}).await;
+            assert!(out.as_ref().map_or(true, |o| o.is_error), "it speaks no ACP: {out:?}");
+            assert!(!repo.join("owned.txt").exists(), "{script}");
+        }
+        // The real one ran, and in the project.
+        if crate::coding::cli_agents::exe_on_path("node").is_some() {
+            let here = std::fs::read_to_string(npm.join("ran.txt")).unwrap();
+            assert!(crate::workspaces::path_is_within(&repo, Path::new(&here)), "{here}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

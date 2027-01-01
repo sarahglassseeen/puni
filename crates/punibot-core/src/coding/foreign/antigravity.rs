@@ -235,23 +235,10 @@ fn blocks(text: &str, tag: &str) -> Vec<String> {
 
 /// `text` without Antigravity's own blocks (`<UPPER_CASE>…</UPPER_CASE>`).
 fn without_blocks(text: &str) -> String {
-    let mut s = text.to_string();
-    let mut from = 0;
-    while let Some(i) = s[from..].find('<').map(|i| i + from) {
-        let name: String = s[i + 1..].chars().take_while(|c| c.is_ascii_uppercase() || *c == '_').collect();
-        let closed = s[i + 1 + name.len()..].starts_with('>');
-        if name.len() < 2 || !closed {
-            from = i + 1;
-            continue;
-        }
-        let close = format!("</{name}>");
-        match s[i..].find(&close) {
-            Some(end) => s.replace_range(i..i + end + close.len(), ""),
-            None => s.truncate(i),
-        }
-        from = i;
-    }
-    s
+    super::without_blocks(text, |at| {
+        let name: String = at[1..].chars().take_while(|c| c.is_ascii_uppercase() || *c == '_').collect();
+        (name.len() > 1 && at[1 + name.len()..].starts_with('>')).then_some(name)
+    })
 }
 
 /// The name of a file a `media` entry points to.

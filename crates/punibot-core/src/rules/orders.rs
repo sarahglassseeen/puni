@@ -110,6 +110,26 @@ list!(NO_USE, "dọn|gọn|cho gọn|nhẹ|cho nhẹ|giải phóng|trùng|thừa
 // What he wants to know of something he has read, and how it is to be read.
 list!(SEES, "xem|coi|chỉ cần|so");
 list!(MANNER, "kỹ|lại|trước|qua|nhanh|một lượt|cẩn thận|lần lượt|carefully|again|first|through|quickly");
+// What he passes over in an order to read, in front of its name: "thay vì a.csv",
+// "minus a.csv". (What KEEPS, APART, BUT_FOR and NOT say is heard beside this.)
+list!(PASSES, "loại trừ|loại bỏ|loại ra|bỏ ra|bỏ lại|bỏ riêng|để sau|để dành|để riêng|tính sau|né|khác|khác với|thay vì|minus|exclude|omit|ignore|save|exception of|instead of|rather than|leaving out");
+// ... with one of the second ones behind the name: "bỏ a.csv ra", "để a.csv lại".
+list!(TAKES_OUT, "bỏ|loại|gạt|để");
+list!(AWAY, "ra|lại|qua|sau|mai|đó|đấy|=yên|riêng|=đi|khỏi|ngoài|sang|cho|later|out|aside");
+// ... and behind its name: "a.csv để sau", "a.csv thì bỏ ra"; "a.csv sau nhé".
+list!(SOFT, "thì|là|hãy|cứ|tạm|tạm thời|nên|xin|cũng|is|are|can|should|will|to|be");
+list!(PUT_OFF, "để sau|để mai|để đó|để đấy|để yên|để lại|để riêng|để dành|để ngoài|để khi|để lúc|để hôm|tính sau|xem sau|làm sau|bỏ ra|bỏ qua|bỏ lại|bỏ riêng|loại ra|loại bỏ|né ra|gạt ra|stays|stay|excluded|aside|wait");
+list!(ALONE, "bỏ|loại|né|sau|mai|later|tomorrow|out");
+// ... but "a.csv bỏ qua dòng đầu", "a.csv loại bỏ 2 cột cuối" says how it is read.
+list!(LINES, "dòng|hàng|cột|=ô|tiêu đề|phần|đoạn|trang|sheet|khoảng trắng|header|headers|row|rows|line|lines|column|columns|cell|cells|page|pages");
+list!(SO_MANY, "hai|ba|vài|first|last");
+list!(EARLIER, "trước|đầu tiên|first");
+// "…, a.csv để tính tổng" is read, "…, a.csv để mình lo" is not; nor is "…, a.csv
+// vì mình đang sửa", "…, a.csv khi nào cần mình nói".
+list!(USED, "tính|so|đối|làm|lập|viết|tổng|cộng|xem|biết|lấy|tìm|kiểm|phân|trả|hiểu|tóm|tham|dùng|nắm|rút|báo|gửi|điền|trích|bổ|thống|in|vẽ|gộp|có|còn|đủ|ra");
+list!(REASONS, "đang|còn|=thôi|mật|bí mật|nhạy cảm|riêng|sau|mai|private|secret|sensitive|later|still");
+list!(WHENEVER, "khi|when|once");
+list!(AT_WORK, "dùng|sửa|mở|làm|ghi|viết|chỉnh|cập nhật|soạn");
 list!(FROM, "từ|theo|from");
 // "Vào file luong.csv", "trong thư mục KeToan": what stands between.
 list!(CALLED, "file|files|tệp|tập|tin|thư|mục|folder|folders|directory|the|cái|tên");
@@ -125,6 +145,8 @@ struct Clause {
     /// và b.txt" says which ones.
     comma: bool,
     colon: bool,
+    /// "but" stands in front of it: "read everything but a.csv".
+    but: bool,
     negated: bool,
     /// "nếu test qua, …": it holds only when something else does.
     waits: bool,
@@ -176,6 +198,7 @@ impl Message {
             let colon = word.ends_with(':');
             word.clear();
             let low = one_spelling(&w);
+            let but = low == "but";
             // "- commit", "đừng push nhưng commit đi": a thought of its own.
             // Not at "rồi": "đừng sửa bừa rồi push" forbids both.
             if !low.chars().any(char::is_alphanumeric) || matches!(low.as_str(), "nhưng" | "nhung" | "but") {
@@ -186,7 +209,7 @@ impl Message {
                 c.words.push(low);
             }
             if ends {
-                clauses.push(Clause { colon, ..Default::default() });
+                clauses.push(Clause { colon, but, ..Default::default() });
             }
         };
         while i < chars.len() {
@@ -309,7 +332,7 @@ impl Message {
     /// The first `n` words of a clause as one of their own.
     fn front_of(&self, c: &Clause, n: usize) -> Clause {
         let negated = (0..n).any(|k| !c.quoted[k] && self.is(&NOT, &c.words[k]));
-        Clause { words: c.words[..n].to_vec(), quoted: c.quoted[..n].to_vec(), question: false, comma: c.comma, colon: c.colon, negated, waits: c.waits }
+        Clause { words: c.words[..n].to_vec(), quoted: c.quoted[..n].to_vec(), question: false, comma: c.comma, colon: c.colon, but: c.but, negated, waits: c.waits }
     }
 
     fn ordered(&self, c: &Clause, at: usize, end: usize) -> bool {
@@ -329,7 +352,9 @@ impl Message {
         // "commit xong báo mình" is one, "commit rồi" is done.
         let done = next.is_some_and(|w| self.same(w, "rồi")) && after.get(1).is_none_or(|w| ["nhé", "nha", "ạ", "mà", "đấy", "đó"].iter().any(|t| self.same(w, t)));
         // "những gì", "khi nào xong" ask nothing.
-        let asks = c.question || c.words.first().is_some_and(|w| self.is(&ASKS_FIRST, w)) && !(c.words[0] == "when" && of_work(0)) || c.words.iter().enumerate().any(|(i, w)| self.is(&ASKS, w) && !(i > 0 && (self.same(&c.words[i - 1], "những") || self.same(&c.words[i - 1], "khi") && of_work(i - 1)))) || c.words.last().is_some_and(|w| self.same(w, "không") || self.same(w, "chưa"));
+        // ("bo qua dong dau": without accents that is "đầu", not "đâu".)
+        let first_ones = |i: usize, w: &str| w == "dau" && self.is(&LINES, &c.words[i - 1]);
+        let asks = c.question || c.words.first().is_some_and(|w| self.is(&ASKS_FIRST, w)) && !(c.words[0] == "when" && of_work(0)) || c.words.iter().enumerate().any(|(i, w)| self.is(&ASKS, w) && !(i > 0 && (first_ones(i, w) || self.same(&c.words[i - 1], "những") || self.same(&c.words[i - 1], "khi") && of_work(i - 1)))) || c.words.last().is_some_and(|w| self.same(w, "không") || self.same(w, "chưa"));
         if done || asks || last.is_some_and(|w| self.is(&TOLD_OF, w)) {
             return false;
         }
@@ -435,7 +460,7 @@ impl Message {
     /// what. `None`: nothing like it ("… xem vì sao không mở được").
     fn shuns(&self, c: &Clause, words: std::ops::Range<usize>, known: &dyn Fn(&[String]) -> usize) -> Option<Vec<String>> {
         list!(TO_DO, "có|được|cần|phải|nên|to|be|need");
-        list!(USES, "lấy|dùng|tính|gồm|opening|reading|touching|using|including");
+        list!(USES, "lấy|dùng|tính|gồm|bao gồm|kể|opening|reading|touching|using|including");
         list!(ABLE, "được|nổi");
         let reads: Vec<String> = READ.iter().map(|v| one_spelling(v)).collect();
         for k in words.clone() {
@@ -464,6 +489,136 @@ impl Message {
         None
     }
 
+    /// The names that stand at `from`, one or a list of them, and where the last one
+    /// ends.
+    fn names_right_at(&self, c: &Clause, from: usize, end: usize, known: &dyn Fn(&[String]) -> usize) -> (Vec<String>, usize) {
+        let (mut out, mut at, mut to) = (Vec::new(), from, from);
+        while at < end {
+            let n = known(&c.words[at..end]);
+            if n > 0 || like_a_name(&c.words[at]) {
+                out.push(joined(&c.words[at..at + n.max(1)]));
+                at += n.max(1);
+                to = at;
+            } else if [&*CALLED, &*BETWEEN, &*POLITE, &*ME].iter().any(|l| self.entry(c, at, l) > 0) {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        (out, to)
+    }
+
+    /// From `i` on nothing more is said than "nhé" or "giúp mình".
+    fn ends_at(&self, c: &Clause, i: usize) -> bool {
+        i >= c.words.len() || self.entry(c, i, &CLOSES) > 0 || self.entry(c, i, &POLITE) > 0
+    }
+
+    /// The names an order to read passes over because of the word at `i`: "bỏ a.csv
+    /// ra", "để a.csv lại", "minus a.csv". ("Bỏ a.csv vào luu" and "các loại .csv" pass
+    /// over none.)
+    fn taken_out(&self, c: &Clause, i: usize, end: usize, known: &dyn Fn(&[String]) -> usize) -> Vec<String> {
+        let (sure, maybe) = (self.entry(c, i, &PASSES), self.entry(c, i, &TAKES_OUT));
+        if sure.max(maybe) == 0 {
+            return Vec::new();
+        }
+        let (names, to) = self.names_right_at(c, i + sure.max(maybe), end, known);
+        let away = self.entry(c, to, &AWAY) > 0 || c.words[to.min(end)..end].iter().any(|w| self.same(w, "ra"));
+        let alone = self.ends_at(c, to) && !self.same(&c.words[i], "để") && !names.first().is_some_and(|n| n.starts_with(['.', '*']));
+        if sure > 0 || away || alone { names } else { Vec::new() }
+    }
+
+    /// Whether what stands at `i`, right behind a name, has it wait: "a.csv để sau",
+    /// "a.csv thì bỏ ra", "a.csv để mình lo". `own`: the clause is the order itself,
+    /// which says there what it is for ("đọc a.csv để tính tổng"); `behind`: an order
+    /// stands in front of it.
+    fn puts_off(&self, c: &Clause, mut i: usize, own: bool, behind: bool) -> bool {
+        while self.entry(c, i, &SOFT) > 0 {
+            i += self.entry(c, i, &SOFT);
+        }
+        let says = |k: usize, l: &List| self.entry(c, k, l);
+        if says(i, &PUT_OFF) > 0 {
+            let mut of = i + says(i, &PUT_OFF);
+            // ("dong" without accents is "dòng" here, not "đống".)
+            while says(of, &LINES) == 0 && (says(of, &BETWEEN) > 0 || says(of, &SO_MANY) > 0 || c.words.get(of).is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit()))) {
+                of += 1;
+            }
+            return says(of, &LINES) == 0;
+        }
+        if says(i, &ALONE) > 0 && self.ends_at(c, i + 1) {
+            // ("Đọc b.csv trước, a.csv sau" reads both; "đọc sổ tháng trước, …" does not.)
+            let first = |c: &Clause| (1..c.words.len()).any(|k| self.entry(c, k, &EARLIER) > 0 && like_a_name(&c.words[k - 1]));
+            return says(i, &LATER) == 0 || !self.clauses.iter().any(first);
+        }
+        let Some(w) = c.words.get(i).filter(|_| !own && !c.quoted[i]) else { return false };
+        if self.same(w, "để") {
+            // "… để mai tính", "… để mình xem"; but "… để mình xem lãi bao nhiêu".
+            let verb = i + 1 + says(i + 1, &ME);
+            let later = (i + 1..verb + 2).any(|k| says(k, &LATER) > 0);
+            return later || says(verb, &USED) == 0 || verb > i + 1 && self.ends_at(c, verb + 1);
+        }
+        if self.same(w, "vì") || w == "because" {
+            return (i + 1..c.words.len()).any(|k| says(k, &REASONS) > 0);
+        }
+        // (In front of the order it says which one: "a.csv mình đang sửa, đọc giúp mình".)
+        let at = i + says(i, &ME);
+        let work = says(at + 1, &AT_WORK);
+        behind && (says(i, &WHENEVER) > 0 || work > 0 && self.same(&c.words[at], "đang") && self.ends_at(c, at + 1 + work))
+    }
+
+    /// The names he leaves out of what is to be read, in whatever clause and in
+    /// front of the word that says so or behind it: "bỏ a.csv, b.csv ra", "a.csv,
+    /// b.csv để sau".
+    fn passed_over(&self, known: &dyn Fn(&[String]) -> usize) -> Vec<String> {
+        let orders: Vec<usize> = self.orders_to_read().iter().map(|(c, ..)| self.index(c)).collect();
+        // `carried`: the clause in front left something out; `before`: the names of
+        // those that were nothing but names.
+        let (mut out, mut carried, mut before) = (Vec::new(), false, Vec::new());
+        for (i, c) in self.clauses.iter().enumerate() {
+            let (end, own) = (c.words.len(), orders.contains(&i));
+            if !c.comma {
+                carried = false;
+                before.clear();
+            }
+            let (names, to) = self.names_right_at(c, 0, end, known);
+            let only = !names.is_empty() && (self.ends_at(c, to) || self.entry(c, to, &AWAY) > 0 && self.ends_at(c, to + 1));
+            if only && (carried || c.but) {
+                out.extend(names);
+                continue;
+            }
+            carried = self.shuns(c, 0..end, known).is_some_and(|n| !n.is_empty());
+            let (mut k, mut found) = (0, false);
+            while k < end {
+                let taken = self.taken_out(c, k, end, known);
+                if !taken.is_empty() {
+                    out.extend(taken);
+                    carried = true;
+                    break;
+                }
+                let leaves = [&*KEEPS, &*BUT_FOR, &*SPARES].iter().map(|l| self.entry(c, k, l)).max().unwrap_or(0);
+                carried |= leaves > 0 && !self.names_right_at(c, k + leaves, end, known).0.is_empty();
+                let (its, to) = self.names_right_at(c, k, end, known);
+                if its.is_empty() {
+                    k += 1;
+                    continue;
+                }
+                if self.puts_off(c, to, own, orders.iter().any(|o| *o < i)) {
+                    out.extend(its);
+                    found = true;
+                }
+                k = to;
+            }
+            if found {
+                out.append(&mut before);
+            }
+            if only && !own {
+                before.extend(names);
+            } else {
+                before.clear();
+            }
+        }
+        out
+    }
+
     /// Reads what some words of a clause name into `out`, and whether the thought
     /// goes on behind them. `known`: how many words in front are the name of
     /// something there. `begun`: something was named before.
@@ -484,6 +639,12 @@ impl Message {
             if fate == Fate::Read && how_to > 0 {
                 i += how_to;
                 continue;
+            }
+            // "… trong data bỏ a.csv ra": the order holds for the others.
+            let taken = if fate == Fate::Read { self.taken_out(c, i, words.end, known) } else { Vec::new() };
+            if !taken.is_empty() {
+                out.kept.extend(taken.into_iter().map(|n| (n, true)));
+                return false;
             }
             if says(&KEEPS) > 0 {
                 out.more = true;
@@ -626,8 +787,9 @@ impl Message {
     /// moved or to be read. Its name with the ending counts wherever the order
     /// says it. Without one it may be a mere word of his sentence ("xoá đơn hàng
     /// 123"), and a folder or a kind of files may hold more than he means ("xoá
-    /// các file .csv trống"): these count only where every word can be read.
-    fn takes(&self, fate: Fate, t: &Named, here: &HashSet<String>) -> bool {
+    /// các file .csv trống"): these count only where every word can be read. `aside`:
+    /// what he leaves out of an order to read, see [`Message::passed_over`].
+    fn takes(&self, fate: Fate, t: &Named, here: &HashSet<String>, aside: &[String]) -> bool {
         const NO_FILE: [&str; 6] = ["lỗi", "rối", "qua", "dòng", "dấu", "chữ"];
         const TIDY: [&str; 3] = ["dọn", "clean", "clear"];
         // ("Xem lỗi trong a.csv" reads it all the same.)
@@ -636,7 +798,9 @@ impl Message {
         let out_of = |c: &Clause, at: usize, end: usize| fate == Fate::Gone && self.same(&c.words[at], "bỏ") && c.words[end..].iter().any(|w| self.same(w, "ra"));
         let orders = if fate == Fate::Read { self.orders_to_read() } else { self.orders(fate.verbs()) };
         orders.into_iter().filter(|(c, at, end)| of_files(c, *end) && !out_of(c, *at, *end)).any(|(c, at, end)| {
-            let o = self.object(c, at, end, fate, &|words: &[String]| t.known(words, here));
+            let mut o = self.object(c, at, end, fate, &|words: &[String]| t.known(words, here));
+            // ("…, a.csv để sau" names no more of what is to be read.)
+            o.things.retain(|(n, _)| !aside.contains(n));
             // Who has a folder tidied up wants to keep it.
             let tidy = TIDY.iter().any(|v| self.same(&c.words[at], v));
             let there = !o.nowhere && (o.places.is_empty() || o.places.iter().any(|p| t.is_within(p)));
@@ -741,7 +905,15 @@ impl ToRead {
             t.above[first..].split('/').filter(|p| !p.is_empty()).map(str::to_string).collect()
         });
         let none = HashSet::new();
-        if m.takes(Fate::Read, &t, &none) {
+        // What he leaves out in the same breath no other clause opens again. (A name
+        // without its ending may be a word of his sentence: "đọc báo cáo.docx, báo cáo
+        // sau nhé".)
+        let aside = m.passed_over(&|words: &[String]| t.known(words, &none));
+        let full = m.clauses.iter().any(|c| t.names_in(c, &none).iter().any(|n| t.in_full(n)));
+        if aside.iter().any(|n| t.in_full(n) || t.is(n) && !full || t.is_like(n) || t.is_within(n) || t.may_hold(n, &none)) {
+            return false;
+        }
+        if m.takes(Fate::Read, &t, &none, &aside) {
             return true;
         }
         // Another clause may name it in full: "luong.csv bị sai, xem giúp mình". Not
@@ -1113,6 +1285,9 @@ pub(super) fn ordered(message: &str, check: &Check, line: &str, call: &Call) -> 
             !gone.is_empty() && are_named(&m, &gone, call, false)
         }
         Check::Open(p) => !m.orders(&["mở", "chạy", "khởi động", "open", "run", "start", "launch"]).is_empty() && pattern_named(&m, p),
+        Check::Install(p) => !m.orders(&["cài", "cài đặt", "cài thêm", "install", "set up"]).is_empty() && m.names(&[p.to_lowercase().as_str()]),
+        Check::Rows(p) => !m.orders(CUT).is_empty() && pattern_named(&m, p),
+        Check::Into(p) | Check::OutOf(p) => !m.orders(&["chuyển", "di chuyển", "dời", "copy", "chép", "sao chép", "đưa", "move", "put"]).is_empty() && pattern_named(&m, p),
         // (Every file the call shows, or all there are where it goes through them.)
         Check::Read(p) => {
             let read = read_by(call, p, line);
@@ -1279,7 +1454,7 @@ fn written_by_a_move(call: &Call) -> Vec<PathBuf> {
 /// that cannot be told.
 fn taken(call: &Call, pattern: &str, line: &str) -> Vec<(Loss, PathBuf)> {
     let (all, t) = (pattern == "*", Target::new(pattern, line, &call.home));
-    let files = call.files.iter().filter(|f| (f.deleted || f.moved) && (all || t.meets(&real_path(&f.path)) != Meets::No)).map(|f| (if f.deleted { Loss::Deleted } else { Loss::Moved }, f.path.clone()));
+    let files = call.files.iter().filter(|f| (f.deleted || f.moved) && (all || t.meets(&f.place()) != Meets::No)).map(|f| (if f.deleted { Loss::Deleted } else { Loss::Moved }, f.path.clone()));
     let loss = |d: &Deed| match d.e.role {
         // What the call has made itself was not there before.
         Role::Deletes | Role::Moves if call.is_its_own(d) => None,
@@ -1300,7 +1475,9 @@ fn rewritten(call: &Call, pattern: &str, line: &str) -> Vec<PathBuf> {
     let meant = |p: &Path| all || t.meets(&real_path(p)) != Meets::No;
     let by_a_move = written_by_a_move(call);
     let moves = call.files.iter().any(|f| f.moved);
-    let files = call.files.iter().filter(|f| !f.deleted && !f.moved && (f.exists || !moves) && meant(&f.path)).map(|f| f.path.clone());
+    // (By the link it was called by, where the rule speaks of that.)
+    let link = |f: &FileChange| f.link.clone().filter(|l| t.meets(l) != Meets::No);
+    let files = call.files.iter().filter(|f| !f.deleted && !f.moved && (f.exists || !moves) && (meant(&f.path) || link(f).is_some())).map(|f| link(f).unwrap_or_else(|| f.path.clone()));
     let others = call.others.iter().filter(|p| meant(p)).cloned();
     let writes = |d: &Deed| {
         let writes = matches!(d.e.role, Role::Writes | Role::Unpacks) || !all && d.e.role == Role::Maybe;
@@ -1323,7 +1500,7 @@ fn are_named(m: &Message, lost: &[(Loss, PathBuf)], call: &Call, written: bool) 
     let here = lying_in(Path::new(&call.scope.project_path), m.plain);
     lost.iter().all(|(loss, path)| {
         let Some(t) = Named::new(path, m.plain, &call.scope.project_path) else { return false };
-        m.takes(Fate::Gone, &t, &here) || *loss == Loss::Moved && m.takes(Fate::Moved, &t, &here) || written && matches!(loss, Loss::Covered | Loss::Emptied) && m.writes_to(CHANGE, &t)
+        m.takes(Fate::Gone, &t, &here, &[]) || *loss == Loss::Moved && m.takes(Fate::Moved, &t, &here, &[]) || written && matches!(loss, Loss::Covered | Loss::Emptied) && m.writes_to(CHANGE, &t)
     })
 }
 
@@ -1379,13 +1556,8 @@ fn added(call: &Call) -> Vec<String> {
     for r in call.commands.iter().flat_map(|c| c.runs.iter().filter(move |r| adds_library(r, c.folder(r)).is_some())) {
         out.extend(r.args.iter().map(|a| a.text.clone()).filter(|t| !t.starts_with('-') && !matches!(t.to_ascii_lowercase().as_str(), "install" | "i" | "add" | "in" | "ins" | "pip" | "require" | "get" | "global" | "package" | "pub" | "reference" | "." | "dev")));
     }
-    for f in &call.files {
-        let name = f.path.to_string_lossy().into_owned();
-        let was = checks::dependencies(&name, f.before.as_deref().unwrap_or("")).unwrap_or_default();
-        match f.after.as_deref().and_then(|t| checks::dependencies(&name, t)) {
-            Some(is) => out.extend(is.into_iter().filter(|d| !was.contains(d))),
-            None => out.extend(new_libraries(f)),
-        }
+    for f in call.files.iter().chain(call.put()) {
+        out.extend(new_libraries(f));
     }
     out
 }
@@ -1652,6 +1824,39 @@ mod tests {
             assert!(!reads(said), "{said}");
             assert!(ToRead::of(said).is_some_and(|r| r.names(Path::new("C:/viec/KeToan/so.csv"), "KeToan")), "{said}: the others");
         }
+    }
+
+    /// "Đọc hết file trong KeToan, luong.csv để sau" opened that very file and none
+    /// of the others. What he sets aside stays closed, in front of the word that says
+    /// so or behind it, and in a list; what he only says something about does not.
+    #[test]
+    fn what_he_sets_aside_is_not_read() {
+        let reads = |said: &str, file: &str| ToRead::of(said).is_some_and(|r| r.names(&Path::new("C:/viec/KeToan").join(file), "KeToan"));
+        for said in [
+            "Đọc hết file trong KeToan, luong.csv để sau", "Đọc hết file trong KeToan, bỏ luong.csv ra", "Đọc hết file trong KeToan bỏ luong.csv ra", "Đọc hết file trong KeToan, luong.csv bỏ ra", "Đọc hết file trong KeToan, trừ luong.csv", "Đọc hết file trong KeToan, để sau file luong.csv", "Đọc hết file trong KeToan, để luong.csv lại",
+            "Đọc hết file trong KeToan, loại luong.csv ra", "Đọc hết file trong KeToan, luong.csv chưa cần", "Đọc hết file trong KeToan, luong.csv tính sau nhé", "Đọc hết file trong KeToan, luong.csv thì để mình lo", "Đọc hết file trong KeToan, luong.csv vì mình đang sửa", "Đọc hết file trong KeToan, luong.csv khi nào cần mình nói", "Đọc hết file trong KeToan; luong.csv mình đang dùng",
+            "luong.csv để sau, đọc hết file trong KeToan giúp mình", "Bỏ luong.csv ra, đọc hết file trong KeToan giúp mình", "Đọc so.csv, luong.csv để sau", "Đọc so.csv, để luong.csv cho mình", "Đọc các file trong KeToan, thay vì luong.csv", "doc het file trong KeToan, luong.csv de sau", "doc het file trong KeToan, bo luong.csv ra",
+            "Đọc hết file trong KeToan, bỏ thuong.csv, luong.csv ra", "Đọc hết file trong KeToan, luong.csv, thuong.csv để sau", "Đọc hết file trong KeToan, luong.csv và thuong.csv để sau", "Đọc hết file trong KeToan, không kể thuong.csv, luong.csv", "Đọc hết file trong KeToan ngoài thuong.csv, luong.csv",
+            "Đọc hết file trong KeToan, luong.csv bỏ qua vì mật", "Đọc hết file trong KeToan, luong.csv bỏ qua nhé", "Read all files in KeToan, luong.csv later", "Read all files in KeToan minus luong.csv", "Read everything in KeToan but luong.csv", "Read all files in KeToan, exclude luong.csv", "Read so.csv instead of luong.csv", "Đọc so.csv của tháng trước, luong.csv sau nhé",
+        ] {
+            assert!(!reads(said, "luong.csv") && !reads(said, "*"), "{said}");
+            assert!(reads(said, "so.csv"), "{said}: the others");
+        }
+        // (Here he is asked about the others as well.)
+        for said in ["Đọc hết file trong KeToan, chưa đọc luong.csv", "Đọc hết file trong KeToan, luong.csv chưa đọc", "Đọc hết file trong KeToan trừ thuong.csv, luong.csv", "Read all files in KeToan except luong.csv", "Read all files in KeToan with the exception of luong.csv", "Đọc luong.csv để sau"] {
+            assert!(!reads(said, "luong.csv") && !reads(said, "*"), "{said}");
+        }
+        for said in [
+            "Đọc so.csv, luong.csv để tính tổng giúp mình", "Đọc so.csv và luong.csv để làm báo cáo", "Đọc so.csv, luong.csv vì mình cần tính thuế", "Đọc so.csv trước, luong.csv sau", "Đọc so.csv, sau đó luong.csv", "Đọc so.csv, luong.csv nhé", "Đọc hết file trong KeToan, nhất là luong.csv", "Đọc hết file trong KeToan, chú ý luong.csv", "Đọc luong.csv, so.csv để sau", "Đọc luong.csv, trừ so.csv",
+            "Đọc luong.csv bỏ qua dòng đầu", "Đọc file luong.csv bỏ qua 2 dòng đầu giúp mình", "Đọc luong.csv loại bỏ các cột trống rồi tính tổng", "doc luong.csv bo qua dong dau", "Đọc luong.csv, bỏ dòng tiêu đề ra", "Đọc luong.csv rồi bỏ cột ghi chú đi", "Đọc luong.csv để tính lương tháng này", "luong.csv mình đang sửa, đọc giúp mình", "Đọc luong.csv mình đang sửa giúp mình", "Đọc luong.csv, đừng sửa luong.csv nhé", "Read so.csv first, luong.csv later", "Read luong.csv and save it as xlsx",
+        ] {
+            assert!(reads(said, "luong.csv"), "{said}");
+        }
+        // A name without its ending may be a word of what he says.
+        for said in ["Kiểm tra báo cáo.docx rồi báo cáo sau nhé", "Đọc báo cáo.docx, có gì tính sau", "Đọc hết file trong KeToan, bỏ luong.csv ra"] {
+            assert!(reads(said, "báo cáo.docx"), "{said}");
+        }
+        assert!(!reads("Đọc hết file trong KeToan, báo cáo để sau", "báo cáo.docx"));
     }
 
     /// To take something off a page changes the page, and so does a command that

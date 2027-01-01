@@ -3,10 +3,15 @@
 //! moment (virus scanner, editor) is tried again, and a write that fails leaves
 //! what was there.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use crate::coding::project::{detect, git_root};
+use crate::state::WorkspaceScope;
+use crate::workspaces::{canonical, clean_win_path, is_agent_workspace, path_is_within};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
@@ -42,33 +47,128 @@ pub fn readable(text: String) -> String {
     if text.as_bytes().contains(&0xF4) && text.contains(is_broken) { text.replace(is_broken, "\u{fffd}") } else { text }
 }
 
-/// `old` and `new` as they were written by somebody who saw `�`: with the
-/// broken bytes of `hay` in those places.
-pub fn restored(hay: &str, old: &str, new: &str) -> (String, String) {
-    if !old.contains(GONE) || !hay.contains(is_broken) {
-        return (old.to_string(), new.to_string());
+/// `�`, or one of the bytes it stands for.
+fn is_sign(c: char) -> bool {
+    c == GONE || is_broken(c)
+}
+
+fn of_word(c: char) -> bool {
+    c.is_alphanumeric() || is_sign(c)
+}
+
+/// Where the broken bytes of `text` stand in it as it is shown ([`readable`]):
+/// there each of them is one byte shorter.
+pub fn broken_at(text: &str) -> Vec<usize> {
+    if !text.as_bytes().contains(&0xF4) {
+        return Vec::new();
     }
-    let lines: Vec<(&str, String)> = hay.lines().filter(|l| l.contains(is_broken)).map(|l| (l, readable(l.to_string()))).collect();
+    text.char_indices().filter(|(_, c)| is_broken(*c)).enumerate().map(|(n, (at, _))| at - n).collect()
+}
+
+/// Parts of a text with such a sign, by how they are shown: all of them, in their
+/// order, and whether they are one and the same.
+type Alike<'a> = HashMap<String, (Vec<&'a str>, bool)>;
+
+fn alike<'a>(parts: impl Iterator<Item = &'a str>) -> Alike<'a> {
+    let mut out = Alike::new();
+    for part in parts.filter(|p| p.contains(is_sign)) {
+        let (all, same) = out.entry(readable(part.to_string())).or_insert_with(|| (Vec::new(), true));
+        all.push(part);
+        *same &= all[0] == part;
+    }
+    out
+}
+
+/// `text` by somebody who saw the broken bytes of `hay` as `�`, with those bytes
+/// again: in every line that looks like one of `hay`, else in every word. What
+/// looks like none, or like two that differ, stays as it came.
+pub fn restored(hay: &str, text: &str) -> String {
+    in_words(hay, &in_lines(hay, text))
+}
+
+/// The lines of [`restored`].
+fn in_lines(hay: &str, text: &str) -> String {
+    if !text.contains(GONE) || !hay.contains(is_broken) {
+        return text.to_string();
+    }
+    let (lines, sent) = (alike(hay.lines()), alike(text.lines()));
+    let mut turn: HashMap<String, usize> = HashMap::new();
     let line = |l: &str| -> String {
+        // (One that has a byte of its own again may only look like another.)
+        if !l.contains(GONE) || l.contains(is_broken) {
+            return l.to_string();
+        }
         let (body, end) = l.strip_suffix('\r').map_or((l, ""), |b| (b, "\r"));
-        let found = lines.iter().filter(|_| body.contains(GONE)).find_map(|(raw, seen)| {
-            let skip = seen[..seen.find(body)?].chars().count();
-            Some(raw.chars().skip(skip).take(body.chars().count()).collect::<String>())
-        });
-        found.map_or_else(|| l.to_string(), |f| f + end)
+        let look = readable(body.to_string());
+        let Some((all, same)) = lines.get(&look) else { return l.to_string() };
+        let n = turn.entry(look.clone()).or_default();
+        *n += 1;
+        // As many as there were, and none of them still there: each is the one it was.
+        let back = |s: &(Vec<&str>, bool)| s.0.len() == all.len() && !s.0.iter().any(|l| l.contains(is_broken));
+        let own = if *same { all.first() } else { all.get(*n - 1).filter(|_| sent.get(&look).is_some_and(back)) };
+        own.map_or_else(|| l.to_string(), |own| format!("{own}{end}"))
     };
-    let back = |t: &str| t.split('\n').map(line).collect::<Vec<_>>().join("\n");
-    let (old, new) = (back(old), back(new));
-    // A line that is changed: its broken bytes are those of the old text, in
-    // their order.
-    let kept: Vec<char> = old.chars().filter(|c| is_broken(*c)).collect();
-    let place = |c: char| c == GONE || is_broken(c);
-    if new.chars().filter(|c| place(*c)).count() != kept.len() {
-        return (old, new);
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// The words of [`restored`].
+fn in_words(hay: &str, text: &str) -> String {
+    if !text.contains(GONE) || !hay.contains(is_broken) {
+        return text.to_string();
     }
-    let mut next = kept.into_iter();
-    let new = new.chars().map(|c| if place(c) { next.next().unwrap_or(c) } else { c }).collect();
-    (old, new)
+    let words = alike(hay.split(|c: char| !of_word(c)));
+    let mend = |part: &str| {
+        let w = part.trim_end_matches(|c: char| !of_word(c));
+        match words.get(&readable(w.to_string())) {
+            Some((all, true)) if w.contains(GONE) => format!("{}{}", all[0], &part[w.len()..]),
+            _ => part.to_string(),
+        }
+    };
+    let line = |l: &str| if l.contains(GONE) { l.split_inclusive(|c: char| !of_word(c)).map(mend).collect::<String>() } else { l.to_string() };
+    text.split_inclusive('\n').map(line).collect()
+}
+
+/// [`restored`] for what takes the place of `gone`, a part of a file that held `was`
+/// when it was shown. A line that is changed keeps the bytes of its words, else it has
+/// the old ones in their order. One that comes in is looked for among all lines of
+/// `was` before the words around it are asked: those may only look the same.
+pub fn restored_at(was: &str, gone: &str, text: &str) -> String {
+    if !text.contains(GONE) {
+        return text.to_string();
+    }
+    let look = |l: &str| readable(l.trim_end_matches('\r').to_string());
+    let signs = |t: &str| t.chars().filter(|c| is_sign(*c)).collect::<Vec<char>>();
+    let mut own = signs(gone).into_iter();
+    let mut in_order = |t: &str, may: bool| -> String { t.chars().map(|c| if is_sign(c) { own.next().filter(|_| may && c == GONE).unwrap_or(c) } else { c }).collect() };
+    // The same words in the same order: each line is the one it was, with another price.
+    // (Unless the lines themselves have only changed places.)
+    let words = |t: &str| look(t).split(|c: char| !of_word(c)).filter(|w| w.contains(GONE)).map(str::to_string).collect::<Vec<_>>();
+    let sorted = |t: &str| {
+        let mut all: Vec<String> = t.lines().map(look).collect();
+        all.sort_unstable();
+        all
+    };
+    if words(gone) == words(text) && sorted(gone) != sorted(text) {
+        return in_order(text, true);
+    }
+    let (sent, near, rows) = (alike(text.lines()), alike(gone.lines()), alike(was.lines()));
+    let left: Vec<&str> = gone.lines().filter(|l| !sent.contains_key(&look(l))).collect();
+    let text = in_lines(was, &in_words(&left.join("\n"), &in_lines(gone, text)));
+    let as_many = signs(gone).len() == signs(&text).len();
+    let line = |l: &str| -> String {
+        // (The lines of the file that look like this one differ: nobody knows which it is.)
+        let unclear = !l.contains(is_broken) && rows.contains_key(&look(l)) && !near.contains_key(&look(l));
+        if unclear { in_order(l, false) } else { in_order(&in_words(gone, l), as_many) }
+    };
+    in_words(was, &text.split('\n').map(line).collect::<Vec<_>>().join("\n"))
+}
+
+/// What to say when `�` itself went into a file whose broken bytes are shown so.
+pub fn signs_note(old: &str, new: &str) -> Option<String> {
+    let count = |t: &str| t.matches(GONE).count();
+    let more = count(new).saturating_sub(count(old));
+    (more > 0 && old.contains(is_broken))
+        .then(|| format!("{more} \u{fffd} in your text could not be matched with a broken byte of the old file (no line or word there looks so, or several that differ): the sign itself was written"))
 }
 
 /// Decodes file bytes; binary data is refused.
@@ -149,25 +249,52 @@ pub fn encode(text: &str, enc: Encoding) -> Result<Vec<u8>, String> {
     })
 }
 
+/// Whether `path` lies among programs, which would take a byte order mark for a
+/// part of the first column's name: in a repository, or where a project is built,
+/// also below the folder the chat works in. A script beside a table proves
+/// nothing: it may be the one PUNI made on its way to it.
+fn for_programs(path: &Path, scope: &WorkspaceScope) -> bool {
+    let (path, project) = (PathBuf::from(clean_win_path(path)), Path::new(&scope.project_path));
+    let built = |dir: &Path| git_root(dir).is_some() || !detect(dir).is_empty();
+    path.parent().is_some_and(built) || !is_agent_workspace(project) && (path_is_within(project, &path) || path_is_within(&canonical(project), &path)) && built(project)
+}
+
 /// Encoding for a file that does not exist yet. Windows PowerShell 5.1 reads
-/// scripts without a byte order mark as ANSI, and the script host knows no
-/// UTF-8 at all: accents would come out broken.
-pub fn encoding_for_new(path: &Path, text: &str) -> Encoding {
+/// scripts without a byte order mark as ANSI, and so does Excel with a table
+/// that is opened by a double click; the script host knows no UTF-8 at all:
+/// accents would come out broken.
+pub fn encoding_for_new(path: &Path, text: &str, scope: &WorkspaceScope) -> Encoding {
     if text.is_ascii() {
         return Encoding::Utf8;
     }
     match ext(path).as_str() {
         "ps1" | "psm1" | "psd1" => Encoding::Utf8Bom,
+        "csv" | "tsv" if !for_programs(path, scope) => Encoding::Utf8Bom,
         "vbs" => Encoding::Utf16Le,
         _ => Encoding::Utf8,
     }
 }
 
 /// Encoding for the `new` text of a file that held `old` in `enc`: with its
-/// first accent such a script needs the mark, too. One that had accents without
-/// it stays as it is, for PowerShell 7 reads it so.
-pub fn encoding_after(path: &Path, old: &str, enc: Encoding, new: &str) -> Encoding {
-    if enc == Encoding::Utf8 && old.is_ascii() { encoding_for_new(path, new) } else { enc }
+/// first accent such a script or table needs the mark, too. One that had accents
+/// without it stays as it is, for PowerShell 7 and other programs read it so.
+pub fn encoding_after(path: &Path, old: &str, enc: Encoding, new: &str, scope: &WorkspaceScope) -> Encoding {
+    if enc == Encoding::Utf8 && old.is_ascii() { encoding_for_new(path, new, scope) } else { enc }
+}
+
+/// What to say of a table that has just got its mark, for a program that is
+/// written for it has to know; or its first accents without one ([`for_programs`]),
+/// for the user may want to open it in Excel all the same.
+pub fn mark_note(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Option<&'static str> {
+    if !matches!(ext(path).as_str(), "csv" | "tsv") {
+        return None;
+    }
+    let marked = |b: &[u8]| b.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let accents = |b: &[u8]| !b.is_ascii() && std::str::from_utf8(b).is_ok();
+    match (marked(after), before) {
+        (true, before) => (!before.is_some_and(marked)).then_some("in UTF-8 with a byte order mark: Excel opens it with its accents, a program reads it as utf-8-sig"),
+        (false, before) => (accents(after) && !before.is_some_and(accents)).then_some("in UTF-8 without a byte order mark, as the programs of this project want it: Excel would need one to show its accents"),
+    }
 }
 
 /// `text` with the line breaks a new file of this kind needs (`cmd.exe`
@@ -365,11 +492,60 @@ mod tests {
         // An old code page is still read as one.
         assert_eq!(decode(b"caf\xE9 cr\xE8me br\xFBl\xE9e").unwrap().1, Encoding::Bytes);
         // Written by somebody who saw `�`, the bytes stay what they were.
-        let (text, enc) = decode(&[whole.as_bytes(), b"gi\xE1: 5\xA0000\n"].concat()).unwrap();
-        let (old, new) = restored(&text, "gi\u{fffd}: 5\u{fffd}000", "gi\u{fffd}: 6\u{fffd}000");
-        assert!(text.contains(&old));
-        assert_eq!(encode(&text.replace(&old, &new), enc).unwrap(), [whole.as_bytes(), b"gi\xE1: 6\xA0000\n"].concat());
-        assert_eq!(restored("a", "b", "c"), ("b".to_string(), "c".to_string()));
+        let (text, _) = decode(&[whole.as_bytes(), b"gi\xE1: 5\xA0000\nB\xE0n\n"].concat()).unwrap();
+        let at = |gone: &str, new: &str| {
+            let from = text.find(gone).unwrap();
+            assert!(readable(text.clone())[broken_at(&text)[0]..].starts_with(GONE));
+            encode(&restored_at(&text, &text[from..], new), Encoding::Broken).unwrap()
+        };
+        assert_eq!(at("gi", "gi\u{fffd}: 6\u{fffd}000\nB\u{fffd}n\n"), b"gi\xE1: 6\xA0000\nB\xE0n\n");
+        // In another order, and beside a line that has gone.
+        assert_eq!(at("gi", "B\u{fffd}n\r\ngi\u{fffd}: 5\u{fffd}000"), b"B\xE0n\r\ngi\xE1: 5\xA0000");
+        assert_eq!(at("gi", "(B\u{fffd}n)"), b"(B\xE0n)");
+        assert_eq!(restored("a", "b\u{fffd}"), "b\u{fffd}");
+    }
+
+    /// Two that are shown alike are each what they were as long as both are there;
+    /// of one alone nobody knows which it is, and it is said.
+    #[test]
+    fn broken_bytes_that_look_alike_are_not_mixed_up() {
+        let (old, enc) = decode(&["Tên hàng;Đơn giá\n".as_bytes(), b"B\xE1n;1\nB\xE0n;1\ngi\xE1;2\n"].concat()).unwrap();
+        let cases: [(&str, &[u8], usize); 4] = [
+            ("gi\u{fffd};2\nB\u{fffd}n;1\nB\u{fffd}n;1\n", b"gi\xE1;2\nB\xE1n;1\nB\xE0n;1\n", 0),
+            ("B\u{fffd}n;1\ngi\u{fffd};3\n", b"B\xEF\xBF\xBDn;1\ngi\xE1;3\n", 1),
+            ("m\u{fffd}i\n", b"m\xEF\xBF\xBDi\n", 1),
+            ("none\n", b"none\n", 0),
+        ];
+        for (sent, want, left) in cases {
+            let new = restored(&old, sent);
+            assert_eq!(encode(&new, enc).unwrap(), want, "{sent}");
+            assert_eq!(signs_note(&old, &new).map_or(0, |n| n.split(' ').next().unwrap().parse::<usize>().unwrap()), left, "{sent}");
+        }
+        // In the place of a part: a line that comes in is one of the whole file, then one
+        // with a word of its neighbour; a changed one keeps its byte, whatever it looks
+        // like now. Which of two lines that differ it is nobody knows.
+        let (was, _) = decode(&["Tên hàng;Đơn giá\n".as_bytes(), b"B\xE1n;10\nB\xE8n;10\nB\xE0n;7\nB\xE1n;4\n"].concat()).unwrap();
+        let cases: [(usize, &str, &[u8]); 8] = [
+            (1, "B\u{fffd}n;7\nB\u{fffd}n;4", b"B\xE0n;7\nB\xE1n;4"),
+            (1, "B\u{fffd}n;7\r\nB\u{fffd}n con;5", b"B\xE0n;7\r\nB\xE0n con;5"),
+            (1, "B\u{fffd}n;4", b"B\xE0n;4"),
+            (1, "B\u{fffd}ng;8", b"B\xE0ng;8"),
+            (1, "B\u{fffd}n;7\nB\u{fffd}n;10", b"B\xE0n;7\nB\xEF\xBF\xBDn;10"),
+            // Two rows: other prices, one of them as the other row had it; one other price
+            // for two that look the same; the two in the other order.
+            (2, "B\u{fffd}n;7\nB\u{fffd}n;8", b"B\xE8n;7\nB\xE0n;8"),
+            (3, "B\u{fffd}n;10\nB\u{fffd}n;4\nB\u{fffd}n;7", b"B\xE1n;10\nB\xE8n;4\nB\xE0n;7"),
+            (2, "B\u{fffd}n;7\nB\u{fffd}n;10", b"B\xE0n;7\nB\xE8n;10"),
+        ];
+        for (rows, sent, want) in cases {
+            let gone = was.lines().take(4).skip(4 - rows).collect::<Vec<_>>().join("\n");
+            assert_eq!(encode(&restored_at(&was, &gone, sent), enc).unwrap(), want, "{sent}");
+        }
+        // Two copies beside them say no more than one.
+        let new = restored(&old, &format!("{old}B\u{fffd}n;1\nB\u{fffd}n;1\n"));
+        assert!(signs_note(&old, &new).unwrap().starts_with("2 "), "{new}");
+        // A file without broken bytes: whoever writes the sign means it.
+        assert_eq!(signs_note("a", "\u{fffd}"), None);
     }
 
     #[test]
@@ -498,9 +674,10 @@ mod tests {
 
     #[test]
     fn new_windows_scripts() {
-        assert_eq!(encoding_for_new(Path::new("a.ps1"), "Write-Host 'Chào'"), Encoding::Utf8Bom);
-        assert_eq!(encoding_for_new(Path::new("a.ps1"), "Write-Host 'Hi'"), Encoding::Utf8);
-        assert_eq!(encoding_for_new(Path::new("a.py"), "print('Chào')"), Encoding::Utf8);
+        let scope = WorkspaceScope::new(&std::env::temp_dir().join("punibot-no-such-folder").to_string_lossy(), true);
+        assert_eq!(encoding_for_new(Path::new("a.ps1"), "Write-Host 'Chào'", &scope), Encoding::Utf8Bom);
+        assert_eq!(encoding_for_new(Path::new("a.ps1"), "Write-Host 'Hi'", &scope), Encoding::Utf8);
+        assert_eq!(encoding_for_new(Path::new("a.py"), "print('Chào')", &scope), Encoding::Utf8);
         for (name, old, enc, new, want) in [
             ("a.ps1", "x", Encoding::Utf8, "Chào", Encoding::Utf8Bom),
             ("a.vbs", "x", Encoding::Utf8, "Chào", Encoding::Utf16Le),
@@ -509,7 +686,7 @@ mod tests {
             ("a.ps1", "caf\u{e9}", Encoding::Bytes, "caf\u{e9}s", Encoding::Bytes),
             ("a.py", "x", Encoding::Utf8, "Chào", Encoding::Utf8),
         ] {
-            assert_eq!(encoding_after(Path::new(name), old, enc, new), want, "{name}: {old} -> {new}");
+            assert_eq!(encoding_after(Path::new(name), old, enc, new, &scope), want, "{name}: {old} -> {new}");
         }
         assert_eq!(breaks_for_new(Path::new("a.BAT"), "@echo off\n:x\n"), "@echo off\r\n:x\r\n");
         assert_eq!(breaks_for_new(Path::new("a.sh"), "x\n"), "x\n");

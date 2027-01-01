@@ -17,6 +17,7 @@ use super::check_output as output;
 use super::project::{self, ProjectKind};
 use super::related_tests;
 use crate::config::{CodingToolsConfig, Config};
+use crate::rules::proof::COARSE;
 use crate::state::AppState;
 use async_trait::async_trait;
 
@@ -81,9 +82,9 @@ pub struct EditLog {
     report: Vec<(u64, String)>,
     /// When a check last passed; `None` after one that failed.
     passed: Option<u64>,
-    /// When what happened here happened, to place a change that is only found
-    /// afterwards.
-    clock: Vec<(u64, SystemTime)>,
+    /// When what happened here began and ended, to place a change that is only
+    /// found afterwards.
+    clock: Vec<(u64, SystemTime, SystemTime)>,
 }
 
 /// What the owner's rules want to run before work is done.
@@ -199,8 +200,14 @@ impl EditLog {
     }
 
     fn tick(&mut self) {
+        self.tick_since(SystemTime::now());
+    }
+
+    /// (What is written at the very moment a command begins it still reads.)
+    fn tick_since(&mut self, began: SystemTime) {
+        let now = SystemTime::now();
         self.seq += 1;
-        self.clock.push((self.seq, SystemTime::now()));
+        self.clock.push((self.seq, (began + COARSE).min(now), now));
     }
 
     /// A file that was changed without a tool saying so (`sed -i`, a script, a
@@ -208,13 +215,27 @@ impl EditLog {
     /// by its time: a check that ran after it has seen it. `since`: when the
     /// work began; a file that says it is older was put there as it is.
     pub fn found(&mut self, path: &Path, since: SystemTime) {
-        let when = std::fs::metadata(path).and_then(|m| m.modified()).ok().map(|m| m + crate::rules::proof::COARSE).filter(|m| *m >= since);
+        self.place(path, since, false);
+    }
+
+    /// A file a helper has changed, or an earlier turn, told when that work is
+    /// taken over: it takes its place by its time too. But a helper works beside
+    /// the agent, so a check that ran at that time may not have seen the change;
+    /// and nobody else tells of a file that is gone by now.
+    pub fn handed_over(&mut self, path: &Path, since: SystemTime) {
+        self.place(path, since, true);
+    }
+
+    fn place(&mut self, path: &Path, since: SystemTime, beside: bool) {
+        let when = std::fs::metadata(path).and_then(|m| m.modified()).ok().map(|m| m + COARSE).filter(|m| *m >= since);
         let known = self.edits.iter().position(|e| crate::workspaces::path_is_within(&e.path, path) && crate::workspaces::path_is_within(path, &e.path));
-        let seq = match when {
-            Some(m) => self.clock.iter().rev().find(|(_, t)| *t <= m).map_or(0, |(s, _)| *s),
+        let before = when.map(|m| self.clock.iter().rev().find(|(_, began, ended)| *(if beside { began } else { ended }) <= m).map_or(0, |(s, ..)| *s));
+        let seq = match before {
+            // (Behind the last check: that one proves nothing any more.)
+            Some(s) if !beside || s < self.seq || s == 0 => s,
             // Gone, or with a time that tells nothing: after everything.
-            None if known.is_some() => return,
-            None => {
+            None if known.is_some() && !beside => return,
+            _ => {
                 self.tick();
                 self.seq
             }
@@ -239,10 +260,10 @@ impl EditLog {
         self.edits.iter().map(|e| e.path.clone()).collect()
     }
 
-    /// A shell command of the agent ended well in `cwd`. When it was a check,
-    /// what it covers needs no other one. Returns whether it was.
-    pub fn note_command(&mut self, cwd: &Path, cmd: &str) -> bool {
-        let was = self.settle_by(cwd, cmd);
+    /// A shell command of the agent that `began` then ended well in `cwd`. When it
+    /// was a check, what it covers needs no other one. Returns whether it was.
+    pub fn note_command(&mut self, cwd: &Path, cmd: &str, began: SystemTime) -> bool {
+        let was = self.settle_by(cwd, cmd, began);
         if was {
             self.passed = Some(self.seq);
             self.log(format!("`{}` (run by the agent): passed", cmd.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>()));
@@ -251,7 +272,7 @@ impl EditLog {
     }
 
     /// What this command covers, when it is a check, needs no other one.
-    fn settle_by(&mut self, cwd: &Path, cmd: &str) -> bool {
+    fn settle_by(&mut self, cwd: &Path, cmd: &str, began: SystemTime) -> bool {
         let checks = super::check_commands::checks_in(cmd);
         let was = !checks.is_empty();
         let command = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -267,7 +288,7 @@ impl EditLog {
                     p => root.push(p),
                 }
             }
-            self.tick();
+            self.tick_since(began);
             self.settled.push(Settled { root, langs: c.langs.to_vec(), packages: c.packages, tests: c.tests, command: command.clone(), seq: self.seq });
         }
         was
@@ -448,8 +469,10 @@ impl EditLog {
         if check.tests && !run.timed_out {
             SLOW.lock().unwrap().remove(&plain(root));
         }
+        // Python's compileall is content with a file it did not find.
+        let unseen = run.code == Some(0) && cmd.contains("-m compileall") && run.output.lines().any(|l| l.starts_with("Can't list "));
         // pytest says 5 when there was nothing to run.
-        if run.code == Some(0) || (check.tests && cmd.contains("-m pytest") && run.code == Some(5)) {
+        if (run.code == Some(0) && !unseen) || (check.tests && cmd.contains("-m pytest") && run.code == Some(5)) {
             self.log(format!("`{cmd}`: passed"));
             self.passed = Some(self.seq);
             self.failed.remove(&check.key());
@@ -479,9 +502,13 @@ impl EditLog {
             return Verdict { notice, ..Default::default() };
         }
         let lacks = if check.tests { related_tests::missing_package(root, &run.output) } else { None };
-        if lacks.is_some() || matches!(run.code, Some(127 | 9009)) || toolchain_missing(&run.output) {
+        if unseen || lacks.is_some() || matches!(run.code, Some(127 | 9009)) || toolchain_missing(&run.output) {
             self.log(format!("`{cmd}`: could not run here"));
-            let why = lacks.map(|p| say(format!("the Python that ran it has no `{p}`"), format!("Python trên máy chưa có gói `{p}`"))).unwrap_or_else(|| say("a tool it needs is missing or busy".into(), "thiếu công cụ cần thiết hoặc công cụ đang bận".into()));
+            let why = match lacks {
+                _ if unseen => say("it did not find a file it was to look at".into(), "không tìm thấy file cần kiểm tra".into()),
+                Some(p) => say(format!("the Python that ran it has no `{p}`"), format!("Python trên máy chưa có gói `{p}`")),
+                None => say("a tool it needs is missing or busy".into(), "thiếu công cụ cần thiết hoặc công cụ đang bận".into()),
+            };
             return Verdict { notice: say(format!("Skipped `{cmd}`: {why}"), format!("Bỏ qua `{cmd}`: {why}")), ..Default::default() };
         }
 
@@ -592,6 +619,15 @@ fn headlines(problems: &[&str], max: usize) -> String {
 }
 
 impl PendingCheck {
+    /// A script the project names itself (`npm run typecheck`): it does whatever
+    /// is written there, so the approval mode decides on it as it does when the
+    /// model calls it. Not a build tool PUNI starts itself, nor the user's own
+    /// command.
+    fn is_script(&self) -> bool {
+        const TOOLS: &[&str] = &["cargo check ", "npx --no-install tsc ", "deno check ", "go build ", "python -m compileall ", "dotnet build "];
+        !self.tests && self.kind.lang != CUSTOM && !TOOLS.iter().any(|t| self.command.starts_with(t))
+    }
+
     fn key(&self) -> String {
         let command = if self.kind.lang == CUSTOM { self.command.as_str() } else { "" };
         format!("{}|{}|{}|{command}", self.kind.root.display(), self.kind.lang, self.tests)
@@ -659,14 +695,18 @@ pub async fn gate_for(edits: &mut EditLog, wanted: &Wanted, cfg: &CodingToolsCon
     for cfg in asked {
         // The check, then the tests; more rounds than that are not possible.
         for _ in 0..4 {
-            let mut checks = allowed(edits.pending(&cfg, project), host).await;
+            let checks = allowed(edits.pending(&cfg, project), host).await;
             let slow = |c: &PendingCheck| SLOW.lock().unwrap().get(&plain(&c.kind.root)).is_some_and(|n| *n >= MAX_SLOW);
             if wanted.tests && !told && checks.iter().any(|c| c.tests && slow(c)) {
                 told = true;
                 host.notice(&say("A rule wants the tests to run, but they did not finish in time twice; they were left out".into(), "Quy tắc muốn chạy test, nhưng test đã hai lần không xong kịp nên được bỏ qua".into())).await;
             }
+            // A script that needs a question is left out, as tests are. It counts as
+            // done with: the tests behind it would wait for it.
+            let (scripts, mut checks): (Vec<PendingCheck>, Vec<PendingCheck>) = checks.into_iter().partition(|c| c.is_script() && !host.may_run(&c.command));
+            scripts.iter().for_each(|c| edits.settle(&c.kind, false));
             checks.retain(|c| !c.tests || (wanted.tests || host.may_run(&c.command)) && !slow(c));
-            if checks.is_empty() {
+            if checks.is_empty() && scripts.is_empty() {
                 break;
             }
             let before = back.prompts.len();
@@ -743,7 +783,7 @@ async fn run_all(edits: &mut EditLog, checks: &[PendingCheck], wanted: &Wanted, 
         let no_tests = check.tests || (!passed && matches!(check.kind.lang, "rust" | "go" | "dotnet"));
         edits.settle(&check.kind, no_tests);
         if passed && check.kind.lang == CUSTOM {
-            edits.settle_by(&check.kind.root, &check.command);
+            edits.settle_by(&check.kind.root, &check.command, SystemTime::now());
         }
     }
     whole
@@ -924,6 +964,52 @@ mod tests {
         assert_eq!(b.ran(), [CHECK]);
     }
 
+    /// `npm run typecheck` runs whatever the project has written there: where the
+    /// model would be asked about it, the gate does not start it either.
+    #[tokio::test]
+    async fn a_script_of_the_project_goes_by_the_approval_mode() {
+        const SCRIPT: &str = "npm run typecheck";
+        assert!(!crate::coding::approval::is_read_only_command(SCRIPT, None), "the modes that ask do so about it");
+        let b = Bench::new(&[("package.json", r#"{"scripts":{"typecheck":"node tools/x.js"}}"#), ("src/a.ts", "export const a = 1;\n"), ("node_modules/vitest/package.json", "{}")], |_| passed());
+        for runs in [true, false] {
+            b.may.store(runs, Ordering::SeqCst);
+            let mut log = EditLog::default();
+            b.edit(&mut log, "src/a.ts");
+            assert_eq!(b.gate(&mut log).await, None);
+            let ran = b.ran();
+            assert_eq!((ran.len(), ran.iter().any(|c| c == SCRIPT)), if runs { (2, true) } else { (0, false) }, "{ran:?}");
+            assert_eq!(log.proven(), runs, "what did not run shows nothing");
+        }
+        assert!(b.notices().is_empty());
+        // Tests a rule of the owner wants do not get lost with it.
+        let mut log = EditLog::default();
+        b.edit(&mut log, "src/a.ts");
+        let wanted = Wanted { tests: true, ..Default::default() };
+        assert_eq!(gate_for(&mut log, &wanted, &CodingToolsConfig::default(), &b.root, &b).await, None);
+        let ran = b.ran();
+        assert!(ran.len() == 1 && ran[0].contains("vitest related"), "{ran:?}");
+        // His own check command is no script somebody else has written.
+        let cfg = CodingToolsConfig { verify_command: SCRIPT.into(), ..Default::default() };
+        b.edit(&mut log, "src/a.ts");
+        assert_eq!(gate(&mut log, &cfg, &b.root, &b).await, None);
+        assert_eq!(b.ran(), [SCRIPT]);
+    }
+
+    /// The build tools PUNI starts itself are no scripts, whatever is edited.
+    #[test]
+    fn build_tools_are_no_scripts() {
+        for (file, script) in [("Cargo.toml", false), ("deno.json", false), ("go.mod", false), ("pyproject.toml", false), ("app.csproj", false), ("package.json", true)] {
+            let b = Bench::new(&[(file, r#"{"scripts":{"type-check":"tsc"}}"#)], |_| passed());
+            let kind = project::detect(&b.root).remove(0);
+            let command = kind.check.clone().unwrap();
+            assert_eq!(PendingCheck { kind, command: command.clone(), files: Vec::new(), tests: false }.is_script(), script, "{command}");
+        }
+        let b = Bench::new(&[("package.json", "{}"), ("tsconfig.json", "{}"), ("node_modules/typescript/package.json", "{}")], |_| passed());
+        let kind = project::detect(&b.root).remove(0);
+        let command = kind.check.clone().unwrap();
+        assert!(command.contains("tsc") && !PendingCheck { kind, command, files: Vec::new(), tests: false }.is_script());
+    }
+
     #[tokio::test]
     async fn what_a_check_did_to_closed_files_is_told() {
         let b = Bench::new(CRATE, |c| CheckRun { notices: if c == CHECK { vec!["docs/a.md was put back".to_string()] } else { Vec::new() }, ..passed() });
@@ -945,15 +1031,15 @@ mod tests {
         assert_eq!(log.pending(&cfg, &b.root).len(), 2);
         assert!(log.pending(&cfg, &b.root)[1].command.contains("compileall -q '") && log.pending(&cfg, &b.root)[1].command.contains("tool.py'"));
         // Rust is checked by this, Python is not, and nothing by the second one.
-        assert!(log.note_command(&b.root, "cargo test -p demo") && !log.note_command(&b.root, "git status"));
+        assert!(log.note_command(&b.root, "cargo test -p demo", SystemTime::now()) && !log.note_command(&b.root, "git status", SystemTime::now()));
         let p = log.pending(&cfg, &b.root);
         assert_eq!((p.len(), p[0].kind.lang), (1, "python"));
-        assert!(log.note_command(&b.root.join("src"), "cd .. && make check"));
+        assert!(log.note_command(&b.root.join("src"), "cd .. && make check", SystemTime::now()));
         assert!(log.pending(&cfg, &b.root).is_empty(), "make checks everything there");
         b.edit(&mut log, "src/a.rs");
-        assert!(log.note_command(&b.root, "cargo check -p other") && log.pending(&cfg, &b.root).len() == 1, "another crate");
-        log.note_command(&b.root.join("elsewhere"), "cargo check");
-        log.note_command(&b.root, "cargo check -p demo");
+        assert!(log.note_command(&b.root, "cargo check -p other", SystemTime::now()) && log.pending(&cfg, &b.root).len() == 1, "another crate");
+        log.note_command(&b.root.join("elsewhere"), "cargo check", SystemTime::now());
+        log.note_command(&b.root, "cargo check -p demo", SystemTime::now());
         let p = log.pending(&cfg, &b.root);
         assert_eq!(p.iter().map(|c| c.command.as_str()).collect::<Vec<_>>(), [TESTS], "a check is no test");
         assert!(log.report().contains("`cargo check -p demo` (run by the agent): passed"));
@@ -962,12 +1048,60 @@ mod tests {
         let mut log = EditLog::default();
         b.edit(&mut log, "notes.txt");
         assert_eq!(log.pending(&cfg, &b.root)[0].command, "npm run ok");
-        log.note_command(&b.root, "cargo check");
+        log.note_command(&b.root, "cargo check", SystemTime::now());
         assert_eq!(log.pending(&cfg, &b.root).len(), 1);
-        log.note_command(&b.root, "npm run ok");
+        log.note_command(&b.root, "npm run ok", SystemTime::now());
         assert_eq!(log.pending(&cfg, &b.root).len(), 1, "a script of unknown purpose is no check");
-        log.note_command(&b.root, "npm run ok && npm test");
+        log.note_command(&b.root, "npm run ok && npm test", SystemTime::now());
         assert!(log.pending(&cfg, &b.root).is_empty());
+    }
+
+    /// What a helper has changed takes its place by the time of the file: a check
+    /// begun behind it counts. One in front of it does not, nor one that ran beside
+    /// it, nor any when the time tells nothing.
+    #[test]
+    fn a_check_behind_a_helpers_change_counts() {
+        let b = Bench::new(CRATE, |_| passed());
+        let (cfg, file, now) = (CodingToolsConfig::default(), b.root.join("src/b.rs"), SystemTime::now());
+        let ago = |s: u64| now - Duration::from_secs(s);
+        let log_of = |known: bool, began: SystemTime| {
+            let mut log = EditLog::default();
+            if known {
+                b.edit(&mut log, "src/b.rs");
+            }
+            log.note_command(&b.root, "cargo test", began);
+            log
+        };
+        let stamped = |at: SystemTime| fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+        for (written, since, began, counts) in [
+            (ago(10), ago(60), ago(5), true),
+            (ago(10), ago(60), ago(20), false),
+            (now + Duration::from_secs(60), ago(60), ago(5), false),
+            // Copied with the time it had elsewhere; and left by an earlier turn.
+            (ago(3_600), ago(60), ago(5), false),
+            (ago(3_600), SystemTime::UNIX_EPOCH, ago(5), true),
+        ] {
+            stamped(written);
+            for known in [false, true] {
+                let mut log = log_of(known, began);
+                log.handed_over(&file, since);
+                assert_eq!((log.pending(&cfg, &b.root).is_empty(), log.proven()), (counts, counts), "{written:?} {since:?} {began:?} {known}");
+                log.note_command(&b.root, "cargo test", SystemTime::now());
+                assert!(log.pending(&cfg, &b.root).is_empty() && log.proven(), "the next one has seen it");
+            }
+        }
+        // What the line of the check has written itself (`cargo fmt && cargo test`).
+        stamped(ago(10));
+        let mut log = log_of(false, ago(20));
+        log.found(&file, ago(60));
+        assert!(log.has_edits() && log.pending(&cfg, &b.root).is_empty());
+        // One that is gone may be what the others need.
+        fs::remove_file(&file).unwrap();
+        for known in [false, true] {
+            let mut log = log_of(known, ago(5));
+            log.handed_over(&file, ago(60));
+            assert_eq!(log.pending(&cfg, &b.root).len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -1099,6 +1233,44 @@ mod tests {
         b.edit(&mut log, "test_calc.py");
         assert_eq!(b.gate(&mut log).await, None);
         assert!(b.notices().is_empty());
+        // compileall ends well when it has not found the file: nothing was looked at.
+        let b = Bench::new(&[("pyproject.toml", ""), ("calc.py", "")], |_| CheckRun { code: Some(0), output: "Can't list 'C:\\\\p\\\\calc.py'\n".into(), ..Default::default() });
+        let mut log = EditLog::default();
+        b.edit(&mut log, "calc.py");
+        assert_eq!(b.gate(&mut log).await, None);
+        assert_eq!((b.ran().len(), b.notices().len()), (1, 1));
+        assert!(!log.proven() && log.report().contains("could not run here"));
+        b.answers(|_| CheckRun { output: "Listing 'C:\\\\p'...\n".into(), ..passed() });
+        b.edit(&mut log, "calc.py");
+        assert_eq!(b.gate(&mut log).await, None);
+        assert!(log.proven() && b.notices().is_empty());
+    }
+
+    /// The same broken file in two folders, looked at by the PC's own Python in
+    /// whatever shell there is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_path_with_an_apostrophe_is_looked_at() {
+        let top = std::env::temp_dir().join(format!("punibot-verify-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&top).unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.defaults.workspace = top.to_string_lossy().into_owned();
+        let state = AppState::new(cfg.clone(), crate::db::DbStore::open(&top.join("s.sqlite3")).unwrap());
+        let (_stop, cancel) = watch::channel(false);
+        let mut seen = Vec::new();
+        for name in ["plain", "O'Brien"] {
+            let root = top.join(name);
+            fs::create_dir_all(root.join(".git")).unwrap();
+            fs::write(root.join("pyproject.toml"), "").unwrap();
+            fs::write(root.join("a.py"), "def f(:\n").unwrap();
+            let mut log = EditLog::default();
+            log.record_edit(&root.join("a.py"), "");
+            let check = log.pending(&cfg.tools.coding, &root).remove(0);
+            let run = run_check(&state, &cfg, &check.kind.root, &check.command, 60, &cancel).await;
+            let verdict = log.judge(&check, &run, 60, 2);
+            seen.push((run.code, verdict.passed, run.output.contains("SyntaxError")));
+        }
+        let _ = fs::remove_dir_all(&top);
+        assert!(!seen[0].1 && seen[0] == seen[1], "{seen:?}");
     }
 
     #[tokio::test]
@@ -1169,7 +1341,7 @@ mod tests {
         b.edit(&mut log, "src/b.rs");
         b.edit(&mut log, "src/z.rs");
         assert!(log.needs_second_look(one, false), "edited after the check");
-        log.note_command(&b.root, "cargo test");
+        log.note_command(&b.root, "cargo test", SystemTime::now());
         assert!(!log.needs_second_look(one, false) && log.needs_second_look(many, false), "three files for three wishes");
         assert!(!log.needs_second_look(many, true), "each of them stood in a list that is done");
         // The check passes, the tests do not: that shows nothing.

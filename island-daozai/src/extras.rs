@@ -14,6 +14,18 @@ pub(crate) enum AlertSource {
     External(String),
     #[cfg(windows)]
     Plugin { source: String, id: String },
+    /// A notice of PUNI, the app this island belongs to. Its button leads there, never to a page
+    /// that happens to be open here.
+    Puni(Place),
+}
+
+/// Where the button of one of PUNI's notices leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// PUNI's page on the island, where the question was asked.
+    IslandPage,
+    /// PUNI's window at this chat ("": as it is).
+    App(String),
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -56,6 +68,8 @@ pub(crate) struct Alert {
     pub unread: Option<crate::app::Unread>,
 }
 impl Alert {
+    /// Of the island itself or of PUNI, not of another program.
+    pub(crate) fn own(&self)->bool {matches!(self.source,AlertSource::Internal|AlertSource::Puni(_))}
     pub(crate) fn health(&self)->Option<HealthReminder> {
         if self.source!=AlertSource::Internal{return None;}
         HealthReminder::ALL.into_iter().find(|kind|self.title==kind.title())
@@ -217,7 +231,7 @@ pub(crate) fn notice_badge(c:&Card,x:f32,y:f32,a:&Alert){
 }
 pub(crate) fn messenger_icon(c:&Card,x:f32,y:f32,source:crate::app::Messenger){(source.adapter().paint_icon)(c,x,y);}
 fn notice_icon(c:&Card,x:f32,y:f32,a:&Alert) {
-    if a.source!=AlertSource::Internal{crate::paint::bell(c,x,y,theme::WHITE,0.0);return;}
+    if !a.own(){crate::paint::bell(c,x,y,theme::WHITE,0.0);return;}
     match a.title.as_str() {
         "系统音量"=>{
             c.poly(&[(x-9.0,y-3.0),(x-5.0,y-3.0),(x,y-7.0),(x,y+7.0),(x-5.0,y+3.0),(x-9.0,y+3.0)],theme::WHITE);
@@ -488,7 +502,7 @@ impl App {
     }
     pub(crate) fn enqueue_alert(&mut self, a: Alert, system: bool) {
         if a.source==AlertSource::Internal &&
-            (reminder_module(&a.title).is_some_and(|page|!self.module_on(page))
+            (reminder_module(&a.title).is_some_and(|page|!self.module_on(page) && !(page==crate::app::FOCUS_PAGE && self.pomo.by_puni))
                 || mail_invitation(&a.title,&a.body)&&!self.module_on(crate::app::MAIL_PAGE)) {return;}
         if let Some(kind)=a.health() {
             if self.health_pending[kind as usize]{return;}
@@ -496,7 +510,7 @@ impl App {
             crate::model::save_health_pending(self.health_pending);
         }
         // 通知仅保存在本次运行的内存中。
-        if matches!(a.source, AlertSource::Internal | AlertSource::MailCode(..)) {
+        if matches!(a.source, AlertSource::Internal | AlertSource::MailCode(..) | AlertSource::Puni(_)) {
             self.history.push_front(Alert { source: AlertSource::Internal, ..a.clone() });
         }
         self.history.truncate(50);
@@ -664,6 +678,7 @@ impl App {
         let allowed=|a:&Alert|match &a.source {
             AlertSource::Internal=>!self.fullscreen_hidden || a.health().is_none(),
             AlertSource::MailCode(..)=>!self.fullscreen_hidden,
+            AlertSource::Puni(_)=>true,
             AlertSource::Messenger(client)=>client.enabled(&self.settings),
             AlertSource::External(id)=>self.settings.read_notifications && crate::messenger::NotificationFilter::for_settings(&self.settings).allows(id) && self.settings.notifications && !crate::messenger::suppresses_toast(&a.title,id,crate::messenger::toast_suppression(&self.settings)) && self.notification_apps.items.iter().any(|(key,_,on)|key==id && *on),
             #[cfg(windows)]
@@ -728,6 +743,16 @@ impl App {
             if notice_button(&nc,265.0,12.0,52.0,crate::tr!("关闭", "Dismiss", "Bỏ qua"),"messenger-dismiss"){
                 if source.adapter().dismiss_unread{if let Some(unread)=a.unread{self.discard_unread(unread);}}
                 self.notice=None;self.notification_bell_until=0.0;
+            }
+            return;
+        }
+        if let AlertSource::Puni(place)=&a.source {
+            notice_icon(&nc,22.0,22.0,a);
+            nc.centered_text(43.0,14.0,&nc.fit(&a.title,11.0,W::Semibold,195.0),11.0,W::Semibold,theme::WHITE,H::Left);
+            nc.centered_text(43.0,30.0,&nc.fit(&a.body,10.5,W::Regular,195.0),10.5,W::Regular,theme::GRAY,H::Left);
+            if notice_button(&nc,257.0,12.0,60.0,crate::tr!("查看", "View", "Xem"),"puni-notice-action"){
+                self.notice=None;
+                self.punibot_open(place);
             }
             return;
         }
@@ -1082,7 +1107,7 @@ mod tests {
     }
 }
 
-pub(crate) struct TaskDraft {index:usize,original:String,text:String,due:String,error:String,focused:bool,reminder_only:bool,pub(crate) repeat:u8,pub(crate) picker:crate::task_picker::ReminderPicker}
+pub(crate) struct TaskDraft {pub(crate) index:usize,original:String,text:String,due:String,error:String,focused:bool,reminder_only:bool,pub(crate) repeat:u8,pub(crate) picker:crate::task_picker::ReminderPicker}
 impl App {
     pub(crate) fn open_task_dialog(&mut self,index:usize){
         self.todo_choosing=false;

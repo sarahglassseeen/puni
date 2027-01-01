@@ -274,13 +274,21 @@ struct Messaging {
     /// from a later one of the same two.
     waits: HashMap<(String, String), (u64, tokio::task::JoinHandle<()>)>,
     timers: u64,
+    /// Who has written to whom in a turn that may ask the user, and got nothing
+    /// back yet. What comes goes on with that work (`TurnInput::comes_back`), also
+    /// when it is late or nobody waited for it: a wait is a minute at most. But
+    /// not for good: what a scheduled job asks the next night is not his work.
+    wrote: HashMap<(String, String), Instant>,
 }
+
+/// How long an answer counts as one to what the user had this chat write.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(2 * 3600);
 
 static MESSAGING: Mutex<Option<Messaging>> = Mutex::new(None);
 
 fn with_messaging<R>(f: impl FnOnce(&mut Messaging) -> R) -> R {
     let mut g = MESSAGING.lock().unwrap_or_else(|p| p.into_inner());
-    f(g.get_or_insert_with(|| Messaging { sent: HashMap::new(), waits: HashMap::new(), timers: 0 }))
+    f(g.get_or_insert_with(|| Messaging { sent: HashMap::new(), waits: HashMap::new(), timers: 0, wrote: HashMap::new() }))
 }
 
 fn strip_think(s: &str) -> String {
@@ -338,17 +346,27 @@ pub async fn send_session_message(state: &Arc<AppState>, cfg: &Config, current: 
     if !allowed {
         return err(&format!("session message rate limit reached ({limit}/minute)"));
     }
+    let asks_on = crate::agent::asks_on(current);
     // A message from A to B answers B's pending wait on A.
-    with_messaging(|m| {
-        if let Some((_, h)) = m.waits.remove(&(target.clone(), current.to_string())) {
+    let comes_back = with_messaging(|m| {
+        let pair = (target.clone(), current.to_string());
+        if let Some((_, h)) = m.waits.remove(&pair) {
             h.abort();
         }
+        // The newest message of the two decides.
+        let mine = (current.to_string(), target.clone());
+        if asks_on {
+            m.wrote.insert(mine, Instant::now());
+        } else {
+            m.wrote.remove(&mine);
+        }
+        m.wrote.remove(&pair).is_some_and(|at| at.elapsed() < ANSWERS_WITHIN)
     });
     let mut model_text = format!("{content}\n\nMessage from @{source_handle}.");
     if expect {
         model_text.push_str(" Reply with send_session_message.");
     }
-    let input = crate::agent::TurnInput::background(crate::agent::InputOrigin::Session, format!("@{source_handle}: {content}"), model_text);
+    let input = crate::agent::TurnInput { comes_back, ..crate::agent::TurnInput::background(crate::agent::InputOrigin::Session, format!("@{source_handle}: {content}"), model_text) };
     {
         let state = state.clone();
         let target = target.clone();
@@ -380,7 +398,7 @@ pub async fn send_session_message(state: &Arc<AppState>, cfg: &Config, current: 
                 return;
             }
             let text = format!("No reply from @{th} after {secs} seconds.");
-            let input = crate::agent::TurnInput::background(crate::agent::InputOrigin::Session, text.clone(), text);
+            let input = crate::agent::TurnInput { comes_back: asks_on, ..crate::agent::TurnInput::background(crate::agent::InputOrigin::Session, text.clone(), text) };
             tokio::spawn(async move {
                 let _ = Box::pin(crate::agent::deliver_background(&state2, &source, input)).await;
             });
@@ -442,8 +460,7 @@ fn fmt_value(v: &Value, full: bool) -> String {
 
 async fn snapshot(state: &AppState, cfg: &Config, session_key: &str, tool_names: &[String]) -> Map<String, Value> {
     let d = &cfg.agents.defaults;
-    let session_preset = state.db.lock().ok().and_then(|db| db.get_metadata(session_key).get("model_preset").and_then(Value::as_str).map(str::to_string));
-    let preset = session_preset.or_else(|| d.model_preset.clone());
+    let preset = crate::chat_model::of_chat(state, session_key).or_else(|| d.model_preset.clone());
     let model = preset.as_ref().and_then(|p| d.model_presets.get(p)).map(|p| p.model.clone()).unwrap_or_else(|| d.model.clone());
     // The window in force: the config may leave it to the model (0). The
     // thinking level is the chat's own where it chose one.
@@ -549,11 +566,8 @@ pub async fn my(state: &AppState, cfg: &Config, session_key: &str, chat_id: &str
                     if !cfg.agents.defaults.model_presets.contains_key(p) {
                         return err(&format!("unknown model preset '{p}'."));
                     }
-                    if let Ok(db) = state.db.lock() {
-                        let _ = db.update_metadata(session_key, |m| {
-                            m.insert("model_preset".into(), json!(p));
-                        });
-                    }
+                    // (The app has to hear of it, or the next message brings the old one back.)
+                    crate::chat_model::set(state, session_key, Some(p));
                     ok(format!("Set model_preset = '{p}' for the next turn"))
                 }
                 "max_iterations" => {
@@ -799,6 +813,34 @@ pub async fn call_tool(state: &AppState, args: &Value) -> ToolExecutionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The model is changed in one place for all: the app sends its own preset
+    /// with every message, so it has to hear of another one.
+    #[tokio::test]
+    async fn a_model_set_by_the_tool_is_told() {
+        let (state, chat, root) = crate::ask_user::tests::state_with_chat();
+        let mut cfg = Config::default();
+        cfg.tools.my.allow_set = true;
+        for name in ["old", "new"] {
+            cfg.agents.defaults.model_presets.insert(name.to_string(), crate::config::ModelPresetConfig { model: format!("model-{name}"), ..Default::default() });
+        }
+        let temporary = crate::sessions::new_temporary_chat(&state).await;
+        for chat in [chat, temporary] {
+            let key = crate::events::local_session_key(&chat);
+            crate::chat_model::set(&state, &key, Some("old"));
+            let mut bus = state.subscribe();
+            let args = [json!({ "action": "set", "key": "model_preset", "value": "new" }), json!({ "action": "set", "key": "model_preset", "value": "none" }), json!({ "action": "check", "key": "model" })];
+            let mut said = Vec::new();
+            for a in &args {
+                said.push(my(&state, &cfg, &key, &chat, &[], a).await);
+            }
+            assert!(!said[0].is_error && said[1].is_error && said[2].output.contains("model-new"), "{} / {}", said[1].output, said[2].output);
+            assert_eq!(crate::chat_model::of_chat(&state, &key).as_deref(), Some("new"));
+            assert!(matches!(bus.try_recv().unwrap().parsed(), crate::events::AgentEvent::ChatModel { preset: Some(p) } if p == "new"));
+            assert!(bus.try_recv().is_err(), "a model that is not there is no news");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn handles_and_excerpts() {

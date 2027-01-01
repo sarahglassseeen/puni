@@ -83,6 +83,8 @@ pub(crate) struct Interaction<'a> {
     revision: u64,
     form: &'a mut BTreeMap<String, String>,
     enabled: bool,
+    fields_open: bool,
+    filled: BTreeMap<String, u64>,
     clicked: Option<ClickTarget>,
     response: InteractionResponse,
 }
@@ -99,9 +101,20 @@ impl<'a> Interaction<'a> {
             revision,
             form,
             enabled,
+            fields_open: enabled,
+            filled: Default::default(),
             clicked: None,
             response: Default::default(),
         }
+    }
+
+    /// `open`: the fields take keys, also while a refresh keeps the actions
+    /// waiting. `filled`: the revision whose output last filled each field;
+    /// one that is missing here counts as filled by the current revision.
+    pub(crate) fn with_fields(mut self, open: bool, filled: BTreeMap<String, u64>) -> Self {
+        self.fields_open = open;
+        self.filled = filled;
+        self
     }
 
     pub(crate) fn finish(self) -> (InteractionResponse, Option<ClickTarget>) {
@@ -220,7 +233,8 @@ impl<'a> Interaction<'a> {
                 H::Left,
             );
             let rect = c.rect(x + label_width, top, width - label_width, 24.0 + extra);
-            if self.field(c, field, rect, None).submitted {
+            let entry = self.field(c, field, rect, None);
+            if self.sends(c, &entry, entry.submitted) {
                 if let Some(index) = status.actions.iter().position(|action| action.open.is_none() && action.copy.is_none()) {
                     self.clicked = Some(ClickTarget::Button(index));
                 }
@@ -235,9 +249,9 @@ impl<'a> Interaction<'a> {
             let rect = c.rect(x + left, y + top, width, height);
             let entry = self.field(c, field, rect, Some(anchor));
             // 单行在回车时提交；多行回车换行，Ctrl+Enter 提交。
-            let enter = !field.multiline && c.live && self.enabled && entry.response.lost_focus()
+            let enter = !field.multiline && c.live && self.fields_open && entry.response.lost_focus()
                 && c.ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if enter || entry.submitted {
+            if self.sends(c, &entry, enter || entry.submitted) {
                 self.clicked = status.actions.iter()
                     .position(|action| Some(action.id.as_str()) == anchor.action.as_deref())
                     .map(ClickTarget::Button);
@@ -245,8 +259,42 @@ impl<'a> Interaction<'a> {
         }
     }
 
+    /// Enter sends what stands in the field. No action is taken while a refresh
+    /// runs, since it was meant for the page that is about to change, so Enter
+    /// waits for the new page instead of being lost. It waits only as long as
+    /// the field stays in view with its text: nothing is sent later on, when
+    /// the user comes back to the page.
+    fn sends(&mut self, c: &Card, entry: &FieldEntry, enter: bool) -> bool {
+        let ctx = c.ui.ctx();
+        let id = entry.response.id;
+        let wish = enter || c.live && self.waits(c, id);
+        if wish && !self.enabled {
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|data| data.insert_temp(id, pass));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            // Still at it: the island must not fold up before the text is sent.
+            self.response.focused = true;
+            return false;
+        }
+        if wish {
+            ctx.data_mut(|data| data.remove::<u64>(id));
+        }
+        wish
+    }
+
+    /// Whether Enter waits in this field, which was in view in the last pass too.
+    fn waits(&self, c: &Card, id: egui::Id) -> bool {
+        let ctx = c.ui.ctx();
+        ctx.data(|data| data.get_temp::<u64>(id))
+            .is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
+    }
+
     fn field(&mut self, c: &Card, field: &StatusField, rect: egui::Rect, anchor: Option<&CanvasField>) -> FieldEntry {
-        let id = egui::Id::new(("plugin-field", self.plugin, self.revision, &field.key, c.live));
+        // The focus, the cursor, the input method and the undo steps hang on this
+        // id. It must outlive every refresh that leaves the text alone, and change
+        // with a text the user has not typed, which they would not fit.
+        let filled = self.filled.get(&field.key).copied().unwrap_or(self.revision);
+        let id = egui::Id::new(("plugin-field", self.plugin, filled, &field.key, c.live));
         let mut ui = egui::Ui::new(
             c.ui.ctx().clone(),
             id,
@@ -261,9 +309,10 @@ impl<'a> Interaction<'a> {
             self.response.form_scroll_areas.push(clip);
         }
         ui.multiply_opacity(c.painter.opacity());
-        let value = self.form.entry(field.key.clone()).or_default();
         let input_id = id.with("value");
-        let submitted = field.multiline && c.live && self.enabled
+        let open = c.live && self.fields_open && !self.waits(c, input_id);
+        let value = self.form.entry(field.key.clone()).or_default();
+        let submitted = field.multiline && open
             && ui.memory(|memory| memory.has_focus(input_id))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
         let mut input = if field.multiline {
@@ -277,7 +326,7 @@ impl<'a> Interaction<'a> {
             .desired_width(rect.width())
             .desired_rows(1)
             .char_limit(field.max)
-            .interactive(c.live && self.enabled);
+            .interactive(open);
         if let Some(anchor) = anchor {
             input = input.frame(false).margin(egui::Margin::symmetric((6.0 * c.s).round() as i8, 0));
             if let Some(hint) = &anchor.placeholder {
@@ -298,7 +347,7 @@ impl<'a> Interaction<'a> {
             }
         }
         self.response.gained_focus |= response.gained_focus();
-        self.response.focused |= c.live && self.enabled && response.has_focus();
+        self.response.focused |= open && response.has_focus();
         FieldEntry { response, submitted }
     }
 }

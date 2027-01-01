@@ -126,6 +126,21 @@ fn is_bmp(head: &[u8]) -> bool {
     head.starts_with(b"BM") && head.get(6..10).is_some_and(|z| z == [0u8; 4]) && head.get(14..18).is_some_and(|h| matches!(h, [12 | 16 | 40 | 52 | 56 | 64 | 108 | 124, 0, 0, 0]))
 }
 
+/// By its first bytes a picture of a format models do not take: providers refuse
+/// the whole request for one.
+pub fn other_picture(head: &[u8]) -> Option<&'static str> {
+    // `ftyp` and the name of the format, behind a length.
+    match head.get(8..12).filter(|_| head.get(4..8) == Some(b"ftyp".as_slice())) {
+        Some(b"avif" | b"avis") => Some("an AVIF picture"),
+        Some(b"heic" | b"heix" | b"hevc" | b"heim" | b"heis" | b"mif1" | b"msf1") => Some("a HEIC picture"),
+        _ if is_bmp(head) => Some("a BMP picture"),
+        _ if head.starts_with(b"II*\0") || head.starts_with(b"MM\0*") => Some("a TIFF picture"),
+        // (Behind the number of pictures comes the first one's size, colours and a zero.)
+        _ if head.starts_with(&[0, 0, 1, 0]) && head.get(4..6).is_some_and(|n| n != [0u8, 0]) && head.get(9) == Some(&0) => Some("an ICO picture"),
+        _ => None,
+    }
+}
+
 /// Decode file bytes to text: honours UTF-8/UTF-16 BOMs, falls back to
 /// Windows-1252-ish Latin-1 for non-UTF-8 text, and refuses binary data.
 pub fn decode_text(bytes: &[u8]) -> Result<String, &'static str> {
@@ -239,11 +254,16 @@ pub fn read_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
         file_state::was_read(cx.reader, &path, "", hash);
         return ok(format!("(Empty file: {raw})"));
     }
-    if let Some(mime) = detect_image_mime(&bytes[..bytes.len().min(64)]) {
-        if mime == "image/bmp" {
-            let full = clean_win_path(&path).replace('\'', "''");
-            return err(&format!("{raw} is a BMP picture, a format models cannot look at. Turn it into a PNG and read that, in PowerShell: Add-Type -AssemblyName System.Drawing; $p = [Drawing.Image]::FromFile('{full}'); $p.Save('{full}.png', [Drawing.Imaging.ImageFormat]::Png); $p.Dispose()"));
+    if let Some(what) = other_picture(&bytes) {
+        // (Windows opens the others without a program of its own.)
+        if matches!(what, "an AVIF picture" | "a HEIC picture") {
+            return err(&format!("{raw} is {what}, a format models cannot look at. Turn it into a PNG with a program (ffmpeg, ImageMagick, python with Pillow) and read that."));
         }
+        // (Into the folder for temporary files: a restricted chat may not write beside a picture from elsewhere.)
+        let (full, stem) = (clean_win_path(&path).replace('\'', "''"), path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        return err(&format!("{raw} is {what}, a format models cannot look at. Turn it into a PNG in PowerShell and read /tmp/{stem}.png: Add-Type -AssemblyName System.Drawing; $p = [Drawing.Image]::FromFile('{full}'); $p.Save((Join-Path $env:TEMP '{}.png'), [Drawing.Imaging.ImageFormat]::Png); $p.Dispose()", stem.replace('\'', "''")));
+    }
+    if let Some(mime) = detect_image_mime(&bytes[..bytes.len().min(64)]) {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         let mut r = ok(format!("(Image file: {raw})"));
@@ -541,7 +561,9 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
                     if let Some(line) = edit_match::omission(&content, "", &old).filter(|_| !meant) {
                         return stands_for(&line, content);
                     }
-                    let (total, lost) = (old.lines().count(), lost_unseen(&old, &content, &seen));
+                    // (What it was shown as `�` it sends back as that.)
+                    let whole = text_file::restored(&old, &content);
+                    let (total, lost) = (old.lines().count(), lost_unseen(&old, &whole, &seen));
                     if !settled && (lost.len() > UNSEEN_LINES || lost.iter().map(|(_, l)| l.chars().count()).sum::<usize>() > UNSEEN_CHARS) {
                         let rows = lost_rows(&lost);
                         let call = json!({ "path": raw, "confirm": true });
@@ -556,8 +578,8 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
                         unseen = Some(if lost.is_empty() { format!("It replaced a file of {total} lines; {why}, but all of its lines are still there.") } else { format!("It replaced a file of {total} lines; {why}. These lines are gone:\n{}", lost_rows(&lost)) });
                     }
                     // Keep the file's own line breaks.
-                    let text = if old.contains('\n') { edit_match::with_line_breaks(&content, edit_match::line_break(&old)) } else { content };
-                    let enc = text_file::encoding_after(&path, &old, enc, &text);
+                    let text = if old.contains('\n') { edit_match::with_line_breaks(&whole, edit_match::line_break(&old)) } else { whole };
+                    let enc = text_file::encoding_after(&path, &old, enc, &text, cx.scope);
                     old_text = old;
                     (text, enc)
                 }
@@ -571,15 +593,24 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
         }
         _ => {
             let text = text_file::breaks_for_new(&path, &content);
-            let enc = text_file::encoding_for_new(&path, &text);
+            let enc = text_file::encoding_for_new(&path, &text, cx.scope);
             (text, enc)
         }
     };
     if let Some(line) = edit_match::omission(&text, "", &old_text).filter(|_| !meant) {
         return stands_for(&line, text);
     }
-    // New text an old code page cannot hold: the whole file becomes UTF-8.
-    let bytes = text_file::encode(&text, encoding).unwrap_or_else(|_| text.as_bytes().to_vec());
+    // A mark that was sent along is the one the file gets, not a change.
+    let text = match encoding {
+        text_file::Encoding::Utf8Bom if text.starts_with('\u{feff}') => text.trim_start_matches('\u{feff}').to_string(),
+        _ => text,
+    };
+    // New text an old code page cannot hold: the whole file becomes what a new
+    // one would be.
+    let bytes = match text_file::encode(&text, encoding) {
+        Ok(b) => b,
+        Err(_) => text_file::encode(&text, text_file::encoding_for_new(&path, &text, cx.scope)).unwrap_or_else(|_| text.as_bytes().to_vec()),
+    };
     let hash = file_state::hash(&bytes);
     if before.as_deref() == Some(&bytes[..]) {
         file_state::was_written(cx.reader, &path, hash);
@@ -596,6 +627,12 @@ pub fn write_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     } else {
         format!("Created {} ({lines} lines)", shown(cx.scope, &path))
     };
+    if let Some(n) = text_file::mark_note(&path, before.as_deref(), &bytes) {
+        said.push_str(&format!(", {n}"));
+    }
+    if let Some(n) = text_file::signs_note(&old_text, &text) {
+        said.push_str(&format!("\n({n})"));
+    }
     if let Some(u) = unseen {
         said.push_str(&format!("\n{u}"));
     }
@@ -640,12 +677,11 @@ pub fn edit_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     if let Some(line) = edit_match::omission(new_s, old_s, &existing) {
         return err(&super::patch::omission_error(raw, &line));
     }
-    let (old_s, new_s) = text_file::restored(&existing, old_s, new_s);
-    let edited = match edit_match::edit_text(&existing, &old_s, &new_s, raw, &pick) {
+    let edited = match edit_match::edit_text(&existing, old_s, new_s, raw, &pick) {
         Ok(e) => e,
         Err(e) => return err(&e),
     };
-    let encoding = text_file::encoding_after(&path, &existing, encoding, &edited.text);
+    let encoding = text_file::encoding_after(&path, &existing, encoding, &edited.text, cx.scope);
     let out = match text_file::encode(&edited.text, encoding) {
         Ok(b) => b,
         Err(e) => return err(&format!("{raw}: {e}")),
@@ -657,11 +693,14 @@ pub fn edit_file(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     }
     file_state::was_edited(cx.reader, &path, (&existing, was), (&edited.text, file_state::hash(&out)));
     let mut note = if edited.count == 1 { format!("1 replacement at line {}", edited.first_line) } else { format!("{} replacements", edited.count) };
-    for n in edited.how.note().map(str::to_string).into_iter().chain(edited.note).chain(edit_match::moved(&existing, &edited.text)) {
+    for n in edited.how.note().map(str::to_string).into_iter().chain(edited.note).chain(text_file::signs_note(&existing, &edited.text)).chain(edit_match::moved(&existing, &edited.text)) {
         note.push_str(&format!("; {n}"));
     }
     if stale {
         note.push_str("; the file had changed on disk since you last read it, and those changes are kept");
+    }
+    if let Some(n) = text_file::mark_note(&path, Some(&bytes), &out) {
+        note.push_str(&format!("; now {n}"));
     }
     let mut said = format!("Updated {} ({note})", shown(cx.scope, &path));
     // What was written is not letter for letter what was sent, or stands among
@@ -692,6 +731,102 @@ pub(super) fn no_text_format(raw: &str, path: &Path) -> Option<String> {
         return None;
     }
     Some(format!("{raw} was not written: .{ext} is no text format, and a program could not open text under that name. {how}"))
+}
+
+// -------------------------------------------------------- what other chats have
+
+/// Files that tools have made for a chat with other people in it, with its key: what a
+/// helper or an MCP server makes is not found in the history ([`super::came_here`]), nor
+/// is a recording that came into one ([`note_came`]).
+static MADE: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+/// Remembers what a tool of this chat has just made.
+pub(crate) fn note_made(session_key: &str, name: &str, output: &str) {
+    let mut files = if matches!(name, "generate_image" | "text_to_speech") { super::made(output) } else { Vec::new() };
+    if name.starts_with("mcp_") {
+        // (Pictures as `mcp::render_tool_result` stores them. A server may say anything
+        // else, but nobody knows the names of those.)
+        let said = serde_json::from_str::<Value>(output).unwrap_or_default();
+        let paths = said["artifacts"].as_array().into_iter().flatten().filter_map(|a| a["path"].as_str());
+        files.extend(paths.filter(|p| Path::new(p).file_name().is_some_and(|n| n.to_string_lossy().starts_with("img_"))).map(str::to_string));
+    }
+    remember(session_key, files.iter().map(Path::new));
+}
+
+/// Remembers a file that came into this chat although its message does not hold it: of a
+/// recording only the words stand there.
+pub(crate) fn note_came(session_key: &str, file: &Path) {
+    remember(session_key, std::iter::once(file));
+}
+
+fn remember<'a>(session_key: &str, files: impl Iterator<Item = &'a Path>) {
+    let mut all = MADE.lock().unwrap_or_else(|p| p.into_inner());
+    all.extend(files.map(|p| (session_key.to_string(), crate::workspaces::canonical(p))));
+    let extra = all.len().saturating_sub(500);
+    all.drain(..extra);
+}
+
+/// Whether a tool has made `file` in this chat since PUNI was started, or it came into
+/// it as a recording.
+pub(crate) fn was_made(session_key: &str, file: &Path) -> bool {
+    MADE.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(key, made)| key == session_key && made == file)
+}
+
+/// Why a call does not get what it asks for in a chat with other people in it (a group,
+/// somebody else's own). PUNI's media folder holds what every chat was sent, and what the
+/// owner attaches may be read wherever it lies (`workspaces::read_roots`): such a chat
+/// gets what came into it or was made in it, by its path, and no list of the others.
+/// `places`: what its commands name.
+pub(crate) async fn of_other_chats(cx: &super::ToolCtx<'_>, name: &str, args: &Value, places: Vec<PathBuf>) -> Option<String> {
+    use crate::workspaces::{canonical, is_remote, path_is_within, resolve_read_path};
+    let (media, outputs) = (canonical(&crate::config::media_dir()), canonical(&super::output::dir()));
+    let mut asked: Vec<PathBuf> = Vec::new();
+    let searches = matches!(name, "find_files" | "grep" | "search_content");
+    if searches || matches!(name, "read_file" | "list_dir") {
+        // (What lies in the chat's own folder is no matter of this.)
+        let at = s(args, "path").filter(|p| !p.trim().is_empty()).unwrap_or(".");
+        let given = resolve_read_path(at, cx.scope).ok();
+        // A glob may name a folder of its own.
+        let root = if searches { search_place(cx.scope, &with_stars(args)).ok().map(|(root, _)| root) } else { None };
+        let root = root.filter(|r| !given.as_ref().is_some_and(|g| path_is_within(g, r)) && resolve_file(&clean_win_path(r), cx.scope).is_err());
+        asked.extend(given.filter(|_| resolve_file(at, cx.scope).is_err()).into_iter().chain(root));
+    }
+    for p in places.iter().filter(|p| !is_remote(p)) {
+        // (Of a path with wildcards the folder in front of them.)
+        let fixed: PathBuf = p.components().take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?'])).collect();
+        let real = canonical(&fixed);
+        if path_is_within(&media, &real) || path_is_within(&outputs, &real) {
+            asked.push(real);
+        }
+    }
+    if asked.is_empty() {
+        return None;
+    }
+    // The other folders everybody may read (memory and plans: not a group, which was
+    // refused before, `rules::net::run`). Outputs of tools have names nobody guesses:
+    // they are only not listed.
+    let ws = Path::new(&cx.cfg.agents.defaults.workspace);
+    let open: Vec<PathBuf> = ["skills", "memory", "plans", "plugins"].iter().map(|d| ws.join(d)).chain(crate::skills::skill_dirs_of_other_clis()).map(|d| canonical(&d)).collect();
+    asked.retain(|p| !open.iter().any(|d| path_is_within(d, p)) && !(p.is_file() && path_is_within(&outputs, p)));
+    for p in asked {
+        let shown = clean_win_path(&p);
+        if p.is_dir() {
+            return Some(format!("{shown} is not listed or searched in this chat: files of other chats lie there, too, and others than the owner read here. A file that came into this chat is opened by its own full path, as the message it came with gives it."));
+        }
+        if !was_made(cx.session_key, &p) && !super::came_here(cx.state, cx.session_key, cx.chat_id, &p).await && !drawn_here(cx, &p) {
+            return Some(format!("{shown} is not opened in this chat: it did not come into it and was not made in it, and others than the owner read here. If the owner wants it used here, he can send it into this chat."));
+        }
+    }
+    None
+}
+
+/// Whether this is a picture or a song Gemini Web has made with an answer in this chat
+/// (`gemini_web::media_links`).
+fn drawn_here(cx: &super::ToolCtx<'_>, file: &Path) -> bool {
+    let theirs = crate::workspaces::canonical(&crate::config::media_dir().join("gemini_web"));
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy()).filter(|_| crate::workspaces::path_is_within(&theirs, file)) else { return false };
+    let said = cx.state.db.lock().unwrap().get_messages(cx.session_key).unwrap_or_default();
+    said.iter().any(|m| m.role == "assistant" && m.content.contains(&*name))
 }
 
 // ------------------------------------------------------------------- list_dir
@@ -1002,6 +1137,8 @@ fn search_place(scope: &WorkspaceScope, args: &Value) -> Result<(PathBuf, PathFi
 pub struct Entry {
     pub path: PathBuf,
     pub is_dir: bool,
+    /// A link to a file or a folder somewhere else (never `is_dir`).
+    pub is_link: bool,
 }
 
 /// What a walk leaves out.
@@ -1064,7 +1201,7 @@ impl Walk {
         let mut items: Vec<(Entry, bool)> = Vec::new();
         for e in rd.flatten() {
             let Ok(t) = e.file_type() else { continue };
-            let (path, is_dir) = (e.path(), t.is_dir());
+            let (path, is_dir, is_link) = (e.path(), t.is_dir(), t.is_symlink());
             if is_dir {
                 let name = e.file_name().to_string_lossy().to_string();
                 let output = OUTPUT_DIRS.contains(&name.as_str());
@@ -1082,7 +1219,7 @@ impl Walk {
             }
             let out = self.ignore.as_ref().is_some_and(|i| i.ignored(&path, is_dir));
             let to = if out { &mut self.ignored } else { &mut items };
-            to.push((Entry { path, is_dir }, in_repo));
+            to.push((Entry { path, is_dir, is_link }, in_repo));
         }
         items.sort_by(|a, b| b.0.path.cmp(&a.0.path));
         self.stack.extend(items);
@@ -1392,6 +1529,7 @@ type Hits = Vec<(PathBuf, Vec<(usize, usize)>)>;
 
 /// One search through a folder or a file.
 struct Scan<'a> {
+    scope: &'a WorkspaceScope,
     root: &'a Path,
     /// What the paths in the answer start from.
     base: PathBuf,
@@ -1416,6 +1554,8 @@ struct Scan<'a> {
     /// give away what is in them.
     closed: Option<&'a Closed>,
     held: usize,
+    /// Links that were passed over: they lead to where this chat may not read.
+    outside: usize,
 }
 
 impl Scan<'_> {
@@ -1444,7 +1584,12 @@ impl Scan<'_> {
         let looked = |s: &Self| s.searched + s.binary + s.large + s.held;
         let before = looked(self);
         for e in all.by_ref().filter(|e| !e.is_dir) {
-            match self.filter.matches(&rel(self.root, &e.path), &e.path) {
+            let fit = self.filter.matches(&rel(self.root, &e.path), &e.path);
+            if fit != Fit::No && e.is_link && self.leads_out(&e.path) {
+                self.outside += 1;
+                continue;
+            }
+            match fit {
                 Fit::No => continue,
                 Fit::FromAbove => others.push(e.path),
                 Fit::Yes => seen += self.look(&e.path, ways, &mut hits),
@@ -1465,6 +1610,13 @@ impl Scan<'_> {
             }
         }
         hits
+    }
+
+    /// Whether `read_file` would refuse what this link leads to. (Asked for links
+    /// only: to find out where a file really lies takes longer than to read it.)
+    fn leads_out(&self, link: &Path) -> bool {
+        use crate::workspaces::{canonical, resolve_read_path};
+        self.scope.restrict_to_workspace && resolve_read_path(&clean_win_path(&canonical(link)), self.scope).is_err()
     }
 
     /// Searches one file; returns by how much `enough` came nearer.
@@ -1569,6 +1721,7 @@ pub fn grep(scope: &WorkspaceScope, args: &Value, room: usize, closed: Option<&C
     let offset = u(args, "offset").unwrap_or(0) as usize;
     let (base, base_note) = paths_from(scope, &root);
     let mut scan = Scan {
+        scope,
         root: &root,
         base,
         filter: &filter,
@@ -1587,6 +1740,7 @@ pub fn grep(scope: &WorkspaceScope, args: &Value, room: usize, closed: Option<&C
         ignored: None,
         closed,
         held: 0,
+        outside: 0,
     };
 
     // First the matches of every file, then the text around those shown.
@@ -1708,7 +1862,7 @@ pub fn grep(scope: &WorkspaceScope, args: &Value, room: usize, closed: Option<&C
             let out = format!("{place} was not searched: {why}.");
             (scan.large, scan.binary, scan.held, scan.document_error) = (0, 0, 0, None);
             out
-        } else if hits.is_empty() && scan.searched + scan.binary + scan.large + scan.held == 0 && !root.is_file() {
+        } else if hits.is_empty() && scan.searched + scan.binary + scan.large + scan.held + scan.outside == 0 && !root.is_file() {
             let asked = PathFilter::told(args);
             format!("No matches found: {} in {place} (0 files searched).", if asked.is_empty() { "there is no file to search".into() } else { format!("no file fits {asked}") })
         } else if hits.is_empty() {
@@ -1735,6 +1889,9 @@ pub fn grep(scope: &WorkspaceScope, args: &Value, room: usize, closed: Option<&C
     }
     if scan.held > 0 {
         notes.push(crate::rules::closed::left_out(scan.held));
+    }
+    if scan.outside > 0 {
+        notes.push(format!("(not searched: {} link(s) that lead out of the folder this chat may read)", scan.outside));
     }
     if scan.large > 0 {
         notes.push(format!("(skipped {} large files)", scan.large));
@@ -2356,6 +2513,43 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// A link in the folder to a file elsewhere: `read_file` refuses it, so `grep`
+    /// does not show what is in it either.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_out_of_the_folder_is_not_searched() {
+        use std::os::windows::fs::symlink_file;
+        let top = tmp();
+        let (ws, away) = (top.join("ws"), top.join("away"));
+        let docs = ws.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&away).unwrap();
+        fs::write(away.join("private.txt"), "needle theirs\n").unwrap();
+        fs::write(ws.join("own.txt"), "needle mine\n").unwrap();
+        let (sc, open) = (scope(&ws), WorkspaceScope::new(&ws.to_string_lossy(), false));
+        let ask = |sc: &WorkspaceScope, path: &str| grep(sc, &json!({ "pattern": "needle", "path": path })).output;
+        assert!(ask(&sc, ".").contains("needle mine") && !ask(&sc, ".").contains("link"), "{}", ask(&sc, "."));
+        // Links to folders are never gone into; anybody may make one.
+        let mut made = std::process::Command::new("cmd");
+        assert!(crate::proc::hide_std(&mut made).args(["/c", "mklink", "/J"]).arg(docs.join("folder")).arg(&away).output().unwrap().status.success());
+        let out = ask(&sc, "docs");
+        assert!(out.starts_with("No matches found for pattern") && out.contains("(not searched: 1 link(s) that lead out"), "{out}");
+        assert!(!ask(&open, "docs").contains("not searched"));
+        // Links to files: only with Windows' developer mode, or as an administrator.
+        if symlink_file(away.join("private.txt"), docs.join("notes.txt")).is_ok() {
+            symlink_file(ws.join("own.txt"), docs.join("mine.txt")).unwrap();
+            assert!(read_file(&cx(&sc, "links"), &json!({ "path": "docs/notes.txt" })).is_error);
+            for args in [json!({ "pattern": "needle", "path": "docs" }), json!({ "pattern": "needle", "glob": "docs/*.txt" }), json!({ "pattern": "needle", "include_ignored": true })] {
+                let out = grep(&sc, &args).output;
+                assert!(out.contains("docs/mine.txt") && !out.contains("theirs") && out.contains("(not searched: "), "{args}: {out}");
+            }
+            // It is still there by its name, and a chat without limits reads it.
+            assert!(find_files(&sc, &json!({ "query": "notes" })).output.contains("docs/notes.txt"));
+            assert!(ask(&open, "docs").contains("needle theirs"));
+        }
+        let _ = fs::remove_dir_all(top);
+    }
+
     /// A line that looks like a placeholder may be meant: one word is enough.
     #[test]
     fn a_line_like_a_placeholder_can_be_insisted_on() {
@@ -2398,9 +2592,21 @@ mod tests {
         let r = read_file(&c, &json!({ "path": "bm.csv" }));
         assert!(r.images.is_empty() && r.output.starts_with("1| BM01/QT-05: Phiếu đề nghị"), "{}", r.output);
         assert!(grep(&sc, &json!({ "pattern": "150000" })).output.contains("bm.csv:2"));
+        // Nor are others models do not take: their first bytes tell.
+        for (name, head, what, how) in [
+            ("a.jpg", b"\0\0\0\x20ftypavif\0\0\0\0avifmif1".as_slice(), "an AVIF picture", "python with Pillow"),
+            ("a.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1".as_slice(), "a HEIC picture", "python with Pillow"),
+            ("a.tif", b"II*\0\x08\0\0\0".as_slice(), "a TIFF picture", "read /tmp/a.png:"),
+            ("favicon.ico", b"\0\0\x01\0\x02\0\x10\x10\0\0\x01\0\x20\0".as_slice(), "an ICO picture", "read /tmp/favicon.png:"),
+        ] {
+            fs::write(dir.join(name), head).unwrap();
+            let r = read_file(&c, &json!({ "path": name }));
+            assert!(r.is_error && r.images.is_empty() && r.output.contains(&format!("{name} is {what}, a format models cannot look at")) && r.output.contains(how), "{}", r.output);
+        }
+        assert!([text.as_bytes(), b"\0\0\x01\0", b"\x89PNG\r\n\x1a\n", b"\0\0\0\x18ftypmp42\0\0\0\0", b""].iter().all(|b| other_picture(b).is_none()));
         // A real one is no picture for a model either.
         let r = read_file(&c, &json!({ "path": "it's.bmp" }));
-        assert!(r.is_error && r.images.is_empty() && r.output.contains("it''s.bmp.png'"), "{}", r.output);
+        assert!(r.is_error && r.images.is_empty() && r.output.contains("read /tmp/it's.png:") && r.output.contains("$env:TEMP 'it''s.png'"), "{}", r.output);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2432,6 +2638,114 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Two rows from an old program that differ in a broken byte only look the
+    /// same: they are asked about like any text that is there twice.
+    #[test]
+    fn rows_that_differ_in_a_broken_byte_look_the_same() {
+        let dir = tmp();
+        let sc = scope(&dir);
+        let reader = uuid::Uuid::new_v4().to_string();
+        let c = cx(&sc, &reader);
+        let p = dir.join("so.csv");
+        let head = "Tên hàng;Đơn giá\nMận;5\n".as_bytes();
+        let rows = |rows: &[u8]| [head, rows].concat();
+        // (By `edit_file`, then by a patch.)
+        let edit = |patch: bool, old: &str, new: &str, more: Value| {
+            fs::write(&p, rows(b"B\xE1n;10\nB\xE0n;10\ngi\xE1;7\n")).unwrap();
+            let mut args = json!({ "path": "so.csv", "old_text": old, "new_text": new });
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let r = if patch { super::super::patch::apply_patch(&c, &json!({ "edits": [args] })) } else { edit_file(&c, &args) };
+            (r, fs::read(&p).unwrap())
+        };
+        for patch in [false, true] {
+            let (r, _) = edit(patch, "B\u{fffd}n;10", "B\u{fffd}n;12", json!({}));
+            assert!(r.is_error && r.output.contains("appears 2 times in so.csv (lines 3, 4)"), "{}", r.output);
+            // The line that is named; all of them, each with its own byte.
+            let cases: [(Value, &[u8]); 3] = [
+                (json!({ "line_hint": 3 }), b"B\xE1n;12\nB\xE0n;10\ngi\xE1;7\n"),
+                (json!({ "line_hint": 4 }), b"B\xE1n;10\nB\xE0n;12\ngi\xE1;7\n"),
+                (json!({ "replace_all": true }), b"B\xE1n;12\nB\xE0n;12\ngi\xE1;7\n"),
+            ];
+            for (more, want) in cases {
+                let (r, now) = edit(patch, "B\u{fffd}n;10", "B\u{fffd}n;12", more.clone());
+                assert!(!r.is_error && now == rows(want), "{more}: {}", r.output);
+            }
+            // What is there once needs no line.
+            let (r, now) = edit(patch, "n;10\ngi\u{fffd};7", "n;10\n1\ngi\u{fffd};8", json!({}));
+            assert!(!r.is_error && now == rows(b"B\xE1n;10\nB\xE0n;10\n1\ngi\xE1;8\n"), "{}", r.output);
+            // A sign that stands for no byte of the file is written, and said.
+            let (r, now) = edit(patch, "gi\u{fffd};7", "gi\u{fffd};7\nm\u{fffd}i;1", json!({}));
+            assert!(!r.is_error && r.output.contains("1 \u{fffd} in your text could not be matched") && now == rows(b"B\xE1n;10\nB\xE0n;10\ngi\xE1;7\nm\xEF\xBF\xBDi;1\n"), "{}", r.output);
+        }
+        // The lines around a hunk of patch text may hold such a byte, too.
+        let r = super::super::patch::apply_patch(&c, &json!({ "patch": "*** Begin Patch\n*** Update File: so.csv\n@@\n gi\u{fffd};7\n-m\u{fffd}i;1\n+moi;1\n*** End Patch" }));
+        assert!(!r.is_error && fs::read(&p).unwrap() == rows(b"B\xE1n;10\nB\xE0n;10\ngi\xE1;7\nmoi;1\n"), "{}", r.output);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The whole of such a file sent back, in another order and with other prices:
+    /// each `�` is again the byte it was shown for.
+    #[test]
+    fn a_whole_write_keeps_broken_bytes() {
+        let dir = tmp();
+        let sc = scope(&dir);
+        let reader = uuid::Uuid::new_v4().to_string();
+        let c = cx(&sc, &reader);
+        let p = dir.join("so.csv");
+        fs::write(&p, ["Tên hàng;Đơn vị\nMận;5\n".as_bytes(), b"gi\xE1;10\nB\xE0n;7\n"].concat()).unwrap();
+        let r = read_file(&c, &json!({ "path": "so.csv" }));
+        assert!(r.output.contains("gi\u{fffd};10") && r.output.contains("stays as it is"), "{}", r.output);
+        let r = write_file(&c, &json!({ "path": "so.csv", "content": "Tên hàng;Đơn vị\nB\u{fffd}n;8\ngi\u{fffd};10\nMận;5\n" }));
+        assert!(!r.is_error && r.output.starts_with("Wrote") && !r.output.contains("could not be matched"), "{}", r.output);
+        let now = ["Tên hàng;Đơn vị\n".as_bytes(), b"B\xE0n;8\ngi\xE1;10\n", "Mận;5\n".as_bytes()].concat();
+        assert_eq!(fs::read(&p).unwrap(), now);
+        // The same once more changes nothing.
+        assert!(write_file(&c, &json!({ "path": "so.csv", "content": "Tên hàng;Đơn vị\nB\u{fffd}n;8\ngi\u{fffd};10\nMận;5\n" })).output.contains("already has exactly this content"));
+        // What cannot be told is said, and a file without such bytes is not asked about.
+        let r = write_file(&c, &json!({ "path": "so.csv", "content": "Tên hàng;Đơn vị\nG\u{fffd}o;8\nMận;5\n" }));
+        assert!(!r.is_error && r.output.contains("\n(1 \u{fffd} in your text could not be matched") && fs::read_to_string(&p).unwrap().contains("G\u{fffd}o;8"), "{}", r.output);
+        assert!(!write_file(&c, &json!({ "path": "b.txt", "content": "\u{fffd}\n" })).output.contains("matched"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// One call that changes a line at the top and one at the bottom has not read
+    /// what is between them; what was read before stays known.
+    #[test]
+    fn lines_between_two_far_changes_are_not_read() {
+        let dir = tmp();
+        let sc = scope(&dir);
+        let text: String = (1..=2_500).map(|i| if i == 3 || i == 2_490 { "MARK\n".to_string() } else { format!("{i}\n") }).collect();
+        let after = |read: Value| {
+            let reader = uuid::Uuid::new_v4().to_string();
+            let c = cx(&sc, &reader);
+            fs::write(dir.join("long.txt"), &text).unwrap();
+            read_file(&c, &read);
+            assert!(!edit_file(&c, &json!({ "path": "long.txt", "old_text": "MARK", "new_text": "DONE", "replace_all": true })).is_error);
+            write_file(&c, &json!({ "path": "long.txt", "content": "only this\n" }))
+        };
+        let r = after(json!({ "path": "long.txt", "offset": 1000, "limit": 100 }));
+        assert!(r.is_error && r.output.contains("2398 lines you have not seen would be gone:\n1| 1\n2| 2\n4| 4"), "{}", r.output);
+        let r = after(json!({ "path": "long.txt", "limit": 3000 }));
+        assert!(!r.is_error, "{}", r.output);
+        // Code, where `}` stands everywhere: what was read before the change and the
+        // rest, read after it, are the whole file.
+        let code = text.lines().enumerate().map(|(i, l)| if i % 5 == 4 && l != "MARK" { "}\n".to_string() } else { format!("{l}\n") }).collect::<String>();
+        for rest in [false, true] {
+            let reader = uuid::Uuid::new_v4().to_string();
+            let c = cx(&sc, &reader);
+            fs::write(dir.join("code.rs"), &code).unwrap();
+            read_file(&c, &json!({ "path": "code.rs", "limit": 1000 }));
+            assert!(!edit_file(&c, &json!({ "path": "code.rs", "old_text": "MARK", "new_text": "DONE", "replace_all": true })).is_error);
+            if rest {
+                read_file(&c, &json!({ "path": "code.rs", "offset": 1001, "limit": 2000 }));
+            }
+            let r = write_file(&c, &json!({ "path": "code.rs", "content": "only this\n" }));
+            assert_eq!(r.is_error, !rest, "{}", r.output);
+            assert!(rest || r.output.contains("1202 lines you have not seen would be gone:\n1001| 1001\n"), "{}", r.output);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// Windows PowerShell reads a script without the mark in an old code page,
     /// where the letters of `Đồng` hold a quotation mark.
     #[test]
@@ -2460,6 +2774,89 @@ mod tests {
         let r = super::super::patch::apply_patch(&c, &json!({ "edits": edits }));
         assert!(!r.is_error && marked("e.ps1"), "{}", r.output);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Excel reads a table without the mark in an old code page: "Giá" is
+    /// "GiÃ¡" there, and stays so once it is saved.
+    #[test]
+    fn a_new_table_with_accents_opens_in_excel() {
+        let (dir, other) = (tmp(), tmp());
+        let sc = scope(&dir);
+        let (reader, second) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+        let c = cx(&sc, &reader);
+        let patch = |edits: Value| super::super::patch::apply_patch(&c, &json!({ "edits": edits }));
+        let holds = |f: &str, mark: bool, text: &str| assert!(fs::read(dir.join(f)).unwrap() == [if mark { b"\xEF\xBB\xBF".as_slice() } else { b"".as_slice() }, text.as_bytes()].concat(), "{f}");
+        const SAID: &str = "in UTF-8 with a byte order mark: Excel opens it";
+        let text = "Tên,Giá\nNguyễn,150000\n";
+        for f in ["bang-gia.csv", "B.TSV"] {
+            let r = write_file(&c, &json!({ "path": f, "content": text }));
+            assert!(!r.is_error && r.output.contains(&format!("(2 lines), {SAID}")), "{}", r.output);
+            holds(f, true, text);
+        }
+        let r = patch(json!([{ "path": "hai.csv", "action": "create", "new_text": text }, { "path": "ba.csv", "action": "create", "new_text": "Ten,Gia\n" }, { "path": "ba.csv", "action": "append", "new_text": "Lê,2\n" }]));
+        assert!(!r.is_error && r.output.matches(SAID).count() == 2, "{}", r.output);
+        holds("hai.csv", true, text);
+        holds("ba.csv", true, "Ten,Gia\nLê,2\n");
+
+        // Nobody sees the mark, and nothing takes it away or writes it twice.
+        let seen = read_file(&cx(&sc, &second), &json!({ "path": "bang-gia.csv" })).output;
+        assert!(seen.starts_with("1| Tên,Giá\n"), "{seen}");
+        assert!(grep(&sc, &json!({ "pattern": "^Tên,Giá$" })).output.contains("bang-gia.csv:1"));
+        for same in [text.to_string(), format!("\u{feff}{text}")] {
+            let r = write_file(&c, &json!({ "path": "bang-gia.csv", "content": same }));
+            assert!(r.output.contains("already has exactly this content"), "{}", r.output);
+        }
+        let r = edit_file(&c, &json!({ "path": "bang-gia.csv", "old_text": "Tên,Giá", "new_text": "Tên,Giá bán" }));
+        assert!(!r.is_error && !r.output.contains(SAID) && !r.file_edits[0].to_string().contains('\u{feff}'), "{}", r.output);
+        assert!(!patch(json!([{ "path": "bang-gia.csv", "action": "append", "new_text": "Lan,1\n" }])).is_error);
+        holds("bang-gia.csv", true, "Tên,Giá bán\nNguyễn,150000\nLan,1\n");
+        let r = write_file(&c, &json!({ "path": "bang-gia.csv", "content": "Mã\n" }));
+        assert!(!r.is_error && !r.output.contains(SAID), "{}", r.output);
+        holds("bang-gia.csv", true, "Mã\n");
+
+        // It comes with the first accent; a table that has some without it keeps
+        // what it has; one from an old code page that cannot stay so is a new one.
+        assert!(!write_file(&c, &json!({ "path": "tron.csv", "content": "Ten,Gia\n" })).output.contains(SAID));
+        holds("tron.csv", false, "Ten,Gia\n");
+        let r = edit_file(&c, &json!({ "path": "tron.csv", "old_text": "Ten", "new_text": "Tên" }));
+        assert!(!r.is_error && r.output.contains(&format!("; now {SAID}")), "{}", r.output);
+        holds("tron.csv", true, "Tên,Gia\n");
+        fs::write(dir.join("rong.csv"), "").unwrap();
+        assert!(!write_file(&c, &json!({ "path": "rong.csv", "content": text })).is_error);
+        holds("rong.csv", true, text);
+        fs::write(dir.join("cua-ho.csv"), text).unwrap();
+        assert!(!edit_file(&c, &json!({ "path": "cua-ho.csv", "old_text": "150000", "new_text": "1" })).output.contains(SAID));
+        assert!(!patch(json!([{ "path": "cua-ho.csv", "action": "append", "new_text": "Lê,2\n" }])).output.contains(SAID));
+        holds("cua-ho.csv", false, "Tên,Giá\nNguyễn,1\nLê,2\n");
+        fs::write(dir.join("cu.csv"), b"caf\xE9,1\n").unwrap();
+        read_file(&c, &json!({ "path": "cu.csv" }));
+        assert!(write_file(&c, &json!({ "path": "cu.csv", "content": text })).output.contains(SAID));
+        holds("cu.csv", true, text);
+
+        // One script beside it, or a folder with some, makes no project.
+        fs::create_dir_all(dir.join("cu")).unwrap();
+        for f in ["tinh.py", "xem.html", "cu/loc.ps1"] {
+            fs::write(dir.join(f), "").unwrap();
+        }
+        assert!(write_file(&c, &json!({ "path": "moi.csv", "content": text })).output.contains(SAID));
+        holds("moi.csv", true, text);
+
+        // Programs would take the mark for a part of the first name: none in a
+        // real project, wherever the chat works, but then it is said once.
+        fs::create_dir_all(other.join("du-lieu")).unwrap();
+        fs::write(other.join("package.json"), "{}").unwrap();
+        let far = |f: &str, from: &Path, to: &Path| {
+            let r = write_file(&cx(&WorkspaceScope::new(&from.to_string_lossy(), false), &reader), &json!({ "path": to.join(f), "content": text }));
+            let mark = fs::read(to.join(f)).unwrap() != text.as_bytes();
+            assert!(!r.is_error && r.output.contains(SAID) == mark && r.output.contains("without a byte order mark, as the programs of this project want it: Excel would need one") != mark, "{}", r.output);
+            mark
+        };
+        assert_eq!([far("a.csv", &other, &other), far("du-lieu/a.csv", &other, &other), far("b.csv", &dir, &other), far("c.csv", &other, &dir)], [false, false, false, true]);
+        let r = edit_file(&cx(&scope(&other), &reader), &json!({ "path": "a.csv", "old_text": "150000", "new_text": "1" }));
+        assert!(!r.is_error && !r.output.contains("byte order mark"), "{}", r.output);
+        for d in [dir, other] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     /// A search in a long PDF says how far it came.

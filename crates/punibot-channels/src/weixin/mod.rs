@@ -20,8 +20,9 @@ mod login;
 use crate::util;
 use base64::Engine;
 use futures_util::StreamExt;
+use punibot_core::channels::text::{is_bare_command, open_fence, split_message, with_quote};
 use punibot_core::channels::{
-    async_trait, Channel, ChannelContext, ChannelFactory, Inbound, Login, OutKind, Outbound, SendError, Stop, Target,
+    async_trait, too_large, Channel, ChannelContext, ChannelFactory, Inbound, Login, OutKind, Outbound, SendError, Stop, Target,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -165,6 +166,10 @@ struct Account {
     base_url: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     replaced_config_token_sha256: String,
+    /// Messages behind `get_updates_buf` that were handed on all the same (PUNI's
+    /// own key): when WeChat delivers them again they are not answered twice.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    handled: Vec<String>,
 }
 
 fn account_path(dir: &Path) -> PathBuf {
@@ -176,10 +181,13 @@ fn load_account(dir: &Path) -> Account {
     serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default()
 }
 
+/// The file is replaced in one go: a channel that starts anew may read it while
+/// the old one still writes, and half of it would be a lost sign-in.
 fn write_account(dir: &Path, acc: &Account) {
     let _ = std::fs::create_dir_all(dir);
     if let Ok(text) = serde_json::to_string(acc) {
-        if let Err(e) = std::fs::write(account_path(dir), text) {
+        let (path, tmp) = (account_path(dir), dir.join("account.json.tmp"));
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)) {
             eprintln!("weixin: cannot save account state: {e}");
         }
     }
@@ -242,6 +250,8 @@ impl std::fmt::Display for ApiError {
         match self {
             ApiError::Network { msg, .. } => write!(f, "network error: {msg}"),
             ApiError::Http(s) => write!(f, "HTTP {s}"),
+            // (Not WeChat's words but PUNI's: see `other`.)
+            ApiError::Api { code: 0, msg, .. } => f.write_str(msg),
             ApiError::Api { code, msg, .. } => write!(f, "WeChat error {code}: {msg}"),
         }
     }
@@ -249,7 +259,7 @@ impl std::fmt::Display for ApiError {
 
 impl From<reqwest::Error> for ApiError {
     fn from(e: reqwest::Error) -> Self {
-        ApiError::Network { msg: e.to_string(), timeout: e.is_timeout() }
+        ApiError::Network { timeout: e.is_timeout(), msg: e.without_url().to_string() }
     }
 }
 
@@ -430,38 +440,18 @@ fn cut_point(cand: &[char]) -> usize {
 }
 
 /// nanobot's `split_weixin_message`: sanitize, then cut into pieces of at
-/// most `max_len` characters, closing and reopening code fences.
+/// most `max_len` characters (0: not at all), as for every other channel.
 pub fn split_weixin_message(content: &str, max_len: usize) -> Vec<String> {
     let clean = sanitize(content);
     let content = clean.trim();
     if content.is_empty() {
         return Vec::new();
     }
-    let chars: Vec<char> = content.chars().collect();
-    if max_len == 0 || chars.len() <= max_len {
+    // (What just fits stays one: `split_message` keeps room to close a block.)
+    if max_len == 0 || content.chars().count() <= max_len {
         return vec![content.to_string()];
     }
-    let mut chunks = Vec::new();
-    let mut rest: &[char] = &chars;
-    let mut in_fence = false;
-    while !rest.is_empty() {
-        let prefix = if in_fence { "```\n" } else { "" };
-        let Some(avail) = max_len.checked_sub(prefix.len() + 4).filter(|a| *a > 0) else { return vec![content.to_string()] };
-        let take = if rest.len() <= avail { rest.len() } else { cut_point(&rest[..avail]) };
-        let raw: String = rest[..take].iter().collect();
-        rest = &rest[take..];
-        while rest.first().is_some_and(|c| c.is_whitespace()) {
-            rest = &rest[1..];
-        }
-        let next = in_fence ^ (raw.matches("```").count() % 2 == 1);
-        let mut rendered = format!("{prefix}{}", raw.trim_end());
-        if next {
-            rendered.push_str("\n```");
-        }
-        chunks.push(rendered);
-        in_fence = next;
-    }
-    chunks
+    split_message(content, max_len, false)
 }
 
 /// `[引用: title | text]` prefix of a quoted message (nanobot).
@@ -525,12 +515,28 @@ struct State {
     send_counts: HashMap<String, u32>,
     seen: VecDeque<String>,
     seen_set: HashSet<String>,
+    /// What of it lies behind `buf`.
+    handled: Vec<String>,
     auth_expired: bool,
     replaced_hash: String,
     deferred: HashMap<String, Vec<(u64, Outbound)>>,
     hints: HashMap<String, Vec<String>>,
     deliveries: VecDeque<(u64, Delivery)>,
     streams: HashMap<String, StreamState>,
+}
+
+impl State {
+    /// A message was handed on: when it comes again it is left alone.
+    fn remember(&mut self, id: String) {
+        self.handled.push(id.clone());
+        self.seen_set.insert(id.clone());
+        self.seen.push_back(id);
+        while self.seen.len() > 1000 {
+            if let Some(old) = self.seen.pop_front() {
+                self.seen_set.remove(&old);
+            }
+        }
+    }
 }
 
 pub struct Weixin {
@@ -546,6 +552,15 @@ fn delivery_key(msg: &Outbound) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&msg.target.chat_id, &msg.text, &msg.media, format!("{:?}", msg.kind)).hash(&mut h);
     h.finish()
+}
+
+/// What a message is known by when it comes again.
+fn message_id(msg: &Value) -> String {
+    match msg.get("message_id").or_else(|| msg.get("seq")) {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => format!("{}_{}", str_field(msg, "from_user_id"), msg.get("create_time_ms").map(Value::to_string).unwrap_or_default()),
+    }
 }
 
 fn client_id(delivery: &str, part: &str) -> String {
@@ -568,6 +583,9 @@ impl Weixin {
             st.buf = acc.get_updates_buf;
             st.ctx_tokens = acc.context_tokens.into_iter().filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty()).collect();
             st.tickets = acc.typing_tickets;
+            for id in acc.handled {
+                st.remember(id);
+            }
             st.replaced_hash = acc.replaced_config_token_sha256;
             if !acc.base_url.is_empty() && !s.base_url_set {
                 st.base_url = acc.base_url.trim_end_matches('/').to_string();
@@ -600,6 +618,7 @@ impl Weixin {
                 typing_tickets: st.tickets.clone(),
                 base_url: st.base_url.clone(),
                 replaced_config_token_sha256: st.replaced_hash.clone(),
+                handled: st.handled.clone(),
             }
         };
         write_account(dir, &acc);
@@ -646,57 +665,38 @@ impl Weixin {
         let data = self.post("ilink/bot/getupdates", json!({ "get_updates_buf": buf }), Duration::from_secs(timeout + 10)).await?;
         check(&data)?;
         let ms = int_field(&data, "longpolling_timeout_ms");
-        let new_buf = str_field(&data, "get_updates_buf").to_string();
-        {
-            let mut st = self.st.lock().unwrap();
-            if ms > 0 {
-                st.poll_timeout = (ms as u64 / 1000).max(5);
-            }
-            if !new_buf.is_empty() {
-                st.buf = new_buf.clone();
-            }
+        if ms > 0 {
+            self.st.lock().unwrap().poll_timeout = (ms as u64 / 1000).max(5);
         }
-        if !new_buf.is_empty() {
+        // This can end at any message (the channel stops during a long download):
+        // so the place moves on last, and until then it is known which were handed on.
+        for msg in data.get("msgs").and_then(Value::as_array).into_iter().flatten() {
+            let id = message_id(msg);
+            if self.st.lock().unwrap().seen_set.contains(&id) {
+                continue;
+            }
+            self.process_message(msg, &id).await;
+            self.st.lock().unwrap().remember(id);
             self.save_state();
         }
-        for msg in data.get("msgs").and_then(Value::as_array).into_iter().flatten() {
-            self.process_message(msg).await;
+        let new_buf = str_field(&data, "get_updates_buf");
+        if !new_buf.is_empty() {
+            {
+                let mut st = self.st.lock().unwrap();
+                st.buf = new_buf.to_string();
+                st.handled.clear();
+            }
+            self.save_state();
         }
         Ok(())
     }
 
-    /// Remember a message id; true when it was seen before.
-    fn seen_before(&self, id: &str) -> bool {
-        let mut st = self.st.lock().unwrap();
-        if !st.seen_set.insert(id.to_string()) {
-            return true;
-        }
-        st.seen.push_back(id.to_string());
-        while st.seen.len() > 1000 {
-            if let Some(old) = st.seen.pop_front() {
-                st.seen_set.remove(&old);
-            }
-        }
-        false
-    }
-
-    async fn process_message(self: &Arc<Self>, msg: &Value) {
+    async fn process_message(self: &Arc<Self>, msg: &Value, msg_id: &str) {
         if int_field(msg, "message_type") == MESSAGE_TYPE_BOT {
             return;
         }
         let from = str_field(msg, "from_user_id").to_string();
         if from.is_empty() {
-            return;
-        }
-        let mut msg_id = match msg.get("message_id").or_else(|| msg.get("seq")) {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => n.to_string(),
-            _ => String::new(),
-        };
-        if msg_id.is_empty() {
-            msg_id = format!("{from}_{}", msg.get("create_time_ms").map(Value::to_string).unwrap_or_default());
-        }
-        if self.seen_before(&msg_id) {
             return;
         }
         let ctx_token = str_field(msg, "context_token").to_string();
@@ -754,7 +754,7 @@ impl Weixin {
                 let quoted = item.get("ref_msg").filter(|r| !r.is_null());
                 let ref_is_media = quoted.and_then(|r| r.get("message_item")).is_some_and(|i| is_media_type(int_field(i, "type")));
                 match quoted.filter(|_| !ref_is_media).and_then(quote_prefix) {
-                    Some(q) => parts.push(format!("{q}\n{text}")),
+                    Some(q) => parts.push(with_quote(&q, text)),
                     None => parts.push(text.to_string()),
                 }
             } else if is_media_type(t) {
@@ -783,8 +783,9 @@ impl Weixin {
                 }
             }
         }
-        // No media of its own: try the quoted message's media.
-        if media.is_empty() && !top_level_media {
+        // No media of its own: try the quoted message's media. (`/stop` needs none,
+        // and does not wait for it.)
+        if media.is_empty() && !top_level_media && !parts.first().is_some_and(|p| is_bare_command(p)) {
             let quoted = items
                 .iter()
                 .filter(|i| int_field(i, "type") == ITEM_TEXT)
@@ -965,12 +966,15 @@ impl Weixin {
     /// Upload a file to the CDN (AES-128-ECB) and send it as its own
     /// message (nanobot's `_send_media_file`).
     async fn send_media(&self, to: &str, path: &Path, ctx_token: &str, client_id: &str, file_key: &str, key: &[u8; 16]) -> Result<(), ApiError> {
-        let meta = std::fs::metadata(path).map_err(|e| ApiError::other(format!("cannot read {}: {e}", path.display())))?;
-        if !meta.is_file() || meta.len() > MAX_MEDIA_BYTES {
-            return Err(ApiError::other(format!("{} is not a file of at most 100 MB", path.display())));
+        let unread = |e: std::io::Error| ApiError::other(format!("cannot be read: {e}"));
+        let meta = std::fs::metadata(path).map_err(unread)?;
+        if !meta.is_file() {
+            return Err(ApiError::other("it is not a file"));
+        } else if meta.len() > MAX_MEDIA_BYTES {
+            return Err(ApiError::other(too_large(MAX_MEDIA_BYTES, "WeChat")));
         }
         self.ensure_budget(ctx_token, 0)?;
-        let raw = std::fs::read(path).map_err(|e| ApiError::other(format!("cannot read {}: {e}", path.display())))?;
+        let raw = std::fs::read(path).map_err(unread)?;
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         let (upload_type, item_type, item_key) = if IMAGE_EXTS.contains(&ext.as_str()) {
             (1, ITEM_IMAGE, "image_item")
@@ -1070,7 +1074,10 @@ impl Weixin {
         }
     }
 
-    async fn deliver_parts(&self, msg: &Outbound, key: u64, delivery: &str) -> Result<(), ApiError> {
+    /// Files, then the words. Returns the files that could not go, and why. When
+    /// nobody waits to hear that (`!heard`), a line in the chat says it.
+    async fn deliver_parts(&self, msg: &Outbound, key: u64, delivery: &str, heard: bool) -> Result<Vec<(PathBuf, String)>, ApiError> {
+        let mut left_out = Vec::new();
         let chat = msg.target.chat_id.as_str();
         let token = self.context_token(chat).await;
         if token.is_empty() {
@@ -1087,11 +1094,25 @@ impl Weixin {
             }
             let aes = self.with_delivery(key, |d| *d.keys.entry(part.clone()).or_insert_with(crypto::random_bytes::<16>)).unwrap_or_else(crypto::random_bytes::<16>);
             let file_key = crypto::sha256_hex(format!("{delivery}:{part}:file").as_bytes())[..32].to_string();
-            match self.send_media(chat, path, &token, &client_id(delivery, &part), &file_key, &aes).await {
+            let mut tries = 0;
+            let sent = loop {
+                match self.send_media(chat, path, &token, &client_id(delivery, &part), &file_key, &aes).await {
+                    Err(e) if e.retryable() && tries < 2 => {
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_secs(tries)).await;
+                    }
+                    r => break r,
+                }
+            };
+            match sent {
                 Ok(()) => {}
-                Err(e) if e.retryable() || matches!(e.kind(), Kind::Quota | Kind::Auth) => return Err(e),
+                Err(e) if matches!(e.kind(), Kind::Quota | Kind::Auth) => return Err(e),
+                Err(e) if heard => {
+                    // (Not done: should the message have to wait, it is tried again then.)
+                    left_out.push((path.clone(), e.to_string()));
+                    continue;
+                }
                 Err(e) => {
-                    // Rejected or unreadable: tell the user instead.
                     eprintln!("weixin: media {} not sent: {e}", path.display());
                     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     self.send_text(chat, &format!("[Failed to send: {name}]"), &token, &client_id(delivery, &format!("{part}:fallback")), "", 0).await?;
@@ -1107,12 +1128,13 @@ impl Weixin {
             self.send_text(chat, chunk, &token, &client_id(delivery, &part), "", 0).await?;
             mark(&part);
         }
-        Ok(())
+        Ok(left_out)
     }
 
     /// Send a message; with `defer`, a reply the context quota refuses is
-    /// kept and sent after the user's next message (at most 3 per chat).
-    async fn deliver(&self, msg: &Outbound, defer: bool) -> Result<(), ApiError> {
+    /// kept and sent after the user's next message (at most 3 per chat). Returns
+    /// the files the message went without.
+    async fn deliver(&self, msg: &Outbound, defer: bool) -> Result<Vec<(PathBuf, String)>, ApiError> {
         let chat = msg.target.chat_id.clone();
         {
             let mut st = self.st.lock().unwrap();
@@ -1127,22 +1149,22 @@ impl Weixin {
                     if self.s.send_tool_hints && !msg.text.trim().is_empty() {
                         st.hints.entry(chat).or_default().push(msg.text.trim().to_string());
                     }
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
-                OutKind::Progress if !self.s.send_progress => return Ok(()),
+                OutKind::Progress if !self.s.send_progress => return Ok(Vec::new()),
                 _ => {}
             }
         }
         if msg.text.trim().is_empty() && msg.media.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.flush_hints(&chat).await;
         let key = delivery_key(msg);
         let delivery = self.delivery(key);
-        let result = self.deliver_parts(msg, key, &delivery).await;
+        let result = self.deliver_parts(msg, key, &delivery, defer).await;
         let mut st = self.st.lock().unwrap();
         match &result {
-            Ok(()) => st.deliveries.retain(|(k, _)| *k != key),
+            Ok(_) => st.deliveries.retain(|(k, _)| *k != key),
             Err(e) if e.kind() == Kind::Quota && defer && msg.kind != OutKind::Progress => {
                 let pending = st.deferred.entry(chat.clone()).or_default();
                 pending.retain(|(k, _)| *k != key);
@@ -1164,7 +1186,7 @@ impl Weixin {
         let mut iter = pending.into_iter();
         while let Some((key, msg)) = iter.next() {
             match self.deliver(&msg, false).await {
-                Ok(()) => {}
+                Ok(_) => {}
                 Err(e) if e.kind() == Kind::Quota => {
                     let mut st = self.st.lock().unwrap();
                     let slot = st.deferred.entry(chat.to_string()).or_default();
@@ -1283,16 +1305,22 @@ impl Channel for Weixin {
         for (_, h) in self.typing.lock().unwrap().drain() {
             h.abort();
         }
+        // (First of all: the channel that comes after this one is at work already,
+        // and must not find its own place overwritten.)
+        self.save_state();
         if result.is_ok() {
             let _ = self.notify("stop").await;
         }
-        self.save_state();
         result
     }
 
     async fn send(&self, msg: &Outbound) -> Result<(), SendError> {
         match self.deliver(msg, true).await {
-            Ok(()) => Ok(()),
+            Ok(left_out) if left_out.is_empty() => Ok(()),
+            Ok(left_out) => {
+                let files: Vec<(&Path, String)> = left_out.iter().map(|(p, why)| (p.as_path(), why.clone())).collect();
+                Err(SendError::without_files(&files, !msg.text.trim().is_empty() || files.len() < msg.media.len()))
+            }
             Err(e) if e.kind() == Kind::Quota => Err(SendError::fatal(format!(
                 "WeChat can only reply after the user writes again ({e}); the reply is kept and sent then"
             ))),
@@ -1336,7 +1364,7 @@ impl Channel for Weixin {
         let cut_chars = cut_point(&chars);
         let cut: usize = chars[..cut_chars].iter().map(|c| c.len_utf8()).sum();
         let piece = &rest[..cut];
-        if piece.matches("```").count() % 2 == 1 {
+        if open_fence(piece).is_some() {
             return Ok(()); // wait until the code block is closed
         }
         let Some(block) = split_weixin_message(piece, 0).into_iter().next() else { return Ok(()) };
@@ -1432,6 +1460,20 @@ mod tests {
         let cjk = "你好。".repeat(30);
         let parts = split_weixin_message(&cjk, 50);
         assert!(parts.iter().all(|p| p.ends_with('。') && p.chars().count() <= 50), "{parts:?}");
+        // What just fits is one message.
+        assert_eq!(split_weixin_message(&"x ".repeat(100), 199).len(), 1);
+    }
+
+    /// A long program goes on behind a cut as it was: its language, its indentation,
+    /// and what follows it is no code.
+    #[test]
+    fn code_goes_on_behind_a_cut() {
+        let code: String = (0..150).map(|i| format!("    if x == {i}:\n        y = \"<{i}>\"\n")).collect();
+        let parts = split_weixin_message(&format!("Chạy thử:\n\n```python\n{code}```\n\nGõ ```python a.py``` để chạy.\n{}", "Xong rồi. ".repeat(200)), MAX_MESSAGE_LEN);
+        assert!(parts.len() > 3 && parts.iter().all(|p| p.chars().count() <= MAX_MESSAGE_LEN), "{parts:?}");
+        let blocks: Vec<&str> = parts.iter().filter_map(|p| p.split_once("```python\n")).map(|(_, b)| b.split("\n```").next().unwrap()).collect();
+        assert_eq!(blocks.join("\n"), code.trim_end());
+        assert!(!parts.last().unwrap().contains('`'), "{parts:?}");
     }
 
     #[test]

@@ -200,6 +200,48 @@ async fn gemini_web_bridges_tools_streams_text_and_keeps_cookies() {
     assert!(saved.contains("rotated"));
 }
 
+/// (The file's text used to be the answer: nothing was written, nobody asked.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_cannot_be_read_is_asked_for_again() {
+    let _home = test_home();
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    // Quotes that end the text of the file too early; then the call without its wrapper.
+    let broken = stream_body(&[frame("```json\n{\"content\":\"Mình ghi tệp.\",\"tool_calls\":[{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"say \"hi\" now\"}}]}\n```")]);
+    let bare = stream_body(&[frame("```json\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"say hi\"}}\n```")]);
+    let base = fake_gemini(vec![broken, bare], seen.clone()).await;
+    let mut cfg = Config::default();
+    cfg.agents.defaults.provider = "gemini_web".into();
+    cfg.agents.defaults.model = "gemini-fast".into();
+    cfg.providers.insert("gemini_web".into(), ProviderConfig { api_key: Some("psid-of-a-writer".into()), api_base: Some(base), ..Default::default() });
+    let rt = resolve_model_runtime(&cfg, None);
+    let tools = vec![json!({"type": "function", "function": {"name": "write_file", "description": "Write a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}})];
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let r = stream_chat(&reqwest::Client::new(), &rt, "", &[json!({"role": "user", "content": "write a.txt"})], &tools, tx, cancel_rx).await.unwrap();
+    assert!(r.finish_reason == "tool_calls" && r.content.is_empty(), "{}", r.content);
+    assert_eq!(r.tool_calls.len(), 1);
+    assert_eq!(serde_json::from_str::<Value>(&r.tool_calls[0].arguments).unwrap(), json!({"path": "a.txt", "content": "say hi"}));
+
+    // What was said beside the first try does not stay on the screen.
+    let (mut shown, mut told) = (String::new(), 0);
+    while let Ok(c) = rx.try_recv() {
+        match c {
+            StreamChunk::TextDelta(t) => shown.push_str(&t),
+            StreamChunk::Reset => shown.clear(),
+            StreamChunk::Notice(_) => {
+                told += 1;
+                assert_eq!(shown, "");
+            }
+            _ => {}
+        }
+    }
+    assert!(told == 1 && shown.is_empty(), "{told} {shown}");
+    let prompts: Vec<String> = seen.lock().unwrap().iter().filter(|(p, _, _)| p.contains("StreamGenerate")).map(|(_, _, b)| urlencoding::decode(&b.replace('+', " ")).unwrap().into_owned()).collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains("could not be used") && prompts[1].contains("Your previous reply could not be used"), "{}", prompts[1]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gemini_web_lists_models_and_tells_a_long_prompt_from_a_bad_one() {
     let _home = test_home();

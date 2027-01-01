@@ -69,7 +69,7 @@ pub struct ContextReport {
     pub history_roles: Vec<HistoryRole>,
     /// system + archive + tools + history.
     pub total_tokens: usize,
-    /// The next turn would compact the history first (stored chats only).
+    /// The next turn would compact the history first.
     pub over_budget: bool,
     /// Messages the turn would drop to fit, if compaction did not help.
     pub trimmed_messages: usize,
@@ -134,7 +134,7 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
 
     let temp = temporary.then_some(chat_id.as_str());
     let (mut history, archive) = context::load(state, session_key, temp).await;
-    let (meta, last_event) = if temporary {
+    let last_event = if temporary {
         let chats = state.temporary_chats.read().await;
         let last = chats.get(&chat_id).and_then(|t| {
             t.thread_events.iter().rev().find(|e| {
@@ -142,21 +142,25 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
                     && e.get("phase").and_then(Value::as_str) == Some("completed")
             })
         });
-        (Value::Null, last.cloned())
+        last.cloned()
     } else {
-        let db = state.db.lock().unwrap();
-        (db.get_metadata(session_key), db.last_model_request_event(session_key))
+        state.db.lock().unwrap().last_model_request_event(session_key)
     };
 
-    let preset = meta.get("model_preset").and_then(Value::as_str);
+    let preset = crate::chat_model::of_chat(state, session_key);
     // The chat's thinking level changes the room the model may answer in.
     let effort = crate::effort::of_chat(state, session_key);
-    let primary = model_chain_for(&cfg, preset, effort.as_deref()).swap_remove(0);
+    let primary = model_chain_for(&cfg, preset.as_deref(), effort.as_deref()).swap_remove(0);
     let goal = if temporary { None } else { crate::goals::read_goal(state, session_key) };
     let local = session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
     let face = crate::mood::active() && local;
     let asks = crate::ask_user::offered(session_key);
     let mut tools = tool_definitions_for_scope(state, &cfg, Some(&scope)).await;
+    // Nothing of the owner's memory goes into a group (`agent::begin`).
+    let group = crate::channels::company(state, &cfg, session_key) == crate::channels::Company::Group;
+    if group {
+        tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str) != Some("memory"));
+    }
     if !temporary {
         tools.extend(crate::goals::tool_definitions());
     }
@@ -171,7 +175,7 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
     also(goal.as_ref().is_some_and(crate::goals::Goal::is_active), &["create_goal", "update_goal"]);
     let opts = crate::prompt::Options {
         include_memory: !temporary,
-        memory: None,
+        memory: group.then_some(crate::prompt::Memory::Group),
         goal_guidance: crate::goals::runtime_guidance(goal.as_ref(), false),
         face,
         voice: crate::tts::can_speak(&cfg.tts) && local,

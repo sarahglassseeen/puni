@@ -44,14 +44,13 @@ crate::tr_table! {
         role_user: "Người dùng", "User";
         role_assistant: "Trợ lý", "Assistant";
         role_tool: "Kết quả công cụ", "Tool results";
-        archived_note: "Thay cho {n} tin nhắn cũ, gửi kèm lời nhắc hệ thống.", "Replaces {n} older messages; sent inside the system prompt.";
+        archived_note: "Thay cho {n} tin nhắn cũ, gửi ở đầu cuộc trò chuyện, sau lời nhắc hệ thống.", "Replaces {n} older messages; sent at the head of the conversation, behind the system prompt.";
         no_archive: "Chưa nén lần nào.", "Not compacted yet.";
         no_history: "Chưa có tin nhắn.", "No messages yet.";
         mcp_note: "Công cụ MCP được gọi qua tool_search nên không nằm ở đây.", "MCP tools are reached through tool_search, so they are not listed here.";
         show_all: "Xem tất cả ({n})", "Show all ({n})";
         show_less: "Thu gọn", "Show less";
         over_budget: "Vượt ngân sách: lượt tới sẽ nén lịch sử cũ trước khi gọi model.", "Over budget: the next turn compacts older history before calling the model.";
-        over_budget_temp: "Vượt ngân sách: chat tạm không nén được.", "Over budget: a temporary chat cannot be compacted.";
         trimmed: "Nếu vẫn không đủ chỗ, {n} tin nhắn cũ nhất sẽ bị bỏ khỏi yêu cầu.", "If that is not enough, the {n} oldest messages are left out of the request.";
         last_request: "Yêu cầu gần nhất", "Last request";
         last_request_sub: "Số thật do nhà cung cấp trả về", "Real numbers reported by the provider";
@@ -254,7 +253,7 @@ fn body(ui: &mut egui::Ui, t: &ContextTr, lang: &Lang, p: &Palette, r: &ContextR
     );
     if r.over_budget {
         ui.add_space(4.0);
-        ui.label(RichText::new(if r.temporary { t.over_budget_temp } else { t.over_budget }).color(p.danger));
+        ui.label(RichText::new(t.over_budget).color(p.danger));
         if r.trimmed_messages > 0 {
             ui.label(RichText::new(t.trimmed.replace("{n}", &r.trimmed_messages.to_string())).size(12.5).color(p.danger));
         }
@@ -503,5 +502,36 @@ fn fmt_ago(lang: &Lang, ms: i64) -> String {
         format!("{} h", s / 3600)
     } else {
         format!("{} d", s / 86_400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use punibot_core::config::Config;
+    use punibot_core::context::{can_compact, wire_from, Archive, Keep};
+    use punibot_core::db::{DbStore, StoredMessage};
+    use punibot_core::state::{TemporaryChat, WorkspaceScope};
+
+    /// The window tells what a turn does: the summary is the first message of the
+    /// conversation, no part of the system prompt, and a temporary chat gets one
+    /// like any other.
+    #[tokio::test]
+    async fn the_window_says_what_a_turn_does() {
+        let wire = wire_from(&[], &Archive { summary: "what was said before".into(), ..Default::default() }, false, None);
+        assert!(wire[0]["role"] == "user" && wire[0]["content"].as_str().unwrap().contains("what was said before"));
+        assert!(ContextTr::EN.archived_note.contains("at the head of the conversation") && ContextTr::VI.archived_note.contains("ở đầu cuộc trò chuyện"));
+
+        let root = std::env::temp_dir().join(format!("puni-context-view-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = AppState::new(Config::default(), DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let said: Vec<StoredMessage> = (0..20i64)
+            .map(|i| StoredMessage { role: if i % 2 == 0 { "user" } else { "assistant" }.into(), content: format!("{i} {}", "old words ".repeat(400)), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: 1_800_000_000_000 + i, unseen: None })
+            .collect();
+        let chat = TemporaryChat { scope: WorkspaceScope::new(&root.to_string_lossy(), true), model_messages: said, archive: Default::default(), thread_events: Vec::new() };
+        state.temporary_chats.write().await.insert("t".into(), chat);
+        assert!(can_compact(&state, "websocket:t", Some("t"), Keep::Tail(2_000)).await);
+        assert!(!ContextTr::KEYS.iter().any(|(_, en)| en.contains("cannot be compacted")));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

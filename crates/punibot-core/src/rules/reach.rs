@@ -98,6 +98,21 @@ pub(super) fn expression(glob: &str) -> String {
     body.replace(r"/\*\*/", "/(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", ".*").replace(r"\?", ".")
 }
 
+/// A pattern with the folder its beginning stands for (`~/x`, `%USERPROFILE%\x`,
+/// `$env:APPDATA\x`), and without the `..` of `D:/web/../x`: the paths of what is there
+/// are like that.
+pub(super) fn spelled_out(pattern: &str) -> std::borrow::Cow<'_, str> {
+    use crate::coding::command_risk::{expand, simple_path, Dialect};
+    let t = pattern.trim();
+    if t.starts_with(['~', '%', '$']) {
+        return expand(t, Dialect::PowerShell).into();
+    }
+    if Path::new(t).is_absolute() && t.contains("/../") {
+        return simple_path(None, t).map_or(t.into(), |p| p.to_string_lossy().replace('\\', "/").into());
+    }
+    t.into()
+}
+
 impl Glob {
     /// Each pattern is read once: rules are asked before every call.
     fn of(pattern: &str) -> Arc<Self> {
@@ -116,7 +131,7 @@ impl Glob {
 
     fn new(pattern: &str) -> Self {
         let word = pattern.contains(WORD);
-        let mut pat = norm_path(pattern.replace(WORD, "").trim());
+        let mut pat = norm_path(&spelled_out(&pattern.replace(WORD, "")));
         // `…/**`: the folder and everything in it.
         let mut below = false;
         while pat.ends_with("/**") || pat.ends_with("/*") || pat.ends_with('/') {
@@ -275,6 +290,18 @@ pub(super) fn git_dir(root: &Path) -> PathBuf {
     }
 }
 
+/// The link itself, where `path` is one to a file (`CLAUDE.md` that leads to
+/// `AGENTS.md`): who deletes it, moves it or puts another file in its place leaves
+/// the file it leads to alone.
+pub(super) fn link_itself(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy().trim_end_matches(['.', ' ']).to_string();
+    // (A short name, `CLAUDE~1.MD`, is not the one a rule knows it by.)
+    if name.contains(['~', ':', '*', '?']) || super::locks::is_remote(path) || !(path.is_symlink() && path.is_file()) {
+        return None;
+    }
+    Some(real_path(path.parent()?).join(name))
+}
+
 /// Every name of the file at `path`, as Windows reaches it: a hard link (`ln
 /// a.csv b.csv`) is the same file under another one.
 pub(super) fn names_of(path: &Path) -> Vec<PathBuf> {
@@ -418,7 +445,9 @@ impl<'a> Target<'a> {
         let anchored = low.starts_with("./");
         let said = norm_path(line);
         let lock = is_lockfile(&low);
-        let by_kind = !line.trim().is_empty() && !lock && !said.contains(low.trim_start_matches("./").trim_start_matches('*').trim_end_matches('/')) && !["thư mục", "folder", "director"].iter().any(|w| said.contains(w));
+        // (`../x` has the chat's folder in front by now, see `names::beside`.)
+        let written = low.split_once("/../").map_or(low.as_str(), |(_, rest)| rest);
+        let by_kind = !line.trim().is_empty() && !lock && !said.contains(written.trim_start_matches("./").trim_start_matches('*').trim_end_matches('/')) && !["thư mục", "folder", "director"].iter().any(|w| said.contains(w));
         let glob = Glob::of(low.trim_start_matches("./"));
         let names_made = low.split('/').any(|c| BUILD_DIRS.contains(&c) || c == ".git");
         Self { glob, home, anchored, spares_new: by_kind || speaks_of_existing(line) || edits_a_kind(&low, line), by_kind, names_made, own: Cell::new(None), link: OnceCell::new() }
@@ -590,7 +619,7 @@ impl<'a> Target<'a> {
             _ => {}
         }
         if !self.glob.absolute {
-            let p = disk.real(&e.path);
+            let p = disk.taken(e);
             if !self.at_link(&text_of(&p)) && (self.home.passing(&p) || e.role == Role::Deletes && self.home.below(&text_of(&p)).is_none() && is_passing_checkout(&p)) {
                 return None;
             }
@@ -606,8 +635,10 @@ impl<'a> Target<'a> {
             return disk.there(e, self.names_made).0.iter().filter(|p| p.exists()).find_map(|p| self.found(p, e));
         }
         if !wild {
-            let p = disk.real(&e.path);
-            return self.found(&p, e).or_else(|| self.inside(&p, e, disk));
+            let p = disk.taken(e);
+            // What is written into a link goes into a file with two names.
+            let as_called = || link_itself(&e.path).and_then(|l| self.found(&l, e));
+            return self.found(&p, e).or_else(|| self.inside(&p, e, disk)).or_else(as_called);
         }
         // What is certain of it (`KeToan/*.bak`), then what it may be: the
         // files that are there tell it best, but for those it makes.
@@ -708,7 +739,7 @@ pub(super) fn outside(e: &Effect, allowed: &[Target], home: &Home, disk: &Disk) 
         }
         now.0.clone()
     } else {
-        vec![disk.real(&e.path)]
+        vec![disk.taken(e)]
     };
     paths.into_iter().find_map(|p| {
         let Only::Kinds(kinds) = &e.only else { return shut(&p).then(|| shown(&p)) };
@@ -759,6 +790,13 @@ impl Disk {
         let r = real_path(p);
         self.real.borrow_mut().insert(p.to_path_buf(), r.clone());
         r
+    }
+
+    /// What `e` is done to, as Windows reaches it: the link where one goes itself
+    /// ([`link_itself`]), else the file.
+    fn taken(&self, e: &Effect) -> PathBuf {
+        let goes = matches!(e.role, Role::Deletes | Role::Moves) || e.moved_here;
+        Some(&e.path).filter(|_| goes).and_then(|p| link_itself(p)).unwrap_or_else(|| self.real(&e.path))
     }
 
     /// What the path of `e` stands for, as Windows reaches it; see [`real_until`].
@@ -881,9 +919,15 @@ fn git_says(dir: &Path, words: &[String]) -> Option<String> {
 fn git_within(dir: &Path, words: &[String], limit: Duration) -> Result<Option<String>, Late> {
     use std::io::Read;
     const MOST_READ: u64 = 8_000_000;
-    let mut cmd = std::process::Command::new("git");
-    crate::proc::hide_std(&mut cmd);
-    cmd.args(["-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "--no-optional-locks", "-C"]).arg(dir).args(words);
+    let mut cmd = crate::coding::git::command(dir);
+    cmd.args(["-c", "core.quotepath=false", "--no-optional-locks", "-C"]).arg(dir);
+    let (action, rest) = words.split_at(words.len().min(1));
+    cmd.args(action);
+    // (Files in a submodule belong to that repository, which has settings of its own.)
+    if action.iter().any(|a| a.starts_with("diff")) {
+        cmd.arg("--ignore-submodules=dirty");
+    }
+    cmd.args(rest);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     let mut child = match cmd.spawn() {
         Ok(c) => c,

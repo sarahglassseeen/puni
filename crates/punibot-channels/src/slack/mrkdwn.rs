@@ -16,13 +16,27 @@ pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// The other way round, for what comes from Slack: it sends these three so that
+/// they do not pass for its own `<…>`. `&` last: `&amp;lt;` was typed as `&lt;`.
+pub fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Whether a code block begins with this line. One with backticks further on
+/// (```` ```npm install``` ````) has its code in itself: what stands behind the
+/// marks is no name of a language then.
+fn opens_block(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("```") && !t.trim_start_matches('`').contains('`')
+}
+
 pub fn to_mrkdwn(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        if line.trim_start().starts_with("```") {
+        if opens_block(line) {
             // Fenced code: content kept (escaped), the language tag dropped.
             out.push("```".into());
             i += 1;
@@ -103,15 +117,19 @@ fn convert_line(line: &str) -> String {
     format!("{indent}{}", inline(trimmed))
 }
 
-/// Inline formatting; `code spans` are kept as they are (escaped).
+/// Inline formatting; `code spans` are kept as they are (escaped). One that
+/// begins with several backticks ends with as many.
 fn inline(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(start) = rest.find('`') {
-        let Some(len) = rest[start + 1..].find('`') else { break };
+        let run = rest[start..].chars().take_while(|c| *c == '`').count();
+        let n = if rest[start + run..].contains(&rest[start..start + run]) { run } else { 1 };
+        let Some(len) = rest[start + n..].find(&rest[start..start + n]) else { break };
+        let end = start + n + len + n;
         out.push_str(&convert(&rest[..start]));
-        out.push_str(&escape(&rest[start..start + len + 2]));
-        rest = &rest[start + len + 2..];
+        out.push_str(&escape(&rest[start..end]));
+        rest = &rest[end..];
     }
     out.push_str(&convert(rest));
     out
@@ -183,10 +201,33 @@ mod tests {
     }
 
     #[test]
+    fn what_slack_escapes_is_read_as_it_was_typed() {
+        assert_eq!(unescape("if a &lt; b &amp;&amp; c &gt; d"), "if a < b && c > d");
+        assert_eq!(unescape("see <https://x.io/?a=1&amp;b=2|the page>"), "see <https://x.io/?a=1&b=2|the page>");
+        for typed in ["&lt;b&gt; &amp;amp; &nbsp; R&D", "<@U1> &", "plain, tiếng Việt"] {
+            assert_eq!(unescape(&escape(typed)), typed);
+        }
+    }
+
+    #[test]
     fn code_is_kept() {
         assert_eq!(to_mrkdwn("run `a **b** <c>` now"), "run `a **b** &lt;c&gt;` now");
         let fenced = "Intro\n```rust\nlet x = **y**;\nif a < b {}\n```\nDone **ok**";
         assert_eq!(to_mrkdwn(fenced), "Intro\n```\nlet x = **y**;\nif a &lt; b {}\n```\nDone *ok*");
+    }
+
+    /// The command was taken for the name of a language and left out, and the
+    /// rest of the answer stood there as code.
+    #[test]
+    fn a_block_on_one_line_keeps_its_words() {
+        assert_eq!(to_mrkdwn("Run this:\n```npm install```\nThen open the **page**."), "Run this:\n```npm install```\nThen open the *page*.");
+        assert_eq!(to_mrkdwn("```npm i```\nor\n```npm **ci**``` as *you* like"), "```npm i```\nor\n```npm **ci**``` as _you_ like");
+        assert_eq!(to_mrkdwn("- Use ```a < `b` *``` or ``c ` **d**`` **now**"), "• Use ```a &lt; `b` *``` or ``c ` **d**`` *now*");
+        // Blocks on lines of their own, left open or in a list, are what they were.
+        assert_eq!(to_mrkdwn("```sh\nnpm **i**\n```\n```npm ci```\n**ok**"), "```\nnpm **i**\n```\n```npm ci```\n*ok*");
+        assert_eq!(to_mrkdwn("- one\n  ```sh\n  npm i\n  ```\n- two"), "• one\n```\n  npm i\n```\n• two");
+        assert_eq!(to_mrkdwn("Now:\n```sh\nnpm **i**"), "Now:\n```\nnpm **i**\n```");
+        assert_eq!(to_mrkdwn("three ``` marks and **bold**"), "three ``` marks and *bold*");
     }
 
     #[test]

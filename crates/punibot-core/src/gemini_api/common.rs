@@ -95,8 +95,10 @@ pub fn ext_for_mime(mime: &str) -> &'static str {
 pub fn data_url(url: &str) -> Option<(String, Vec<u8>)> {
     let rest = url.trim().strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
-    let lower = meta.to_lowercase();
-    let at = lower.find(";base64")?;
+    // Looked for in the text itself: some letters are longer or shorter in lower
+    // case, and a place in that text is another one here, or none at all.
+    const MARK: &[u8] = b";base64";
+    let at = meta.as_bytes().windows(MARK.len()).position(|w| w.eq_ignore_ascii_case(MARK))?;
     let mime = if at == 0 { "application/octet-stream".to_string() } else { meta[..at].to_string() };
     Some((mime, decode_b64(data)?))
 }
@@ -184,7 +186,8 @@ pub enum Ev {
 
 /// The token being written may still be a placeholder link: hold it back.
 fn stable(text: &str) -> &str {
-    let cut = text.rfind(|c: char| c.is_whitespace()).map(|i| i + 1).unwrap_or(0);
+    // (Behind the last blank, which may be one of several bytes: U+00A0, U+3000.)
+    let cut = text.trim_end_matches(|c: char| !c.is_whitespace()).len();
     let tail = &text[cut..];
     if tail.contains("http") || tail.contains("googleusercontent") {
         &text[..cut]
@@ -414,5 +417,28 @@ mod tests {
         assert_eq!(data_url("data:image/png;base64,aGk=").unwrap(), ("image/png".to_string(), b"hi".to_vec()));
         assert_eq!(gw::estimate_tokens("abcdefgh"), 2);
         assert_eq!(gw::estimate_tokens("你好"), 2);
+    }
+
+    /// A panic here would end PUNI: positions hold for letters of any length.
+    #[test]
+    fn a_place_in_a_text_is_one_in_that_text() {
+        let mime = |url: &str| data_url(url).map(|(mime, _)| mime);
+        for (meta, want) in [
+            // In lower case the first is shorter, the second longer.
+            ("\u{212a};base64", "\u{212a}"),
+            (&*format!("{};base64", "\u{130}".repeat(20)), &*"\u{130}".repeat(20)),
+            ("image/PNG;BASE64", "image/PNG"),
+            ("text/plain;charset=utf-8;Base64", "text/plain;charset=utf-8"),
+            ("ảnh;base64", "ảnh"),
+            (";base64", "application/octet-stream"),
+        ] {
+            assert_eq!(mime(&format!("data:{meta},aGk=")).as_deref(), Some(want), "{meta}");
+        }
+        for url in ["data:,aGk=", "data:text/plain,hi", "data:;base6,aGk=", "data:\u{212a};base64", "data:\u{212a};base64,?", "https://a.b/;base64,aGk="] {
+            assert_eq!(mime(url), None, "{url}");
+        }
+        assert_eq!(stable("你好\u{3000}"), "你好\u{3000}");
+        assert_eq!(stable("Giá\u{a0}http://googleusercontent.com/image_gen"), "Giá\u{a0}");
+        assert_eq!((stable("một hai"), stable("x"), stable(""), stable("http://a")), ("một hai", "x", "", ""));
     }
 }

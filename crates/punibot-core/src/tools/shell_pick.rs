@@ -20,6 +20,7 @@ use regex::Regex;
 
 use crate::coding::check_commands;
 use crate::coding::command_risk::{self, Dialect};
+use crate::coding::hooks::first_place;
 use crate::exec_sessions::ShellKind;
 use crate::tools::shell_env::{shells, Shells};
 
@@ -641,8 +642,8 @@ pub(crate) fn is_cmdlet(word: &str) -> bool {
 /// Commands of PowerShell and cmd.exe that Git Bash does not have.
 const WINDOWS_ONLY: &[&str] = &["cls", "gci", "gc", "sls", "iwr", "irm", "iex", "gi", "gp", "gcm", "gps", "spps", "saps", "ni", "ri", "rni", "ii", "sal", "cpi", "mi", "gal", "ac", "clc"];
 /// Commands of cmd.exe and what they are called in Bash, for a line that is
-/// Bash otherwise.
-const RENAMED: &[(&str, &str)] = &[("del", "rm"), ("erase", "rm"), ("copy", "cp"), ("move", "mv"), ("ren", "mv"), ("md", "mkdir"), ("rd", "rmdir")];
+/// Bash otherwise. (Bash has nothing like `ren`, see [`renaming`].)
+const RENAMED: &[(&str, &str)] = &[("del", "rm"), ("erase", "rm"), ("copy", "cp"), ("move", "mv"), ("ren", "ren"), ("md", "mkdir"), ("rd", "rmdir")];
 /// After a pipe these are PowerShell's, whatever they are elsewhere.
 const PIPE_ONLY: &[&str] = &["rm", "cp", "mv", "kill", "select", "where", "foreach", "%", "?", "ft", "fl", "measure", "group", "oss"];
 /// PowerShell's names for commands Bash has as well: their parameters tell.
@@ -1956,6 +1957,21 @@ pub fn needs_code_page(cmd: &str) -> bool {
 /// meant as they stand (`/home` is a page, too).
 static THERE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^/(?:[A-Za-z]|tmp|dev|proc|usr|etc|bin|mingw64|ucrt64)(?:/|$)"));
 
+/// `ren src/a.txt b.txt` for Bash. It names the file anew where it lies and never
+/// writes over another one; `mv` would take it out of its folder and do so. So
+/// cmd.exe, whose command it is, does it. It gets the names in variables and
+/// fills them in last of all: a blank, `&` or `%` in them is no sign to it, and
+/// `*.txt` stays its own. (Its paths have backslashes.)
+fn renaming(code: &[char], p: &Part) -> Option<[(Range<usize>, String); 3]> {
+    const DOES: &str = r#" __q='"' MSYS2_ARG_CONV_EXCL='*' cmd /d /v:on /c 'ren !__q!!__a:/=\!!__q! !__q!!__b:/=\!!__q!'"#;
+    let own = redirected(code, p.words.get(1..)?).0;
+    let [from, to] = &own[..] else { return None };
+    if from.start != p.words[1].start || to.start != p.words[2].start {
+        return None;
+    }
+    Some([(p.words[0].start..from.start, "__a=".into()), (to.start..to.start, "__b=".into()), (to.end..to.end, DOES.into())])
+}
+
 /// What Bash needs to start programs of Windows. Git Bash turns every argument
 /// that looks like a path into one of Windows (`/F` of `taskkill` into `F:/`,
 /// `/etc/hosts` of `docker exec` into a file on this PC), and it finds no
@@ -1969,6 +1985,10 @@ fn for_programs(cmd: &str) -> String {
     let mut edits = Vec::new();
     for p in parts(&code) {
         let head = text(&p.words[0]);
+        if head == "ren" && !is_made(&code, "ren") {
+            edits.extend(renaming(&code, &p).into_iter().flatten());
+            continue;
+        }
         if !head.contains(['/', '\\', '.', '$', HIDDEN]) {
             if let Some(file) = super::shell_env::script_only(&head) {
                 edits.push((p.words[0].clone(), file));
@@ -2264,11 +2284,26 @@ fn our_path(l: &Lexed, word: &Range<usize>, mount: bool) -> Option<(Range<usize>
     Some((start..end, if bare { format!("\"{turned}\"") } else { turned }))
 }
 
+/// Said behind a program whose log got such an error record (see
+/// [`without_merge`]): `$?` is false then although it worked, only its exit code
+/// is right. The assignment makes `$?` true, an `if` that does nothing leaves it
+/// alone. (Putting something else in the place of a `$?` would do for the first
+/// one only: in `if ($?) { a }; if (-not $?) { b }` both ask about the program.)
+const LOGGED: &str = "; if(-not $? -and $Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*' -and $LASTEXITCODE -eq 0){$null=1}";
+
 /// Windows PowerShell 5.1 wraps what a program writes to stderr in error
 /// records under `2>&1`. PUNI reads both anyway, so a merge at the end of a
-/// statement goes, unless its output is kept (`$x = …`, `( … )`).
+/// statement goes, unless its output is kept (`$x = …`, `( … )`, `> a.log`).
+///
+/// Still open: under `$ErrorActionPreference = 'Stop'` the first such record ends
+/// the script, under 'SilentlyContinue' they are dropped. There a log goes
+/// without what went to stderr, and PUNI at least reads it. (With 'Continue' in a
+/// block around the program the log would be whole, but behind that block `$?` is
+/// true, also when the program failed.)
 fn without_merge(cmd: &str) -> Cow<'_, str> {
     const MERGE: [char; 4] = ['2', '>', '&', '1'];
+    // (The first group: the one value under which nothing is lost.)
+    static PREFERRED: LazyLock<Regex> = LazyLock::new(|| pattern(r#"(?i)\bErrorActionPreference[ \t]*(?:=|-Value\b)?[ \t]*(?:\[[\w.]+\]::)?['"]?(?:(continue|2)|stop|inquire|silentlycontinue|ignore|[0134])\b"#));
     if !cmd.contains("2>&1") {
         return Cow::Borrowed(cmd);
     }
@@ -2276,15 +2311,32 @@ fn without_merge(cmd: &str) -> Cow<'_, str> {
     let Some(code) = powershell_code(&text) else { return Cow::Borrowed(cmd) };
     let mut edits = Vec::new();
     let (mut depth, mut from) = (0i32, 0);
+    let preferred: Vec<(usize, bool)> = PREFERRED.captures_iter(cmd).filter_map(|c| Some((cmd[..c.get(0)?.start()].chars().count(), c.get(1).is_none()))).collect();
+    // Whether the output goes to a file, and whether a record would be lost.
+    let (mut to_file, mut lost) = (false, false);
     for i in 0..code.len() {
         match code[i] {
             '(' | '{' => depth += 1,
             ')' | '}' => depth -= 1,
-            ';' | '\n' => from = i + 1,
+            ';' | '\n' => (from, to_file) = (i + 1, false),
+            '|' | '&' if depth == 0 && code.get(i + 1) == Some(&code[i]) => to_file = false,
+            '|' if depth == 0 => to_file = false,
+            // (`2> a.log` is another matter, `*> a.log` has both already.)
+            '>' if depth == 0 && !matches!(code.get(i + 1), Some('>' | '&')) && !(i > 0 && matches!(code[i - 1], '2'..='6')) => {
+                let name: String = code[i + 1..].iter().skip_while(|c| **c == ' ').take(5).collect();
+                to_file = !name.eq_ignore_ascii_case("$null");
+            }
+            // (What a block sets may hold behind it or not.)
+            'E' | 'e' => lost = preferred.iter().find(|p| p.0 == i).map_or(lost, |p| p.1 || lost && depth > 0),
             '2' if depth == 0 && code[i..].starts_with(&MERGE) => {
                 let after = code[i + 4..].iter().position(|c| !matches!(c, ' ' | '\t' | '\r')).map(|n| i + 4 + n);
                 let ends = after.is_none_or(|a| matches!(code[a], ';' | '\n') || matches!(code[a], '&' | '|') && code.get(a + 1) == Some(&code[a]));
-                if ends && code[from..i].iter().find(|c| !c.is_whitespace()) != Some(&'$') {
+                if ends && to_file && !lost {
+                    // (`&&` goes by the exit code.)
+                    if after.is_some_and(|a| matches!(code[a], ';' | '\n')) && text[i..].windows(2).any(|w| w == ['$', '?']) {
+                        edits.push((i + 4..i + 4, LOGGED.to_string()));
+                    }
+                } else if ends && code[from..i].iter().find(|c| !c.is_whitespace()) != Some(&'$') {
                     edits.push((i..i + 4, String::new()));
                 }
             }
@@ -2330,7 +2382,12 @@ pub fn chains_for_ps51(cmd: &str) -> String {
     let chars: Vec<char> = cmd.chars().collect();
     let mut at = 0;
     match rewrite(&chars, &mut at, None) {
-        Some(body) => format!("function __ok($q){{if($null -ne $global:LASTEXITCODE){{$global:LASTEXITCODE -eq 0}}else{{$q}}}}\n{body}"),
+        Some(body) => {
+            // (`using …` and `param(…)` have to stay in front of everything.)
+            let (first, rest) = body.split_at(first_place(&body).unwrap_or(0));
+            let first = if first.is_empty() { String::new() } else { format!("{first}\n") };
+            format!("{first}function __ok($q){{if($null -ne $global:LASTEXITCODE){{$global:LASTEXITCODE -eq 0}}else{{$q}}}}\n{rest}")
+        }
         None => cmd.to_string(),
     }
 }
@@ -2351,7 +2408,7 @@ fn rewrite(c: &[char], at: &mut usize, close: Option<char>) -> Option<String> {
                 // `git log | select -First 1 && …` goes on, as in Bash; what
                 // does more than look has not finished.
                 let looks = command_risk::cut_by_select(text).is_some_and(|all| all.iter().all(|w| super::shell_pipes::only_looks(w)));
-                let ok = if looks { "$__s=$?; if($global:LASTEXITCODE -eq -1){$global:LASTEXITCODE=0}; $__t=__ok $__s" } else { "$__t=__ok $?" };
+                let ok = if looks { "$__r=$?; if($global:LASTEXITCODE -eq -1){$global:LASTEXITCODE=0}; $__t=__ok $__r" } else { "$__t=__ok $?" };
                 let run = format!("$global:LASTEXITCODE=$null; {}; {ok}", text.trim());
                 match (i, o) {
                     (0, _) => out.push_str(&run),
@@ -2689,14 +2746,17 @@ pub fn perhaps_cut_off(cmd: &str, code: i32, dialect: Dialect, output: &str) -> 
 /// Exit codes that are an answer, not a failure. `output`: what the command
 /// printed.
 pub fn exit_meaning(cmd: &str, code: i32, dialect: Dialect, output: &str) -> Option<String> {
+    use super::shell_pipes::only_looks;
     // Programs that pass on what they are given: behind them the one before
     // decides (`rg … | select -First 5`).
-    const FILTERS: &[&str] = &["head", "tail", "wc", "sort", "uniq", "cut", "tr", "less", "more", "cat", "tee", "nl", "column", "select-object", "sort-object", "measure-object", "out-string", "out-host", "tee-object", "select", "measure"];
+    // (Select-String ends with no code of its own, whatever it finds.)
+    const FILTERS: &[&str] = &["head", "tail", "wc", "sort", "uniq", "cut", "tr", "less", "more", "cat", "tee", "nl", "column", "select-object", "sort-object", "measure-object", "out-string", "out-host", "tee-object", "select", "measure", "select-string", "sls"];
     // PowerShell could not read the command: nothing has run.
     if dialect == Dialect::PowerShell && output.contains("ParserError") {
         return None;
     }
-    let segs: Vec<_> = command_risk::segments(cmd, dialect).0.into_iter().filter(|s| !s.inner).collect();
+    let all = command_risk::segments(cmd, dialect).0;
+    let segs: Vec<&command_risk::Segment> = all.iter().filter(|s| !s.inner).collect();
     let words = |s: &command_risk::Segment| s.words.iter().map(|w| w.text.clone()).collect::<Vec<String>>();
     let name = |s: &command_risk::Segment| s.words.first().map(|w| program(&w.text)).unwrap_or_default();
     let mut n = segs.len().checked_sub(1)?;
@@ -2704,22 +2764,79 @@ pub fn exit_meaning(cmd: &str, code: i32, dialect: Dialect, output: &str) -> Opt
     while n > 0 && (dialect != Dialect::Posix && segs[n].piped && FILTERS.contains(&name(&segs[n]).as_str()) || segs[n].chained && matches!(name(&segs[n]).as_str(), "echo" | "printf" | "write-output" | "write-host")) {
         n -= 1;
     }
-    let said = answer(&segs[n], code, dialect, output);
-    if dialect != Dialect::Posix || !segs[n].piped {
-        return said.map(str::to_string);
+    let said = answer(segs[n], code, dialect, output);
+    let begins = |n: usize| (0..=n).rev().find(|i| !segs[*i].piped).unwrap_or(0);
+    let first = begins(n);
+    let said = if dialect != Dialect::Posix || !segs[n].piped {
+        said?.to_string()
+    } else {
+        // In Bash the code is that of the last one, or of a real program in front
+        // of it that failed (`shell_pipes`).
+        let real = segs[first..n].iter().find(|s| !only_looks(&words(s)));
+        match (real, said) {
+            (None, said) => said?.to_string(),
+            (Some(r), None) if FILTERS.contains(&name(segs[n]).as_str()) => answer(r, code, dialect, output)?.to_string(),
+            // Where something was printed, `grep` has found it.
+            (Some(r), Some(said)) if output.trim().is_empty() => format!("{said}, unless {} itself ended with that code", name(r)),
+            _ => return None,
+        }
+    };
+    // robocopy shows itself that it has run, unless its header is hidden (`/NJH`,
+    // `> log`): then the code may be its own, or that of what stands in front
+    // (`tsc` ends with 2 when it has found errors, and npm passes that on).
+    let copies = said.starts_with("robocopy");
+    if copies && output.contains("ROBOCOPY     ::") {
+        return Some(said);
     }
-    // In Bash the code is that of the last one, or of a real program in front
-    // of it that failed (`shell_pipes`).
-    let first = (0..n).rev().find(|i| !segs[*i].piped).unwrap_or(0);
-    let real = segs[first..n].iter().find(|s| !super::shell_pipes::only_looks(&words(s)));
-    match (real, said) {
-        (None, said) => said.map(str::to_string),
-        (Some(r), None) if FILTERS.contains(&name(&segs[n]).as_str()) => answer(r, code, dialect, output).map(str::to_string),
-        // Where something was printed, `grep` has found it.
-        (Some(r), Some(said)) if output.trim().is_empty() => Some(format!("{said}, unless {} itself ended with that code", name(r))),
-        _ => None,
+    static ERRORS_AWAY: LazyLock<Regex> = LazyLock::new(|| pattern(r"\s2>\s*(?:&1|\$null|/dev/null|nul)\b"));
+    let low = ERRORS_AWAY.replace_all(&cmd.to_lowercase(), "").replace("||", "");
+    // What a build says of itself when it has failed settles whose code it is.
+    const FAILED: &[&str] = &["npm error", "npm ERR!", "ERR_PNPM", "error: ", "error[", "error Command failed", "error during build", "ERROR in "];
+    let failed = output.lines().any(|l| FAILED.iter().any(|s| l.trim_start().starts_with(s)) || l.contains("error TS"));
+    let hidden = copies && !failed && low.rfind("robocopy").is_some_and(|i| ["njh", "log:", "log+:", ">", "|"].iter().any(|h| low[i..].contains(h)));
+    let perhaps = |who: &str| hidden.then(|| format!("{said}, unless {who} itself ended with that code"));
+    // `cd web || exit 1; grep x a`
+    let leaves = |s: &command_risk::Segment| {
+        let words = words(s);
+        let own = words.iter().position(|w| !matches!(w.as_str(), "then" | "else" | "do")).unwrap_or(0);
+        words.get(own).is_some_and(|w| w == "exit") && words.get(own + 1).is_some_and(|c| *c == code.to_string())
+    };
+    if all.iter().any(leaves) {
+        return perhaps("the program in front");
     }
+    // What stands in front of `&&` ends the line with its own code when it fails
+    // (`npm test && grep x log`), and then this one never ran. Under `set -e`
+    // so does all that came before.
+    let at_once = dialect == Dialect::Posix && segs.iter().any(|s| name(s) == "set" && s.words.iter().skip(1).any(|w| w.text == "errexit" || w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains('e')));
+    // One that only looks or puts files in place says why it failed, or that it
+    // found nothing. (A block, or `X=$(…)`, ends with the code of what is in it.)
+    let harmless = |s: &command_risk::Segment| only_looks(&words(s)) || matches!(name(s).as_str(), "mkdir" | "cp" | "mv" | "rm" | "touch");
+    let inside = |s: &command_risk::Segment| all.iter().filter(|o| o.within.iter().any(|(id, _)| s.blocks.contains(id))).all(harmless);
+    let mut at = first;
+    let mut or: Vec<&str> = Vec::new();
+    while at > 0 && (segs[at].chained || at_once) {
+        let end = at;
+        at = begins(at - 1);
+        for s in &segs[at..end] {
+            let head = name(s);
+            let complains = || output.lines().any(|l| l.starts_with(&format!("{head}: ")) || l.contains(&format!(": {head}: ")));
+            if complains() {
+                return None;
+            }
+            if !(head.is_empty() || harmless(s)) || !inside(s) {
+                return perhaps(if head.is_empty() { "the program in front" } else { head.as_str() });
+            }
+            or.extend(answer(s, code, dialect, output).and_then(|a| a.strip_prefix(ONE_MEANS)).filter(|a| !said.contains(a)));
+        }
+    }
+    or.dedup();
+    Some(match said.strip_prefix(ONE_MEANS) {
+        Some(what) if !or.is_empty() => format!("{ONE_MEANS}{}, or {what}", or.join(", or ")),
+        _ => said,
+    })
 }
+
+const ONE_MEANS: &str = "exit code 1 here means: ";
 
 /// What an exit code of one command says, when it is no failure.
 fn answer(seg: &command_risk::Segment, code: i32, dialect: Dialect, output: &str) -> Option<&'static str> {
@@ -2728,7 +2845,7 @@ fn answer(seg: &command_risk::Segment, code: i32, dialect: Dialect, output: &str
     match (head.as_str(), code) {
         ("findstr", 1) if output.contains("FINDSTR: ") => None,
         ("findstr", 1) if seg.words.iter().skip(1).any(|w| !w.text.is_ascii()) => Some("findstr finds no letters with accents, so this says nothing about the files: use grep"),
-        ("grep" | "rg" | "egrep" | "fgrep" | "findstr" | "select-string" | "ag" | "ack", 1) => Some("exit code 1 here means: nothing matched"),
+        ("grep" | "rg" | "egrep" | "fgrep" | "findstr" | "ag" | "ack", 1) => Some("exit code 1 here means: nothing matched"),
         ("git", 1) if second == "grep" => Some("exit code 1 here means: nothing matched"),
         ("diff" | "fc" | "cmp", 1) => Some("exit code 1 here means: the files differ"),
         ("git", 1) if second == "diff" => Some("exit code 1 here means: there are differences"),
@@ -3152,6 +3269,59 @@ mod tests {
         }
     }
 
+    /// `ren` gives a name in the same folder, and takes none that is taken.
+    #[test]
+    fn a_renaming_stays_in_its_folder() {
+        let have = Shells { pwsh: None, bash: Some(PathBuf::from("bash.exe")) };
+        let bash = |c: &str| {
+            let p = pick_from(c, None, &have).unwrap();
+            assert!(matches!(p.kind, ShellKind::Bash(_)), "{c}");
+            p.command
+        };
+        const DOES: &str = r#"__q='"' MSYS2_ARG_CONV_EXCL='*' cmd /d /v:on /c 'ren !__q!!__a:/=\!!__q! !__q!!__b:/=\!!__q!'"#;
+        for (c, want) in [
+            ("ren src\\old.txt new.txt && ls -la src", "__a=src/old.txt __b=new.txt DOES && ls -la src"), ("REN \"a & b.txt\" 'c %d.txt' 2>/dev/null; ls -la", "__a=\"a & b.txt\" __b='c %d.txt' DOES 2>/dev/null; ls -la"),
+            ("for f in *.txt; do ren \"$f\" \"${f%.txt}.md\"; done", "for f in *.txt; do __a=\"$f\" __b=\"${f%.txt}.md\" DOES; done"), ("ls -la; ren *.txt *.bak", "ls -la; __a=*.txt __b=*.bak DOES"),
+        ] {
+            assert_eq!(bash(c), want.replace("DOES", DOES), "{c}");
+        }
+        // What cannot be told stays, and Bash says that it has no such command.
+        for c in ["ls -la; ren a.txt", "ls -la; ren my file.txt b.txt", "ren() { mv -n \"$1\" \"$2\"; }; ren a.txt b.txt; ls -la", "ls -la; echo ren a b", "case $1 in ren) ls;; esac"] {
+            assert_eq!(bash(c), c);
+        }
+        // What is judged is the renaming itself.
+        assert_eq!(as_run("ren src\\old.txt new.txt && ls -la src", Dialect::Posix), "ren src/old.txt new.txt && ls -la src");
+        let touched = command_risk::touched_paths("ren src\\old.txt new.txt && ls -la src", Dialect::Posix, Some(std::path::Path::new(r"C:\ws")));
+        // (Behind them the line is read as it was typed, too.)
+        assert_eq!(touched[..2], [PathBuf::from(r"C:\ws\src\old.txt"), PathBuf::from(r"C:\ws\src\new.txt")]);
+    }
+
+    /// The same for real, with names that mean something to cmd.exe.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_is_renamed_by_cmd() {
+        let Some(bash) = shells().bash else { return };
+        let dir = std::env::temp_dir().join(format!("puni-ren-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for f in ["src/old.txt", "new.txt", "a & b.txt", "tệp %PATH% d!x!.txt", "w1.log", "w2.log", "keep.txt"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let run = |c: &str| {
+            let p = pick_from(c, Some("bash"), &Shells { pwsh: None, bash: Some(bash.clone()) }).unwrap();
+            let mut cmd = std::process::Command::new(&bash);
+            cmd.args(["-c", p.command.as_str()]).current_dir(&dir);
+            crate::proc::hide_std(&mut cmd).output().unwrap().status.success()
+        };
+        assert!(run("ren src\\old.txt new.txt && ren \"a & b.txt\" 'c & d.txt' && ren 'tệp %PATH% d!x!.txt' 'tệp ế.txt' && ren *.log *.old"));
+        // One that is there already is not written over.
+        assert!(!run("ren keep.txt new.txt"));
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["c & d.txt", "keep.txt", "new.txt", "src", "tệp ế.txt", "w1.old", "w2.old"]);
+        assert_eq!((std::fs::read_to_string(dir.join("src/new.txt")).unwrap().as_str(), std::fs::read_to_string(dir.join("new.txt")).unwrap().as_str()), ("src/old.txt", "new.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn windows_programs_keep_their_switches() {
         for (c, want) in [
@@ -3280,6 +3450,67 @@ mod tests {
         }
     }
 
+    /// A log is read later, by others too: what went to stderr belongs into it.
+    #[test]
+    fn a_log_keeps_what_went_to_stderr() {
+        let t = |c: &str| without_merge(c).into_owned();
+        for c in ["$env:CI='1'; npm test > test.log 2>&1; Get-Content test.log -Tail 40", "a >> b.log 2>&1", "a > \"x y.log\" 2>&1 && b", "a 1> $f 2>&1 # why", "a *> b.log; $?"] {
+            assert_eq!(t(c), c);
+        }
+        // Only what is set in front of it says what becomes of the records.
+        for p in ["$ErrorActionPreference = 'Continue'; Stop-Process -Name node -ErrorAction SilentlyContinue", "$old = $ErrorActionPreference; $ErrorActionPreference = 'Stop'; c; $ErrorActionPreference = \"Continue\"", "# $ErrorActionPreference = 'Stop'\nc", "if ($ErrorActionPreference -eq 'Stop') { c }; $myErrorActionPreference = 'Stop'"] {
+            let c = format!("{p}; a > b.log 2>&1; $ErrorActionPreference = 'Stop'");
+            assert_eq!(t(&c), c);
+        }
+        // Here the first record would end the script, or all would be dropped.
+        for p in [
+            "$ErrorActionPreference = 'Stop'", "$ErrorActionPreference='SilentlyContinue'", "$global:erroractionpreference = \"Ignore\"", "$ErrorActionPreference = [System.Management.Automation.ActionPreference]::Stop", "$ErrorActionPreference = 1", "Set-Variable -Name ErrorActionPreference -Value Stop",
+            "if ($x) { $ErrorActionPreference = 'Stop' }", "$ErrorActionPreference = 'Stop'; & { $ErrorActionPreference = 'Continue' }",
+        ] {
+            assert_eq!(t(&format!("{p}; a > b.log 2>&1; $?")), format!("{p}; a > b.log ; $?"));
+        }
+        for (c, want) in [
+            ("a > b.log; c 2>&1", "a > b.log; c "), ("a > b.log && c 2>&1", "a > b.log && c "), ("a > b.log 2>&1; c 2>&1", "a > b.log 2>&1; c "), ("a > $null 2>&1; if ($?) { b }", "a > $null ; if ($?) { b }"), ("a 2> b.log; c 2>&1", "a 2> b.log; c "), ("'a > b' | c; d 2>&1", "'a > b' | c; d "),
+        ] {
+            assert_eq!(t(c), want);
+        }
+        // Whoever asks behind it whether the program has worked is told so.
+        for (c, want) in [("$?; a > b.log 2>&1; if ($?) { c }", "$?; a > b.log 2>&1@; if ($?) { c }"), ("a > b.log 2>&1 # why\n\"$?\"; a > b.log 2>&1", "a > b.log 2>&1@ # why\n\"$?\"; a > b.log 2>&1"), ("a > b.log 2>&1 && c; $?", "a > b.log 2>&1 && c; $?")] {
+            assert_eq!(t(c), want.replace('@', LOGGED));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_log_of_powershell_is_whole() {
+        let dir = std::env::temp_dir().join(format!("puni-log-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("p.cmd"), "@echo off\r\necho out\r\necho wrong 1>&2\r\nexit /b %1\r\n").unwrap();
+        let script = pick_from(
+            "$n = 1; .\\p.cmd 0 > a.log 2>&1; if ($?) { 'one worked' }; .\\p.cmd 3 > b.log 2>&1; \"two: $? $LASTEXITCODE\"; .\\p.cmd 0 > c.log 2>&1 && echo three\n\
+             .\\p.cmd 3 > b.log 2>&1; if ($?) { 'four worked' }; if (-not $?) { 'four failed' }; .\\p.cmd 0 > a.log 2>&1; if (-not $?) { 'five failed' }; if ($?) { 'five worked' }\n\
+             .\\p.cmd 0 > a.log 2>&1; Copy-Item none.txt dist -ErrorAction Ignore; if ($?) { 'copied' } else { 'not copied' }\n\
+             $ErrorActionPreference = 'SilentlyContinue'; .\\p.cmd 0 > d.log 2>&1; 'end'",
+            None,
+            &Shells::default(),
+        )
+        .unwrap();
+        assert_eq!(script.kind, ShellKind::PowerShell);
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", script.command.as_str()]).current_dir(&dir);
+        let out = crate::proc::hide_std(&mut c).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        assert_eq!(said, "one worked\ntwo: False 3\nthree\nfour failed\nfive worked\nnot copied\nend\n", "{}", script.command);
+        // What the last log cannot have comes here.
+        assert!(String::from_utf8_lossy(&out.stderr).contains("wrong"), "{}", script.command);
+        for f in ["a.log", "b.log", "c.log"] {
+            // (Written in UTF-16 here: PUNI's own start of a script is not there.)
+            let log = String::from_utf8_lossy(&std::fs::read(dir.join(f)).unwrap()).replace('\0', "");
+            assert!(log.contains("out") && log.contains("wrong"), "{f}: {log}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn chains_are_rewritten() {
         assert_eq!(chains_for_ps51("git status"), "git status");
@@ -3295,6 +3526,11 @@ mod tests {
         assert!(t.contains("if ($x) {$global:LASTEXITCODE=$null; a;") && t.ends_with("} \nc"), "{t}");
         // Broken quoting is left for PowerShell to complain about.
         assert_eq!(chains_for_ps51("a && 'b"), "a && 'b");
+        // What has to come first in a script stays there.
+        for (first, rest) in [("using namespace System.IO", "\na && b"), ("param($x = (1 + 2))", "\na && b"), ("using module .\\a.psm1", "; a && b")] {
+            let t = chains_for_ps51(&format!("{first}{rest}"));
+            assert!(t.starts_with(&format!("{first}\nfunction __ok(")) && t.ends_with("b; $__t=__ok $? }"), "{t}");
+        }
     }
 
     #[test]
@@ -3360,6 +3596,57 @@ mod tests {
         assert!(bash("find . -name x", "find: ‘./a’: Permission denied\n./b/x").contains("results above are valid"));
         assert_eq!(says("git diff --stat @{1}", 1, Dialect::PowerShell, "Missing '=' operator\n    + FullyQualifiedErrorId : ParserError"), "");
         assert!(says("git diff --quiet", 1, Dialect::PowerShell, "").contains("differences"));
+    }
+
+    /// Behind `&&` nothing runs when the one before has failed, but the line ends
+    /// with a code all the same.
+    #[test]
+    fn a_failure_in_front_of_the_last_command_stays_one() {
+        let said = |c: &str, output: &str| exit_meaning(c, 1, Dialect::Posix, output).unwrap_or_default();
+        for c in [
+            "npm test && git diff --stat", "npx eslint . && grep -rn TODO src", "cd web && npm test && grep -c x log", "npm test 2>&1 | tail -5 && diff a b", "npm test && ls | grep foo", "npm test && grep -q x log && echo yes", "npm test && test -f a.js", "npm run build && robocopy dist out /E",
+            "(cd web && npm test) && grep x log", "V=$(npm run -s version) && grep \"$V\" log", "set -e\nnpm test\ngrep x log", "set -euo pipefail; cargo build; which foo", "npm test || exit 1; grep x log",
+        ] {
+            assert_eq!(said(c, "1 failed, 3 passed"), "", "{c}");
+        }
+        for c in ["npm test && git diff --stat", "npm test 2>&1 | Select-String failed", "npm test; Get-Content log | Select-String x", "Select-String x nothere.txt"] {
+            assert_eq!(exit_meaning(c, 1, Dialect::PowerShell, "1 failed"), None, "{c}");
+        }
+        // Whose code it is stays clear behind what only looks or says why it failed,
+        // and where the one before does not end the line.
+        for c in [
+            "cd web && grep -rn TODO src", "mkdir -p out && grep x a > out/x", "cat a && grep -q x a && echo yes", "git status && git grep foo", "(cd web && ls) && grep x a", "npm test; grep x log", "npm test || grep x log", "set -e; cd web; grep x a", "set -o pipefail; npm test; grep x log", "grep -q x a && grep y b",
+        ] {
+            assert_eq!(said(c, ""), "exit code 1 here means: nothing matched", "{c}");
+        }
+        assert_eq!(said("[ -f a ] && grep x a", ""), "exit code 1 here means: the test is false, or nothing matched");
+        assert_eq!(said("cd web && grep x a", "/usr/bin/bash: line 1: cd: web: No such file or directory"), "");
+        assert!(said("npm run build && robocopy dist out /E", "built\n   ROBOCOPY     ::     Robust File Copy for Windows").contains("success"));
+        // Without its header nobody knows whose code it is; where the header is
+        // missed, robocopy never ran.
+        for c in ["npm run build && robocopy dist out /E /NFL /NDL /NJH /NJS", "npm run build && robocopy dist out /E > copy.log", "npm run build && robocopy dist out /E | tail -3", "npm run build || exit 1; robocopy dist out /E /njh"] {
+            for dialect in [Dialect::Posix, Dialect::PowerShell] {
+                for code in [1, 3] {
+                    let m = exit_meaning(c, code, dialect, "built in 2s").unwrap_or_default();
+                    assert!(m.starts_with("robocopy's codes 0 to 7 mean success") && (m.contains(", unless ") || c.contains("||") && code == 3), "{c} {code}: {m}");
+                }
+                assert_eq!(exit_meaning(c, 8, dialect, "built in 2s"), None, "{c}");
+            }
+        }
+        for c in ["npm run build && robocopy dist out /E", "npm run build && robocopy dist out /E 2>&1 || echo no", "npm run build && robocopy dist out /E 2>$null"] {
+            for output in ["src/a.ts(1,7): error TS2322", "built in 2s"] {
+                assert_eq!(exit_meaning(c, 2, Dialect::PowerShell, output), None, "{c}");
+            }
+        }
+        // The build says itself that it has failed, wherever robocopy's words go.
+        for c in ["npm run build && robocopy dist out /E /NFL /NDL /NJH /NJS", "npm run build && robocopy dist out /E > copy.log", "npm run build && robocopy dist out /E /LOG:copy.log", "npm run build && robocopy dist out /E | tail -3", "npm run build || exit 1; robocopy dist out /E /njh"] {
+            for output in ["> tsc\n\nsrc/a.ts(1,7): error TS2322: Type\nnpm error code 1", "npm ERR! code ELIFECYCLE", " ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL  web", "error[E0308]: mismatched types"] {
+                assert_eq!(said(c, output), "", "{c}: {output}");
+            }
+            assert!(said(c, "npm warn deprecated a@1\nerrors.js  2 kB\n✓ built in 2s").contains("success"), "{c}");
+        }
+        assert_eq!(said("cd web && robocopy dist out /E /NJH", "/usr/bin/bash: line 1: cd: web: No such file or directory"), "");
+        assert_eq!(said("cd web && robocopy dist out /E /NJH", ""), "robocopy's codes 0 to 7 mean success");
     }
 
     #[test]

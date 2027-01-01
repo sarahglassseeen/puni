@@ -21,6 +21,7 @@ pub(in crate::rules) struct Part {
 pub(in crate::rules) fn parts(value: &str) -> Vec<Part> {
     let chars: Vec<char> = value.chars().collect();
     let mut out = vec![Part::default()];
+    let closes = chars.iter().rposition(|c| *c == ')');
     let (mut i, mut deep) = (0, 0usize);
     while i < chars.len() {
         let c = chars[i];
@@ -32,7 +33,7 @@ pub(in crate::rules) fn parts(value: &str) -> Vec<Part> {
             continue;
         }
         match c {
-            '(' if chars[i..].contains(&')') => deep += 1,
+            '(' if closes.is_some_and(|e| e > i) => deep += 1,
             ')' => deep = deep.saturating_sub(1),
             ',' | ';' | '，' if deep == 0 => {
                 out.push(Part::default());
@@ -152,52 +153,136 @@ fn ends_as_path(t: &str) -> bool {
     t.ends_with(['*', '/', '\\']) || t.rsplit(['/', '\\', ' ']).next().is_some_and(|l| l.starts_with('.') && l.len() > 1 || l.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e.to_ascii_lowercase().as_str())))
 }
 
+static JOINT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\s+(?:và|hoặc|hay|lẫn|and|or)\s+").expect("words"));
+
+/// An entry with more joints than this is a list, and read once from left to right.
+const MOST_JOINTS: usize = 12;
+
+/// What pieces of an entry were read as. It is cut at every "và", and the same
+/// pieces come up in every way to cut it: each read anew, the work would double
+/// with every "và" (and a project's RULES.md is read before anybody approves it).
+type Known<'t> = HashMap<(&'t str, bool), Option<Vec<String>>>;
+
+/// "các thư mục Thu": it begins with a word for folders.
+fn nouns(t: &str) -> bool {
+    let toks = tokens(t);
+    let cx = Cx::new(&toks);
+    (0..toks.len()).take_while(|i| *i == 0 || BEFORE.at(&cx, i - 1).is_some()).any(|i| FOLDER.at(&cx, i).is_some())
+}
+
+/// "KeToan" of "các thư mục KeToan".
+fn without_nouns(t: &str) -> String {
+    let toks = tokens(t);
+    let cx = Cx::new(&toks);
+    let mut from = 0;
+    while let Some(e) = BEFORE.at(&cx, from) {
+        from = e;
+    }
+    t.split_whitespace().skip(from).collect::<Vec<_>>().join(" ")
+}
+
+/// "mọi thứ trong đó": the folder in front of it says it all.
+fn is_therein(t: &str) -> bool {
+    set!(THEREIN, "mọi thứ trong đó|mọi thứ ở trong|mọi thứ bên trong|mọi file trong đó|các file trong đó|tất cả file trong đó|tất cả trong đó|nội dung bên trong|nội dung trong đó|các thư mục con|mọi thư mục con|thư mục con|everything in it|everything inside|everything inside it|everything in there|anything in it|its contents|the contents|all its contents|all files in it|all files inside|its subfolders|subfolders|all subfolders");
+    let toks = tokens(t);
+    THEREIN.at(&Cx::new(&toks), 0) == Some(toks.len())
+}
+
+/// `t` can only begin a thing of its own.
+fn opens(t: &str) -> bool {
+    absolute(t) || t.starts_with(['.', '*', '~', '%']) || BEFORE.at(&Cx::new(&tokens(t)), 0).is_some()
+}
+
 /// An entry without quotation marks. `folder`: "thư mục" stood before the one
 /// this is joined to.
 fn written(t: &str, folder: bool, there: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
-    static AND: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\s+(?:và|hoặc|hay|lẫn|and|or)\s+").expect("words"));
-    set!(THEREIN, "mọi thứ trong đó|mọi thứ ở trong|mọi thứ bên trong|mọi file trong đó|các file trong đó|tất cả file trong đó|tất cả trong đó|nội dung bên trong|nội dung trong đó|các thư mục con|mọi thư mục con|thư mục con|everything in it|everything inside|everything inside it|everything in there|anything in it|its contents|the contents|all its contents|all files in it|all files inside|its subfolders|subfolders|all subfolders");
+    apart(t, folder, there, &mut Known::new())
+}
+
+fn apart<'t>(t: &'t str, folder: bool, there: &dyn Fn(&str) -> bool, known: &mut Known<'t>) -> Option<Vec<String>> {
     let t = bare_end(t);
+    if let Some(l) = known.get(&(t, folder)) {
+        return l.clone();
+    }
+    // "D:\Thu và chi\**" is one folder, ".env và KeToan/**" are two things.
+    let l = if !JOINT.is_match(t) || there(t) {
+        whole(t, folder, there)
+    } else if t.len() > 2_000 || JOINT.find_iter(t).nth(MOST_JOINTS).is_some() {
+        long_list(t, folder, there)
+    } else {
+        cut(t, folder, there, known).unwrap_or_else(|| whole(t, folder, there))
+    };
+    known.insert((t, folder), l.clone());
+    l
+}
+
+/// What the two things name that `t` is, cut at the first joint where both can be
+/// read. `None`: at none.
+fn cut<'t>(t: &'t str, folder: bool, there: &dyn Fn(&str) -> bool, known: &mut Known<'t>) -> Option<Option<Vec<String>>> {
+    for m in JOINT.find_iter(t) {
+        let (a, b) = (&t[..m.start()], &t[m.end()..]);
+        let of_folder = folder || nouns(a);
+        let closed = ends_as_path(a) || !absolute(a) && (!a.contains(' ') || of_folder || nouns(b));
+        let opens = opens(b);
+        if !(closed || opens) {
+            continue;
+        }
+        // "thư mục KeToan và mọi thứ trong đó"
+        if is_therein(b) {
+            return Some(apart(a, folder, there, known));
+        }
+        let Some(mut l) = apart(a, folder, there, known) else { continue };
+        if let Some(r) = apart(b, of_folder, there, known) {
+            l.extend(r);
+            // "thư mục Thu và chi" may as well be the name of one.
+            if of_folder && !opens && !ends_as_path(a) && !ends_as_path(b) {
+                l.push(without_nouns(t));
+            }
+            return Some(Some(l));
+        }
+    }
+    None
+}
+
+/// "thư mục a và b và c …", longer than anybody has to try every way to cut it: one
+/// name after the other, and none is left out unsaid.
+fn long_list(t: &str, mut folder: bool, there: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+    let joints: Vec<(usize, usize)> = JOINT.find_iter(t).map(|m| (m.start(), m.end())).collect();
+    let mut l: Vec<String> = Vec::new();
+    let mut from = 0;
+    let mut of_folder = folder || nouns(&t[..joints.first()?.0]);
+    for (i, (end, next)) in joints.iter().copied().enumerate() {
+        let to = joints.get(i + 1).map_or(t.len(), |j| j.0);
+        let (a, b) = (&t[from..end], &t[next..to]);
+        let opens = opens(b);
+        // (What cannot end here goes on: "D:\Thu và chi\**".)
+        if !(opens || ends_as_path(a) || !absolute(a) && (!a.contains(' ') || of_folder || nouns(b))) {
+            continue;
+        }
+        if l.is_empty() || !is_therein(a) {
+            l.extend(whole(bare_end(a), folder, there)?);
+        }
+        // The folder "Mua và bán" among them, when there is one.
+        let both = without_nouns(&t[from..to]);
+        if of_folder && !opens && !ends_as_path(a) && !ends_as_path(b) && there(&both) {
+            l.push(both);
+        }
+        (from, folder) = (next, of_folder);
+        of_folder |= nouns(b);
+    }
+    let last = &t[from..];
+    if l.is_empty() || !is_therein(last) {
+        l.extend(whole(bare_end(last), folder, there)?);
+    }
+    Some(l)
+}
+
+/// `t` as one thing, whatever joins its words.
+fn whole(t: &str, folder: bool, there: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
     if t.is_empty() {
         return None;
     }
     let toks = tokens(t);
-    let nouns = |t: &str| {
-        let toks = tokens(t);
-        let cx = Cx::new(&toks);
-        (0..toks.len()).take_while(|i| *i == 0 || BEFORE.at(&cx, i - 1).is_some()).any(|i| FOLDER.at(&cx, i).is_some())
-    };
-    // "D:\Thu và chi\**" is one folder, ".env và KeToan/**" are two things.
-    if AND.is_match(t) && !there(t) {
-        for m in AND.find_iter(t) {
-            let (a, b) = (&t[..m.start()], &t[m.end()..]);
-            let closed = ends_as_path(a) || !absolute(a) && (!a.contains(' ') || folder || nouns(a) || nouns(b));
-            let first = b.chars().next().unwrap_or(' ');
-            let opens = absolute(b) || matches!(first, '.' | '*' | '~' | '%') || BEFORE.at(&Cx::new(&tokens(b)), 0).is_some();
-            if !(closed || opens) {
-                continue;
-            }
-            let of_folder = folder || nouns(a);
-            let right = tokens(b);
-            // "thư mục KeToan và mọi thứ trong đó": the folder says it all.
-            if THEREIN.at(&Cx::new(&right), 0) == Some(right.len()) {
-                return written(a, folder, there);
-            }
-            if let (Some(mut l), Some(r)) = (written(a, folder, there), written(b, of_folder, there)) {
-                l.extend(r);
-                // "thư mục Thu và chi" may as well be the name of one.
-                if of_folder && !opens && !ends_as_path(a) && !ends_as_path(b) {
-                    let cx = Cx::new(&toks);
-                    let mut from = 0;
-                    while let Some(e) = BEFORE.at(&cx, from) {
-                        from = e;
-                    }
-                    l.push(t.split_whitespace().skip(from).collect::<Vec<_>>().join(" "));
-                }
-                return Some(l);
-            }
-        }
-    }
     let (outer, inside) = remark(t);
     // `*`, `**/*`, `*.*`, `./`: everything there is.
     if outer.contains(['*', '/', '\\']) && !outer.contains("..") && outer.chars().all(|c| "*./\\".contains(c)) {
@@ -444,7 +529,9 @@ fn joined(p: Part) -> Vec<Part> {
 pub(in crate::rules) fn action(entry: &str, there: &dyn Fn(&str) -> bool) -> Option<Vec<Check>> {
     let toks = tokens(entry);
     let cx = Cx::new(&toks);
-    let understood = acts_at(&cx, 0).into_iter().filter(|(_, e)| harmless(&cx, *e)).find_map(|(c, _)| if let Cap::Checks(c) = c { Some(c) } else { None });
+    let deed = |cx: &Cx| acts_at(cx, 0).into_iter().filter(|(_, e)| harmless(cx, *e)).find_map(|(c, _)| if let Cap::Checks(c) = c { Some(c) } else { None });
+    // (An entry names one deed: "chuyển file vào KeToan/" is about its border.)
+    let understood = deed(&Cx::carrying(&toks)).or_else(|| deed(&cx));
     // "sửa ghi chú.txt", "xoá Tháng 12/**": the deed, then a name of several words.
     let done_to = || {
         const DEEDS: [(&str, fn(String) -> Check); 4] = [("edit", Check::Edit), ("del", Check::Delete), ("create", Check::Create), ("read", Check::Read)];
@@ -486,4 +573,57 @@ pub(in crate::rules) fn limit(value: &str) -> Option<Check> {
     let (n, at) = number_at(&cx, 0).into_iter().find_map(|(c, e)| if let Cap::Number(n, false) = c { Some((n, e)) } else { None })?;
     let (unit, end) = unit_at(&cx, at).into_iter().find_map(|(c, e)| if let Cap::Unit(u) = c { Some((u, e)) } else { None })?;
     (n >= 1.0 && harmless(&cx, end)).then_some(Check::Max { n: n as usize, unit })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a line names when only `real` lies on the disk, and how often the disk
+    /// was asked.
+    fn named(line: &str, real: &str) -> (Vec<String>, usize) {
+        let asked = std::cell::Cell::new(0usize);
+        let n = files(line, &|name: &str| {
+            asked.set(asked.get() + 1);
+            name == real
+        });
+        (n.patterns, asked.get())
+    }
+
+    /// "KeToan1 và KeToan2 …"
+    fn row(n: usize) -> String {
+        (1..=n).map(|i| format!("KeToan{i}")).collect::<Vec<_>>().join(" và ")
+    }
+
+    #[test]
+    fn a_long_row_of_names_is_soon_read() {
+        // The last word names nothing: every way to cut the row fails.
+        for n in [4, 8, 12, 13, 40, 500] {
+            let (found, asked) = named(&format!("thư mục {} và đó", row(n)), "");
+            assert!(found.is_empty() && asked < 400 + 3 * n, "{n}: {asked} {found:?}");
+        }
+        // One that is meant so is held, whatever its length.
+        for n in [3, 12, 13, 14, 40] {
+            for line in [format!("thư mục {}", row(n)), format!("thư mục {} và mọi thứ trong đó", row(n))] {
+                let found = named(&line, "").0;
+                assert!((1..=n).all(|i| found.contains(&format!("KeToan{i}"))), "{line}: {found:?}");
+                assert!(n < 14 || found.len() == n, "{line}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_with_an_and_in_it_is_found() {
+        assert!(named("thư mục Mua và bán", "Mua và bán").0.contains(&"Mua và bán".to_string()));
+        let line = format!("thư mục {} và Mua và bán và HoaDon", row(20));
+        assert!(named(&line, "Mua và bán").0.contains(&"Mua và bán".to_string()));
+        assert!(!named(&line, "").0.contains(&"Mua và bán".to_string()));
+        // A path that goes on behind the word is one.
+        let many = (1..=20).map(|i| format!(r"D:\Kho{i}\**")).collect::<Vec<_>>().join(" và ");
+        let found = named(&format!(r"D:\Thu và chi\** và {many}"), "").0;
+        assert!(found.len() == 21 && found[0] == r"D:\Thu và chi\**", "{found:?}");
+        // Short rows are read as they always were.
+        assert_eq!(named("thư mục KeToan và HoaDon và Kho", "").0, ["KeToan", "HoaDon", "Kho", "HoaDon và Kho", "KeToan và HoaDon và Kho"]);
+        assert_eq!(named(".env và KeToan/**", "").0, [".env", "KeToan/**"]);
+    }
 }

@@ -17,7 +17,7 @@ use crate::util;
 use api::{Api, ApiError};
 use format::Chunk;
 use punibot_core::channels::{
-    async_trait, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target,
+    async_trait, too_large, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -36,6 +36,8 @@ const MAX_UPLOAD: u64 = 50 * 1024 * 1024;
 const MAX_PHOTO: u64 = 10 * 1024 * 1024;
 const POLL_TIMEOUT_SECS: u64 = 25;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same for a text that goes once more, because no answer came the first time.
+const TEXT_AGAIN: Duration = Duration::from_secs(60);
 const REPLY_CONTEXT_MAX: usize = 4000;
 /// A per-chat inbound worker exits after this long without updates.
 const WORKER_IDLE: Duration = Duration::from_secs(60);
@@ -404,6 +406,11 @@ fn media_method(path: &str, size: u64) -> (&'static str, &'static str) {
     }
 }
 
+/// How long a file may be on its way.
+fn upload_time(size: u64) -> Duration {
+    util::time_for(size).max(Duration::from_secs(300))
+}
+
 /// Chat ids are numbers, or `@channelname`.
 fn chat_value(chat_id: &str) -> Value {
     chat_id.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::from(chat_id))
@@ -434,6 +441,11 @@ struct Stream {
     /// Code fence reopened at the start of the live message.
     prefix: String,
     last_preview: String,
+    /// What is there of it for good.
+    parts: util::Parts<'static>,
+    /// Nobody knows whether its first preview is there. Another one would stand beside
+    /// it for ever: the answer comes at its end.
+    lost: bool,
 }
 
 pub struct Telegram {
@@ -474,19 +486,30 @@ impl Telegram {
 
     /// Call a method; with `retry`, timeouts, 5xx and rate limits are retried
     /// here (used once part of a message is already delivered, so the
-    /// manager must not resend the whole message).
+    /// manager must not resend the whole message). Not a text that may be there
+    /// (`send_text`).
     async fn call(&self, method: &str, body: &Value, retry: bool) -> Result<Value, ApiError> {
         let attempts = if retry { 3 } else { 1 };
         let mut n = 0;
         loop {
             n += 1;
             match self.api.call(method, body, CALL_TIMEOUT).await {
-                Err(e) if n < attempts && e.retryable() => {
+                Err(e) if n < attempts && e.retryable() && !(method == "sendMessage" && e.lost()) => {
                     let wait = e.retry_after.map(|s| Duration::from_secs(s.min(30))).unwrap_or(Duration::from_millis(500 << (n - 1)));
                     tokio::time::sleep(wait).await;
                 }
                 r => return r,
             }
+        }
+    }
+
+    /// Send a text. When no answer comes nobody knows whether it is there: then it
+    /// goes once more, with more time, since an answer that is lost is worse than one
+    /// that stands there twice. But not a third time.
+    async fn send_text(&self, body: &Value, retry: bool) -> Result<Value, ApiError> {
+        match self.call("sendMessage", body, retry).await {
+            Err(e) if e.lost() => self.api.call("sendMessage", body, TEXT_AGAIN).await,
+            r => r,
         }
     }
 
@@ -520,7 +543,7 @@ impl Telegram {
         if let Some(html) = &c.html {
             body.insert("text".into(), html.clone().into());
             body.insert("parse_mode".into(), "HTML".into());
-            match self.call("sendMessage", &Value::Object(body.clone()), retry).await {
+            match self.send_text(&Value::Object(body.clone()), retry).await {
                 Ok(v) => return Ok(message_id(&v)),
                 Err(e) if e.code == 400 => {
                     eprintln!("telegram: HTML rejected ({e}), sending plain text");
@@ -530,7 +553,7 @@ impl Telegram {
             }
         }
         body.insert("text".into(), c.md.clone().into());
-        self.call("sendMessage", &Value::Object(body), retry).await.map(|v| message_id(&v))
+        self.send_text(&Value::Object(body), retry).await.map(|v| message_id(&v))
     }
 
     /// Replace the text of a message (HTML, then plain); "not modified" is fine.
@@ -556,7 +579,16 @@ impl Telegram {
         }
     }
 
-    async fn send_media(&self, t: &Target, path: &Path, reply: Option<&Value>, retry: bool) -> Result<(), String> {
+    /// Send one file. It can be tried again only where nothing has arrived: one
+    /// that Telegram has got goes on its way, whether anybody still waits for the
+    /// answer or not, and would come twice.
+    async fn send_media(&self, t: &Target, path: &Path, reply: Option<&Value>) -> Result<(), SendError> {
+        let failed = |e: ApiError| {
+            if e.unanswered() {
+                return util::unknown("Telegram");
+            }
+            SendError { message: self.api.scrub(&e.to_string()), retryable: e.retryable(), retry_after: e.retry_after.map(Duration::from_secs) }
+        };
         let p = path.to_string_lossy().to_string();
         if p.starts_with("http://") || p.starts_with("https://") {
             let (method, field) = media_method(p.split(['?', '#']).next().unwrap_or(&p), 0);
@@ -565,57 +597,66 @@ impl Telegram {
             if let Some(r) = reply {
                 body.insert("reply_parameters".into(), r.clone());
             }
-            return self.call(method, &Value::Object(body), retry).await.map(|_| ()).map_err(|e| e.to_string());
+            return self.call(method, &Value::Object(body), false).await.map(|_| ()).map_err(failed);
         }
-        let size = std::fs::metadata(path).map_err(|e| format!("cannot read {p}: {e}"))?.len();
-        if size > MAX_UPLOAD {
-            return Err(format!("{p} is larger than 50 MB"));
+        let meta = std::fs::metadata(path).map_err(|e| SendError::fatal(format!("cannot be read: {e}")))?;
+        let size = meta.len();
+        if !meta.is_file() {
+            return Err(SendError::fatal("it is not a file"));
+        } else if size > MAX_UPLOAD {
+            return Err(SendError::fatal(too_large(MAX_UPLOAD, "Telegram")));
         }
         let (method, field) = media_method(&p, size);
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let mut form = reqwest::multipart::Form::new().text("chat_id", t.chat_id.clone()).part(field, util::file_part(path)?);
-            if let Some(tid) = t.meta.get("message_thread_id").and_then(Value::as_i64) {
-                form = form.text("message_thread_id", tid.to_string());
-            }
-            if let Some(r) = reply {
-                form = form.text("reply_parameters", r.to_string());
-            }
-            if field == "video" {
-                form = form.text("supports_streaming", "true");
-            }
-            match self.api.call_multipart(method, form).await {
-                Ok(_) => return Ok(()),
-                Err(e) if retry && attempt < 3 && e.retryable() => {
-                    tokio::time::sleep(e.retry_after.map(|s| Duration::from_secs(s.min(30))).unwrap_or(Duration::from_secs(1))).await;
-                }
-                Err(e) => return Err(e.to_string()),
-            }
+        let part = util::file_part(path).map_err(SendError::fatal)?;
+        let mut form = reqwest::multipart::Form::new().text("chat_id", t.chat_id.clone()).part(field, part);
+        if let Some(tid) = t.meta.get("message_thread_id").and_then(Value::as_i64) {
+            form = form.text("message_thread_id", tid.to_string());
         }
+        if let Some(r) = reply {
+            form = form.text("reply_parameters", r.to_string());
+        }
+        if field == "video" {
+            form = form.text("supports_streaming", "true");
+        }
+        self.api.call_multipart(method, form, upload_time(size)).await.map(|_| ()).map_err(failed)
     }
 
     // --- streaming -------------------------------------------------------
 
-    /// Finish `md` in the stream's live message (edit) and further messages.
-    async fn finalize(&self, st: &mut Stream, md: &str) -> Result<(), ApiError> {
+    /// Finish `md` in the stream's live message (edit) and further messages. One of
+    /// them that may be there holds the others up no more than one that is. `done`: the
+    /// answer ends with it.
+    async fn finalize(&self, st: &mut Stream, md: &str, done: bool) -> Result<(), SendError> {
         for (i, c) in format::html_chunks(md).iter().enumerate() {
-            match st.message_id {
-                Some(id) if i == 0 => self.edit(&st.target, id, c).await?,
-                _ => {
-                    let id = self.send_chunk(&st.target, c, None, None, true).await?;
-                    st.ids.push(id);
-                }
-            }
+            let sent = match st.message_id {
+                Some(id) if i == 0 => match self.edit(&st.target, id, c).await {
+                    // (An edit can be made twice, so the next step makes it again. Behind
+                    // one that never came the answer would have a hole for good.)
+                    Err(e) if !done && e.lost() => return Err(e.into()),
+                    r => r,
+                },
+                _ => match self.send_chunk(&st.target, c, None, None, true).await {
+                    Ok(id) => {
+                        st.ids.push(id);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            // (Each has had its tries by now.)
+            let sent = sent.map_err(|e| SendError { retryable: false, ..SendError::from(e) });
+            st.parts.piece(&c.md, sent).await?;
         }
         st.message_id = None;
         Ok(())
     }
 
-    async fn stream_step(&self, st: &mut Stream, text: &str, done: bool) -> Result<(), ApiError> {
+    async fn stream_step(&self, st: &mut Stream, text: &str, done: bool) -> Result<(), SendError> {
         let rest = |st: &Stream| format!("{}{}", st.prefix, text.get(st.base..).unwrap_or(""));
         if done {
-            return self.finalize(st, &rest(st)).await;
+            let last = rest(st);
+            self.finalize(st, &last, true).await?;
+            return std::mem::replace(&mut st.parts, util::Parts::new()).end();
         }
         // Finish full messages and continue in a new one.
         loop {
@@ -626,12 +667,11 @@ impl Telegram {
             let cut = format::cut_point(&seg, format::MD_LEN - 200).max(st.prefix.len() + 1);
             let cut = (cut..=seg.len()).find(|&i| seg.is_char_boundary(i)).unwrap_or(seg.len());
             let (piece, reopen) = format::close_fence(&seg[..cut]);
-            self.finalize(st, &piece).await?;
-            let mut base = st.base + (cut - st.prefix.len());
-            while text.get(base..).is_some_and(|r| r.starts_with(['\n', ' '])) {
-                base += 1;
-            }
-            st.base = base.min(text.len());
+            self.finalize(st, &piece, false).await?;
+            let base = st.base + (cut - st.prefix.len());
+            // (In code only the end of the line goes: blanks mean something there.)
+            let gap = punibot_core::channels::text::gap(text.get(base..).unwrap_or(""), !reopen.is_empty());
+            st.base = (base + gap).min(text.len());
             st.prefix = reopen;
             st.last_preview.clear();
         }
@@ -639,11 +679,15 @@ impl Telegram {
         if preview.trim().is_empty() || preview == st.last_preview {
             return Ok(());
         }
-        let c = Chunk { md: preview.clone(), html: None };
         match st.message_id {
-            Some(id) => self.edit(&st.target, id, &c).await?,
+            Some(id) => self.edit(&st.target, id, &Chunk { md: preview.clone(), html: None }).await?,
+            None if st.lost => return Err(util::unknown("Telegram")),
             None => {
-                let id = self.send_chunk(&st.target, &c, None, None, true).await?;
+                let mut body = Self::base_body(&st.target, true);
+                body.insert("text".into(), preview.clone().into());
+                let sent = self.call("sendMessage", &Value::Object(body), true).await;
+                st.lost = sent.as_ref().is_err_and(ApiError::lost);
+                let id = message_id(&sent?);
                 st.message_id = Some(id);
                 st.ids.push(id);
             }
@@ -909,7 +953,7 @@ impl Telegram {
         }
         let inbound = Inbound {
             sender_id: id_at(user, "/id").unwrap_or_default(),
-            sender_name: str_at(user, "/first_name").map(str::to_string),
+            sender_name: Some([str_at(user, "/first_name"), str_at(user, "/last_name")].into_iter().flatten().collect::<Vec<_>>().join(" ")).filter(|n| !n.is_empty()).or_else(|| str_at(user, "/username").map(str::to_string)),
             chat_id,
             text: str_at(cq, "/data").unwrap_or("").to_string(),
             is_dm: private,
@@ -1118,25 +1162,13 @@ impl Channel for Telegram {
     async fn send(&self, msg: &Outbound) -> Result<(), SendError> {
         let t = &msg.target;
         let reply = self.reply_params(t, msg.kind);
-        let mut delivered = 0usize;
+        let mut parts = util::Parts::new();
         for path in &msg.media {
-            match self.send_media(t, path, reply.as_ref(), delivered > 0).await {
-                Ok(()) => delivered += 1,
-                Err(e) => {
-                    eprintln!("telegram: sending {} failed: {}", path.display(), self.api.scrub(&e));
-                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let note = Chunk { md: format!("[Failed to send: {name}]"), html: None };
-                    match self.send_chunk(t, &note, reply.as_ref(), None, delivered > 0).await {
-                        Ok(_) => delivered += 1,
-                        Err(e) if delivered == 0 => return Err(e.into()),
-                        Err(e) => return Err(SendError::fatal(format!("Telegram: {e}"))),
-                    }
-                }
-            }
+            while parts.file(path, self.send_media(t, path, reply.as_ref()).await).await {}
         }
         let mut text = msg.text.trim_end().to_string();
         if text.trim().is_empty() || text == "[empty message]" {
-            return Ok(());
+            return parts.end();
         }
         let keyboard = (self.cfg.keyboards && !msg.buttons.is_empty()).then(|| {
             let rows: Vec<Vec<Value>> =
@@ -1151,14 +1183,10 @@ impl Channel for Telegram {
         for (i, c) in chunks.iter().enumerate() {
             let r = if i == 0 { reply.as_ref() } else { None };
             let k = if i == last { keyboard.as_ref() } else { None };
-            match self.send_chunk(t, c, r, k, delivered > 0).await {
-                Ok(_) => delivered += 1,
-                // Nothing delivered yet: the manager may retry the whole message.
-                Err(e) if delivered == 0 => return Err(e.into()),
-                Err(e) => return Err(SendError::fatal(format!("Telegram: {e}"))),
-            }
+            // (While nothing is there, the manager may retry the whole message.)
+            while parts.piece(&c.md, self.send_chunk(t, c, r, k, false).await.map(|_| ()).map_err(SendError::from)).await? {}
         }
-        Ok(())
+        parts.end()
     }
 
     fn streaming(&self) -> bool {
@@ -1179,12 +1207,14 @@ impl Channel for Telegram {
             base: 0,
             prefix: String::new(),
             last_preview: String::new(),
+            parts: util::Parts::new(),
+            lost: false,
         });
         let r = self.stream_step(&mut st, text, done).await;
         if !done {
             self.streams.lock().unwrap().insert(stream_id.to_string(), st);
         }
-        r.map_err(SendError::from)
+        r
     }
 
     async fn stream_discard(&self, _target: &Target, stream_id: &str) {
@@ -1321,6 +1351,7 @@ mod tests {
         assert_eq!(media_method("a.png", MAX_PHOTO + 1), ("sendDocument", "document"));
         assert_eq!(media_method("a.ogg", 1), ("sendVoice", "voice"));
         assert_eq!(media_method("a.pdf", 1), ("sendDocument", "document"));
+        assert_eq!((upload_time(10).as_secs(), upload_time(MAX_UPLOAD).as_secs()), (300, 879));
         assert_eq!(chat_value("-100"), json!(-100));
         assert_eq!(chat_value("@chan"), json!("@chan"));
     }

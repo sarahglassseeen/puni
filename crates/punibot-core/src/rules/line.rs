@@ -16,7 +16,9 @@ use super::actions::{self, git_words, run_matches};
 use super::scripts::{handed_on, package_lines, scripts_of};
 use super::{Check, Item, Rule};
 use crate::coding::check_commands;
+use crate::coding::command_files::first_word;
 use crate::coding::command_risk::{self, Dialect, Risk, Run};
+use crate::coding::command_runs::package_json;
 use crate::coding::project_commands::only_talks;
 use crate::state::WorkspaceScope;
 use crate::tools::shell_pick::{as_run, calculation, HereDoc};
@@ -624,7 +626,7 @@ fn is_run(text: &str, first: &Run, wanted: &str, folder: Option<&Path>) -> bool 
     }
     // What may be anything has not been shown to be the check: `& $tool`,
     // `python $f`, an alias made on the spot.
-    if first.dynamic || first.args.iter().any(|w| w.text.contains("alias.")) {
+    if first.dynamic || actions::gives_alias(first, "") {
         return false;
     }
     // `./check.sh` is `check.sh`.
@@ -677,6 +679,8 @@ struct Commit {
     folder: PathBuf,
     /// `sure`: the commit runs only when it worked.
     ahead: Vec<Step>,
+    /// See [`Waiting::by`].
+    by: String,
 }
 
 /// What a commit still waits for.
@@ -693,6 +697,10 @@ pub struct Waiting {
     /// What the same call changes in front of the commit: no earlier run has
     /// seen that. `None`: an earlier run counts.
     pub changed_by: Option<String>,
+    /// That stands behind another commit of the same call.
+    pub again: bool,
+    /// What makes the commit, or pushes: `git commit`, `git cherry-pick`, `npm version`.
+    pub by: String,
 }
 
 impl Waiting {
@@ -742,26 +750,39 @@ fn before(rules: &[Rule], name: &str, args: &Value, scope: &WorkspaceScope, push
         let text = as_run(&c.text, c.dialect).into_owned();
         seek.line(&text, Shell::of(&text, c.dialect), c.cwd.as_deref(), &[], 0);
     }
-    // A Git server's own tool.
+    // A Git server's own tool. (Pushover's sends a message, and a database commits, too:
+    // the word in the name is not enough.)
     let looks = |w: &str| ["get", "list", "show", "search", "read", "view", "find", "commits"].contains(&w);
-    let commits = || name.contains(what) && !name.split('_').any(looks) || actions::as_git(&name, &args).is_some_and(|(t, _)| t.contains(&format!("git {what}")));
+    let of_git = || actions::is_of_git(&name) || ["repo", "repository", "repo_path", "branch"].iter().any(|k| args.get(*k).is_some());
+    let commits = || name.contains(what) && of_git() && !name.split('_').any(looks) || actions::as_git(&name, &args).is_some_and(|(t, _)| t.contains(&format!("git {what}")));
     if name.starts_with("mcp_") && commits() {
         let given = ["repo_path", "path", "cwd", "directory", "repo"].iter().find_map(|k| args.get(*k).and_then(Value::as_str)).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir());
-        seek.found.push(Commit { folder: given.unwrap_or(project), ahead: Vec::new() });
+        seek.found.push(Commit { folder: given.unwrap_or(project), ahead: Vec::new(), by: format!("git {what}") });
     }
     let mut out: Vec<Waiting> = Vec::new();
-    for commit in &seek.found {
+    for (n, commit) in seek.found.iter().enumerate() {
         let root = crate::coding::project::git_root(&commit.folder).unwrap_or_else(|| commit.folder.clone());
         let keeps: Vec<bool> = (0..commit.ahead.len()).map(|k| leaves_alone(&commit.ahead, k, &root, &wanted)).collect();
         for (rule, item, line) in &waits {
             for step in steps_of(line) {
                 // Run in front of it, with nothing in between that changes files.
                 let from = keeps.iter().rposition(|k| !k).unwrap_or(0);
-                if commit.ahead[from.min(commit.ahead.len())..].iter().any(|s| s.sure && s.is(&step)) || out.iter().any(|w| w.step == step && w.folder == commit.folder && w.rule == *rule) {
+                if commit.ahead[from.min(commit.ahead.len())..].iter().any(|s| s.sure && s.is(&step)) {
                     continue;
                 }
-                let changed_by = keeps.iter().position(|k| !k).map(|i| commit.ahead[i].text.chars().take(120).collect());
-                out.push(Waiting { rule: rule.clone(), item: item.clone(), step, folder: commit.folder.clone(), changed_by });
+                let again = seek.found[..n].iter().any(|c| c.folder == commit.folder);
+                let changed = if again { keeps.iter().rposition(|k| !k) } else { keeps.iter().position(|k| !k) };
+                let changed_by: Option<String> = changed.map(|i| commit.ahead[i].text.chars().take(120).collect());
+                // The second commit of a line waits with the first one, but the run that
+                // holds for that has not seen what was changed between them.
+                if let Some(w) = out.iter_mut().find(|w| w.step == step && w.folder == commit.folder && w.rule == *rule) {
+                    if w.changed_by.is_none() && changed_by.is_some() {
+                        (w.changed_by, w.again) = (changed_by, again);
+                    }
+                    continue;
+                }
+                let again = again && changed_by.is_some();
+                out.push(Waiting { rule: rule.clone(), item: item.clone(), step, folder: commit.folder.clone(), changed_by, again, by: commit.by.clone() });
             }
         }
     }
@@ -771,18 +792,31 @@ fn before(rules: &[Rule], name: &str, args: &Value, scope: &WorkspaceScope, push
 /// `subprocess.run(["git", "commit", …])`, `execSync("git commit …")` in a
 /// script of another language; not a text that only speaks of it.
 fn calls_git(script: &str, push: bool) -> bool {
-    if push {
-        // (The same shapes, with the other word in them.)
-        return calls_commit(&script.replace("commit", "comm-t").replace("push", "commit"));
-    }
-    calls_commit(script)
+    static CALLS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        ["commit(?:-tree)?|cherry-pick|revert|am|merge", r"(?:(?:subtree|lfs)\s+)?push|send-pack"].map(|words| {
+            Regex::new(&format!(r#"(?i)['"]git(?:\.exe)?['"]\s*,\s*(?:\[\s*)?(?:['"][^'"]*['"]\s*,\s*){{0,4}}['"](?:{words})['"]|(?:system|popen|run|call|exec\w*|spawn\w*|check_\w+|shell|command|sh)\s*\(?\s*[rfb]?['"`]+\s*git\s+(?:-\S+\s+(?:\S+\s+)?)*(?:{words})(?:[^\w-]|$)"#)).expect("calls")
+        })
+    });
+    CALLS[usize::from(push)].find_iter(script).any(|m| {
+        let word = m.as_str().trim_end_matches(|c: char| !c.is_alphanumeric());
+        push || word.ends_with("commit") || word.ends_with("commit-tree") || !takes_back(script[m.end()..].split([')', '\n']).next().unwrap_or(""))
+    })
 }
 
-fn calls_commit(script: &str) -> bool {
-    static CALL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)['"]git(?:\.exe)?['"]\s*,\s*(?:\[\s*)?(?:['"][^'"]*['"]\s*,\s*){0,4}['"]commit['"]|(?:system|popen|run|call|exec\w*|spawn\w*|check_\w+|shell|command|sh)\s*\(?\s*[rfb]?['"`]+\s*git\s+(?:-\S+\s+(?:\S+\s+)?)*commit\b"#).expect("calls")
-    });
-    CALL.is_match(script)
+/// The same in a text that is handed on as it stands: `echo 'git push' | sh`.
+fn names_git(text: &str, push: bool) -> bool {
+    let text = actions::loose(text);
+    let names = |list: &[&str]| list.iter().any(|w| actions::command_matches(&text, w));
+    if push {
+        return names(&["git push", "git send-pack", "git subtree push", "git lfs push"]);
+    }
+    names(&["git commit"]) || names(&["git cherry-pick", "git revert", "git am"]) && !takes_back(&text)
+}
+
+/// Whether what stands behind `git revert` or `git merge` keeps it from making a
+/// commit: it only changes the files, or gives a step up.
+fn takes_back(rest: &str) -> bool {
+    rest.split(|c: char| !c.is_alphanumeric() && c != '-').any(|w| matches!(w, "-n" | "--no-commit" | "--abort" | "--quit" | "--skip" | "--squash" | "--ff-only"))
 }
 
 impl Seeker<'_> {
@@ -821,10 +855,20 @@ impl Seeker<'_> {
             let base = folder.clone().unwrap_or_default();
             let place = |r: &Run| r.args.windows(2).filter(|w| w[0].text == "-C").fold(r.cwd.clone().unwrap_or_else(|| base.clone()), |at, w| at.join(&w[1].text));
             let push = self.push;
-            if let Some(r) = runs.iter().find(|r| if push { pushes(r, &place(r)) } else { commits(r, &place(r)) }) {
-                self.found.push(Commit { folder: place(r), ahead: before(false) });
+            // The folder of the package a manager is sent to.
+            let package = || Step { text: text.clone(), d: sh.d, folder: folder.clone(), sure: false, piped: false }.place();
+            if let Some(r) = runs.iter().find(|r| if push { pushes(r, &place(r)) } else { commits(r, &place(r), &|| before(false)) }) {
+                let mut ahead = before(false);
+                // npm runs `preversion` first, and commits only when that went well.
+                if sets_version(r) {
+                    let dir = package();
+                    let first = around_version(r, dir.as_deref()).into_iter().find(|(name, _)| *name == "preversion");
+                    first.into_iter().for_each(|(_, t)| spread_line(&t, Shell { d: Dialect::Posix, pipes: false }, dir.as_deref(), true, level + 1, &mut ahead));
+                }
+                self.found.push(Commit { folder: place(r), ahead, by: called(r) });
                 continue;
             }
+            let by = format!("git {}", if push { "push" } else { "commit" });
             let program = head.as_ref().map_or("", |r| r.program.as_str());
             let shell = matches!(program, "bash" | "sh" | "zsh" | "dash");
             if shell && !p.fed.is_empty() {
@@ -832,7 +876,7 @@ impl Seeker<'_> {
             }
             // Handed to another program as words: `echo 'git commit' | sh`,
             // `python - <<EOF`, `python -c "…"`, `xargs git commit`.
-            let says = |t: &str| calls_git(t, push) || actions::command_matches(&actions::loose(t), if push { "git push" } else { "git commit" });
+            let says = |t: &str| calls_git(t, push) || names_git(t, push);
             let fed_by = k.checked_sub(1).map(|i| &line.parts[i]).filter(|q| q.then == Op::Pipe);
             let piped = (shell || matches!(program, "xargs" | "invoke-expression" | "powershell" | "pwsh" | "cmd")) && fed_by.is_some_and(|q| says(&q.text) || says(&q.fed));
             let writes = matches!(program, "cat" | "get-content" | "tee" | "tee-object");
@@ -840,19 +884,23 @@ impl Seeker<'_> {
             let code = |r: &Run, t: &str| INTERPRETERS.contains(&r.program.as_str()) && !t.contains('`');
             let handed = runs.iter().filter_map(|r| handed_on(r).map(|t| (r, t))).any(|(r, t)| if code(r, &t) { calls_git(&t, push) } else { says(&t) }) || !shell && !writes && calls_git(&p.fed, push);
             if piped || handed {
-                self.found.push(Commit { folder: base, ahead: before(false) });
+                self.found.push(Commit { folder: base, ahead: before(false), by });
                 continue;
             }
             for (script, d) in scripts_of(&runs, folder.as_deref()) {
                 match d {
                     Some(d) => self.line(&as_run(&script, d), Shell::inner(&script, d), folder.as_deref(), &before(false), level + 1),
-                    None if calls_git(&script, push) => self.found.push(Commit { folder: base.clone(), ahead: before(false) }),
+                    None if calls_git(&script, push) => self.found.push(Commit { folder: base.clone(), ahead: before(false), by: by.clone() }),
                     None => {}
                 }
             }
+            // Only scripts with one of these words in them are read.
+            const PUSH: &[&str] = &["push", "send-pack", " create", "release", "version"];
+            const COMMIT: &[&str] = &["commit", "cherry-pick", "revert", "git am", "merge", "rebase", "release", "version"];
+            let tell = if push { PUSH } else { COMMIT };
             for r in &runs {
-                let scripts = package_lines(r, folder.as_deref());
-                if scripts.iter().any(|s| s.contains(if push { "push" } else { "commit" })) {
+                let scripts = if sets_version(r) { around_version(r, package().as_deref()).into_iter().map(|(_, t)| t).collect() } else { package_lines(r, folder.as_deref()) };
+                if scripts.iter().any(|s| tell.iter().any(|w| s.contains(w))) {
                     self.line(&scripts.join(" && "), Shell { d: Dialect::Posix, pipes: false }, folder.as_deref(), &before(false), level + 1);
                 }
             }
@@ -860,42 +908,204 @@ impl Seeker<'_> {
     }
 }
 
-/// Whether this git command makes a commit, also under an alias.
-fn commits(r: &Run, folder: &Path) -> bool {
-    if r.program != "git" || r.args.iter().any(|a| matches!(a.text.as_str(), "--dry-run" | "--help" | "-h")) {
+/// A name given on the line itself: `git -c alias.cp=cherry-pick cp`.
+fn named_here(r: &Run, words: &[&str]) -> bool {
+    r.args.iter().filter(|a| a.text.to_ascii_lowercase().starts_with("alias.")).filter_map(|a| a.text.split_once('=')).any(|(_, v)| words.iter().any(|w| v.contains(w)))
+}
+
+/// Whether this command makes a commit, by whatever name, also under an alias.
+/// `ahead`: what runs in front of it.
+pub(super) fn commits(r: &Run, folder: &Path, ahead: &dyn Fn() -> Vec<Step>) -> bool {
+    let has = |o: &[&str]| r.args.iter().any(|a| o.contains(&a.text.as_str()));
+    if r.program != "git" {
+        return commits_itself(r, Some(folder));
+    }
+    if has(&["--dry-run", "--help", "-h"]) {
         return false;
     }
-    if r.args.iter().any(|a| a.text.to_ascii_lowercase().starts_with("alias.") && a.text.contains("commit")) {
+    if named_here(r, &["commit", "cherry-pick", "revert"]) {
         return true;
     }
-    let words = git_words(r);
-    let Some(sub) = words.first() else { return false };
-    if matches!(sub.as_str(), "commit" | "commit-tree") {
-        return true;
-    }
+    let Some(first) = first_word(&r.args) else { return false };
+    let mut args: Vec<String> = r.args[first..].iter().map(|a| a.text.clone()).collect();
     const KNOWN: &[&str] = &[
-        "add", "am", "apply", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "checkout", "cherry", "cherry-pick", "clean", "clone", "config", "describe", "diff", "fetch", "format-patch", "fsck", "gc", "grep", "help", "init", "lfs", "log", "ls-files", "ls-remote",
+        "add", "am", "apply", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "checkout", "cherry", "cherry-pick", "clean", "clone", "commit", "commit-tree", "config", "describe", "diff", "fetch", "format-patch", "fsck", "gc", "grep", "help", "init", "lfs", "log", "ls-files", "ls-remote",
         "ls-tree", "merge", "merge-base", "mv", "notes", "pull", "push", "range-diff", "rebase", "reflog", "remote", "reset", "restore", "rev-list", "rev-parse", "revert", "rm", "shortlog", "show", "sparse-checkout", "stash", "status", "submodule", "switch", "tag", "worktree",
     ];
-    !KNOWN.contains(&sub.as_str())
-        && alias(folder, sub).is_some_and(|a| match a.strip_prefix('!') {
-            Some(shell) => actions::command_matches(&actions::loose(shell), "git commit"),
-            None => a.split_whitespace().next() == Some("commit"),
+    if !KNOWN.contains(&args[0].as_str()) {
+        let Some(a) = alias(folder, &args[0]) else { return false };
+        if let Some(shell) = a.strip_prefix('!') {
+            return names_git(shell, false);
+        }
+        args = a.split_whitespace().map(str::to_string).chain(args.into_iter().skip(1)).collect();
+    }
+    makes_commit(&args, folder, ahead)
+}
+
+/// Whether a program besides Git makes a commit by itself, as those do that give a
+/// package its next number. `folder`: where it works, as far as that is known.
+pub(super) fn commits_itself(r: &Run, folder: Option<&Path>) -> bool {
+    let has = |o: &[&str]| r.args.iter().any(|a| o.contains(&a.text.as_str()));
+    let begins = |o: &str| r.args.iter().any(|a| a.text.starts_with(o));
+    let named = |w: &str| r.args.iter().find(|a| !a.text.starts_with('-')).is_some_and(|a| a.text == w);
+    let in_git = |d: &Path| crate::coding::project::git_root(d).is_some();
+    if has(&["--help", "-h"]) {
+        return false;
+    }
+    let by_itself = match r.program.as_str() {
+        // It looks for the repository right beside its package.json, and nowhere above.
+        "npm" | "pnpm" => {
+            let to = r.args.windows(2).find(|w| matches!(w[0].text.as_str(), "--prefix" | "-C" | "--dir")).map(|w| w[1].text.as_str());
+            let package = |d: &Path| d.ancestors().find(|a| a.join("package.json").is_file()).unwrap_or(d).join(".git").exists();
+            let one_of_many = r.program == "npm" && (has(&["-w", "-ws"]) || begins("--workspace"));
+            return sets_version(r) && !one_of_many && !has(&["--no-git-tag-version", "--git-tag-version=false"]) && folder.is_none_or(|d| package(&to.map_or_else(|| d.to_path_buf(), |t| d.join(t))));
+        }
+        // (A yarn with a `.yarnrc.yml` only writes the number down.)
+        "yarn" | "bun" => sets_version(r) && !has(&["--no-git-tag-version", "--git-tag-version=false"]) && !(r.program == "yarn" && folder.and_then(crate::coding::project::git_root).is_some_and(|root| root.join(".yarnrc.yml").is_file())),
+        "cargo" => return released(r).is_some_and(|step| matches!(step, "" | "commit")),
+        "lerna" => named("version") && !has(&["--no-git-tag-version"]),
+        "standard-version" | "commit-and-tag-version" => !has(&["--dry-run"]) && !begins("--skip.commit"),
+        "bump2version" | "bumpversion" | "bump-my-version" => {
+            (r.program != "bump-my-version" || named("bump")) && !has(&["--dry-run", "-n", "--no-commit"]) && (has(&["--commit"]) || folder.is_some_and(bump_commits))
+        }
+        _ => false,
+    };
+    by_itself && folder.is_none_or(in_git)
+}
+
+/// Whether the settings of bump2version in `folder` have it commit.
+fn bump_commits(folder: &Path) -> bool {
+    [".bumpversion.cfg", "setup.cfg", ".bumpversion.toml", "pyproject.toml"].iter().filter_map(|f| std::fs::read_to_string(folder.join(f)).ok()).any(|t| {
+        let mut its = false;
+        t.lines().map(|l| l.trim().to_ascii_lowercase()).any(|l| {
+            if l.starts_with('[') {
+                its = l.starts_with("[bumpversion]") || l.starts_with("[tool.bumpversion]");
+            }
+            its && l.split_once('=').is_some_and(|(k, v)| k.trim() == "commit" && v.trim().starts_with("true"))
         })
+    })
+}
+
+/// Whether Git makes a commit when it is given these words. A pull is let go:
+/// what it brings was committed elsewhere.
+fn makes_commit(args: &[String], folder: &Path, ahead: &dyn Fn() -> Vec<Step>) -> bool {
+    let has = |o: &[&str]| args.iter().any(|a| o.contains(&a.as_str()));
+    // `-n`, also in `-xn`. (Behind `-m`, `-S` and `-X` stands a value.)
+    let only_files = || has(&["--no-commit"]) || args.iter().any(|a| a.strip_prefix('-').is_some_and(|l| !l.starts_with('-') && l.split(['m', 'S', 'X']).next().is_some_and(|l| l.contains('n'))));
+    match args.first().map(String::as_str) {
+        Some("commit" | "commit-tree") => true,
+        Some("cherry-pick" | "revert") => !has(&["--abort", "--quit", "--skip"]) && !only_files(),
+        // (Its `-n` leaves out hooks.)
+        Some("am") => !has(&["--abort", "--quit", "--skip"]) && !args.iter().any(|a| a.starts_with("--show-current-patch")),
+        Some("rebase") => has(&["--continue"]),
+        Some("merge") => !has(&["--abort", "--quit", "--no-commit", "--squash", "--ff-only"]) && (has(&["--continue"]) || merges(&args[1..], folder, &ahead())),
+        _ => false,
+    }
+}
+
+/// Whether `git merge` with these words makes a commit of its own: not where the
+/// branch only moves on to the other one, or holds all of it already.
+fn merges(args: &[String], folder: &Path, ahead: &[Step]) -> bool {
+    let mut named: Vec<&str> = Vec::new();
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        if matches!(a.as_str(), "-m" | "-F" | "-s" | "-X" | "--message" | "--file" | "--strategy" | "--strategy-option" | "--into-name") {
+            rest.next();
+        } else if !a.starts_with('-') {
+            named.push(a);
+        }
+    }
+    let other = match named[..] {
+        [] => "@{u}",
+        [one] => one,
+        _ => return true,
+    };
+    // The branch the line has gone to by then. (What it fetches or commits first
+    // Git cannot be asked about yet.)
+    let mut on = "HEAD".to_string();
+    for r in ahead.iter().filter_map(|s| head_run(&unwrapped(&s.text, s.d), s.d, None)).filter(|r| r.program == "git") {
+        let new = r.args.iter().any(|a| matches!(a.text.as_str(), "-b" | "-c" | "--create"));
+        match &git_words(&r).iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["checkout" | "switch", _] if new => {}
+            ["checkout" | "switch", b] => on = b.to_string(),
+            ["add" | "status" | "diff" | "log" | "show" | "branch" | "stash" | "config" | "remote" | "rev-parse", ..] => {}
+            _ => return true,
+        }
+    }
+    let moves_on = !args.iter().any(|a| a == "--no-ff") && actions::lies_behind(folder, &on, other);
+    !moves_on && !actions::lies_behind(folder, other, &on)
+}
+
+/// `npm version patch`: a new number for the package, which npm commits as well.
+/// `npm version` alone only shows what there is.
+fn sets_version(r: &Run) -> bool {
+    const VALUED: &[&str] = &["--prefix", "-C", "--dir", "--cwd", "--workspace", "--filter", "-F", "--registry", "--loglevel", "--preid", "-m", "--message"];
+    let valued = |a: &str| VALUED.contains(&a) || a == "-w" && r.program == "npm";
+    let words: Vec<&str> = r.args.iter().enumerate().filter(|(i, a)| !a.text.starts_with('-') && !(*i > 0 && valued(&r.args[*i - 1].text))).map(|(_, a)| a.text.as_str()).collect();
+    let by_option = || r.args.iter().any(|a| ["--major", "--minor", "--patch", "--pre"].iter().any(|o| a.text.starts_with(o)));
+    match (r.program.as_str(), &words[..]) {
+        ("npm" | "pnpm" | "yarn", ["version", _, ..]) | ("bun", ["pm", "version", _, ..]) => true,
+        ("yarn", ["version"]) => by_option(),
+        _ => false,
+    }
+}
+
+/// What npm runs around a new version, by name: `preversion` in front of the
+/// commit, `postversion` behind it.
+fn around_version(r: &Run, dir: Option<&Path>) -> Vec<(&'static str, String)> {
+    let silent = r.args.iter().any(|a| a.text == "--ignore-scripts");
+    let Some(v) = dir.filter(|_| !silent).and_then(package_json) else { return Vec::new() };
+    ["preversion", "version", "postversion"].into_iter().filter_map(|k| v["scripts"][k].as_str().map(|t| (k, t.to_string()))).collect()
+}
+
+/// What `cargo release` does: one of its steps, "" for all of them. Without `-x`
+/// it only tells what it would do.
+fn released(r: &Run) -> Option<&str> {
+    const STEPS: &[&str] = &["changes", "version", "replace", "hook", "commit", "publish", "owner", "tag", "push", "config"];
+    let acts = r.args.iter().any(|a| matches!(a.text.as_str(), "-x" | "--execute"));
+    let mut words = r.args.iter().map(|a| a.text.as_str()).filter(|t| !t.starts_with(['-', '+']));
+    (r.program == "cargo" && acts && words.next() == Some("release")).then(|| words.next().filter(|w| STEPS.contains(w)).unwrap_or(""))
+}
+
+/// The command that commits or pushes, as it is told: `git cherry-pick`.
+fn called(r: &Run) -> String {
+    if sets_version(r) {
+        return format!("{} {}version", r.program, if r.program == "bun" { "pm " } else { "" });
+    }
+    let words = if r.program == "git" { git_words(r) } else { r.args.iter().map(|a| a.text.clone()).filter(|t| !t.starts_with('-')).collect() };
+    let two = matches!(r.program.as_str(), "gh" | "glab") || words.first().is_some_and(|w| matches!(w.as_str(), "subtree" | "lfs"));
+    format!("{} {}", r.program, words.into_iter().take(if two { 2 } else { 1 }).collect::<Vec<_>>().join(" ")).trim_end().to_string()
 }
 
 /// Whether this command sends commits to the server.
-fn pushes(r: &Run, folder: &Path) -> bool {
+pub(super) fn pushes(r: &Run, folder: &Path) -> bool {
+    let has = |o: &[&str]| r.args.iter().any(|a| o.contains(&a.text.as_str()));
     let named = |n: &[&str]| r.args.iter().filter(|a| !a.text.starts_with('-')).map(|a| a.text.as_str()).take(n.len()).eq(n.iter().copied());
-    if r.program == "gh" {
-        return named(&["pr", "create"]);
+    match r.program.as_str() {
+        "git" => {}
+        // A request to merge goes out with the branch it is about.
+        "gh" => return named(&["pr", "create"]) || named(&["pr", "new"]) || named(&["repo", "create"]) && has(&["--push"]),
+        "glab" => return (named(&["mr", "create"]) || named(&["mr", "new"])) && has(&["--push", "--fill", "-f"]),
+        "cargo" => return released(r).is_some_and(|step| step == "push" || step.is_empty() && !has(&["--no-push"])),
+        _ => return false,
     }
-    if r.program != "git" || r.args.iter().any(|a| matches!(a.text.as_str(), "--dry-run" | "--help" | "-h")) {
+    if has(&["--dry-run", "--help", "-h"]) {
         return false;
+    }
+    if named_here(r, &["push"]) {
+        return true;
     }
     let words = git_words(r);
     let Some(sub) = words.first() else { return false };
-    sub == "push" || sub != "stash" && alias(folder, sub).is_some_and(|a| a.trim_start_matches('!').split_whitespace().any(|w| w == "push"))
+    match sub.as_str() {
+        // (Its `-n` is a dry run.)
+        "push" => !has(&["-n"]),
+        "send-pack" => true,
+        "stash" => false,
+        // (`git subtree -P dist push origin x`)
+        "subtree" | "lfs" => words.iter().skip(1).take(2).any(|w| w == "push"),
+        _ => alias(folder, sub).is_some_and(|a| a.trim_start_matches('!').split_whitespace().any(|w| w == "push")),
+    }
 }
 
 /// What `git <name>` stands for in the settings of the repository or the user.

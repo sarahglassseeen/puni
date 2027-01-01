@@ -13,10 +13,38 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
-/// Largest XML part we will inflate from an Office archive (zip-bomb guard).
+// A file of a few kilobytes can be made to ask for any amount of memory, and
+// where there is none left the whole app ends. So everything that is taken out
+// of one document has its limit, not only each piece of it.
+
+/// Largest XML part we will inflate from an Office archive (zip-bomb guard),
+/// and all of its parts together: one may be named many times.
 const MAX_PART_BYTES: u64 = 64 * 1024 * 1024;
-/// Most text taken out of one workbook.
-const MAX_SHEET_TEXT: usize = 64 * 1024 * 1024;
+const MAX_ALL_PARTS: u64 = 8 * MAX_PART_BYTES;
+/// Most text taken out of one document, and most memory for its lines with the
+/// places they stand at.
+const MAX_TEXT: usize = 64 * 1024 * 1024;
+const MAX_KEPT: usize = 256 * 1024 * 1024;
+/// What a line takes besides its letters.
+const LINE_COST: usize = 64;
+/// How deep paragraphs and tables may lie in each other, and how many cells a
+/// row of a table may have (Word knows 63).
+const MAX_DEPTH: usize = 500;
+const MAX_CELLS: usize = 1_000;
+/// Largest stream of a PDF: a page.
+const MAX_PDF_STREAM: usize = 64 * 1024 * 1024;
+/// Largest list of objects of a PDF, and most memory for what is in all of them. A page of
+/// words takes about 100 KB there, one that Word has filled with a table of 450 cells
+/// 2.6 MB, since every cell is an object with its own fields: a thousand of those just fit.
+const MAX_PDF_LIST: usize = 32 * 1024 * 1024;
+const MAX_PDF_ROOM: usize = 2560 * 1024 * 1024;
+/// Most that stands in front of one operator of a page: a line of text has a few hundred
+/// characters there.
+const MAX_OPERANDS: usize = 4 * 1024 * 1024;
+/// Largest table that says which letters the codes of a font are, and how many fonts are
+/// kept at once.
+const MAX_PDF_FONT: usize = 8 * 1024 * 1024;
+const MAX_FONTS: usize = 256;
 /// Characters a row of a table may have on one line.
 const MAX_ROW_CHARS: usize = 2_000;
 /// The locator of a line that says what of a document could not be read.
@@ -83,7 +111,7 @@ fn lines_of(source: Box<dyn Source>, ext: &str) -> Result<Vec<DocLine>, String> 
 /// `most`: bytes read of each part.
 fn lines_up_to(source: Box<dyn Source>, ext: &str, most: u64) -> Result<Vec<DocLine>, String> {
     let zip = zip::ZipArchive::new(source).map_err(|e| format!("failed to open {}: {e}", ext.to_uppercase()))?;
-    let mut zip = Zip { zip, most };
+    let mut zip = Zip { zip, most, left: MAX_ALL_PARTS, room: Room::new() };
     match ext {
         "docx" => docx_lines(&mut zip),
         "xlsx" => xlsx_lines(&mut zip),
@@ -98,15 +126,41 @@ impl<T: Read + Seek> Source for T {}
 struct Zip {
     zip: zip::ZipArchive<Box<dyn Source>>,
     most: u64,
+    /// Bytes that may still be read of all parts.
+    left: u64,
+    room: Room,
+}
+
+/// The room left for the lines of a document.
+struct Room {
+    text: usize,
+    all: usize,
+}
+
+impl Room {
+    fn new() -> Self {
+        Room { text: MAX_TEXT, all: MAX_KEPT }
+    }
+
+    /// Takes the room for a line with so much text, and what is kept beside it.
+    /// `false`: there is none for it.
+    fn take(&mut self, text: usize, beside: usize) -> bool {
+        let left = self.text.checked_sub(text).zip(self.all.checked_sub(text + beside + LINE_COST));
+        if let Some(left) = left {
+            (self.text, self.all) = left;
+        }
+        left.is_some()
+    }
 }
 
 /// A part of the archive, and whether that is all of it: what is too long or
 /// damaged is read as far as it goes.
 fn read_part(zip: &mut Zip, name: &str) -> Option<(String, bool)> {
-    let most = zip.most;
+    let most = zip.most.min(zip.left);
     let f = zip.zip.by_name(name).ok()?;
     let mut bytes = Vec::new();
     let read = f.take(most.saturating_add(1)).read_to_end(&mut bytes);
+    zip.left = zip.left.saturating_sub(bytes.len() as u64);
     if read.is_err() && bytes.is_empty() {
         return None;
     }
@@ -164,7 +218,8 @@ impl Open {
         match (open.last_mut(), local(e.name().as_ref())) {
             (Some(Open::Cell(c)), b"gridSpan") => c.more = columns().saturating_sub(1),
             (Some(Open::Cell(c)), b"vMerge") => c.above = attr(e, b"val").is_none_or(|v| v == "continue"),
-            (Some(Open::Row(cells)), b"gridBefore") => cells.extend((0..columns()).map(|_| Cell::default())),
+            // (It stands in front of the cells, once.)
+            (Some(Open::Row(cells)), b"gridBefore") if cells.is_empty() => cells.extend((0..columns()).map(|_| Cell::default())),
             _ => {}
         }
     }
@@ -200,7 +255,7 @@ fn row_lines(cells: Vec<Cell>) -> Vec<String> {
     let mut row: Vec<String> = Vec::new();
     for c in cells {
         row.push(if c.above && c.lines.is_empty() { "(as above)".into() } else { c.lines.join(" / ") });
-        row.extend((0..c.more).map(|_| String::new()));
+        row.extend((0..c.more.min(MAX_CELLS.saturating_sub(row.len()))).map(|_| String::new()));
     }
     vec![row.join(" | ").trim_end().to_string()]
 }
@@ -208,13 +263,28 @@ fn row_lines(cells: Vec<Cell>) -> Vec<String> {
 /// The lines of a WordprocessingML/DrawingML part with their places in tables
 /// (`table=1,row=2`, else empty), and whether all of it could be read:
 /// paragraphs (`p`), their text (`t`) and the rows of tables (`tbl`, `tr`, `tc`).
-fn paragraphs(xml: &str) -> (Vec<(String, String)>, bool) {
-    /// Lines go into the cell they stand in, else into the document.
-    fn keep(open: &mut [Open], out: &mut Vec<(String, String)>, lines: impl Iterator<Item = String>, place: &str) {
-        match open.iter_mut().rev().find_map(|o| if let Open::Cell(c) = o { Some(c) } else { None }) {
-            Some(c) => c.lines.extend(lines.filter(|l| !l.trim().is_empty())),
-            None => out.extend(lines.map(|l| (l, place.to_string()))),
+fn paragraphs(xml: &str, room: &mut Room) -> (Vec<(String, String)>, bool) {
+    /// Lines go into the cell they stand in, else into the document. `false`:
+    /// there is no room for them.
+    fn keep(open: &mut [Open], out: &mut Vec<(String, String)>, lines: impl Iterator<Item = String>, place: &str, room: &mut Room) -> bool {
+        let mut cell = open.iter_mut().rev().find_map(|o| if let Open::Cell(c) = o { Some(c) } else { None });
+        for l in lines {
+            if let Some(c) = &mut cell {
+                // (Its text counts when the line leaves the table.)
+                if !l.trim().is_empty() {
+                    if !room.take(0, l.len()) {
+                        return false;
+                    }
+                    c.lines.push(l);
+                }
+            } else {
+                if !room.take(l.len(), place.len()) {
+                    return false;
+                }
+                out.push((l, place.to_string()));
+            }
         }
+        true
     }
     let mut reader = Reader::from_str(xml);
     let mut out = Vec::new();
@@ -222,6 +292,10 @@ fn paragraphs(xml: &str) -> (Vec<(String, String)>, bool) {
     let mut tables = 0;
     let mut in_text = false;
     let whole = loop {
+        // Nobody writes a document like that.
+        if open.len() > MAX_DEPTH || matches!(open.last(), Some(Open::Row(cells)) if cells.len() > MAX_CELLS) {
+            break false;
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"p" => open.push(Open::Para { text: String::new(), run: false }),
@@ -266,25 +340,31 @@ fn paragraphs(xml: &str) -> (Vec<(String, String)>, bool) {
                     }
                 }
                 // (Each of these was opened, and what was opened in it is closed.)
-                b"p" | b"tbl" | b"tr" | b"tc" => match open.pop() {
-                    Some(Open::Para { text, .. }) => keep(&mut open, &mut out, text.split('\n').map(|l| l.trim_end().to_string()), ""),
-                    Some(Open::Cell(c)) => {
-                        if let Some(Open::Row(cells)) = open.last_mut() {
-                            cells.push(c);
-                        }
-                    }
-                    Some(Open::Row(cells)) => {
-                        let place = match open.last_mut() {
-                            Some(Open::Table { no, rows }) => {
-                                *rows += 1;
-                                format!("table={no},row={rows}")
+                b"p" | b"tbl" | b"tr" | b"tc" => {
+                    let fits = match open.pop() {
+                        Some(Open::Para { text, .. }) => keep(&mut open, &mut out, text.split('\n').map(|l| l.trim_end().to_string()), "", room),
+                        Some(Open::Cell(c)) => {
+                            if let Some(Open::Row(cells)) = open.last_mut() {
+                                cells.push(c);
                             }
-                            _ => String::new(),
-                        };
-                        keep(&mut open, &mut out, row_lines(cells).into_iter(), &place);
+                            true
+                        }
+                        Some(Open::Row(cells)) => {
+                            let place = match open.last_mut() {
+                                Some(Open::Table { no, rows }) => {
+                                    *rows += 1;
+                                    format!("table={no},row={rows}")
+                                }
+                                _ => String::new(),
+                            };
+                            keep(&mut open, &mut out, row_lines(cells).into_iter(), &place, room)
+                        }
+                        Some(Open::Table { .. }) | None => true,
+                    };
+                    if !fits {
+                        break false;
                     }
-                    Some(Open::Table { .. }) | None => {}
-                },
+                }
                 _ => {}
             },
             Ok(Event::Eof) => break true,
@@ -300,14 +380,14 @@ fn paragraphs(xml: &str) -> (Vec<(String, String)>, bool) {
             Open::Row(cells) => row_lines(cells),
             Open::Table { .. } => continue,
         };
-        out.extend(lines.into_iter().map(|l| (l, String::new())));
+        out.extend(lines.into_iter().take_while(|l| room.take(l.len(), 0)).map(|l| (l, String::new())));
     }
     (out, whole)
 }
 
 fn docx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
     let (xml, whole) = read_part(zip, "word/document.xml").ok_or("missing word/document.xml")?;
-    let (lines, read) = paragraphs(&xml);
+    let (lines, read) = paragraphs(&xml, &mut zip.room);
     let mut out = Vec::new();
     for (i, (p, place)) in lines.into_iter().enumerate() {
         if p.trim().is_empty() {
@@ -333,8 +413,13 @@ fn pptx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
     let mut out = Vec::new();
     for (num, name) in slides {
         let (xml, whole) = read_part(zip, &name).unwrap_or_default();
-        out.push(DocLine { text: format!("--- Slide {num} ---"), locator: format!("slide={num}"), ..Default::default() });
-        let (lines, read) = paragraphs(&xml);
+        let title = format!("--- Slide {num} ---");
+        if !zip.room.take(title.len(), 0) {
+            out.push(DocLine::incomplete(format!("The slides are too long: nothing from slide {num} on was read")));
+            break;
+        }
+        out.push(DocLine { text: title, locator: format!("slide={num}"), ..Default::default() });
+        let (lines, read) = paragraphs(&xml, &mut zip.room);
         for (p, place) in lines {
             if !p.trim().is_empty() {
                 out.push(DocLine { text: p, locator: format!("slide={num}{}{place}", if place.is_empty() { "" } else { "," }), ..Default::default() });
@@ -477,8 +562,14 @@ fn col_index(cell_ref: &str) -> usize {
     n.saturating_sub(1)
 }
 
+/// A formula as far as Excel takes one. Many cells may share it.
+fn formula_of(text: &str) -> &str {
+    text.char_indices().nth(8_192).map_or(text, |(i, _)| &text[..i])
+}
+
 fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
     // Shared strings.
+    let mut strings = Room::new();
     let mut shared: Vec<String> = Vec::new();
     let mut all_shared = true;
     if let Some((xml, whole)) = read_part(zip, "xl/sharedStrings.xml") {
@@ -496,7 +587,7 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                     _ => {}
                 },
                 // The cells count them: an empty one has its number, too.
-                Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"si" => shared.push(String::new()),
+                Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"si" && strings.take(0, 0) => shared.push(String::new()),
                 Ok(Event::Text(t)) if in_si && in_t => {
                     if let Ok(s) = t.unescape() {
                         cur.push_str(&s);
@@ -506,6 +597,10 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                     b"t" => in_t = false,
                     b"si" => {
                         in_si = false;
+                        if !strings.take(cur.len(), 0) {
+                            all_shared = false;
+                            break;
+                        }
                         shared.push(std::mem::take(&mut cur));
                     }
                     _ => {}
@@ -529,7 +624,10 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                     if let (Some(id), Some(target)) = (attr(&e, b"Id"), attr(&e, b"Target")) {
                         let t = target.trim_start_matches('/');
                         let full = if t.starts_with("xl/") { t.to_string() } else { format!("xl/{t}") };
-                        rels.insert(id, full);
+                        // (Every sheet takes a copy of its own.)
+                        if full.len() <= 1_000 {
+                            rels.insert(id, full);
+                        }
                     }
                 }
                 Ok(Event::Eof) | Err(_) => break,
@@ -539,6 +637,7 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
     }
     let styles = read_part(zip, "xl/styles.xml").map(|(x, _)| styles_of(&x)).unwrap_or_default();
     let mut from_1904 = false;
+    let mut all_sheets = true;
     let mut sheets: Vec<(String, String)> = Vec::new();
     if let Some((xml, _)) = read_part(zip, "xl/workbook.xml") {
         let mut reader = Reader::from_str(&xml);
@@ -547,9 +646,14 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
             match reader.read_event() {
                 Ok(Event::Empty(e)) | Ok(Event::Start(e)) if local(e.name().as_ref()) == b"sheet" => {
                     idx += 1;
-                    let name = attr(&e, b"name").unwrap_or_else(|| format!("Sheet{idx}"));
+                    // (Excel takes 31 letters. The name stands at every row.)
+                    let name: String = attr(&e, b"name").unwrap_or_else(|| format!("Sheet{idx}")).chars().take(100).collect();
                     let part = attr(&e, b"id").and_then(|id| rels.get(&id).cloned()).unwrap_or_else(|| format!("xl/worksheets/sheet{idx}.xml"));
                     let hidden = attr(&e, b"state").is_some_and(|s| s.to_ascii_lowercase().contains("hidden"));
+                    if !zip.room.take(0, name.len() + part.len()) {
+                        all_sheets = false;
+                        break;
+                    }
                     sheets.push((if hidden { format!("{name} (hidden)") } else { name }, part));
                 }
                 Ok(Event::Empty(e)) | Ok(Event::Start(e)) if local(e.name().as_ref()) == b"workbookPr" => {
@@ -561,10 +665,15 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
         }
     }
     let mut out = Vec::new();
-    let mut size = 0;
     for (name, part) in sheets {
+        let place = format!("sheet={name:?}");
+        if !zip.room.take(name.len(), place.len()) {
+            out.push(DocLine::incomplete(format!("The workbook is too long: nothing from the sheet {name:?} on was read")));
+            return Ok(out);
+        }
+        let too_long = |row: u32| DocLine::incomplete(format!("The workbook is too long: it was read up to row {row} of the sheet {name:?}, and nothing behind that"));
         let (xml, mut whole) = read_part(zip, &part).unwrap_or_default();
-        out.push(DocLine { text: format!("--- Sheet: {name} ---"), locator: format!("sheet={name:?}"), ..Default::default() });
+        out.push(DocLine { text: format!("--- Sheet: {name} ---"), locator: place.clone(), ..Default::default() });
         // Which column is which, once the rows are known.
         let head = out.len();
         let mut widest = 0;
@@ -573,7 +682,8 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
         let mut shared_formulas: HashMap<String, String> = HashMap::new();
         let (mut in_f, mut formula, mut share, mut cell_ref, mut style) = (false, String::new(), None::<String>, String::new(), 0usize);
         let mut reader = Reader::from_str(&xml);
-        let mut row: Vec<String> = Vec::new();
+        // The cells of a row, the column of the next one, and how much text they hold.
+        let (mut row, mut next, mut held) = (Vec::<String>::new(), 0usize, 0usize);
         let mut row_num = 0u32;
         let (mut cell_col, mut cell_type, mut val) = (0usize, String::new(), String::new());
         let (mut in_v, mut in_is_t) = (false, false);
@@ -582,11 +692,14 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                 Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                     b"row" => {
                         row.clear();
+                        (next, held) = (0, 0);
                         row_num = attr(&e, b"r").and_then(|r| r.parse().ok()).unwrap_or(row_num.saturating_add(1));
                     }
                     b"c" => {
-                        cell_ref = attr(&e, b"r").unwrap_or_default();
-                        cell_col = if cell_ref.is_empty() { row.len() } else { col_index(&cell_ref) };
+                        // (`XFD1048576` is the last cell there is.)
+                        cell_ref = attr(&e, b"r").filter(|r| r.len() <= 20).unwrap_or_default();
+                        cell_col = if cell_ref.is_empty() { next } else { col_index(&cell_ref) };
+                        next = cell_col.saturating_add(1);
                         cell_type = attr(&e, b"t").unwrap_or_default();
                         style = attr(&e, b"s").and_then(|s| s.parse().ok()).unwrap_or(0);
                         val.clear();
@@ -620,13 +733,13 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                     b"f" => {
                         in_f = false;
                         if let Some(s) = share.take().filter(|_| !formula.is_empty()) {
-                            shared_formulas.insert(s, format!("{formula} (from {cell_ref})"));
+                            shared_formulas.insert(s, format!("{} (from {cell_ref})", formula_of(&formula)));
                         }
                     }
                     b"c" => {
                         if !formula.is_empty() {
                             formulas += 1;
-                            first.get_or_insert_with(|| format!("{cell_ref}: ={formula}"));
+                            first.get_or_insert_with(|| format!("{cell_ref}: ={}", formula_of(&formula)));
                         }
                         let text = match cell_type.as_str() {
                             // Never calculated: a program wrote it, and nobody has opened it since.
@@ -636,7 +749,14 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                             "" | "n" => as_shown(&val, styles.get(style).copied().unwrap_or_default(), from_1904),
                             _ => val.clone(),
                         };
-                        if cell_col < 16_384 {
+                        // One text may stand in every cell: before the row ends there
+                        // can be more of them than there is memory.
+                        held += text.len();
+                        if held > zip.room.text {
+                            out.push(too_long(row_num));
+                            return Ok(out);
+                        }
+                        if cell_col < 16_384 && !text.is_empty() {
                             if row.len() <= cell_col {
                                 row.resize(cell_col + 1, String::new());
                             }
@@ -648,14 +768,13 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
                             row.pop();
                         }
                         if !row.is_empty() {
-                            let text = row.join("\t");
-                            size += text.len();
-                            if size > MAX_SHEET_TEXT {
-                                out.push(DocLine::incomplete(format!("The workbook is too long: it was read up to row {row_num} of the sheet {name:?}, and nothing behind that")));
+                            let line = DocLine { text: row.join("\t"), locator: format!("{place},row={row_num}"), front: format!("{row_num}\t") };
+                            if !zip.room.take(line.text.len(), line.locator.len() + line.front.len()) {
+                                out.push(too_long(row_num));
                                 return Ok(out);
                             }
                             widest = widest.max(row.len());
-                            out.push(DocLine { text, locator: format!("sheet={name:?},row={row_num}"), front: format!("{row_num}\t") });
+                            out.push(line);
                         }
                     }
                     _ => {}
@@ -672,13 +791,16 @@ fn xlsx_lines(zip: &mut Zip) -> Result<Vec<DocLine>, String> {
             let columns: Vec<String> = (0..widest.min(60)).map(col_name).collect();
             out.insert(head, DocLine { front: format!("row\t{}{}", columns.join("\t"), if widest > 60 { "\t…" } else { "" }), ..Default::default() });
         }
-        if let Some(f) = first {
+        if let Some(f) = first.filter(|f| zip.room.take(0, f.len())) {
             let what = if formulas == 1 { "1 cell holds a formula".to_string() } else { format!("{formulas} cells hold formulas, the first") };
             out.push(DocLine { front: format!("({what}: {f})"), ..Default::default() });
         }
         if !whole {
             out.push(DocLine::incomplete(format!("The sheet {name:?} is too long or damaged: its rows behind {row_num} were not read")));
         }
+    }
+    if !all_sheets {
+        out.push(DocLine::incomplete("The workbook has more sheets than were read".into()));
     }
     if !all_shared {
         out.push(DocLine::incomplete("The texts of this workbook are too long or damaged: cells whose text is missing say [text not read]".into()));
@@ -722,8 +844,76 @@ pub fn parse_page_range(spec: Option<&str>, total: usize, max_pages: usize) -> R
     Ok((a - 1, b.min(total) - 1))
 }
 
-fn load_pdf(path: &Path) -> Result<lopdf::Document, String> {
-    unlocked(lopdf::Document::load(path).map_err(|e| format!("failed to open PDF: {e}"))?)
+fn load_pdf(path: &Path) -> Result<Document, String> {
+    open_pdf(&std::fs::read(path).map_err(|e| format!("failed to open PDF: {e}"))?, MAX_PDF_ROOM)
+}
+
+/// Opens a PDF for which about `room` bytes of memory are enough. lopdf unfolds every
+/// list of objects as soon as it opens a file and has a limit for each of them alone:
+/// thirty kilobytes can become gigabytes. So it reads the file twice, and the first time
+/// the lists are only weighed.
+fn open_pdf(bytes: &[u8], room: usize) -> Result<Document, String> {
+    const TOO_LARGE: &str = "failed to open PDF: it has too many parts to be opened at once (a very long table, or it is damaged). Tell the user, who can print it to a new PDF (that one has fewer parts) or may have another copy";
+    let options = lopdf::LoadOptions { max_decompressed_size: Some(MAX_PDF_LIST), ..Default::default() };
+    PDF_ROOM.set(room);
+    let _ = Document::load_mem_with_options(bytes, lopdf::LoadOptions { filter: Some(weigh), ..options.clone() });
+    if PDF_ROOM.get() == 0 {
+        return Err(TOO_LARGE.into());
+    }
+    unlocked(Document::load_mem_with_options(bytes, options).map_err(|e| match e {
+        lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. }) => TOO_LARGE.to_string(),
+        e => format!("failed to open PDF: {e}"),
+    })?)
+}
+
+thread_local! {
+    /// The room left for the PDF that is being weighed: [`weigh`] is told of nothing but
+    /// the objects.
+    static PDF_ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Is shown every object of a file before the list that it may be is unfolded, and lets
+/// none of them through.
+fn weigh(_: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)> {
+    let list = object.as_stream().ok().filter(|s| s.dict.has_type(b"ObjStm") && PDF_ROOM.get() > 0);
+    if let Some(list) = list {
+        PDF_ROOM.set(PDF_ROOM.get().saturating_sub(weight(list)));
+    }
+    None
+}
+
+/// About the memory the objects in a list take: a value of two bytes (`0 `) becomes one of
+/// more than a hundred, and an object that is named many times is made for each of them.
+fn weight(list: &Stream) -> usize {
+    const VALUE: usize = 128;
+    let values = |text: &[u8]| {
+        let (mut n, mut inside) = (0, false);
+        for b in text {
+            let opens = b"/[(<".contains(b);
+            let part = !b.is_ascii_whitespace() && !b"])>".contains(b);
+            n += usize::from(opens || part && !inside);
+            inside = part && *b != b'[';
+        }
+        n
+    };
+    // (What cannot be unfolded or is no list has no objects. One that is too large has
+    // the file refused when it is opened.)
+    let Ok(data) = list.get_plain_content_with_limit(MAX_PDF_LIST) else { return 0 };
+    let first = list.dict.get(b"First").and_then(Object::as_i64).ok().and_then(|n| usize::try_from(n).ok());
+    let Some((index, objects)) = first.and_then(|n| data.split_at_checked(n)) else { return 0 };
+    let Ok(index) = std::str::from_utf8(index) else { return 0 };
+    // The number of each object and where it begins; a comment goes to the end of its line.
+    let words = index.split(['\r', '\n']).flat_map(|l| l.split('%').next().unwrap_or("").split_whitespace());
+    let mut places: Vec<usize> = words.skip(1).step_by(2).filter_map(|n| n.parse().ok()).collect();
+    places.sort_unstable();
+    let (mut end, mut all) = (objects.len(), data.len());
+    for same in places.chunk_by(|a, b| a == b).rev() {
+        let from = same[0].min(end);
+        let one = &objects[from..end];
+        all = all.saturating_add((one.len() + values(one) * VALUE).saturating_mul(same.len()));
+        end = from;
+    }
+    all
 }
 
 /// A PDF nobody can read without its password has no pages here: that is not
@@ -820,7 +1010,7 @@ struct PdfFont<'a> {
 
 impl<'a> PdfFont<'a> {
     fn of(doc: &'a Document, font: &'a Dictionary) -> Option<Self> {
-        let letters = font.get_font_encoding_with_limit(doc, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE).ok()?;
+        let letters = font.get_font_encoding_with_limit(doc, MAX_PDF_FONT).ok()?;
         let float = |o: &'a Object| doc.dereference(o).and_then(|(_, o)| o.as_float()).ok().map(f64::from);
         let number = |d: &'a Dictionary, key: &[u8]| d.get(key).ok().and_then(float);
         let list = |d: &'a Dictionary, key: &[u8]| d.get_deref(key, doc).and_then(Object::as_array).ok();
@@ -921,6 +1111,21 @@ struct Spot {
     high: f64,
 }
 
+/// Whether more stands in front of one operator than any page has there: all of it is kept
+/// until the operator comes, and a value of two bytes takes more than a hundred.
+fn endless(data: &[u8]) -> bool {
+    let (mut from, mut before) = (0, b' ');
+    for (i, b) in data.iter().enumerate() {
+        if (b.is_ascii_alphabetic() || b"'\"".contains(b)) && (before.is_ascii_whitespace() || b"])>".contains(&before)) {
+            from = i;
+        } else if i - from > MAX_OPERANDS {
+            return true;
+        }
+        before = *b;
+    }
+    false
+}
+
 /// The text of the pages of a PDF, in the order it is drawn. A PDF has no words
 /// and no lines, only pieces of text with their places: where one begins says
 /// whether it goes on with the word before it, is the next word or cell, or
@@ -939,6 +1144,9 @@ struct PdfText<'a> {
     /// How many forms of this page may still be drawn, and how large they may be.
     forms: usize,
     bytes: usize,
+    /// The text that may still be taken out of the document: all its pages may
+    /// draw the same long one.
+    room: usize,
     /// Not all of the page was read.
     left_out: bool,
     /// The text being drawn is a word in parts, set wide throughout.
@@ -947,21 +1155,22 @@ struct PdfText<'a> {
 
 impl<'a> PdfText<'a> {
     fn new(doc: &'a Document) -> Self {
-        PdfText { doc, fonts: HashMap::new(), out: String::new(), last: None, anew: false, inside: Vec::new(), forms: 0, bytes: 0, left_out: false, wide: false }
+        PdfText { doc, fonts: HashMap::new(), out: String::new(), last: None, anew: false, inside: Vec::new(), forms: 0, bytes: 0, room: MAX_TEXT, left_out: false, wide: false }
     }
 
     fn page(&mut self, id: ObjectId) -> String {
         let doc = self.doc;
         self.out.clear();
         (self.last, self.anew, self.left_out) = (None, false, false);
-        (self.forms, self.bytes) = (10_000, 64 * 1024 * 1024);
+        (self.forms, self.bytes) = (10_000, MAX_PDF_STREAM);
         let (near, further) = doc.get_page_resources(id).unwrap_or_default();
         let resources: Vec<&'a Dictionary> = near.into_iter().chain(further.into_iter().filter_map(|r| doc.get_dictionary(r).ok())).collect();
-        match doc.get_page_content_with_limit(id, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE) {
+        match doc.get_page_content_with_limit(id, MAX_PDF_STREAM) {
             Ok(data) => self.walk(&data, &resources, Drawn::new()),
             Err(_) => self.left_out = true,
         }
         self.put_on(id);
+        self.room = self.room.saturating_sub(self.out.len());
         if self.left_out {
             self.line("(Not all of this page could be read.)");
         }
@@ -985,10 +1194,18 @@ impl<'a> PdfText<'a> {
 
     fn font(&mut self, font: &'a Dictionary) -> Option<Rc<PdfFont<'a>>> {
         let doc = self.doc;
+        // (Each may be made to be large.)
+        if self.fonts.len() >= MAX_FONTS && !self.fonts.contains_key(&(font as *const Dictionary)) {
+            self.fonts.clear();
+        }
         self.fonts.entry(font as *const Dictionary).or_insert_with(|| PdfFont::of(doc, font).map(Rc::new)).clone()
     }
 
     fn walk(&mut self, data: &[u8], resources: &[&'a Dictionary], mut g: Drawn<'a>) {
+        if endless(data) {
+            self.left_out = true;
+            return;
+        }
         let mut kept: Vec<Drawn<'a>> = Vec::new();
         // Where text is drawn next, and where its line began.
         let (mut at, mut begin) = (UPRIGHT, UPRIGHT);
@@ -1077,7 +1294,8 @@ impl<'a> PdfText<'a> {
 
     /// Draws a text at `at`, which moves on to its end.
     fn show(&mut self, g: &Drawn<'a>, at: &mut Matrix, bytes: &[u8]) {
-        let Some(font) = &g.font else {
+        // (A string may have 32,767 bytes. What a font makes of one is longer.)
+        let Some(font) = g.font.as_ref().filter(|_| self.out.len() < self.room && bytes.len() <= 1 << 16) else {
             self.left_out = true;
             return;
         };
@@ -1184,6 +1402,10 @@ impl<'a> PdfText<'a> {
             if hidden || !field && kind != b"FreeText" && kind != b"Stamp" {
                 continue;
             }
+            if self.out.len() >= self.room {
+                self.left_out = true;
+                break;
+            }
             // (What a field is, it may have from the one above it.)
             let mut up: Vec<&'a Dictionary> = vec![a];
             let mut one = a;
@@ -1230,7 +1452,7 @@ pub fn pdf_page_texts(path: &Path, pages: Option<&str>, max_pages: usize, until:
     let mut reader = PdfText::new(&doc);
     let mut out = Vec::new();
     for (idx, id) in ids.into_iter().enumerate().take(end.saturating_add(1)).skip(start) {
-        if !out.is_empty() && Instant::now() > until {
+        if !out.is_empty() && (Instant::now() > until || reader.room == 0) {
             break;
         }
         out.push((idx, reader.page(id)));
@@ -1241,12 +1463,12 @@ pub fn pdf_page_texts(path: &Path, pages: Option<&str>, max_pages: usize, until:
 /// The text of every page of a PDF in memory, as far as it can be read before
 /// `until`, and how many pages it has.
 pub fn pdf_texts_in(bytes: &[u8], until: Instant) -> Result<(Vec<String>, usize), String> {
-    let doc = unlocked(lopdf::Document::load_mem(bytes).map_err(|e| format!("failed to open PDF: {e}"))?)?;
+    let doc = open_pdf(bytes, MAX_PDF_ROOM)?;
     let pages: Vec<ObjectId> = doc.page_iter().collect();
     let mut reader = PdfText::new(&doc);
     let mut out = Vec::new();
     for id in &pages {
-        if Instant::now() > until {
+        if Instant::now() > until || reader.room == 0 {
             break;
         }
         out.push(reader.page(*id));
@@ -1411,7 +1633,7 @@ mod tests {
             "<w:p><w:r><w:t>Hết</w:t></w:r></w:p>".to_string(),
         ]
         .concat();
-        let (lines, whole) = paragraphs(&format!("<w:document><w:body>{body}</w:body></w:document>"));
+        let (lines, whole) = paragraphs(&format!("<w:document><w:body>{body}</w:body></w:document>"), &mut Room::new());
         assert!(whole);
         let long = format!("[column 1] {}", "dài ".repeat(600).trim_end());
         let want = [
@@ -1432,7 +1654,7 @@ mod tests {
         assert_eq!(lines.iter().map(|(text, place)| (text.as_str(), place.as_str())).collect::<Vec<_>>(), want);
         // The same in slides, which write it in their own way.
         let slide = "<p:sld><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Tên</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:endParaRPr/></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>Giá</a:t></a:r><a:br><a:rPr/></a:br><a:r><a:t>mới</a:t></a:r></a:p></a:txBody></a:tc></a:tr><a:tr><a:tc vMerge=\"1\"><a:txBody><a:p/></a:txBody></a:tc><a:tc/><a:tc><a:txBody><a:p><a:r><a:t>5</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></p:sld>";
-        let (lines, _) = paragraphs(slide);
+        let (lines, _) = paragraphs(slide, &mut Room::new());
         assert_eq!(lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Tên |  | Giá / mới", "(as above) |  | 5"]);
     }
 
@@ -1488,6 +1710,178 @@ mod tests {
         let part = read(&[("word/document.xml", text.replace("<w:document>", "<w:document><w:tbl><w:tr><w:tc>").as_str())], "docx", 1_000);
         assert!(part[0] == "một dòng" && part.len() > 10 && part.last().unwrap().starts_with("(The document goes on here"), "{part:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn archive(parts: &[(&str, &str)]) -> Zip {
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::<u8>::new()));
+        for (name, body) in parts {
+            // (Not packed: that takes long in a debug build.)
+            z.start_file(*name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+            z.write_all(body.as_bytes()).unwrap();
+        }
+        let source: Box<dyn Source> = Box::new(z.finish().unwrap());
+        Zip { zip: zip::ZipArchive::new(source).unwrap(), most: MAX_PART_BYTES, left: MAX_ALL_PARTS, room: Room::new() }
+    }
+
+    /// Everything that is kept of a document.
+    fn kept(lines: &[DocLine]) -> usize {
+        lines.iter().map(|l| l.text.len() + l.locator.len() + l.front.len()).sum()
+    }
+
+    fn says_so(lines: &[DocLine]) -> bool {
+        lines.last().is_some_and(|l| l.locator == INCOMPLETE)
+    }
+
+    /// Small files that ask for much: each of them stands for one that would
+    /// have taken all the memory there is.
+    #[test]
+    fn a_small_file_does_not_become_a_large_one() {
+        let book = |name: &str| format!("<workbook><sheets><sheet name=\"{name}\" sheetId=\"1\"/></sheets></workbook>");
+        let sheet = |rows: &str| format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+        // A long name of the sheet, which stands at every row.
+        let rows = sheet(&"<row><c><v>1</v></c></row>".repeat(2_000));
+        let lines = xlsx_lines(&mut archive(&[("xl/workbook.xml", &book(&"A".repeat(10_000))), ("xl/worksheets/sheet1.xml", &rows)])).unwrap();
+        assert!(lines.len() == 2_002 && !says_so(&lines) && kept(&lines) < 400_000, "{} lines, {} bytes", lines.len(), kept(&lines));
+        assert_eq!((lines[2_001].text.as_str(), lines[2_001].front.as_str()), ("1", "2000\t"));
+        // One long text in every cell of a row.
+        let texts = format!("<sst><si><t>{}</t></si></sst>", "x".repeat(4 << 20));
+        let cells = sheet(&format!("<row r=\"1\"><c><v>5</v></c></row><row r=\"2\">{}</row>", "<c t=\"s\"><v>0</v></c>".repeat(500)));
+        let lines = xlsx_lines(&mut archive(&[("xl/workbook.xml", &book("S")), ("xl/sharedStrings.xml", &texts), ("xl/worksheets/sheet1.xml", &cells)])).unwrap();
+        assert!(says_so(&lines) && kept(&lines) < 1_000 && lines.iter().any(|l| l.text == "5"), "{} bytes", kept(&lines));
+        // One long formula shared by many cells, and cells at the far end of their rows.
+        let long = format!("<row><c r=\"A1\"><f si=\"0\">{}</f><v>1</v></c></row>", "1+".repeat(500_000));
+        let far = "<row><c r=\"XFD1\"></c><c r=\"B1\"><f si=\"0\"/><v>7</v></c></row>".repeat(2_000);
+        let lines = xlsx_lines(&mut archive(&[("xl/workbook.xml", &book("S")), ("xl/worksheets/sheet1.xml", &sheet(&format!("{long}{far}")))])).unwrap();
+        assert!(!says_so(&lines) && lines.len() == 2_004 && lines[5].text == "\t7" && kept(&lines) < 100_000, "{} lines, {} bytes", lines.len(), kept(&lines));
+        // The same part under many names of sheets.
+        let many = format!("<workbook><sheets>{}</sheets></workbook>", "<sheet name=\"S\" id=\"a\"/>".repeat(50));
+        let rels = "<Relationships><Relationship Id=\"a\" Target=\"worksheets/sheet1.xml\"/></Relationships>";
+        let mut zip = archive(&[("xl/workbook.xml", &many), ("xl/_rels/workbook.xml.rels", rels), ("xl/worksheets/sheet1.xml", &rows)]);
+        zip.left = 200_000;
+        let lines = xlsx_lines(&mut zip).unwrap();
+        assert!(says_so(&lines) && (2_000..10_000).contains(&lines.len()), "{}", lines.len());
+
+        // Tables whose cells claim more than there is, and paragraphs without an end.
+        let text = |xml: &str| paragraphs(xml, &mut Room::new());
+        let cell = |more: &str| format!("<w:tc>{more}<w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>");
+        let (lines, whole) = text(&format!("<w:tbl><w:tr>{}{}{}</w:tr></w:tbl>", "<w:gridBefore w:val=\"100\"/>".repeat(5_000), cell(""), cell("")));
+        assert!(whole && lines.len() == 1 && lines[0].0.len() < 400, "{lines:?}");
+        let (lines, whole) = text(&format!("<w:tbl><w:tr>{}</w:tr></w:tbl>", cell("<w:gridSpan w:val=\"100\"/>").repeat(900)));
+        assert!(whole && lines.len() == 1 && lines[0].0.len() < 10_000, "{}", lines[0].0.len());
+        for endless in [format!("<w:p><w:r><w:t>a</w:t></w:r></w:p>{}", "<w:p>".repeat(50_000)), format!("<w:tbl><w:tr>{}", cell("").repeat(50_000))] {
+            let (lines, whole) = text(&endless);
+            assert!(!whole && lines[0].0.starts_with('a') && lines.len() < 1_000, "{}", lines.len());
+        }
+        // Many slides: all of them together count.
+        let slide = format!("<p:sld>{}</p:sld>", "<a:p><a:r><a:t>một dòng</a:t></a:r></a:p>".repeat(20));
+        let mut zip = archive(&[("ppt/slides/slide1.xml", &slide), ("ppt/slides/slide2.xml", &slide), ("ppt/slides/slide3.xml", &slide)]);
+        zip.room.text = 300;
+        let lines = pptx_lines(&mut zip).unwrap();
+        assert!(says_so(&lines) && lines[1].text == "một dòng" && kept(&lines) < 2_500, "{}", kept(&lines));
+    }
+
+    /// A long workbook somebody really has.
+    #[test]
+    fn a_long_workbook_is_read_to_its_end() {
+        let rows: String = (1..=100_000).map(|r| format!("<row r=\"{r}\"><c r=\"A{r}\" t=\"s\"><v>{}</v></c><c r=\"B{r}\"><v>{r}</v></c><c r=\"D{r}\"><v>150000</v></c></row>", r % 2)).collect();
+        let sheet = format!("<worksheet><dimension ref=\"A1:XFD1048576\"/><sheetData>{rows}</sheetData><mergeCells><mergeCell ref=\"A1:XFD1048576\"/></mergeCells></worksheet>");
+        let lines = xlsx_lines(&mut archive(&[
+            ("xl/workbook.xml", "<workbook><sheets><sheet name=\"Sổ bán hàng\" sheetId=\"1\"/></sheets></workbook>"),
+            ("xl/sharedStrings.xml", "<sst><si><t>Áo thun</t></si><si><t>Quần jean</t></si></sst>"),
+            ("xl/worksheets/sheet1.xml", &sheet),
+        ]))
+        .unwrap();
+        assert!(lines.len() == 100_002 && !says_so(&lines), "{}", lines.len());
+        assert_eq!((lines[100_001].text.as_str(), lines[100_001].locator.as_str()), ("Áo thun\t100000\t\t150000", "sheet=\"Sổ bán hàng\",row=100000"));
+    }
+
+    #[test]
+    fn the_text_of_all_pages_of_a_pdf_has_its_limit() {
+        let page = "BT /F2 10 Tf 72 700 Td (mot) Tj 0 -20 Td (hai ba bon) Tj 0 -20 Td (nam) Tj ET";
+        let doc = pdf_of(&[page, page], Vec::new());
+        assert_eq!(pages_of(&doc), ["mot\nhai ba bon\nnam"; 2]);
+        let mut reader = PdfText::new(&doc);
+        reader.room = 8;
+        let pages: Vec<String> = doc.page_iter().map(|id| reader.page(id)).collect();
+        assert_eq!(pages, ["mot\nhai ba bon\n(Not all of this page could be read.)\n", "(Not all of this page could be read.)\n"]);
+        assert_eq!(reader.room, 0);
+        // No string is that long.
+        let long = format!("BT /F2 10 Tf 72 700 Td (mot) Tj ({}) Tj ET", "a".repeat(70_000));
+        assert_eq!(pages_of(&pdf_of(&[&long], Vec::new())), ["mot\n(Not all of this page could be read.)\n"]);
+    }
+
+    /// A PDF of one page that says "mot", with these lists of objects: where each one
+    /// begins, and what they are. (Written by hand: lopdf only writes lists of its own.)
+    fn with_lists(lists: &[(&str, &str)]) -> Vec<u8> {
+        let stream = |head: &str, data: &[u8]| [format!("<<{head}/Length {}>>\nstream\n", data.len()).as_bytes(), data, b"\nendstream".as_slice()].concat();
+        let mut objects = vec![
+            b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+            b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F1<</Type/Font/Subtype/Type1/BaseFont/Courier>>>>>>>>".to_vec(),
+            stream("", b"BT /F1 10 Tf 72 700 Td (mot) Tj ET"),
+        ];
+        for (index, inside) in lists {
+            let mut packed = Stream::new(Dictionary::new(), format!("{index}\n{inside}").into_bytes());
+            packed.compress().unwrap();
+            let head = format!("/Type/ObjStm/N {}/First {}/Filter/FlateDecode", index.split(' ').count() / 2, index.len() + 1);
+            objects.push(stream(&head, &packed.content));
+        }
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for (i, object) in objects.iter().enumerate() {
+            table.push_str(&format!("{:010} 00000 n \n", out.len()));
+            out.extend([format!("{} 0 obj\n", i + 1).as_bytes(), object.as_slice(), b"\nendobj\n".as_slice()].concat());
+        }
+        let at = out.len();
+        out.extend(format!("{table}trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{at}\n%%EOF\n", objects.len() + 1).into_bytes());
+        out
+    }
+
+    /// A few kilobytes that become gigabytes. (With less room here, to be quick.)
+    #[test]
+    fn a_pdf_made_to_take_all_memory_is_not_opened() {
+        const ROOM: usize = 20_000_000;
+        let zeros = |n: usize| format!("[{}]", "0 ".repeat(n));
+        let (long, short) = (zeros(200_000), zeros(20_000));
+        let named = (900..910).map(|n| format!("{n} 0")).collect::<Vec<_>>().join(" ");
+        for (lists, what) in [(vec![("900 0", long.as_str())], "one long list"), (vec![("900 0", short.as_str()); 10], "many short ones"), (vec![(named.as_str(), short.as_str())], "one object with many names")] {
+            let bytes = with_lists(&lists);
+            assert!(bytes.len() < 10_000, "{what}: {}", bytes.len());
+            assert!(open_pdf(&bytes, ROOM).is_err_and(|e| e.starts_with("failed to open PDF: it has too many parts to be opened at once (a very long table")), "{what}");
+        }
+        // One of them alone is no harm, and all that a PDF has inside of it is there.
+        let doc = open_pdf(&with_lists(&[("900 0 901 40002", &format!("{short} (hai)"))]), ROOM).unwrap();
+        assert_eq!(pages_of(&doc), ["mot"]);
+        assert!(doc.get_object((900, 0)).unwrap().as_array().unwrap().len() == 20_000 && doc.get_object((901, 0)).unwrap().as_str().unwrap() == b"hai");
+        // Nor is a long document that is packed as programs do it.
+        let page = "BT /F2 10 Tf 72 700 Td (mot) Tj 0 -20 Td (hai ba bon) Tj ET";
+        let mut bytes = Vec::new();
+        pdf_of(&[page; 300], Vec::new()).save_modern(&mut bytes).unwrap();
+        assert!(bytes.windows(6).any(|w| w == b"ObjStm"));
+        assert_eq!(pages_of(&open_pdf(&bytes, ROOM).unwrap()), ["mot\nhai ba bon"; 300]);
+        assert_eq!(pdf_texts_in(&bytes, Instant::now() + Duration::from_secs(60)).unwrap().1, 300);
+    }
+
+    /// A long price list as Word packs it: each cell is an object, and so is what it says.
+    #[test]
+    fn a_long_table_is_no_reason_to_refuse_a_pdf() {
+        let (rows, columns) = (45, 10);
+        let cell = "<</P 123456 0 R/S/TD/Type/StructElem/K[ 123457 0 R] /Pg 1203 0 R>> <</P 123456 0 R/S/P/Type/StructElem/K[ 77] /Pg 1203 0 R>> ";
+        let row = format!("<</P 123456 0 R/S/TR/Type/StructElem/K[{}] /Pg 1203 0 R>> {}", " 123456 0 R".repeat(columns), cell.repeat(columns));
+        // (With where the page says which cell stands where.)
+        let inside = format!("{}[{}]", row.repeat(rows), " 123456 0 R".repeat(rows * columns));
+        let page = Stream::new(lopdf::dictionary! { "Type" => "ObjStm", "N" => 1, "First" => 6 }, format!("900 0\n{inside}").into_bytes());
+        let one = weight(&page);
+        assert!(one > 2_000_000 && one.saturating_mul(1_000) < MAX_PDF_ROOM, "{one}");
+    }
+
+    #[test]
+    fn a_page_with_an_endless_operation_is_left_out() {
+        let long = format!("BT /F2 10 Tf 72 700 Td (mot) Tj [{}] TJ ET", "0 ".repeat(MAX_OPERANDS / 2 + 1));
+        assert_eq!(pages_of(&pdf_of(&[&long, "BT /F2 10 Tf 72 700 Td (hai) Tj ET"], Vec::new())), ["(Not all of this page could be read.)\n", "hai"]);
+        // Many short ones are no harm.
+        let drawing = "0.5 0 m 1 -1.5 l S\n[(mot) -20 (hai)] TJ\n".repeat(MAX_OPERANDS / 30);
+        assert!(drawing.len() > MAX_OPERANDS && !endless(drawing.as_bytes()));
     }
 
     /// A PDF whose pages draw this, with the fonts `F1` (a standard one, without

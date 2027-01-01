@@ -45,7 +45,7 @@ impl std::fmt::Display for ApiError {
 
 impl From<reqwest::Error> for ApiError {
     fn from(e: reqwest::Error) -> Self {
-        ApiError::retry(format!("Linear request failed: {e}"))
+        ApiError::retry(format!("Linear request failed: {}", e.without_url()))
     }
 }
 

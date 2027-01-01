@@ -52,12 +52,19 @@ pub fn region(runtime: &ResolvedModelRuntime) -> String {
     ini_section(&aws_dir().join("config"), &section).remove("region").unwrap_or_else(|| "us-east-1".into())
 }
 
-pub fn credentials(profile: Option<&str>) -> Option<Credentials> {
-    if let (Some(a), Some(s)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
+/// The keys to sign with. `named` is the profile from Settings.
+pub fn credentials(named: Option<&str>) -> Option<Credentials> {
+    find_credentials(named, &aws_dir().join("credentials"), env)
+}
+
+/// A profile that was named goes before the keys of the environment, as with
+/// AWS's own tools: those may belong to another account, and that one would pay.
+fn find_credentials(named: Option<&str>, file: &std::path::Path, env: impl Fn(&str) -> Option<String>) -> Option<Credentials> {
+    if let (None, Some(a), Some(s)) = (named, env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
         return Some(Credentials { access_key: a, secret_key: s, session_token: env("AWS_SESSION_TOKEN") });
     }
-    let profile = profile.map(ToString::to_string).or_else(|| env("AWS_PROFILE")).unwrap_or_else(|| "default".into());
-    let mut sec = ini_section(&aws_dir().join("credentials"), &profile);
+    let profile = named.map(ToString::to_string).or_else(|| env("AWS_PROFILE")).unwrap_or_else(|| "default".into());
+    let mut sec = ini_section(file, &profile);
     Some(Credentials {
         access_key: sec.remove("aws_access_key_id")?,
         secret_key: sec.remove("aws_secret_access_key")?,
@@ -92,7 +99,8 @@ fn uri_encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
-/// SigV4 headers (`authorization`, `x-amz-date`, …) for one request.
+/// SigV4 headers (`authorization`, `x-amz-date`, …) for one request; `path` as
+/// it is sent.
 #[allow(clippy::too_many_arguments)]
 pub fn sign(
     method: &str,
@@ -116,8 +124,8 @@ pub fn sign(
         headers.insert("x-amz-security-token".into(), t.clone());
     }
     let canonical_query = query.iter().map(|(k, v)| format!("{}={}", uri_encode(k, false), uri_encode(v, false))).collect::<Vec<_>>().join("&");
-    // Bedrock paths contain ':' in model ids; each segment is encoded twice for non-S3 services.
-    let canonical_path = path.split('/').map(|seg| uri_encode(&uri_encode(seg, false), false)).collect::<Vec<_>>().join("/");
+    // All services but S3 want each segment encoded once more than it is sent.
+    let canonical_path = uri_encode(path, true);
     let signed_headers = headers.keys().cloned().collect::<Vec<_>>().join(";");
     let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
     let canonical = format!("{method}\n{canonical_path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
@@ -162,6 +170,16 @@ fn converse_block(b: &Value) -> Option<Value> {
     }
 }
 
+/// The name the rules for Claude and the table of limits go by. An ARN ends in the
+/// model's own name, but that of an application inference profile (or of throughput
+/// that was bought) in an id: then the preset's name says it, if the owner has called it
+/// "Claude Sonnet 4.5", say.
+pub(crate) fn known_as(rt: &ResolvedModelRuntime) -> std::borrow::Cow<'_, str> {
+    let id = rt.backend == "bedrock" && rt.model.contains("arn:") && rt.model.rsplit('/').next().is_some_and(|last| !last.contains('.'));
+    let preset = rt.preset_name.trim().to_lowercase();
+    if id && preset.contains("claude") && !rt.model.contains("claude") { preset.replace([' ', '_'], "-").into() } else { rt.model.as_str().into() }
+}
+
 pub fn build_body(runtime: &ResolvedModelRuntime, system_prompt: &str, messages: &[Value], tools: &[Value]) -> Value {
     let msgs: Vec<Value> = convert_messages_to_anthropic(messages)
         .into_iter()
@@ -181,14 +199,15 @@ pub fn build_body(runtime: &ResolvedModelRuntime, system_prompt: &str, messages:
     }
     let mut fields = json!({});
     let mut sampling = true;
-    if runtime.model.contains("claude") {
+    let name = known_as(runtime);
+    if name.contains("claude") {
         let effort = runtime.reasoning_effort.as_deref().map(str::to_lowercase);
-        let (thinking, level) = claude_thinking(&runtime.model, effort.as_deref(), &crate::model_limits::refused(runtime), max_tokens);
+        let (thinking, level) = claude_thinking(&name, effort.as_deref(), &crate::model_limits::refused(runtime), max_tokens);
         let budget = thinking.as_ref().and_then(|t| t.get("budget_tokens")).and_then(Value::as_u64).unwrap_or(0) as u32;
         if budget > 0 {
             max_tokens = max_tokens.max(budget + 4_096);
         }
-        sampling = thinking.is_none() && !crate::providers::no_sampling(&runtime.model);
+        sampling = thinking.is_none() && !crate::providers::no_sampling(&name);
         if let Some(t) = thinking {
             fields["thinking"] = t;
         }
@@ -274,6 +293,17 @@ pub fn decode_frame(buf: &mut Vec<u8>) -> Result<Option<Frame>, String> {
     Ok(Some(Frame { headers, payload: frame[end..total - 4].to_vec() }))
 }
 
+/// Where a request for `model` goes. An ARN has a slash in it, sent as `%2F`.
+fn converse_url(base: &str, model: &str) -> String {
+    format!("{base}/model/{}/converse-stream", urlencoding::encode(model))
+}
+
+/// Host and path of an address, as they are sent.
+fn host_and_path(url: &str) -> (&str, &str) {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split_at(rest.find('/').unwrap_or(rest.len()))
+}
+
 pub async fn stream(
     http: &reqwest::Client,
     runtime: &ResolvedModelRuntime,
@@ -291,19 +321,26 @@ pub async fn stream(
     } else {
         format!("https://{host}")
     };
-    let path = format!("/model/{model}/converse-stream");
-    let url = format!("{base}/model/{}/converse-stream", urlencoding::encode(model));
+    let url = converse_url(&base, model);
     let body = serde_json::to_vec(&build_body(runtime, system_prompt, messages, tools)).unwrap_or_default();
 
     let mut req = http.post(&url).header("content-type", "application/json").header("accept", "application/vnd.amazon.eventstream");
     if !runtime.api_key.is_empty() {
         req = req.bearer_auth(&runtime.api_key);
     } else {
-        let creds = credentials(runtime.profile.as_deref()).ok_or_else(|| {
-            ProviderError::new(ErrorKind::NoApiKey, "No AWS credentials: set a Bedrock API key, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or ~/.aws/credentials.")
+        let named = runtime.profile.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        let creds = credentials(named).ok_or_else(|| {
+            let why = match named {
+                Some(name) => say!(
+                    "The AWS profile \"{name}\" has no access key in ~/.aws/credentials. Enter another one in Settings → Providers → AWS Bedrock, or leave the field empty to use the keys of this computer's environment.",
+                    "Hồ sơ AWS \"{name}\" không có khóa truy cập trong ~/.aws/credentials. Hãy nhập hồ sơ khác trong Cài đặt → Nhà cung cấp → AWS Bedrock, hoặc để trống ô đó để dùng khóa trong biến môi trường của máy."
+                ),
+                None => "No AWS credentials: set a Bedrock API key, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or ~/.aws/credentials.".into(),
+            };
+            ProviderError::new(ErrorKind::NoApiKey, why)
         })?;
-        let sign_host = base.split("://").nth(1).unwrap_or(&host).split('/').next().unwrap_or(&host).to_string();
-        for (k, v) in sign("POST", &sign_host, &path, &BTreeMap::new(), &body, &region, "bedrock", &creds, chrono::Utc::now()) {
+        let (sign_host, path) = host_and_path(&url);
+        for (k, v) in sign("POST", sign_host, path, &BTreeMap::new(), &body, &region, "bedrock", &creds, chrono::Utc::now()) {
             req = req.header(k, v);
         }
     }
@@ -429,6 +466,48 @@ mod tests {
         assert_eq!(hex(&k), "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9");
     }
 
+    /// What AWS works out from a request as it arrived (computed apart, by the
+    /// rules of botocore's signer).
+    #[test]
+    fn the_path_is_signed_as_it_is_sent() {
+        let creds = Credentials { access_key: "AKIDEXAMPLE".into(), secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(), session_token: None };
+        let now = chrono::DateTime::parse_from_rfc3339("2015-08-30T12:36:00Z").unwrap().with_timezone(&chrono::Utc);
+        for (model, sent, signature) in [
+            // As it was before ARNs worked.
+            ("anthropic.claude-sonnet-4-5-20250929-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1%3A0", "9d5ce01636558bcdceb6b50a8368a18b223f17748e33e99d8a54284bb27ce6dc"),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+                "arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fabc123",
+                "95651b82dd0eb6bcdce84e3f8800db2f5e455c28ac785aaa48d68abf4feb1200",
+            ),
+        ] {
+            let url = converse_url("https://bedrock-runtime.us-east-1.amazonaws.com", model);
+            let (host, path) = host_and_path(&url);
+            assert_eq!((host, path), ("bedrock-runtime.us-east-1.amazonaws.com", format!("/model/{sent}/converse-stream").as_str()));
+            assert_eq!(reqwest::Url::parse(&url).unwrap().path(), path, "that is what goes out");
+            let h = sign("POST", host, path, &BTreeMap::new(), b"{}", "us-east-1", "bedrock", &creds, now);
+            assert!(h.iter().any(|(k, v)| k == "authorization" && v.ends_with(&format!("Signature={signature}"))), "{model}: {h:?}");
+        }
+        assert_eq!(host_and_path("http://127.0.0.1:4566/aws/model/x"), ("127.0.0.1:4566", "/aws/model/x"));
+    }
+
+    #[test]
+    fn a_profile_from_settings_goes_before_the_environment() {
+        let file = std::env::temp_dir().join(format!("punibot-aws-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&file, "[default]\naws_access_key_id = AKIDDEFAULT\naws_secret_access_key = d\n\n[work]\naws_access_key_id = AKIDWORK\naws_secret_access_key = w\n").unwrap();
+        let env = |vars: &'static [(&'static str, &'static str)]| move |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        let keys = &[("AWS_ACCESS_KEY_ID", "AKIDENV"), ("AWS_SECRET_ACCESS_KEY", "e"), ("AWS_SESSION_TOKEN", "t"), ("AWS_PROFILE", "work")];
+        let found = |named: Option<&str>, vars: &'static [(&'static str, &'static str)]| find_credentials(named, &file, env(vars)).map(|c| (c.access_key, c.session_token));
+        let want = |key: &str, token: Option<&str>| Some((key.to_string(), token.map(str::to_string)));
+        assert_eq!(found(Some("work"), keys), want("AKIDWORK", None), "neither the keys nor the token of the environment");
+        assert_eq!(found(Some("nobody"), keys), None, "another account is not taken in its place");
+        // Nothing named: the environment first, then the profile it names, then the default one.
+        assert_eq!(found(None, keys), want("AKIDENV", Some("t")));
+        assert_eq!(found(None, &[("AWS_PROFILE", "work")]), want("AKIDWORK", None));
+        assert_eq!(found(None, &[]), want("AKIDDEFAULT", None));
+        let _ = std::fs::remove_file(&file);
+    }
+
     #[test]
     fn event_stream_frames_decode() {
         fn frame(event: &str, payload: &str) -> Vec<u8> {
@@ -477,5 +556,37 @@ mod tests {
         assert_eq!(b["messages"][1]["content"][0]["toolUse"]["input"]["a"], 1);
         assert_eq!(b["messages"][2]["content"][0]["toolResult"]["toolUseId"], "t1");
         assert_eq!(b["toolConfig"]["tools"][0]["toolSpec"]["name"], "f");
+    }
+
+    #[test]
+    fn a_claude_behind_an_id_is_known_by_its_preset() {
+        let rt = |preset: &str, model: &str, effort: Option<&str>| {
+            let mut c = crate::config::Config::default();
+            let p = crate::config::ModelPresetConfig { model: model.into(), provider: "bedrock".into(), reasoning_effort: effort.map(Into::into), ..Default::default() };
+            c.agents.defaults.model_presets.insert(preset.into(), p);
+            crate::config::resolve_model_runtime(&c, Some(preset))
+        };
+        let limits = |rt: &ResolvedModelRuntime| (rt.context_window_tokens, rt.max_tokens);
+        let levels = crate::providers::effort_levels;
+        let id = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34ef56";
+        // The ARN has the name itself, whatever the preset is called.
+        for arn in ["arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0", "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0"] {
+            let r = rt("work", arn, Some("medium"));
+            assert_eq!((build_body(&r, "", &[], &[])["additionalModelRequestFields"]["thinking"]["budget_tokens"].as_u64(), limits(&r)), (Some(8_192), (200_000, 64_000)), "{arn}");
+        }
+        // It has only an id.
+        let r = rt("Claude Sonnet 4.5", id, Some("medium"));
+        assert_eq!((build_body(&r, "", &[], &[])["additionalModelRequestFields"]["thinking"]["budget_tokens"].as_u64(), limits(&r)), (Some(8_192), (200_000, 64_000)));
+        assert_eq!(r.model, id, "what is sent stays the ARN");
+        let r = rt("claude-opus-4-7", id, None);
+        let b = build_body(&r, "", &[], &[]);
+        assert_eq!((b["additionalModelRequestFields"]["thinking"]["type"].as_str(), b["inferenceConfig"].get("temperature"), limits(&r).0), (Some("adaptive"), None, 1_000_000));
+        assert_eq!(levels(&r), crate::effort::LEVELS);
+        // Nobody says what it is, or it is another model: as ever.
+        for (preset, model) in [("work", id), ("instead of claude", "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-pro-v1:0"), ("instead of claude", "amazon.nova-pro-v1:0")] {
+            let r = rt(preset, model, Some("medium"));
+            assert!(build_body(&r, "", &[], &[]).get("additionalModelRequestFields").is_none() && levels(&r).is_empty(), "{preset} {model}");
+        }
+        assert_eq!(limits(&rt("work", id, None)), (128_000, 16_384));
     }
 }

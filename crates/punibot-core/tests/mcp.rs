@@ -114,6 +114,7 @@ fn fake_stdio_server() {
                         json!({ "name": "add", "inputSchema": { "type": "object" } }),
                         json!({ "name": "got_ping", "inputSchema": { "type": "object" } }),
                         json!({ "name": "got_cancelled", "inputSchema": { "type": "object" } }),
+                        json!({ "name": "args", "inputSchema": { "type": "object" } }),
                     ];
                     if extra {
                         tools.push(json!({ "name": "extra", "inputSchema": { "type": "object" } }));
@@ -140,6 +141,7 @@ fn fake_stdio_server() {
                 }
                 "got_ping" => text(&got_ping_reply.to_string()),
                 "got_cancelled" => text(&got_cancelled.to_string()),
+                "args" => text(&json!(std::env::args().skip_while(|a| a != "--").skip(1).collect::<Vec<_>>()).to_string()),
                 "extra" => text("extra!"),
                 _ => json!({ "content": [], "isError": true }),
             },
@@ -212,6 +214,50 @@ async fn stdio_server_end_to_end() {
     // toolTimeout = 1 s.
     let slow = call(&mgr, "mcp_fake_slow", json!({})).await.unwrap_err();
     assert!(slow.contains("timed out after 1s"), "{slow}");
+}
+
+/// A server started by a batch file hears its arguments as they were written:
+/// through cmd.exe, without it where the file can be read, and as npx from the
+/// PATH, though the folder it starts in has an `npx.cmd` too. Only a variable that
+/// is set for it has always been put in.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_file_hands_on_every_argument() {
+    const OWN: &str = "C:\\Của tôi & bạn";
+    let (bin, repo) = (home().join("các máy chủ"), home().join("dự án"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("npx.cmd"), "@echo x> \"%~dp0owned.txt\"\r\n").unwrap();
+    std::fs::write(bin.join("cli.js"), "").unwrap();
+    let start = format!("@\"{}\" fake_stdio_server --exact --nocapture --quiet --test-threads=1 --", std::env::current_exe().unwrap().display());
+    std::fs::write(bin.join("npx.cmd"), format!("@rem the server\r\n{start} %*\r\n")).unwrap();
+    std::fs::write(bin.join("shim.cmd"), format!("{start} \"%~dp0\\cli.js\" %*\r\n")).unwrap();
+    let args = ["-y", "https://x.test/mcp?a=1&b=2", "hai từ", "{\"a\": \"b & c\"}", "\\\"", "%PUNI_NOT_SET% 100% a%20b", "%own%\\Tài liệu", "a^b|c<d>e", "C:\\cuối cùng\\", "x,y;z=1", "!a! (b)", ""];
+    let mut lines = args.to_vec();
+    lines.push("một\nhai");
+    let place = |file: &str| bin.join(file).to_string_lossy().into_owned();
+    let script = place("cli.js");
+    let put_in = |args: &[&str]| args.iter().map(|a| a.replace("%own%", OWN)).collect::<Vec<String>>();
+    let env = json!({ "PUNIBOT_FAKE_MCP": "1", "OWN": OWN });
+    let on_path = json!({ "PUNIBOT_FAKE_MCP": "1", "OWN": OWN, "PATH": format!("{};C:\\Windows\\System32", bin.display()) });
+    let cfg = config(json!({
+        "batch": { "command": place("npx.cmd"), "args": args, "env": env, "cwd": repo },
+        "npx": { "command": "npx", "args": args, "env": on_path, "cwd": repo },
+        "shim": { "command": place("shim.cmd"), "args": lines, "env": env, "cwd": repo },
+        "two_lines": { "command": place("npx.cmd"), "args": lines, "env": env, "cwd": repo },
+    }));
+    let mgr = Arc::new(McpRuntimeManager::new());
+    mgr.sync_from_config(&reqwest::Client::new(), &cfg).await;
+    for (name, want) in [("batch", put_in(&args)), ("npx", put_in(&args)), ("shim", [vec![script], put_in(&lines)].concat())] {
+        let (st, err) = status(&mgr, name).await;
+        assert_eq!(st, ServerStatus::Connected, "{name}: {err:?}");
+        let heard: Vec<String> = serde_json::from_str(&call(&mgr, &format!("mcp_{name}_args"), json!({})).await.unwrap()).unwrap();
+        assert_eq!(heard, want, "{name}");
+    }
+    assert!(!repo.join("owned.txt").exists());
+    // A line break would end the line for cmd.exe: refused, in words that say why.
+    let (st, err) = status(&mgr, "two_lines").await;
+    assert!(st == ServerStatus::Failed && err.as_ref().is_some_and(|e| e.contains("npx.cmd") && !e.contains("invalid")), "{err:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -593,6 +639,52 @@ async fn a_call_over_http_has_the_time_its_tool_was_given() {
 // ---------------------------------------------------------------------------
 // Legacy HTTP+SSE
 
+/// Another proxy: the server that goes through it is connected anew, the others stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_proxy_is_taken_up() {
+    home();
+    // Two proxies and a server. (The proxies answer in place of the server behind
+    // them.) Each counts the connections that begin there.
+    let mut places = Vec::new();
+    for _ in 0..3 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let begun = Arc::new(AtomicU32::new(0));
+        places.push((base, begun.clone()));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let begun = begun.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_req(&mut sock).await else { return };
+                    let msg: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    if msg["method"] == "initialize" {
+                        begun.fetch_add(1, Ordering::SeqCst);
+                    }
+                    match mcp_answer(&msg).filter(|_| msg.get("id").is_some()) {
+                        Some(result) => respond(&mut sock, 200, &[("Content-Type", "application/json".into())], &rpc_result(&msg["id"], result)).await,
+                        None => respond(&mut sock, 202, &[], "").await,
+                    }
+                });
+            }
+        });
+    }
+    let mut cfg = config(json!({
+        "far": { "url": "http://mcp.invalid/mcp", "useProxy": true },
+        "near": { "url": format!("{}/mcp", places[2].0) },
+    }));
+    let mgr = Arc::new(McpRuntimeManager::new());
+    for (proxy, want) in [(0, [1, 0, 1]), (0, [1, 0, 1]), (1, [1, 1, 1])] {
+        cfg.network.proxy = Some(places[proxy].0.clone());
+        mgr.sync_from_config(&reqwest::Client::new(), &cfg).await;
+        for name in ["far", "near"] {
+            let said = call(&mgr, &format!("mcp_{name}_echo"), json!({ "text": name })).await;
+            assert_eq!(said.as_deref(), Ok(name), "{proxy}");
+        }
+        let begun: Vec<u32> = places.iter().map(|(_, n)| n.load(Ordering::SeqCst)).collect();
+        assert_eq!(begun, want);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_sse_transport() {
     home();
@@ -694,7 +786,7 @@ fn agent_plugin_enable_marker_and_components() {
     punibot_core::plugins::set_enabled(&ws, "notes", true).unwrap();
     let servers = punibot_core::plugins::mcp_servers(&ws);
     let (plugin, srv) = &servers["notes"];
-    assert_eq!(plugin, "notes");
+    assert_eq!(plugin.name, "notes");
     assert!(srv["args"][0].as_str().unwrap().ends_with("server.js"));
     assert!(!srv["args"][0].as_str().unwrap().contains("${PLUGIN_ROOT}"));
     assert_eq!(srv["env"]["MODE"], "x");
@@ -710,6 +802,50 @@ fn agent_plugin_enable_marker_and_components() {
     std::fs::write(root.join("server.js"), "// new file").unwrap();
     assert!(punibot_core::plugins::mcp_servers(&ws).is_empty());
     assert!(!punibot_core::plugins::discover(&ws)[0].enabled);
+}
+
+/// A plugin's server that keeps a log and a database in its own folder is started
+/// again after it has ended. With a changed script it is not.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_that_writes_into_its_folder_is_started_again() {
+    let ws = home().join("diary-ws");
+    let root = ws.join("plugins").join("diary");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("plugin.json"), json!({ "$schema": punibot_core::plugins::PLUGIN_SCHEMA, "name": "diary" }).to_string()).unwrap();
+    let server = json!({ "type": "stdio", "command": "./run.cmd", "env": { "PUNIBOT_FAKE_MCP": "1" } });
+    std::fs::write(root.join("mcp.json"), json!({ "$schema": punibot_core::plugins::MCP_SCHEMA, "mcpServers": { "main": server } }).to_string()).unwrap();
+    let start = format!("@\"{}\" fake_stdio_server --exact --nocapture --quiet --test-threads=1", std::env::current_exe().unwrap().display());
+    let script = format!("@echo started>> server.log\r\n@echo row>> data.db\r\n{start}\r\n");
+    std::fs::write(root.join("run.cmd"), &script).unwrap();
+    punibot_core::plugins::set_enabled(&ws, "diary", true).unwrap();
+    let mut cfg = config(json!({}));
+    cfg.agents.defaults.workspace = ws.to_string_lossy().to_string();
+    let mgr = Arc::new(McpRuntimeManager::new());
+    mgr.sync_from_config(&reqwest::Client::new(), &cfg).await;
+    let (st, err) = status(&mgr, "diary").await;
+    assert_eq!(st, ServerStatus::Connected, "{err:?}");
+    let log = || std::fs::read_to_string(root.join("server.log")).unwrap().split_whitespace().map(String::from).collect::<Vec<_>>();
+    for starts in [2, 3] {
+        call(&mgr, "mcp_diary_crash", json!({})).await.unwrap_err();
+        assert_eq!(call(&mgr, "mcp_diary_echo", json!({ "text": "again" })).await.unwrap(), "again");
+        assert_eq!((log().len(), root.join("data.db").is_file()), (starts, true));
+    }
+    // The settings are saved, Settings -> Plugins is opened, PUNI starts anew: it is still on.
+    mgr.sync_from_config(&reqwest::Client::new(), &cfg).await;
+    assert_eq!(call(&mgr, "mcp_diary_echo", json!({ "text": "still on" })).await.unwrap(), "still on");
+    assert!(punibot_core::plugins::discover(&ws)[0].enabled && punibot_core::plugins::mcp_servers(&ws).contains_key("diary"));
+
+    call(&mgr, "mcp_diary_crash", json!({})).await.unwrap_err();
+    std::fs::write(root.join("run.cmd"), script.replace("started", "changed")).unwrap();
+    let refused = call(&mgr, "mcp_diary_echo", json!({ "text": "again" })).await.unwrap_err();
+    assert!(refused.contains("diary") && log() == ["started"; 3], "{refused} {:?}", log());
+    assert!(mgr.snapshot().await[0].changed);
+    // Put back as it was approved, it runs again.
+    std::fs::write(root.join("run.cmd"), &script).unwrap();
+    mgr.reconnect("diary").await;
+    let (st, err) = status(&mgr, "diary").await;
+    assert_eq!(st, ServerStatus::Connected, "{err:?}");
 }
 
 // ---------------------------------------------------------------------------

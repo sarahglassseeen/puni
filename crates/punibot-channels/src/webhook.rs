@@ -166,6 +166,18 @@ pub async fn bind(host: &str, port: u16) -> Result<TcpListener, String> {
     TcpListener::bind((host, port)).await.map_err(|e| format!("Cannot listen on {host}:{port}: {e}"))
 }
 
+/// The same for a channel that starts: while it cannot be done this goes on for three
+/// seconds, since the listener that was there before may just be closing.
+pub async fn bind_again(host: &str, port: u16) -> Result<TcpListener, String> {
+    for _ in 0..12 {
+        if let Ok(listener) = bind(host, port).await {
+            return Ok(listener);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    bind(host, port).await
+}
+
 /// Accept connections until `shutdown` resolves; one task per connection.
 pub async fn serve<H, F>(listener: TcpListener, max_body: usize, handler: H, shutdown: impl Future<Output = ()>)
 where
@@ -201,6 +213,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use punibot_core::channels::{async_trait, register_driver, Channel, ChannelContext, ChannelFactory, ChannelState, Outbound, SendError, Stop};
+    use punibot_core::config::Config;
+    use serde_json::json;
+    use std::sync::Arc;
 
     async fn parse(raw: &[u8], max: usize) -> Result<Request, u16> {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
@@ -254,5 +270,84 @@ mod tests {
         task.await.unwrap();
         // The port is free again.
         assert!(bind("127.0.0.1", port).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_port_that_is_taken_is_tried_again() {
+        let old = bind("127.0.0.1", 0).await.unwrap();
+        let port = old.local_addr().unwrap().port();
+        assert!(bind("127.0.0.1", port).await.is_err());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(old);
+        });
+        let from = tokio::time::Instant::now();
+        let new = bind_again("127.0.0.1", port).await.unwrap();
+        assert!(from.elapsed() >= Duration::from_secs(1));
+        // Another program's stays taken, and that is said.
+        let e = bind_again("127.0.0.1", port).await.unwrap_err();
+        assert!(e.starts_with(&format!("Cannot listen on 127.0.0.1:{port}: ")), "{e}");
+        assert!(from.elapsed() < Duration::from_secs(8));
+        drop(new);
+    }
+
+    /// Listens as Teams and Linear do, in a task of its own, but tries once.
+    struct Hook(ChannelContext);
+
+    #[async_trait]
+    impl Channel for Hook {
+        async fn run(self: Arc<Self>, mut stop: Stop) -> Result<(), String> {
+            let listener = bind("127.0.0.1", self.0.int("port", 0) as u16).await?;
+            let mut s2 = stop.clone();
+            tokio::spawn(serve(listener, 1024, |req: Request| async move { Response::text(200, &req.path) }, async move { s2.wait().await }));
+            self.0.set_connected(None);
+            stop.wait().await;
+            Ok(())
+        }
+        async fn send(&self, _msg: &Outbound) -> Result<(), SendError> {
+            Ok(())
+        }
+    }
+
+    struct Hooks;
+
+    #[async_trait]
+    impl ChannelFactory for Hooks {
+        fn name(&self) -> &'static str {
+            "hook"
+        }
+        fn create(&self, ctx: ChannelContext) -> Result<Arc<dyn Channel>, String> {
+            Ok(Arc::new(Hook(ctx)))
+        }
+        async fn verify(&self, _ctx: &ChannelContext) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    /// A changed setting is saved while the channel listens. (One worker stands for
+    /// "the other one is busy": there every save left the channel dead.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_saved_channel_finds_its_port_free() {
+        register_driver(Arc::new(Hooks));
+        let root = std::env::temp_dir().join(format!("puni-hook-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = punibot_core::state::AppState::new(Config::default(), punibot_core::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        for n in 0..10 {
+            let mut cfg = Config::default();
+            cfg.channels.insert("hook".into(), json!({ "enabled": true, "port": port, "n": n }));
+            let st = state.clone();
+            tokio::spawn(async move { st.channels.sync_channel(&st, &cfg, "hook").await }).await.unwrap();
+            let mut now = state.channels.status("hook").await;
+            for _ in 0..400 {
+                if now.state != ChannelState::Starting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                now = state.channels.status("hook").await;
+            }
+            assert_eq!((now.state, now.error), (ChannelState::Running, None), "save {n}");
+        }
+        state.channels.stop_all().await;
     }
 }

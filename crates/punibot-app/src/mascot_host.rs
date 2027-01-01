@@ -12,7 +12,6 @@
 //! events and its end wake the app, and so does a restart that is due, so all
 //! this also happens while the window is hidden in the tray.
 
-use crate::i18n::Lang;
 use crate::prefs::{PetFailure, Prefs};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -216,7 +215,14 @@ impl ChildProcess {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        // (One that hangs in the graphics driver may take long to go: not on the
+        // window's time.)
+        for _ in 0..25 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         #[cfg(windows)]
         if let Some(h) = self.job.take() {
             unsafe {
@@ -405,7 +411,7 @@ impl MascotHost {
                 prefs.mascot_click_through = click_through;
                 prefs.mascot_desktop_pos = desktop_pos;
                 // Avoid echoing the child's own pref update right back to it
-                let lang_str = if prefs.language == Lang::En { "en" } else { "vi" };
+                let lang_str = prefs.language.base();
                 self.last_sync = Some(LastSync {
                     lang: lang_str,
                     scale_q: (prefs.mascot_scale * 1000.0).round() as i32,
@@ -613,7 +619,7 @@ impl MascotHost {
             }
         }
 
-        let lang_str = if prefs.language == Lang::En { "en" } else { "vi" };
+        let lang_str = prefs.language.base();
         let sig = LastSync {
             lang: lang_str,
             scale_q: (prefs.mascot_scale * 1000.0).round() as i32,

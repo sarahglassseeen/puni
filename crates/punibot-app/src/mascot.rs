@@ -141,21 +141,14 @@ impl Mascot {
         }
     }
 
-    fn phrases(t: &Tr) -> &'static MascotPhrases {
-        // Infer active language from translated label cleanly.
-        if t.mascot == "Mascot" {
-            &MascotPhrases::EN
-        } else {
-            &MascotPhrases::VI
-        }
+    /// Her lines where only the texts are at hand. (No word of theirs tells the
+    /// language: a pack may translate every one. Core is told it in each frame.)
+    fn phrases(_: &Tr) -> &'static MascotPhrases {
+        if punibot_core::island::ui_vi() { &MascotPhrases::VI } else { &MascotPhrases::EN }
     }
 
     fn phrases_for_lang(lang: &Lang) -> &'static MascotPhrases {
-        if *lang == Lang::En {
-            &MascotPhrases::EN
-        } else {
-            &MascotPhrases::VI
-        }
+        if lang.is_vi() { &MascotPhrases::VI } else { &MascotPhrases::EN }
     }
 
     pub fn stop_pet(&mut self) {
@@ -413,7 +406,7 @@ impl Mascot {
             }
             ui.menu_button(t.mascot_outfit, |ui| {
                 for o in Outfit::ALL {
-                    if ui.selectable_label(outfit == o, o.label(prefs.language != Lang::En)).clicked() {
+                    if ui.selectable_label(outfit == o, o.label(prefs.language.is_vi())).clicked() {
                         prefs.mascot_outfit = o.id().into();
                         out.prefs_changed = true;
                         ia.core.trigger_wave(phrases);
@@ -626,7 +619,7 @@ pub fn outfit_picker(ui: &mut egui::Ui, t: &Tr, prefs: &mut Prefs) -> bool {
             ui.painter().text(
                 Pos2::new(rect.center().x, rect.bottom() - 17.0),
                 egui::Align2::CENTER_CENTER,
-                o.label(prefs.language != Lang::En),
+                o.label(prefs.language.is_vi()),
                 FontId::proportional(12.5),
                 if on { p.fg } else { p.body },
             );
@@ -742,4 +735,18 @@ fn draw_in_app_particles(core: &MascotCore, painter: &egui::Painter, rect: Rect)
 #[allow(dead_code)]
 fn _unused_duration_marker() -> Duration {
     Duration::from_millis(16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn she_speaks_the_language_a_pack_is_based_on() {
+        let says = |lang: Lang| Mascot::phrases_for_lang(&lang).say_hello;
+        assert_ne!(MascotPhrases::VI.say_hello, MascotPhrases::EN.say_hello);
+        assert_eq!((says(Lang::Vi), says(Lang::En)), (MascotPhrases::VI.say_hello, MascotPhrases::EN.say_hello));
+        // (There is no such file: a pack that says nothing is based on English.)
+        assert_eq!(says(Lang::Custom("no-such-pack".into())), MascotPhrases::EN.say_hello);
+    }
 }

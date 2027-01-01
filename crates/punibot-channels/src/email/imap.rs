@@ -10,6 +10,8 @@ pub enum Error {
     Net(String),
     /// The server refused the credentials: retrying will not help.
     Auth(String),
+    /// It refused the login for another reason, or does not say why.
+    Refused(String),
     /// The server answered NO/BAD to a command.
     Server(String),
 }
@@ -18,7 +20,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Net(e) | Error::Server(e) => f.write_str(e),
-            Error::Auth(e) => write!(f, "IMAP login failed: {e}"),
+            Error::Auth(e) | Error::Refused(e) => write!(f, "IMAP login failed: {e}"),
         }
     }
 }
@@ -58,7 +60,8 @@ pub enum Arg<'a> {
     Str(&'a str),
 }
 
-const MAX_LITERAL: usize = 64 << 20;
+/// No mail is read whole that is larger than this.
+pub const MAX_LITERAL: usize = 64 << 20;
 
 /// `{n}` (or `{n+}`) at the end of a line: (position of `{`, n).
 pub fn literal_len(s: &str) -> Option<(usize, usize)> {
@@ -127,6 +130,13 @@ pub struct Opened {
     pub uidnext: Option<u32>,
 }
 
+/// `4 FETCH (UID 12 RFC822.SIZE 4827)` → 4827.
+fn size_in(line: &str) -> Option<u64> {
+    let up = line.to_ascii_uppercase();
+    let (_, value) = up.split_once("RFC822.SIZE ")?;
+    value.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
 /// `STATUS "INBOX" (UIDNEXT 4392)` → 4392.
 fn status_uidnext(line: &str) -> Option<u32> {
     let up = line.to_ascii_uppercase();
@@ -144,6 +154,22 @@ fn resp_code(lines: &[Line], code: &str) -> Option<String> {
         let rest = &l.text[i + pat.len()..];
         Some(rest[..rest.find(']')?].trim().to_string())
     })
+}
+
+/// What the server's answer to a login means that it refused. Wrong credentials
+/// end the channel, so they have to be named: a login is refused as well when too
+/// many programs read the mailbox, or have asked too often, and that passes.
+fn refusal(text: &str) -> Error {
+    let says = |words: &str| regex::Regex::new(&format!("(?i){words}")).is_ok_and(|re| re.is_match(text));
+    if says(r"\[(?:unavailable|inuse|limit)\]|temporar|\bconnections\b") {
+        return Error::Server(format!("IMAP login: {text}"));
+    }
+    // (Exchange: "User is authenticated but not connected".)
+    let credentials = says(r"password|credential|authenticat(?:ion|e\b)");
+    if credentials && !says(r"\btoo many\b|\blimit|\brate\b|\blater\b|\bbusy\b|\bexceed|try again") {
+        return Error::Auth(text.to_string());
+    }
+    Error::Refused(text.to_string())
 }
 
 pub struct Imap {
@@ -274,7 +300,10 @@ impl Imap {
             }
             let tag = self.next_tag();
             self.c.write(format!("{tag} AUTHENTICATE PLAIN\r\n").as_bytes()).await?;
-            self.wait_continue(&tag).await.map_err(|e| Error::Auth(e.to_string()))?;
+            self.wait_continue(&tag).await.map_err(|e| match e {
+                Error::Server(text) => refusal(&text),
+                e => e,
+            })?;
             let token = base64::engine::general_purpose::STANDARD.encode(format!("\0{user}\0{pass}"));
             self.c.write(format!("{token}\r\n").as_bytes()).await?;
             self.read_reply(&tag).await?
@@ -286,11 +315,7 @@ impl Imap {
             self.capability().await?;
             return Ok(());
         }
-        let up = r.text.to_ascii_uppercase();
-        if ["[UNAVAILABLE]", "[INUSE]", "[LIMIT]", "TRY AGAIN", "TEMPORAR"].iter().any(|m| up.contains(m)) {
-            return Err(Error::Server(format!("IMAP login: {}", r.text)));
-        }
-        Err(Error::Auth(if r.text.is_empty() { r.status } else { r.text }))
+        Err(refusal(if r.text.is_empty() { &r.status } else { &r.text }))
     }
 
     /// SELECT (or EXAMINE, read-only).
@@ -330,6 +355,12 @@ impl Imap {
             return Ok(None);
         }
         Ok(fetched_body(&r.lines, uid))
+    }
+
+    /// How many bytes a message has, where the server tells.
+    pub async fn uid_size(&mut self, uid: &str) -> Result<Option<u64>, Error> {
+        let r = self.cmd(&[Arg::Atom("UID FETCH"), Arg::Atom(uid), Arg::Atom("(RFC822.SIZE)")]).await?;
+        Ok(r.lines.iter().find_map(|l| size_in(&l.text)))
     }
 
     /// Add a flag by UID; servers that refuse UID STORE get a sequence STORE.
@@ -386,6 +417,40 @@ mod tests {
         assert!(!needs_literal("secret pw"));
     }
 
+    /// What servers really say.
+    #[test]
+    fn only_named_credentials_count_as_wrong() {
+        for text in [
+            "[AUTHENTICATIONFAILED] Invalid credentials (Failure)",
+            "[AUTHENTICATIONFAILED] Authentication failed.",
+            "[ALERT] Application-specific password required: https://support.google.com/accounts/answer/185833 (Failure)",
+            "[AUTHENTICATIONFAILED] Application password is REQUIRED. Generate one in the settings",
+            "LOGIN Login error or password error",
+            "AUTHENTICATE failed.",
+        ] {
+            assert_eq!(refusal(text), Error::Auth(text.into()));
+        }
+        for text in [
+            "[ALERT] Too many simultaneous connections. (Failure)",
+            "[ALERT] Maximum number of connections from user+IP exceeded",
+            "[UNAVAILABLE] Temporary authentication failure.",
+            "[LIMIT] Login refused",
+        ] {
+            assert_eq!(refusal(text), Error::Server(format!("IMAP login: {text}")));
+        }
+        for text in [
+            "LOGIN failed.",
+            "[ALERT] Please log in via your web browser: https://support.google.com/mail/accounts/answer/78754 (Failure)",
+            "[ALERT] Account exceeded command or bandwidth limits. (Failure)",
+            "User is authenticated but not connected.",
+            "Authentication failed: too many login attempts, please try again later",
+            "Login fail. Account is abnormal, password is incorrect, login frequency limited, or system is busy",
+            "NO",
+        ] {
+            assert_eq!(refusal(text), Error::Refused(text.into()));
+        }
+    }
+
     #[test]
     fn mailbox_names_use_modified_utf7() {
         assert_eq!(encode_mailbox("INBOX"), "INBOX");
@@ -408,5 +473,8 @@ mod tests {
         assert_eq!(status_uidnext("STATUS \"INBOX\" (UIDNEXT 4392)"), Some(4392));
         assert_eq!(status_uidnext("STATUS \"uidnext 5 (UIDNEXT 6)\" (UIDNEXT 7)"), Some(7));
         assert_eq!(status_uidnext("STATUS INBOX (MESSAGES 3)"), None);
+        assert_eq!(size_in("4 FETCH (UID 12 RFC822.SIZE 4827)"), Some(4827));
+        assert_eq!(size_in("4 FETCH (rfc822.size 73400320 UID 12)"), Some(73_400_320));
+        assert_eq!(size_in("4 FETCH (UID 12 BODY[] {})"), None);
     }
 }

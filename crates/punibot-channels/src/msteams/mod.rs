@@ -641,7 +641,7 @@ impl Teams {
 #[async_trait]
 impl Channel for Teams {
     async fn run(self: Arc<Self>, mut stop: Stop) -> Result<(), String> {
-        let listener = webhook::bind(&self.cfg.host, self.cfg.port).await?;
+        let listener = webhook::bind_again(&self.cfg.host, self.cfg.port).await?;
         if !self.cfg.validate_auth {
             eprintln!("msteams: inbound auth validation is OFF; anyone who knows the URL can post as any user");
         }
@@ -679,9 +679,9 @@ impl Channel for Teams {
     async fn send(&self, msg: &Outbound) -> Result<(), SendError> {
         let r = self.route(&msg.target)?;
         let mut body = msg.text.trim().to_string();
-        for p in &msg.media {
-            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            body.push_str(&format!("\n\n[File not sent: Teams attachments are not supported yet ({name})]"));
+        let left_out: Vec<_> = msg.media.iter().map(|p| (p.as_path(), "PUNI cannot send files to Teams".to_string())).collect();
+        if body.is_empty() && msg.buttons.is_empty() && !left_out.is_empty() {
+            return Err(SendError::without_files(&left_out, false));
         }
         if !msg.buttons.is_empty() {
             let rows: Vec<String> = msg.buttons.iter().map(|row| row.iter().map(|b| format!("[{b}]")).collect::<Vec<_>>().join(" ")).collect();
@@ -696,7 +696,7 @@ impl Channel for Teams {
             self.post_activity(&r, reply_to, &activity).await?;
         }
         self.touch(&msg.target.chat_id);
-        Ok(())
+        if left_out.is_empty() { Ok(()) } else { Err(SendError::without_files(&left_out, true)) }
     }
 
     async fn turn_started(&self, target: &Target) {

@@ -62,7 +62,7 @@ pub(crate) fn mock_caldav_connection(
 
 #[test]
 fn caldav_connection_test_accepts_parse_errors_but_requires_read_access() {
-    let invalid = "BEGIN:VEVENT\nUID:bad\nDTSTART;TZID=Unsupported/Zone:20261112T100000\nEND:VEVENT";
+    let invalid = "BEGIN:VEVENT\nUID:bad\nDTSTART:20261112T250000\nEND:VEVENT";
     let start = (chrono::Utc::now() + chrono::Duration::minutes(30)).format("%Y%m%dT%H%M%SZ");
     let mixed = format!("{invalid}\nBEGIN:VEVENT\nUID:good\nDTSTART:{start}\nEND:VEVENT");
     for provider in [Provider::DingTalk, Provider::Feishu, Provider::ICloud, Provider::Custom] {
@@ -91,7 +91,7 @@ fn discovery_keeps_root_events_and_follows_calendar_home_for_every_caldav_provid
 
 #[test]
 fn malformed_single_event_keeps_other_valid_events(){
-    let ics="BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART;TZID=Unsupported/Zone:20261112T100000\nEND:VEVENT\nBEGIN:VEVENT\nUID:good\nDTSTART:20261112T020000Z\nSUMMARY:有效面试\nEND:VEVENT\nEND:VCALENDAR";
+    let ics="BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART:20261112T250000\nEND:VEVENT\nBEGIN:VEVENT\nUID:good\nDTSTART:20261112T020000Z\nSUMMARY:有效面试\nEND:VEVENT\nEND:VCALENDAR";
     let events=events_from_ics(ics,"2026-11-01T00:00:00Z".parse().unwrap(),"2026-12-01T00:00:00Z".parse().unwrap()).unwrap();
     assert_eq!(events.len(),1);assert_eq!(events[0].uid,"good");
 }
@@ -114,7 +114,7 @@ fn partial_collection_failure_is_visible_for_every_caldav_provider(){
 
 #[test]
 fn import_report_explains_invalid_outside_cancelled_and_non_event_records(){
-    let ics="BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART;TZID=Unsupported/Zone:20261112T100000\nEND:VEVENT\nBEGIN:VEVENT\nUID:past\nDTSTART:20000101T000000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:cancelled\nDTSTART:20261112T000000Z\nSTATUS:CANCELLED\nEND:VEVENT\nBEGIN:VTODO\nUID:task\nSUMMARY:不是日程\nEND:VTODO\nBEGIN:VEVENT\nUID:good\nDTSTART:20261112T020000Z\nEND:VEVENT\nEND:VCALENDAR";
+    let ics="BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART:20261112T250000\nEND:VEVENT\nBEGIN:VEVENT\nUID:past\nDTSTART:20000101T000000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:cancelled\nDTSTART:20261112T000000Z\nSTATUS:CANCELLED\nEND:VEVENT\nBEGIN:VTODO\nUID:task\nSUMMARY:不是日程\nEND:VTODO\nBEGIN:VEVENT\nUID:good\nDTSTART:20261112T020000Z\nEND:VEVENT\nEND:VCALENDAR";
     let parsed=inspect_ics(ics,"2026-11-01T00:00:00Z".parse().unwrap(),"2026-12-01T00:00:00Z".parse().unwrap()).unwrap();
     assert_eq!(parsed.events.len(),1);assert_eq!(parsed.report.received,4);
     assert_eq!((parsed.report.invalid,parsed.report.outside,parsed.report.cancelled,parsed.report.unsupported),(1,1,1,1));
@@ -142,7 +142,7 @@ fn mixed_caldav_response_preserves_readable_events_and_reports_resource_errors()
     let listener=TcpListener::bind("127.0.0.1:0").unwrap();let base=format!("http://{}/",listener.local_addr().unwrap());
     let worker=std::thread::spawn(move||{
         let (mut socket,_)=listener.accept().unwrap();let _=read_request(&mut socket);
-        let xml="<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:response><d:href>/good.ics</d:href><c:calendar-data>BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:good\nDTSTART:20261112T020000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:bad\nDTSTART;TZID=Unsupported/Zone:20261112T100000\nEND:VEVENT\nEND:VCALENDAR</c:calendar-data></d:response><d:response><d:href>/private.ics</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response></d:multistatus>";
+        let xml="<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:response><d:href>/good.ics</d:href><c:calendar-data>BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:good\nDTSTART:20261112T020000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:bad\nDTSTART:20261112T250000\nEND:VEVENT\nEND:VCALENDAR</c:calendar-data></d:response><d:response><d:href>/private.ics</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response></d:multistatus>";
         write!(socket,"HTTP/1.1 207 Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",xml.len()).unwrap();
     });
     let config=Config{provider:Provider::DingTalk,username:"mock".into(),href:None,server:Some(base.clone())};

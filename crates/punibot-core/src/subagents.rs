@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{watch, Notify, RwLock};
 
 use crate::agent::{InputOrigin, TurnInput};
@@ -67,8 +67,12 @@ pub struct Task {
     pub tool_events: Vec<Value>,
     pub usage: Option<Value>,
     pub thread_events: Vec<Value>,
-    /// Files it changed, until the main agent's checks have taken them over.
-    pub edited: Vec<PathBuf>,
+    /// Files it changed, until the main agent's checks have taken them over, and
+    /// when the work on each began: a file that says it is older tells nothing.
+    pub edited: Vec<(PathBuf, SystemTime)>,
+    /// It has changed files the main agent does not know of yet, other than texts
+    /// for people ([`SubagentManager::changed_files`]).
+    untold: bool,
     /// A `spawn` call is waiting for the report.
     waited_for: bool,
     cancel: watch::Sender<bool>,
@@ -124,8 +128,19 @@ impl Task {
         }
     }
 
+    /// It has changed this file.
+    fn changed(&mut self, p: PathBuf) {
+        // (A README takes nothing away from a test run that was begun before.)
+        self.untold |= !crate::coding::claims::for_people(&p);
+        let since = SystemTime::UNIX_EPOCH + Duration::from_secs_f64(self.created_at.max(0.0));
+        match self.edited.iter_mut().find(|(e, _)| *e == p) {
+            Some(e) => e.1 = since,
+            None => self.edited.push((p, since)),
+        }
+    }
+
     fn left_behind(&self) -> String {
-        let files: Vec<String> = self.edited.iter().take(30).map(|p| crate::workspaces::clean_win_path(p)).collect();
+        let files: Vec<String> = self.edited.iter().take(30).map(|(p, _)| crate::workspaces::clean_win_path(p)).collect();
         let changed = if files.is_empty() { String::new() } else { format!("\nFiles it had changed by then: {}", files.join(", ")) };
         let more = if self.iteration > 1 { format!("\nIts conversation is kept: spawn with resume \"{}\" and the task \"go on\" lets it continue where it was.", self.brief.task_id) } else { String::new() };
         format!("{changed}{more}")
@@ -287,6 +302,7 @@ impl SubagentManager {
                 usage: None,
                 thread_events: Vec::new(),
                 edited: Vec::new(),
+                untold: false,
                 waited_for: false,
                 cancel: cancel_tx,
             });
@@ -411,10 +427,7 @@ impl SubagentManager {
                 show = true;
             }
             for p in event.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|e| e.get("path").and_then(Value::as_str)) {
-                let p = PathBuf::from(p);
-                if !t.edited.contains(&p) {
-                    t.edited.push(p);
-                }
+                t.changed(PathBuf::from(p));
             }
             if keep {
                 t.thread_events.push(event.clone());
@@ -428,10 +441,32 @@ impl SubagentManager {
         }
     }
 
-    /// Files helpers of this chat have changed since the last call.
-    pub async fn take_edits(&self, session_key: &str) -> Vec<PathBuf> {
+    /// Files a command of a helper has changed (`sed -i`, a formatter), in the
+    /// chat's folder or not: the main agent's checks look at them as at those the
+    /// helper's file tools have changed. (Not at thousands of them one by one: a
+    /// check covers the project they are in.)
+    pub(crate) async fn touched(&self, task_id: &str, files: &[PathBuf]) {
+        const MOST: usize = 200;
+        if let Some(t) = self.tasks.write().await.get_mut(task_id) {
+            files.iter().take(MOST).for_each(|p| t.changed(p.clone()));
+        }
+    }
+
+    /// Files helpers of this chat have changed since the last call ([`Task::edited`]).
+    pub async fn take_edits(&self, session_key: &str) -> Vec<(PathBuf, SystemTime)> {
         // Half-done work is not checked: it is taken over with the report.
         self.tasks.write().await.values_mut().filter(|t| t.brief.session_key == session_key && !t.live()).flat_map(|t| std::mem::take(&mut t.edited)).collect()
+    }
+
+    /// Whether helpers of this chat have changed files since this was asked last:
+    /// the one a report is about, or any that is done. A check of the main agent
+    /// that was begun before has not seen them.
+    pub async fn changed_files(&self, session_key: &str, report: Option<&str>) -> bool {
+        let mut any = false;
+        for t in self.tasks.write().await.values_mut().filter(|t| t.brief.session_key == session_key && !t.live() && report.is_none_or(|r| r.contains(&t.brief.task_id))) {
+            any |= std::mem::take(&mut t.untold);
+        }
+        any
     }
 
     async fn show(&self, state: &AppState, task_id: &str) {
@@ -445,7 +480,8 @@ impl SubagentManager {
     /// changes files: they come back with its report.
     pub async fn leave_edits(&self, session_key: &str, files: Vec<PathBuf>) {
         if let Some(t) = self.tasks.write().await.values_mut().find(|t| t.brief.session_key == session_key && t.live() && !t.brief.agent.read_only) {
-            t.edited.extend(files);
+            // (Whatever time they have, they are older than the turn that takes them over.)
+            t.edited.extend(files.into_iter().map(|f| (f, SystemTime::UNIX_EPOCH)));
         }
     }
 
@@ -597,16 +633,77 @@ mod tests {
             usage: None,
             thread_events: Vec::new(),
             edited: Vec::new(),
+            untold: false,
             waited_for: false,
             cancel: watch::channel(false).0,
         }
+    }
+
+    #[tokio::test]
+    async fn files_a_helper_changed_are_news_once_with_its_report() {
+        let m = SubagentManager::new();
+        m.tasks.write().await.insert("sub-1".into(), Task { untold: true, ..task("running", 3) });
+        // Nobody knows of them before it is done, nor by the report of another one.
+        assert!(!m.changed_files("websocket:c", None).await);
+        m.tasks.write().await.get_mut("sub-1").unwrap().state = "done".into();
+        assert!(!m.changed_files("websocket:c", Some("[general agent \"tidy\", 3 steps, 2 s, id sub-2]")).await);
+        assert!(!m.changed_files("websocket:other", None).await);
+        let report = m.tasks.read().await["sub-1"].report();
+        assert!(m.changed_files("websocket:c", Some(&report)).await);
+        assert!(!m.changed_files("websocket:c", Some(&report)).await && !m.changed_files("websocket:c", None).await);
+    }
+
+    /// A README or a changelog is no reason to run a check again that was begun
+    /// before; the main agent's checks hear of the file all the same.
+    #[tokio::test]
+    async fn a_text_for_people_makes_no_check_old() {
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        for (files, news) in [(vec!["C:\\p\\README.md", "C:\\p\\CHANGELOG"], false), (vec!["C:\\p\\b.rs"], true), (vec!["C:\\p\\b.rs", "C:\\p\\README.md"], true), (vec!["C:\\p\\requirements.txt"], true)] {
+            let m = SubagentManager::new();
+            m.tasks.write().await.insert("sub-1".into(), task("done", 3));
+            for f in &files {
+                m.event(&state, "sub-1", &json!({ "event": "file_edit", "edits": [{ "path": f }] }), false).await;
+            }
+            assert_eq!(m.changed_files("websocket:c", None).await, news, "{files:?}");
+            assert_eq!(m.take_edits("websocket:c").await.len(), files.len());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// What a command of a helper has changed counts as the work of its file tools
+    /// does, once each, in the chat's folder or not.
+    #[tokio::test]
+    async fn files_a_helpers_command_changed_are_told_too() {
+        let m = SubagentManager::new();
+        m.tasks.write().await.insert("sub-1".into(), task("running", 3));
+        let p = |f: &str| PathBuf::from(f);
+        let began = SystemTime::now() - Duration::from_secs(1);
+        m.touched("sub-1", &[p(r"C:\p\src\b.rs"), p(r"C:\other\c.rs")]).await;
+        m.touched("sub-1", &[p(r"C:\p\src\b.rs")]).await;
+        m.touched("sub-1", &[]).await;
+        let mut tasks = m.tasks.write().await;
+        let t = tasks.get_mut("sub-1").unwrap();
+        assert!(t.report().contains(r"changed by then: C:\p\src\b.rs, C:\other\c.rs"), "{}", t.report());
+        t.state = "done".into();
+        drop(tasks);
+        assert!(m.changed_files("websocket:c", None).await);
+        // (With the time from which on the time of such a file is to be believed.)
+        let (files, since): (Vec<PathBuf>, Vec<SystemTime>) = m.take_edits("websocket:c").await.into_iter().unzip();
+        assert_eq!(files, [p(r"C:\p\src\b.rs"), p(r"C:\other\c.rs")]);
+        assert!(since.iter().all(|t| (began..=SystemTime::now()).contains(t)), "{since:?}");
+        // Nothing has changed: nothing to check. A formatter that went over all of it.
+        m.touched("sub-1", &[]).await;
+        assert!(!m.changed_files("websocket:c", None).await);
+        let all: Vec<PathBuf> = (0..500).map(|i| p(&format!(r"C:\p\f{i}.rs"))).collect();
+        m.touched("sub-1", &all).await;
+        assert_eq!(m.take_edits("websocket:c").await.len(), 200);
     }
 
     #[test]
     fn a_helper_that_broke_off_says_what_it_leaves_behind() {
         let mut t = task("error", 12);
         t.error = Some("the server did not answer".into());
-        t.edited = vec![PathBuf::from(r"\\?\C:\p\a.rs"), PathBuf::from("b.rs")];
+        t.edited = [r"\\?\C:\p\a.rs", "b.rs"].map(|f| (PathBuf::from(f), SystemTime::now())).into();
         let r = t.report();
         assert!(r.contains("It failed: the server did not answer") && r.contains(r"changed by then: C:\p\a.rs, b.rs") && r.contains("resume \"sub-1\""), "{r}");
         // Nothing done yet: nothing to go on from.

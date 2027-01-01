@@ -18,6 +18,8 @@
 use std::borrow::Cow;
 use unicode_normalization::{char::canonical_combining_class, UnicodeNormalization};
 
+use super::text_file;
+
 /// How the text was found, from strict to loose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
@@ -262,7 +264,12 @@ fn find_normalized(hay: &str, old: &str, new: &str, alike: Alike, eol: &str) -> 
 
 // --------------------------------------------------------------- line diff
 
+/// So many lines of one text times those of the other are compared.
+pub const MOST_PAIRS: usize = 4_000_000;
+
 /// `(op, line)`: ' ' in both, '-' only in `a`, '+' only in `b`; removals first.
+/// With more than [`MOST_PAIRS`] between the first and the last change all of that
+/// is taken out and put in.
 pub fn line_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
     let mut pre = 0;
     while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
@@ -274,7 +281,7 @@ pub fn line_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
     }
     let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
     let mut ops: Vec<(char, &str)> = a[..pre].iter().map(|l| (' ', *l)).collect();
-    if am.len() * bm.len() <= 4_000_000 {
+    if am.len() * bm.len() <= MOST_PAIRS {
         let (n, m) = (am.len(), bm.len());
         let mut lcs = vec![0u32; (n + 1) * (m + 1)];
         for i in (0..n).rev() {
@@ -772,6 +779,25 @@ pub fn locate(hay: &str, old: &str, new: &str, all: bool) -> Option<Located> {
     find_hunks(&hay_lines, &e, eol).map(|p| Located { how: How::Hunks, places: vec![p] })
 }
 
+/// [`locate`] for somebody who saw `�` for each broken byte of `hay`: in the text
+/// as it was shown, where lines that differ only in such a byte are alike. What
+/// goes to a place gets the bytes of that place, or those it had in `was`.
+fn locate_shown(was: &str, hay: &str, old: &str, new: &str, all: bool) -> Option<Located> {
+    let broken = text_file::broken_at(hay);
+    if broken.is_empty() || !old.contains('\u{fffd}') && !new.contains('\u{fffd}') {
+        return locate(hay, old, new, all);
+    }
+    let mut found = locate(&text_file::readable(hay.to_string()), old, new, all)?;
+    let real = |at: usize| at + broken.partition_point(|b| *b < at);
+    // (The whole file is looked through for a few places only.)
+    let was = if found.places.len() <= 20 { was } else { "" };
+    for (from, to, text) in found.places.iter_mut().flat_map(|p| p.edits.iter_mut()) {
+        (*from, *to) = (real(*from), real(*to));
+        *text = text_file::restored_at(was, &hay[*from..*to], text);
+    }
+    Some(found)
+}
+
 /// `hay` with the places replaced (they must not overlap).
 pub fn apply(hay: &str, places: &[&Place]) -> String {
     let mut edits: Vec<&(usize, usize, String)> = places.iter().flat_map(|p| p.edits.iter()).collect();
@@ -841,11 +867,18 @@ fn place_near(places: &[Place], line: usize) -> Option<&Place> {
 
 /// Replaces `old` with `new` in `hay`. The error says what to do about it.
 pub fn edit_text(hay: &str, old: &str, new: &str, name: &str, pick: &Pick) -> Result<Edited, String> {
-    let found = locate(hay, old, new, pick.all).or_else(|| {
+    edit_staged(hay, hay, old, new, name, pick)
+}
+
+/// [`edit_text`] where other edits of the same call have changed `hay` already: a row
+/// that one of them took out, and this one puts in, stands only in `was`, the file as it
+/// was shown.
+pub fn edit_staged(was: &str, hay: &str, old: &str, new: &str, name: &str, pick: &Pick) -> Result<Edited, String> {
+    let found = locate_shown(was, hay, old, new, pick.all).or_else(|| {
         let (o, n) = strip_line_numbers(old, new)?;
-        locate(hay, &o, &n, pick.all)
+        locate_shown(was, hay, &o, &n, pick.all)
     });
-    let Some(mut found) = found else { return Err(explain_miss(hay, old, new, name)) };
+    let Some(mut found) = found else { return Err(explain_miss(&text_file::readable(hay.to_string()), old, new, name)) };
     if new.is_empty() {
         take_breaks(hay, &mut found.places, pick.all);
     }

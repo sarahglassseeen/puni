@@ -215,6 +215,10 @@ fn change(model: &str, base: &str, quiet: bool, f: impl FnOnce(&mut Entry)) {
     let text = with_store(|m| {
         let e = m.entry(key(model, base)).or_default();
         let before = e.clone();
+        // What has had its day goes first: a new limit sets the time for both,
+        // and an old one beside it would count again. (What was refused weeks
+        // ago is sent again, and may be refused again.)
+        *e = std::mem::take(e).fresh(now());
         f(e);
         e.local = local_server(base);
         if *e == before || quiet {
@@ -300,8 +304,6 @@ pub fn learn_refused(rt: &ResolvedModelRuntime, field: &str) -> bool {
         return fresh;
     }
     change(&rt.model, &rt.api_base, false, |e| {
-        // What was refused weeks ago is sent again, and may be refused again.
-        *e = std::mem::take(e).fresh(now());
         fresh = e.refused.insert(field.to_string());
         e.refused_ms = now();
     });
@@ -359,7 +361,7 @@ pub fn apply(rt: &mut ResolvedModelRuntime) {
 /// Sets them again after something was learned.
 pub fn refresh(rt: &mut ResolvedModelRuntime) {
     let e = entry(rt);
-    let table = known(&rt.model);
+    let table = known(&crate::bedrock::known_as(rt));
     let mut window = [e.window, e.listed_window, table.map_or(0, |t| t.0)].into_iter().find(|w| *w > 0).unwrap_or(DEFAULT_WINDOW);
     if rt.backend == "openai_codex" && e.window == 0 {
         // The ChatGPT sign-in allows less than the API does.
@@ -395,7 +397,7 @@ fn auto_output(rt: &ResolvedModelRuntime, most: Option<u32>) -> u32 {
         return 0;
     }
     let thinks_long = matches!(rt.reasoning_effort.as_deref().map(str::to_lowercase).as_deref(), Some("high" | "xhigh" | "max"));
-    let claude = plain(&rt.model).contains("claude");
+    let claude = plain(&crate::bedrock::known_as(rt)).contains("claude");
     let quiet = rt.reasoning_effort.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("none"));
     let want = if crate::providers::is_deepseek_v4(&rt.model) && !quiet {
         // Its thinking counts as output and can take most of 64,000: DeepSeek
@@ -419,7 +421,7 @@ pub fn larger_output(rt: &ResolvedModelRuntime) -> Option<u32> {
     let e = entry(rt);
     // A small guess may be far too low: up to what most servers allow is tried.
     let guess = if e.guess.0 > 0 { e.guess.0.saturating_mul(4).min(64_000).max(e.guess.0) } else { 0 };
-    let most = [guess, e.output, e.listed_output, known(&rt.model).map_or(0, |t| t.1)].into_iter().find(|o| *o > 0).unwrap_or(32_000);
+    let most = [guess, e.output, e.listed_output, known(&crate::bedrock::known_as(rt)).map_or(0, |t| t.1)].into_iter().find(|o| *o > 0).unwrap_or(32_000);
     let next = rt.max_tokens.saturating_mul(4).max(32_000).min(most).min(rt.context_window_tokens / 2);
     (next > rt.max_tokens + rt.max_tokens / 4).then_some(next)
 }
@@ -756,6 +758,28 @@ mod tests {
         let e = Entry { window: 5, output: 6, listed_window: 7, listed_output: 8, listed_ms: 10 * DAY_MS, refused: ["x".to_string()].into(), briefly: [("tools".to_string(), 0)].into(), guess: (9, 0), ..Default::default() };
         let f = e.fresh(15 * DAY_MS);
         assert_eq!((f.window, f.listed_window, f.refused.len(), f.briefly.len(), f.guess), (0, 7, 0, 0, (0, 0)));
+    }
+
+    #[test]
+    fn a_limit_that_had_its_day_does_not_come_back_with_a_new_one() {
+        let base = format!("https://day-{}.example/v1", uuid::Uuid::new_v4().simple());
+        let of = || rt("deepseek-v4-flash", &base, None);
+        let days = |n: i64| change("deepseek-v4-flash", &base, true, |e| e.learned_ms -= n * DAY_MS);
+        assert_eq!(of().context_window_tokens, M);
+        // Both on one day: both count.
+        learn_window(&of(), 90_000);
+        learn_output(&of(), 20_000);
+        assert_eq!((of().context_window_tokens, of().max_tokens), (90_000, 20_000));
+        days(2);
+        assert_eq!((of().context_window_tokens, of().max_tokens), (M, 256_000));
+        // The server names its most output again: nobody has spoken of the window.
+        learn_output(&of(), 65_536);
+        assert_eq!((of().context_window_tokens, of().max_tokens), (M, 65_536));
+        days(2);
+        learn_window(&of(), 900_000);
+        assert_eq!((of().context_window_tokens, of().max_tokens), (900_000, 256_000));
+        // Nor is it written down that way.
+        assert_eq!(with_store(|m| m[&key("deepseek-v4-flash", &base)].output), 0);
     }
 
     #[test]

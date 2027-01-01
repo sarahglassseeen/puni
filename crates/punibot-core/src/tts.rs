@@ -409,16 +409,17 @@ async fn bearer(http: &reqwest::Client, cfg: &TtsConfig, sid: &str, force: bool)
         return Ok(auth.id_token);
     }
     let key = if auth.firebase_api_key.is_empty() { FIREBASE_WEB_KEY } else { auth.firebase_api_key.as_str() };
-    let resp = http
-        .post(token_url(cfg))
-        .query(&[("key", key)])
-        .header("Origin", SITE)
-        .header("Referer", format!("{SITE}/"))
-        .header("User-Agent", BROWSER_UA)
-        .form(&[("grant_type", "refresh_token"), ("refresh_token", auth.refresh_token.as_str())])
-        .send()
-        .await
-        .map_err(|e| Fail::Other(format!("ElevenLabs sign-in: {e}")))?;
+    let resp = send(|| {
+        Ok(http
+            .post(token_url(cfg))
+            .query(&[("key", key)])
+            .header("Origin", SITE)
+            .header("Referer", format!("{SITE}/"))
+            .header("User-Agent", BROWSER_UA)
+            .form(&[("grant_type", "refresh_token"), ("refresh_token", auth.refresh_token.as_str())]))
+    })
+    .await
+    .map_err(Fail::Other)?;
     let status = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -490,6 +491,11 @@ fn session_order() -> Vec<WebAuth> {
     ok.into_iter().chain(spent).chain(refused).collect()
 }
 
+/// A request with a session's token, as elevenlabs.io itself makes it.
+fn as_the_site(req: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuilder {
+    req.bearer_auth(token).header("Origin", SITE).header("Referer", format!("{SITE}/")).header("User-Agent", BROWSER_UA)
+}
+
 /// A failed connection in words. Antivirus programs that look into HTTPS put
 /// their own certificate in front of the server's, which PUNI does not accept.
 fn connect_error(e: &reqwest::Error) -> String {
@@ -502,6 +508,25 @@ fn connect_error(e: &reqwest::Error) -> String {
     format!("ElevenLabs: {chain}")
 }
 
+/// Sends the request `make` builds. While the connection itself fails nothing
+/// was sent yet: that is tried again, twice.
+async fn send<F>(make: F) -> Result<reqwest::Response, String>
+where
+    F: Fn() -> Result<reqwest::RequestBuilder, String>,
+{
+    let mut again = 0;
+    loop {
+        match make()?.send().await {
+            Ok(r) => return Ok(r),
+            Err(e) if e.is_connect() && again < 2 => {
+                again += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(e) => return Err(connect_error(&e)),
+        }
+    }
+}
+
 /// Sends the request `make` builds with the API key, or with one web session
 /// after another until one is not refused for its quota, its sign-in, its
 /// voice library or too many requests at once.
@@ -511,7 +536,7 @@ where
 {
     if !is_web(cfg) {
         let key = cfg.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()).ok_or("No ElevenLabs API key: add one in Settings, Voice.")?;
-        let resp = make()?.header("xi-api-key", key).send().await.map_err(|e| format!("ElevenLabs: {}", error_chain(&e)))?;
+        let resp = send(|| Ok(make()?.header("xi-api-key", key))).await?;
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
             return Ok(resp);
@@ -524,7 +549,6 @@ where
         return Err("Not signed in to ElevenLabs: import eleven_tts.py in Settings, Voice.".into());
     }
     let mut last: Option<String> = None;
-    let mut reconnects = 0;
     for a in order {
         let mut force = false;
         loop {
@@ -537,23 +561,7 @@ where
                 }
                 Err(f) => return Err(f.message()),
             };
-            let resp = make()?
-                .bearer_auth(tok)
-                .header("Origin", SITE)
-                .header("Referer", format!("{SITE}/"))
-                .header("User-Agent", BROWSER_UA)
-                .send()
-                .await;
-            let resp = match resp {
-                Ok(r) => r,
-                // Nothing was sent yet: try the connection again, twice.
-                Err(e) if e.is_connect() && reconnects < 2 => {
-                    reconnects += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    continue;
-                }
-                Err(e) => return Err(connect_error(&e)),
-            };
+            let resp = send(|| Ok(as_the_site(make()?, &tok))).await?;
             let status = resp.status().as_u16();
             if (200..300).contains(&status) {
                 if a.exhausted_until > 0 || a.expired {
@@ -871,15 +879,7 @@ pub async fn usage_all(http: &reqwest::Client, cfg: &TtsConfig) -> Vec<(SessionI
     for a in load_store().sessions {
         let r = async {
             let tok = bearer(http, cfg, &a.id, false).await.map_err(Fail::message)?;
-            let resp = http
-                .get(&url)
-                .bearer_auth(tok)
-                .header("Origin", SITE)
-                .header("Referer", format!("{SITE}/"))
-                .header("User-Agent", BROWSER_UA)
-                .send()
-                .await
-                .map_err(|e| format!("ElevenLabs: {}", error_chain(&e)))?;
+            let resp = send(|| Ok(as_the_site(http.get(&url), &tok))).await?;
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
             if !(200..300).contains(&status) {
@@ -1059,11 +1059,49 @@ fn ends_sentence(s: &str) -> bool {
     s.trim_end().chars().last().is_some_and(|c| is_stop(c) || matches!(c, ':' | ';'))
 }
 
-/// Audio tags (`[laughs]`, `[whispers]` …) removed for display: lowercase
-/// words in square brackets outside code, not links, task boxes or `[1]`.
+/// Words that make a tag for the voice: how something is said, and the sounds
+/// ElevenLabs knows (its guide for v3/v4, and what [`voice_note`] asks for).
+const VOICE_WORDS: &[&str] = &[
+    // sounds of a person
+    "laugh", "laughs", "laughing", "laughter", "giggle", "giggles", "giggling", "chuckle", "chuckles", "chuckling", "sigh", "sighs", "sighing", "whisper", "whispers", "whispering", "whispered",
+    "exhale", "exhales", "exhaling", "inhale", "inhales", "inhaling", "breathes", "breathing", "gasp", "gasps", "gasping", "cry", "cries", "crying", "sob", "sobs", "sobbing", "snorts", "snorting",
+    "wheezes", "wheezing", "gulps", "gulping", "swallows", "swallowing", "coughs", "coughing", "sniffs", "sniffles", "yawns", "yawning", "groans", "groaning", "throat", "cracking",
+    // ways to say something
+    "sing", "sings", "singing", "hum", "hums", "humming", "shout", "shouts", "shouting", "yells", "yelling", "mutters", "muttering", "mumbles", "mumbling", "stutters", "stuttering", "stammers",
+    "pause", "pauses", "hesitates", "hesitating", "interrupting", "overlapping", "jumping", "softly", "gently", "quietly", "loudly", "slowly", "quickly", "rushed", "deadpan", "robotic", "dramatic", "dramatically",
+    // feelings
+    "excited", "excitedly", "curious", "curiously", "happy", "happily", "sad", "sadly", "angry", "angrily", "annoyed", "appalled", "thoughtful", "thoughtfully", "surprised", "sarcastic", "sarcastically",
+    "mischievous", "mischievously", "playful", "playfully", "cheerful", "cheerfully", "delighted", "amazed", "impressed", "awe", "warm", "warmly", "tender", "tenderly", "loving", "lovingly", "reassuring",
+    "sympathetic", "questioning", "professional", "dismissive", "cute", "nervous", "nervously", "alarmed", "panicking", "sheepish", "sheepishly", "shyly", "frustrated", "desperately", "cautiously", "calm", "calmly",
+    "tired", "sleepy", "reflective", "wistful", "hopeful", "relieved", "proudly", "teasing", "teasingly", "sincere",
+    // sounds around them
+    "applause", "clapping", "gunshot", "explosion", "beeping", "woo", "fart",
+];
+
+/// Words that go with those, and make no tag alone.
+const WITH_VOICE_WORDS: &[&str] = &[
+    "a", "an", "and", "the", "in", "into", "of", "with", "to", "then", "up", "but", "very", "slightly", "more", "less", "still", "almost", "hard", "harder", "deep", "deeply", "sharply", "hysterically",
+    "uncontrollably", "stifling", "genuine", "belly", "short", "long", "brief", "low", "high", "steady", "binary", "normally", "starts", "starting", "stops", "stopping", "abruptly", "clears", "clearing",
+    "speaks", "speaking", "voice", "tone", "conversational", "intimate", "narration", "measured", "pace", "faint", "amusement", "wonder", "gentle", "soft", "quiet",
+];
+
+/// Whether the words of `[…]` tell the voice something: `laughs harder`, `warm,
+/// conversational tone`, `strong French accent`. Not `name`, `a, b`, `options`.
+fn is_voice_tag(words: &str) -> bool {
+    let low = words.to_ascii_lowercase();
+    let words: Vec<&str> = low.split([' ', ',', '-']).filter(|w| !w.is_empty()).collect();
+    if let [_, .., "accent"] = words[..] {
+        return words.len() <= 4;
+    }
+    let of_voice = |w: &&str| VOICE_WORDS.contains(w);
+    words.iter().any(of_voice) && words.iter().all(|w| of_voice(w) || WITH_VOICE_WORDS.contains(w))
+}
+
+/// Audio tags (`[laughs]`, `[whispers]` …) removed for display, outside code.
+/// Other words in square brackets are the answer's own (`Dear [name]`, `[a, b]`).
 pub fn strip_audio_tags(text: &str) -> std::borrow::Cow<'_, str> {
     static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let tag = TAG.get_or_init(|| regex::Regex::new(r"\[[a-z][a-z ,'\-]{1,48}\]").unwrap());
+    let tag = TAG.get_or_init(|| regex::Regex::new(r"\[[a-z][A-Za-z ,'\-]{1,48}\]").unwrap());
     if !text.contains('[') || !tag.is_match(text) {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -1095,7 +1133,7 @@ pub fn strip_audio_tags(text: &str) -> std::borrow::Cow<'_, str> {
             let mut last = 0;
             for m in tag.find_iter(part) {
                 let next = part[m.end()..].chars().next();
-                if matches!(next, Some('(') | Some('[') | Some(':')) {
+                if matches!(next, Some('(') | Some('[') | Some(':')) || !is_voice_tag(&part[m.start() + 1..m.end() - 1]) {
                     continue;
                 }
                 out.push_str(&part[last..m.start()]);
@@ -1527,6 +1565,26 @@ mod tests {
         let keep = "See [the docs](http://a.b), [ref][1], - [x] done, [1], [Note] and `[a-z]+`.\n```\nlet v = [a, b];\n#[derive(debug)]\n```";
         assert_eq!(strip_audio_tags(keep), keep);
         assert!(matches!(strip_audio_tags("no tags here"), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn ordinary_words_in_brackets_stay() {
+        for keep in [
+            "Hàm số f liên tục trên đoạn [a, b] và khả vi trên (a, b).",
+            "Dear [name],\nThank you for your order [order number]. Please pay by [date].",
+            "robocopy nguồn đích [options]",
+            "Lấy nums[mid] rồi so với [mid]",
+            "git commit [file] [a voice] [the tone] [very long] [accent] [speak]",
+        ] {
+            assert_eq!(strip_audio_tags(keep), keep);
+        }
+        // What the voice note asks for, and tags from ElevenLabs' own guide.
+        for tag in [
+            "laughs", "giggles", "whispers", "sighs", "excited", "curious", "sings", "laughs harder", "starts laughing", "exhales sharply", "clears throat", "short pause", "sarcastic", "mischievously", "strong French accent",
+            "frustrated sigh", "with genuine belly laugh", "singing quickly", "robotic voice, deadpan", "pause, then normally", "jumping in", "warm, conversational tone, faint amusement",
+        ] {
+            assert_eq!(strip_audio_tags(&format!("Này! [{tag}] Nghe nhé.")), "Này! Nghe nhé.", "{tag}");
+        }
     }
 
     #[test]

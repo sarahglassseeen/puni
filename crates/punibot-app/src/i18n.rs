@@ -44,6 +44,23 @@ impl From<Lang> for String {
     }
 }
 
+impl Lang {
+    /// Vietnamese, or a pack based on it. For everything that knows only the two
+    /// built-in languages: the mascot, the island, what core says.
+    pub fn is_vi(&self) -> bool {
+        match self {
+            Lang::Vi => true,
+            Lang::En => false,
+            Lang::Custom(code) => pack(code).base_vi(),
+        }
+    }
+
+    /// The code of that language.
+    pub fn base(&self) -> &'static str {
+        if self.is_vi() { "vi" } else { "en" }
+    }
+}
+
 /// A language pack loaded from `<data>/lang/<code>.json`.
 pub struct Pack {
     pub name: String,
@@ -212,7 +229,7 @@ tr_table! {
         choose_folder: "Chọn thư mục…", "Choose folder…";
         restricted: "Giới hạn", "Restricted";
         full_access: "Toàn quyền", "Full access";
-        restricted_help: "Giới hạn: agent chỉ đọc/ghi trong thư mục làm việc.", "Restricted: the agent only reads and writes inside the working folder.";
+        restricted_help: "Giới hạn: agent chỉ đọc/ghi trong thư mục làm việc và thư mục tạm. Lệnh được xét theo các đường dẫn ghi trong lệnh, kể cả tệp mà chương trình viết ngay trong lệnh (python -c, node -e) nêu tên; script tự làm gì khi chạy thì PUNI không biết trước.", "Restricted: the agent only reads and writes inside the working folder and the temp folder. Commands are judged by the paths written in them, and by the files that a program inside the command (python -c, node -e) names; what a script does by itself when it runs cannot be known beforehand.";
         model: "Model", "Model";
         default_model: "Mặc định", "Default";
         thinking: "Suy luận", "Thinking";
@@ -283,6 +300,9 @@ tr_table! {
         api_key: "API key", "API key";
         api_base: "API base URL", "API base URL";
         api_base_hint: "Để trống để dùng địa chỉ mặc định", "Leave empty for the default address";
+        api_base_needed: "Địa chỉ của máy chủ, ví dụ https://…/v1", "The server's address, e.g. https://…/v1";
+        address_first: "Nhập địa chỉ trước", "Enter the address first";
+        address_first_key: "Key chỉ được gửi tới địa chỉ bạn nhập. Nếu key là của OpenAI thì địa chỉ là https://api.openai.com/v1 (đến bản 0.7.2, ô trống được hiểu là địa chỉ này).", "The key is only sent to the address you enter. If it comes from OpenAI, the address is https://api.openai.com/v1 (up to 0.7.2 an empty field meant that).";
         configured: "đã cấu hình", "configured";
         not_configured: "chưa cấu hình", "not configured";
         data_folder: "Thư mục dữ liệu", "Data folder";
@@ -342,9 +362,10 @@ tr_table! {
         add_model: "Thêm model", "Add model";
         model_id_hint: "ID model, vd. gpt-5-mini", "Model id, e.g. gpt-5-mini";
         provider_models_help: "Hiện trong ô chọn model của chat. Chỉnh cho hợp từng model: độ dài trả lời, cửa sổ ngữ cảnh, temperature, mức suy luận, ảnh.", "Shown in the chat's model menu. Fit each model: answer length, context window, temperature, thinking, pictures.";
-        provider_no_models: "Chưa có model nào. Gõ tên model hoặc chọn trong danh sách của nhà cung cấp, rồi bấm Thêm model.", "No models yet. Type a model id or pick one from the provider's list, then Add model.";
+        provider_no_models: "Chưa có model nào. Bấm chọn trong danh sách (được nhiều model), hoặc gõ tên model rồi bấm Thêm model.", "No models yet. Pick from the list (as many as you like), or type a model id and press Add model.";
         models_count: "{n} model", "{n} models";
         not_set_up: "Chưa cấu hình", "Not set up";
+        local_first: "Không cần nhập gì nếu {name} chạy trên máy này ở {url}: mở {name}, thêm một model bên dưới rồi bấm Lưu.", "Nothing to enter if {name} runs on this PC at {url}: start {name}, add a model below, then save.";
         model_add_hint: "Thêm model này và dùng ngay", "Add this model and use it";
         model_none_found: "Không tìm thấy model nào", "No model found";
         model_none_yet: "Chưa có model nào. Thêm model trong Cài đặt → Nhà cung cấp.", "No models yet. Add one in Settings → Providers.";
@@ -367,11 +388,16 @@ tr_table! {
         api_format: "Kiểu API", "API format";
         thinking_style: "Kiểu bật suy luận", "Thinking switch";
         search_providers: "Tìm nhà cung cấp…", "Search providers…";
-        custom_endpoint: "endpoint tuỳ chỉnh", "custom endpoint";
-        custom_model_hint: "Nhập địa chỉ (và key nếu cần), rồi thêm model của {name} ở mục Model bên dưới.", "Enter the address (and a key if needed), then add the models of {name} under Models below.";
+        own_apis: "API của bạn (Custom)", "Your own APIs (Custom)";
+        own_apis_help: "Mỗi API có link, key và model riêng, thêm bao nhiêu cũng được. Trong chat bạn chỉ cần chọn model, PUNI tự dùng đúng link và key của model đó.", "Each API has its own address, key and models, and there may be as many as you like. In a chat you only pick the model: PUNI uses the address and key that belong to it.";
+        add_api: "Thêm API", "Add an API";
+        remove_api: "Xoá API này", "Remove this API";
+        api_link: "Link (API base)", "Address (API base)";
+        endpoint_label: "Tên", "Name";
+        api_link_first: "Nhập link của API, ví dụ https://api.example.com/v1", "Enter the address of the API, e.g. https://api.example.com/v1";
+        api_name_taken: "Tên này đã có. Hãy đặt tên khác hoặc để trống.", "That name is taken. Use another one or leave it empty.";
         transcription_only: "chỉ chuyển giọng nói", "transcription only";
-        add_endpoint: "Thêm endpoint OpenAI-compatible", "Add an OpenAI-compatible endpoint";
-        endpoint_name: "Tên (ví dụ my-gateway)", "Name (e.g. my-gateway)";
+        endpoint_name: "Để trống: PUNI tự đặt theo link", "Leave empty: PUNI names it after the address";
         add: "Thêm", "Add";
         mcp: "MCP", "MCP";
         plugins_tab: "Plugin", "Plugins";
@@ -433,7 +459,7 @@ tr_table! {
         import_cursor: "Nhập từ Cursor", "Import from Cursor";
         imported: "Đã nhập {n} máy chủ.", "Imported {n} server(s).";
         no_servers: "Chưa có máy chủ MCP nào.", "No MCP servers yet.";
-        plugins_help: "Plugin nằm trong {path}. Plugin chỉ chạy sau khi bạn bật; nếu file trong plugin thay đổi, nó sẽ tự tắt cho tới khi bạn bật lại.", "Plugins live in {path}. A plugin runs only after you enable it; if its files change, it is turned off until you enable it again.";
+        plugins_help: "Plugin nằm trong {path}. Plugin chỉ chạy sau khi bạn bật; nếu chương trình hoặc phần hướng dẫn trong plugin thay đổi, nó sẽ tự tắt cho tới khi bạn bật lại. Nhật ký và dữ liệu plugin tự ghi thì không tính.", "Plugins live in {path}. A plugin runs only after you enable it; if its programs or instructions change, it is turned off until you enable it again. Logs and data it writes itself do not count.";
         no_plugins: "Chưa có plugin nào.", "No plugins installed.";
         skills: "Skill", "Skills";
         permissions: "Quyền", "Permissions";
@@ -498,8 +524,8 @@ tr_table! {
         coding_approval_smart: "Thông minh", "Smart";
         coding_approval_ask: "Luôn hỏi", "Always";
         coding_approval_help_auto: "Không hỏi, trừ những gì không lấy lại được: git reset --hard, xoá thư mục mã nguồn, sửa cài đặt của PUNI…", "No questions, except for what cannot be undone: git reset --hard, deleting source folders, PUNI's own settings …";
-        coding_approval_help_smart: "Lệnh chỉ xem (git status, ls, cargo check…) và sửa file tự chạy. Lệnh khác, CLI lập trình và công cụ MCP có thay đổi gì đó thì hỏi.", "Commands that only look (git status, ls, cargo check …) and file edits run. Other commands, coding CLIs and MCP tools that change something ask.";
-        coding_approval_help_ask: "Hỏi trước mọi lệnh, mọi lần sửa file, CLI lập trình và công cụ MCP.", "Every command, file edit, coding CLI and MCP tool asks.";
+        coding_approval_help_smart: "Lệnh chỉ xem (git status, ls, cargo check…) và sửa file tự chạy. Lệnh khác, CLI lập trình và công cụ MCP có thay đổi gì đó thì hỏi. Tạo hay sửa tác vụ theo lịch và nhắn sang chat khác cũng hỏi, vì ở đó PUNI tự làm mà không hỏi lại.", "Commands that only look (git status, ls, cargo check …) and file edits run. Other commands, coding CLIs and MCP tools that change something ask. Making or changing a scheduled task and writing to another chat ask, too, since PUNI works there without asking.";
+        coding_approval_help_ask: "Hỏi trước mọi lệnh, mọi lần sửa file, CLI lập trình và công cụ MCP. Tạo hay sửa tác vụ theo lịch và nhắn sang chat khác cũng hỏi, vì ở đó PUNI tự làm mà không hỏi lại.", "Every command, file edit, coding CLI and MCP tool asks. Making or changing a scheduled task and writing to another chat ask, too, since PUNI works there without asking.";
         coding_approval_help: "\"Luôn cho phép\" khi được hỏi chỉ áp dụng cho loại lệnh đó (ví dụ cargo test) trong chat đó. Kênh chat và việc theo lịch không có ai để hỏi: chúng tự chạy, còn việc không lấy lại được thì bị từ chối. Câu hỏi 10 phút không ai trả lời thì coi như không cho phép, và PUNI không hỏi nữa cho tới khi bạn nhắn tiếp.", "\"Always allow\" covers only that kind of command (cargo test, say) in that chat. Channel chats and scheduled work have nobody to ask: they run by themselves, and what cannot be undone is refused there. A question nobody answers for 10 minutes counts as a no, and PUNI asks nothing more until you write again.";
         coding_lsp: "Tool lsp: định nghĩa, tham chiếu, lỗi biên dịch qua rust-analyzer, pyright, typescript-language-server, gopls, clangd (nếu đã cài)", "lsp tool: definitions, references, compiler errors through rust-analyzer, pyright, typescript-language-server, gopls, clangd (when installed)";
         coding_checkpoints: "Lưu bản cũ của file trước khi agent sửa (/rewind để quay lại)", "Keep the old version of files before the agent edits them (/rewind to go back)";
@@ -588,6 +614,7 @@ tr_table! {
         import_help: "Giá trị từ nanobot sẽ ghi đè giá trị cùng tên; config hiện tại được sao lưu trước. Lịch sử chat của nanobot không được nhập.", "Values from nanobot replace the same settings here; the current config is backed up first. nanobot's chat history is not imported.";
         import_run: "Nhập", "Import";
         import_done: "Đã nhập. Bản sao config cũ: {path}", "Imported. Previous config saved as {path}";
+        import_no_address: "Còn thiếu địa chỉ: {names}. nanobot gửi key của chúng tới OpenAI, PUNI thì không gửi đi đâu khi chưa có địa chỉ. Nếu key là của OpenAI, nhập https://api.openai.com/v1 trong Cài đặt → Nhà cung cấp.", "No address yet: {names}. nanobot sends their key to OpenAI; PUNI sends it nowhere without an address. If the key comes from OpenAI, enter https://api.openai.com/v1 in Settings → Providers.";
         background: "Ảnh nền", "Background";
         choose_image: "Chọn ảnh…", "Choose image…";
         background_opacity: "Độ rõ của ảnh nền", "Background visibility";
@@ -605,6 +632,7 @@ tr_table! {
         file_stop: "Dừng", "Stop";
         file_show: "Mở thư mục chứa tệp", "Show in folder";
         file_gone: "(tệp không còn)", "(the file is gone)";
+        file_on: "Trên máy {x}:", "On {x}:";
         voice_conv_end: "Mình nghỉ nhé, cần thì gọi mình!", "I'll rest now, call me when you need me!";
         voice_in_conversation: "Đang nói chuyện: cứ nói, PUNI tự nghe và trả lời (bấm để kết thúc)", "Talking: just speak, PUNI listens and answers (click to end)";
         voice_conversation: "Nói chuyện liên tục: PUNI trả lời xong thì tự nghe tiếp, im lặng 10 giây thì nghỉ", "Keep talking: after each answer PUNI listens again, and rests after 10 seconds of silence";
@@ -805,6 +833,7 @@ pub fn all_tables() -> Vec<(&'static str, &'static [(&'static str, &'static str)
         (crate::rules_page::RulesTr::PREFIX, crate::rules_page::RulesTr::KEYS),
         (crate::remote_page::RemoteTr::PREFIX, crate::remote_page::RemoteTr::KEYS),
         (crate::crew_page::CrewTr::PREFIX, crate::crew_page::CrewTr::KEYS),
+        (crate::settings::SettingsTr::PREFIX, crate::settings::SettingsTr::KEYS),
     ]
 }
 
@@ -834,8 +863,7 @@ mod tests {
 
     #[test]
     fn json_language_pack_overrides_and_falls_back() {
-        let home = std::env::temp_dir().join(format!("punibot-lang-{}", std::process::id()));
-        std::env::set_var("PUNIBOT_HOME", &home);
+        // (In the data folder all these tests share: another one would move theirs.)
         std::fs::create_dir_all(lang_dir()).unwrap();
         std::fs::write(lang_dir().join("fr.json"), r#"{"name": "Français", "base": "en", "strings": {"new_chat": "Nouveau chat"}}"#).unwrap();
         let t = tr(&Lang::Custom("fr".into()));
@@ -847,7 +875,11 @@ mod tests {
         assert_eq!(v["strings"]["new_chat"], "New chat");
         assert_eq!(serde_json::to_string(&Lang::Custom("fr".into())).unwrap(), "\"fr\"");
         assert_eq!(serde_json::from_str::<Lang>("\"en\"").unwrap(), Lang::En);
-        let _ = std::fs::remove_dir_all(home);
+        // What knows two languages only takes the one the pack is based on.
+        std::fs::write(lang_dir().join("nam.json"), r#"{"name": "Giọng Nam", "base": "vi", "strings": {}}"#).unwrap();
+        let base = |code: &str| Lang::from(code.to_string()).base();
+        assert_eq!([base("vi"), base("en"), base("fr"), base("nam"), base("no-such-pack")], ["vi", "en", "en", "vi", "en"]);
+        let _ = std::fs::remove_dir_all(lang_dir());
     }
 
     const EN_SETTINGS: &str = Tr::EN.settings;

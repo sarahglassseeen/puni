@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use punibot_core::channels::text::split_message;
-use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target};
+use punibot_core::channels::{async_trait, too_large, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
@@ -238,12 +238,14 @@ enum WaError {
     Transport { message: String, connect: bool },
     /// The state file cannot be written.
     State(String),
+    /// This file cannot go, however often it is tried.
+    File(String),
 }
 
 impl std::fmt::Display for WaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WaError::Auth(m) | WaError::State(m) => f.write_str(m),
+            WaError::Auth(m) | WaError::State(m) | WaError::File(m) => f.write_str(m),
             WaError::Api(e) => write!(f, "{e}"),
             WaError::Transport { message, .. } => f.write_str(message),
         }
@@ -262,7 +264,7 @@ impl WaError {
     fn into_send_error(self, retry_ambiguous: bool) -> SendError {
         match self {
             WaError::Auth(m) => SendError::fatal(format!("{AUTH_FAILURE_MESSAGE} ({m})")),
-            WaError::State(m) => SendError::fatal(m),
+            WaError::State(m) | WaError::File(m) => SendError::fatal(m),
             WaError::Api(e) => {
                 let retryable = e.retryable() || (e.ambiguous() && retry_ambiguous);
                 SendError {
@@ -295,8 +297,9 @@ struct WaAgent {
     state: Mutex<AgentState>,
     typing: Mutex<Option<JoinHandle<()>>>,
     /// Parts already accepted of a message the manager is retrying, so a
-    /// retry does not resend them: content key → (next part, when).
-    pending: Mutex<HashMap<u64, (usize, Instant)>>,
+    /// retry does not resend them: content key → (next part, when, the files
+    /// before it that could not go, and why).
+    pending: Mutex<HashMap<u64, (usize, Instant, Vec<(PathBuf, String)>)>>,
 }
 
 impl WaAgent {
@@ -651,24 +654,26 @@ impl WaAgent {
     }
 
     async fn send_media(&self, to: &str, path: &Path) -> Result<(), WaError> {
-        let Ok(meta) = std::fs::metadata(path).map(|m| m.is_file().then_some(m.len())) else {
-            eprintln!("whatsapp_agent: skipping missing file {}", path.display());
-            return Ok(());
-        };
-        let Some(size) = meta else {
-            eprintln!("whatsapp_agent: skipping {} (not a file)", path.display());
-            return Ok(());
-        };
+        let meta = std::fs::metadata(path).map_err(|e| WaError::File(format!("cannot be read: {e}")))?;
+        if !meta.is_file() {
+            return Err(WaError::File("it is not a file".into()));
+        }
         let mut mime = protocol::mime_for_path(path);
         if !protocol::ACCEPTED_UPLOAD_MIME.contains(&mime.as_str()) {
             // Formats outside the platform's list can only be documents.
             mime = "application/octet-stream".into();
         }
         let kind = protocol::outbound_kind_for_mime(&mime);
-        let limit = protocol::media_limit_for(kind).min(self.cfg.max_media_bytes);
-        if size > limit {
-            eprintln!("whatsapp_agent: skipping {} ({size} bytes): over the {limit}-byte {} limit", path.display(), kind.as_str());
-            return Ok(());
+        let most = protocol::media_limit_for(kind);
+        let place = match kind {
+            _ if self.cfg.max_media_bytes < most => "the setting of this channel",
+            Kind::Sticker => "WhatsApp (where a .webp picture counts as a sticker)",
+            Kind::Image => "WhatsApp (for a picture)",
+            _ => "WhatsApp",
+        };
+        let limit = most.min(self.cfg.max_media_bytes);
+        if meta.len() > limit {
+            return Err(WaError::File(too_large(limit, place)));
         }
         let data = std::fs::read(path).map_err(|e| WaError::Transport { message: format!("cannot read {}: {e}", path.display()), connect: true })?;
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
@@ -782,7 +787,7 @@ impl Channel for WaAgent {
                     continue;
                 }
                 Err(WaError::Auth(m)) => break Err(format!("{AUTH_FAILURE_MESSAGE} ({m})")),
-                Err(WaError::State(m)) => break Err(m),
+                Err(WaError::State(m) | WaError::File(m)) => break Err(m),
                 Err(WaError::Api(e)) if e.poll_replaced() => {
                     self.ctx.set_reconnecting(&format!("Another poller took over this agent (run one punibot per agent token): {e}"));
                     POLL_REPLACED_SLEEP
@@ -843,17 +848,22 @@ impl Channel for WaAgent {
         parts.extend(msg.media.iter().map(|p| Part::File(p.as_path())));
 
         let key = content_key(msg, &text);
-        let start = {
+        let (start, mut left_out) = {
             let mut pending = self.pending.lock().unwrap();
-            pending.retain(|_, (_, at)| at.elapsed() < PENDING_TTL);
-            pending.get(&key).map(|(n, _)| *n).unwrap_or(0)
+            pending.retain(|_, (_, at, _)| at.elapsed() < PENDING_TTL);
+            pending.get(&key).map(|(n, _, files)| (*n, files.clone())).unwrap_or_default()
         };
         for (i, part) in parts.iter().enumerate().skip(start) {
             if let Err(e) = self.send_part(&to, part).await {
                 let err = e.into_send_error(self.cfg.retry_ambiguous);
+                // The words are there already, and other files still can go.
+                if let (Part::File(p), false) = (part, err.retryable) {
+                    left_out.push((p.to_path_buf(), err.message));
+                    continue;
+                }
                 let mut pending = self.pending.lock().unwrap();
                 if err.retryable {
-                    pending.insert(key, (i, Instant::now()));
+                    pending.insert(key, (i, Instant::now(), left_out));
                 } else {
                     pending.remove(&key);
                 }
@@ -861,7 +871,11 @@ impl Channel for WaAgent {
             }
         }
         self.pending.lock().unwrap().remove(&key);
-        Ok(())
+        if left_out.is_empty() {
+            return Ok(());
+        }
+        let files: Vec<(&Path, String)> = left_out.iter().map(|(p, why)| (p.as_path(), why.clone())).collect();
+        Err(SendError::without_files(&files, files.len() < parts.len()))
     }
 
     async fn turn_finished(&self, _target: &Target) {

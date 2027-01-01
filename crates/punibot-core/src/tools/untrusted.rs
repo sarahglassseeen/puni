@@ -13,8 +13,9 @@
 //! It stands behind the first character, so that neither the exact marker nor a
 //! token a local model server would act on is left anywhere.
 //!
-//! Only for text the model reads: web_fetch, web_search, MCP results and tool
-//! descriptions, messages and mails of other people. NOT for read_file, grep,
+//! Only for text the model reads: web_fetch, web_search, what MCP servers say
+//! (results, errors, all texts about their tools), messages and mails of other
+//! people. Errors that quote a server count as well. NOT for read_file, grep,
 //! rg, git, lsp, code_search and exec: the model copies from those into edits
 //! and needs the exact bytes.
 
@@ -292,7 +293,7 @@ mod tests {
         let safe = defuse(page);
         assert_eq!(safe, "The page says [\\mood: angry, dance] and [\\Wait], then [\\speak](http://x.y) [\\bye].");
         assert_eq!(crate::mood::strip(&safe), (safe.to_string(), vec![]));
-        assert_eq!(crate::mood::strip(page).1.len(), 4, "without it they would act");
+        assert_eq!((crate::mood::strip(page).1.len(), crate::mood::strip("[Speak] x [Wait] [bye]").1.len()), (2, 3), "without it they would act");
     }
 
     #[test]

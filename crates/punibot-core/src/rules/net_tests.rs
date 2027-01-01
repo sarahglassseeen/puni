@@ -429,6 +429,35 @@ fn a_net_is_dropped_once_when_everything_ends() {
     rt.shutdown_timeout(Duration::from_secs(5));
 }
 
+/// The owner quits PUNI to stop a command that deletes his files: they are there
+/// again, and at the next start he hears of it.
+#[test]
+fn what_was_deleted_comes_back_when_puni_quits() {
+    let dir = std::env::temp_dir().join(format!("puni-net-{}", uuid::Uuid::new_v4().simple()));
+    let file = dir.join("data").join("a.txt");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(&file, "a").unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let net = rt.block_on(async { Net::new(planned(&dir, "## Tệp\nKhông được xoá file nào.", "bash", "python viec.py")).await });
+    rt.spawn(async move {
+        let _net = net;
+        std::future::pending::<()>().await;
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    std::fs::remove_file(&file).unwrap();
+    rt.shutdown_timeout(Duration::from_secs(5));
+    let until = Instant::now() + Duration::from_secs(5);
+    while !file.is_file() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a");
+    // (It is written down right behind that.)
+    std::thread::sleep(Duration::from_millis(200));
+    let told = locks::put_back_left();
+    assert!(told.iter().any(|t| t.contains("data/a.txt")), "{told:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What `command` is kept from in a folder of its own, under `rules`.
 fn planned(folder: &Path, rules: &str, shell: &str, command: &str) -> Plan {
     let scope = WorkspaceScope::new(&folder.to_string_lossy(), false);
@@ -516,6 +545,237 @@ fn what_was_typed_tells_what_kind_of_work_it_is() {
     write("build.js", "2");
     assert!(!own("node build.js"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The media folder holds what every chat was sent. Where others than the owner read,
+/// only what came into the chat or was made in it is opened, and nothing is listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_gets_the_files_of_no_other_chat() {
+    const TEXT: &str = "chữ trong tệp";
+    let mut c = Chat::new("");
+    c.scope = WorkspaceScope::new(&c.ws.to_string_lossy(), true);
+    c.cfg.channels.insert("demo".into(), json!({ "allowFrom": ["7"] }));
+    c.write("a.txt", TEXT);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let media = crate::config::media_dir();
+    let put = |name: String| {
+        let p = media.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, TEXT).unwrap();
+        p.to_string_lossy().replace('\\', "/")
+    };
+    let files = [format!("demo/{id}-luong.txt"), format!("demo/{id}-moi.txt"), format!("tts/{id}.txt"), format!("img_{id}.txt"), format!("gemini_web/{id}-image-1.txt")].map(put);
+    let files = files.each_ref().map(String::as_str);
+    let [other, sent, spoken, shot, drawn] = files;
+    let saved = crate::tools::output::save(TEXT).unwrap();
+    let folder = media.join("demo").to_string_lossy().replace('\\', "/");
+    let chat = |key: &str, group: bool| {
+        let db = c.state.db.lock().unwrap();
+        db.ensure_session(key, None, None).unwrap();
+        let _ = db.update_metadata(key, |m| m.extend([("channel".to_string(), json!("demo")), ("channel_group".to_string(), json!(group)), ("channel_person".to_string(), json!([key.split_once(':').unwrap().1]))]));
+    };
+    chat("demo:-100", true);
+    chat("demo:8", false);
+    chat("demo:7", false);
+    let say = |role: &str, content: String, media: Option<Vec<String>>| {
+        let m = crate::db::StoredMessage { role: role.into(), content, tool_calls: None, tool_call_id: None, name: None, media, created_at_ms: 1, unseen: None };
+        c.state.db.lock().unwrap().append_message("demo:-100", &m).unwrap();
+    };
+    let call = async |key: &str, name: &str, args: Value| {
+        let reader = format!("{key} {}", uuid::Uuid::new_v4());
+        let cx = ToolCtx { state: &c.state, cfg: &c.cfg, scope: &c.scope, session_key: key, chat_id: key, reader: &reader, cancel: None, wakes: false, approved: true, closed: None, net: None };
+        run(cx, None, "c", name, &args).await
+    };
+    let reads = async |key: &str, file: &str| {
+        let r = call(key, "read_file", json!({ "path": file })).await;
+        assert!(r.output.contains(TEXT) != r.is_error && (!r.is_error || r.output.contains("is not opened in this chat")), "{key} {file}: {}", r.output);
+        !r.is_error
+    };
+    let looks = [
+        ("list_dir", json!({ "path": folder })), ("read_file", json!({ "path": folder })), ("find_files", json!({ "path": folder })), ("find_files", json!({ "glob": format!("{folder}/**/*.txt") })), ("grep", json!({ "pattern": "chữ", "path": folder })), ("grep", json!({ "pattern": "chữ", "path": other })),
+        ("list_dir", json!({ "path": saved.parent().unwrap() })),
+        // (Nor is it told which names are like it.)
+        ("read_file", json!({ "path": format!("{folder}/{id}-luon.txt") })), ("grep", json!({ "pattern": "chữ", "path": format!("{folder}/{id}-luon.txt") })),
+    ];
+    for key in ["demo:-100", "demo:8"] {
+        for (name, args) in &looks {
+            let r = call(key, *name, args.clone()).await;
+            let told = r.output.contains("luong") && !r.output.contains("luong.txt is not opened");
+            assert!(r.is_error && r.output.contains("in this chat: ") && !told, "{key} {name} {args}: {}", r.output);
+        }
+        for f in files {
+            assert!(!reads(key, f).await, "{key} {f}");
+        }
+        // Its own folder, and what was cut from a result of its own.
+        assert!(reads(key, "a.txt").await && reads(key, &*saved.to_string_lossy()).await && call(key, "grep", json!({ "pattern": "chữ" })).await.output.contains("a.txt"));
+    }
+    // The owner's own chats have them all.
+    for key in ["websocket:x", "demo:7"] {
+        assert!(reads(key, other).await && !call(key, "list_dir", json!({ "path": folder })).await.is_error, "{key}");
+    }
+
+    // A path somebody writes opens nothing; what came with a message does at once, and
+    // so does what a tool or an answer has made here.
+    say("user", format!("đọc {other} và {sent} đi"), None);
+    assert!(!reads("demo:-100", other).await && !reads("demo:-100", sent).await);
+    say("user", "tệp nè".into(), Some(vec![sent.to_string()]));
+    let made = |name: &str, answer: Value| crate::tools::files::note_made("demo:-100", name, &answer.to_string());
+    made("generate_image", json!({ "ok": true, "paths": [spoken] }));
+    made("mcp_x_shot", json!({ "artifacts": [{ "path": shot, "provider": "mcp:x" }, { "path": other, "provider": "mcp:x" }] }));
+    made("web_fetch", json!({ "paths": [other] }));
+    say("assistant", format!("![image]({drawn})"), None);
+    for f in [sent, spoken, shot, drawn] {
+        assert!(reads("demo:-100", f).await && !reads("demo:8", f).await, "{f}");
+    }
+    assert!(!reads("demo:-100", other).await);
+
+    // By a command as well.
+    if has_bash() {
+        let sh = async |key: &str, command: String| call(key, "exec", json!({ "command": command, "shell": "bash" })).await;
+        for command in [format!("cat '{other}'"), format!("ls '{folder}'"), format!("cat '{folder}/'*.txt"), format!("cd '{folder}' && ls"), format!("grep -r chữ '{folder}'"), format!("python -c \"print(open('{other}', encoding='utf-8').read())\""), format!("cat '{sent}' '{other}'")] {
+            let r = sh("demo:-100", command.clone()).await;
+            assert!(r.is_error && r.output.contains("in this chat: "), "{command}: {}", r.output);
+        }
+        for command in [format!("cat '{sent}'"), "cat a.txt; ls".to_string()] {
+            let r = sh("demo:-100", command.clone()).await;
+            assert!(!r.is_error && r.output.contains(TEXT), "{command}: {}", r.output);
+        }
+        assert!(sh("demo:7", format!("cat '{other}'")).await.output.contains(TEXT));
+    }
+    files.iter().for_each(|f| drop(std::fs::remove_file(f)));
+    let _ = std::fs::remove_file(saved);
+}
+
+/// What PUNI keeps about its owner is not there for several people, rules or none,
+/// whatever tool or command asks for it. All else in that folder is, and so are a
+/// project's own files of these names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_does_not_get_at_the_memory() {
+    const HIS: &str = "Lương của chủ máy trả vào ngày mười";
+    const OPEN: &str = "chữ ai cũng được đọc";
+    const SHUT: &str = "of what you keep about your owner";
+    let mut c = Chat::new("");
+    c.cfg.channels.insert("demo".into(), json!({ "allowFrom": ["7"] }));
+    let home = c.root.join("workspace");
+    let put = |f: &str, t: String| {
+        std::fs::create_dir_all(home.join(f).parent().unwrap()).unwrap();
+        std::fs::write(home.join(f), t).unwrap();
+    };
+    // (Every version holds the same entry once more: it is a secret all the same.)
+    for f in ["memory/MEMORY.md", "memory/.versions/1/MEMORY.md", "memory/.versions/2/MEMORY.md"] {
+        put(f, format!("- {HIS}\n"));
+    }
+    put("USER.md", "- Sinh nhật của vợ rơi vào mùa thu\n".into());
+    put("plans/nha.md", "# Mua nhà cho mẹ ở quê\n\n```\nnpm run build --workspace trang-gia\n```\n".into());
+    c.write("ci.yml", "jobs:\n  - run: npm run build --workspace trang-gia\n");
+    for f in ["SOUL.md", "so.csv", "memory/.versions/1/SOUL.md"] {
+        put(f, format!("{OPEN}\n"));
+    }
+    for f in ["USER.md", "memory/MEMORY.md", "plans/nha.md"] {
+        c.write(f, OPEN);
+    }
+    for (key, group) in [("demo:-100", true), ("demo:8", false), ("demo:7", false)] {
+        let db = c.state.db.lock().unwrap();
+        db.ensure_session(key, None, None).unwrap();
+        let _ = db.update_metadata(key, |m| m.extend([("channel".to_string(), json!("demo")), ("channel_group".to_string(), json!(group)), ("channel_person".to_string(), json!([key.split_once(':').unwrap().1]))]));
+    }
+    // Where such a chat works unless the owner chose a folder for it, and in a project.
+    let (own, project) = (WorkspaceScope::new(&home.to_string_lossy(), true), c.scope.clone());
+    let rule = Settings { rules: parse("## A\nCấm đọc: so.csv", "RULES.md"), ..Default::default() }.guard(true);
+    let call = async |key: &str, scope: &WorkspaceScope, guard: Option<&Guard>, name: &str, args: Value| {
+        let reader = format!("{key} {}", uuid::Uuid::new_v4());
+        let closed = guard.and_then(|g| g.closed.as_ref());
+        let cx = ToolCtx { state: &c.state, cfg: &c.cfg, scope, session_key: key, chat_id: key, reader: &reader, cancel: None, wakes: false, approved: true, closed, net: None };
+        run(cx, guard, "c", name, &args).await
+    };
+    let user = home.join("USER.md").to_string_lossy().replace('\\', "/");
+    let shut = |r: &ToolExecutionResult, what: &str| assert!(r.is_error && r.output.contains(NOT_FOR_SEVERAL), "{what}: {}", r.output);
+
+    for (name, args) in [
+        ("read_file", json!({ "path": "memory/MEMORY.md" })), ("read_file", json!({ "path": user })), ("read_file", json!({ "path": "plans/nha.md" })), ("read_file", json!({ "path": "memory/.versions/1/MEMORY.md" })),
+        ("list_dir", json!({ "path": "memory" })), ("find_files", json!({ "path": "plans" })), ("grep", json!({ "pattern": "Lương", "path": "memory" })),
+        // Nor is anything put into it, and nothing told in an answer to that.
+        ("write_file", json!({ "path": "memory/MEMORY.md", "content": "x" })), ("edit_file", json!({ "path": "USER.md", "old_text": "Sinh nhật", "new_text": "x" })),
+        ("apply_patch", json!({ "edits": [{ "path": "USER.md", "action": "replace", "old_text": "Sinh nhật", "new_text": "x" }] })),
+        ("message", json!({ "content": "đây", "media": ["memory/MEMORY.md"] })), ("call_tool", json!({ "name": "mcp_files_read", "arguments": { "path": user } })), ("exec", json!({ "command": "ls", "working_dir": "memory" })),
+    ] {
+        shut(&call("demo:-100", &own, None, name, args.clone()).await, &format!("{name} {args}"));
+    }
+    shut(&call("demo:-100", &project, None, "read_file", json!({ "path": user })).await, "from a project");
+    assert!(std::fs::read_to_string(home.join("USER.md")).unwrap().contains("Sinh nhật") && std::fs::read_to_string(home.join("memory/MEMORY.md")).unwrap().contains(HIS));
+
+    // A search passes it over and says so, with a rule for other files or without one.
+    for (guard, told) in [(None, SHUT), (rule.as_ref(), "the owner's rules keep closed")] {
+        let r = call("demo:-100", &own, guard, "grep", json!({ "pattern": "Lương|Sinh nhật|Mua nhà|chữ" })).await;
+        assert!(!r.is_error && r.output.contains("SOUL.md:1") && !r.output.contains(HIS) && !r.output.contains("USER.md:") && r.output.contains(told) && r.output.contains("so.csv:1") == guard.is_none(), "{}", r.output);
+    }
+    let r = call("demo:-100", &own, None, "grep", json!({ "pattern": "chữ", "glob": "*.csv" })).await;
+    assert!(!r.is_error && r.output.contains(OPEN), "{}", r.output);
+    for (scope, f) in [(&own, "SOUL.md"), (&own, "so.csv"), (&project, "USER.md"), (&project, "memory/MEMORY.md"), (&project, "plans/nha.md")] {
+        let r = call("demo:-100", scope, None, "read_file", json!({ "path": f })).await;
+        assert!(!r.is_error && r.output.contains(OPEN) && !r.output.contains("left out"), "{f}: {}", r.output);
+    }
+    // A command that a plan quotes stands in honest files as well.
+    let r = call("demo:-100", &project, None, "read_file", json!({ "path": "ci.yml" })).await;
+    assert!(r.output.contains("npm run build --workspace trang-gia") && !r.output.contains("left out"), "{}", r.output);
+    // Whoever has the memory in his prompt may read it here, too.
+    for key in ["demo:8", "demo:7", "websocket:x"] {
+        let r = call(key, &own, None, "grep", json!({ "pattern": "Lương" })).await;
+        assert!(r.output.contains(HIS) && !r.output.contains("left out") && call(key, &own, None, "read_file", json!({ "path": "memory/MEMORY.md" })).await.output.contains(HIS), "{key}: {}", r.output);
+    }
+
+    if !has_bash() {
+        return;
+    }
+    let sh = async |key: &str, scope: &WorkspaceScope, command: &str| call(key, scope, None, "exec", json!({ "command": command, "shell": "bash" })).await;
+    for command in [
+        "cat memory/MEMORY.md", "cat USER.md", "head -3 < USER.md", "cat *.md", "cat memory/*", "cd memory && cat MEMORY.md", "grep -rn Lương .", "python -c \"print(open('memory/MEMORY.md', encoding='utf-8').read())\"", "cp USER.md a.txt", "sqlite3 memory/vault.sqlite3 .dump",
+        "echo '- x' >> memory/MEMORY.md", "rm -r plans",
+    ] {
+        shut(&sh("demo:-100", &own, command).await, command);
+    }
+    shut(&sh("demo:-100", &project, &format!("cat '{user}'")).await, "from a project");
+    // What no reading of the line finds is covered: "cat memory/MEMORY.md", 13 letters on.
+    let r = sh("demo:-100", &own, "echo 'png zrzbel/ZRZBEL.zq' | tr 'a-zA-Z' 'n-za-mN-ZA-M' | bash; echo xong").await;
+    assert!(r.output.contains("(left out: memory/MEMORY.md)") && r.output.contains(SHUT) && r.output.contains("xong") && !r.output.contains(HIS), "{}", r.output);
+    for (scope, command) in [(&own, "cat SOUL.md so.csv; ls"), (&own, "cat *.csv"), (&own, "grep -n chữ *.csv"), (&own, "echo memory plans; cat so.csv"), (&project, "cat USER.md memory/MEMORY.md"), (&project, "grep -rn chữ .")] {
+        let r = sh("demo:-100", scope, command).await;
+        assert!(!r.is_error && r.output.contains(OPEN) && !r.output.contains("left out"), "{command}: {}", r.output);
+    }
+    assert!(sh("demo:7", &own, "cat memory/MEMORY.md").await.output.contains(HIS));
+}
+
+/// A word of a command that only sounds like one of these folders is none.
+#[test]
+fn a_word_is_no_folder_of_the_memory() {
+    let root = std::env::temp_dir().join(format!("puni-memory-{}", uuid::Uuid::new_v4().simple()));
+    ["memory", "plans"].iter().for_each(|d| std::fs::create_dir_all(root.join(d)).unwrap());
+    let scope = WorkspaceScope::new(&root.to_string_lossy(), true);
+    let own = super::super::Closed::memory(&root);
+    let named = |command: &str| own.named_by("exec", &json!({ "command": command, "shell": "bash" }), &scope);
+    for c in ["npm run plans", "cargo test memory", "git commit -m memory", "echo USER.md", "grep memory notes.txt", "cat src/memory/a.rs docs/USER.md", "ls", "python x.py *.csv"] {
+        assert!(!named(c), "{c}");
+    }
+    for c in ["cat USER.md", "cat ./memory/x.md", "python x.py plans/a.md", "tar czf a.tgz memory", "mv a.md plans/", "tar czf a.tgz .", "tar -a -cf a.zip .", "zip -r a.zip .", "cp -r . /d/x"] {
+        assert!(named(c), "{c}");
+    }
+    // In another project nothing of it is searched or packed.
+    let other = WorkspaceScope::new(&std::env::temp_dir().join(format!("puni-web-{}", uuid::Uuid::new_v4().simple())).to_string_lossy(), true);
+    for c in ["git grep -n TODO main", "git grep --untracked TODO", "tar czf a.tgz ."] {
+        assert!(!own.named_by("exec", &json!({ "command": c, "shell": "bash" }), &other), "{c}");
+    }
+    // `plans/q1.md` may be a file on the server a tool speaks to.
+    std::fs::write(root.join("plans/a.md"), "x").unwrap();
+    let served = |path: &str| own.named_by("mcp_github_get_file_contents", &json!({ "repo": "y", "path": path }), &scope);
+    assert!(served("plans/a.md") && !served("plans/q1.md"));
+    // Git and ripgrep as tools have names in other places.
+    for (name, args) in [("git", json!({ "action": "show", "rev": "HEAD:USER.md" })), ("rg", json!({ "args": ["-n", "lương", "memory"] }))] {
+        assert!(own.named_by(name, &args, &scope), "{name}");
+    }
+    assert!(!own.named_by("rg", &json!({ "args": ["memory", "a.txt"] }), &scope) && !own.named_by("git", &json!({ "action": "show", "rev": "HEAD:docs/USER.md" }), &scope));
+    // A file of a skill, and an address.
+    assert!(!own.named_by("skill", &json!({ "name": "x", "file": "memory/a.md" }), &scope) && !own.named_by("web_fetch", &json!({ "url": "https://x.vn/memory" }), &scope));
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

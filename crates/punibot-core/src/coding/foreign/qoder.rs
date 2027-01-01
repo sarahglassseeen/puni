@@ -842,6 +842,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The chat went on here, and there the last prompt was edited and sent again. Its
+    /// answer is one row that is written anew while it grows: no second answer.
+    #[tokio::test]
+    async fn an_edited_prompt_comes_with_its_answer_once() {
+        use super::super::{import, sync_chat, ForeignSession};
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+        let db = root.join("main.sqlite");
+        let conn = make_db(&db);
+        const BEGUN: i64 = 1_770_000_000_000;
+        let says = |text: &str| json!({ "parts": [{ "id": "p", "type": "text", "text": text }] });
+        let turn = |n: i64, q: &str| {
+            let (at, id) = (BEGUN + n * 1_000, format!("t{n}"));
+            add_row(&conn, "s1", n * 2, &id, &id, Some("user"), Some(2), says(q), at);
+            add_row(&conn, "s1", n * 2 + 1, &format!("assistant:{id}"), &id, Some("assistant"), Some(2), says(&format!("answer {q}")), at + 1);
+        };
+        turn(1, "A");
+        turn(2, "B");
+        let found = ForeignSession { source: "qoder", path: db.clone(), id: "s1".into(), cwd: String::new(), title: "Edit".into(), turns: 4, modified_ms: 0 };
+        let key = crate::events::local_session_key(&import(&state, &found).await.unwrap().chat_id);
+        let here = crate::db::StoredMessage { role: "user".into(), content: "said here".into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis(), unseen: None };
+        state.db.lock().unwrap().append_message(&key, &here).unwrap();
+        conn.execute("INSERT INTO chat_session_input_replacements VALUES ('s1', 'in1', 't2', 't2', 't2')", []).unwrap();
+        turn(3, "C");
+        assert_eq!(sync_chat(&state, &key).await, Ok(2));
+        let want = ["A", "answer A", "B", "answer B", "said here", "C", "answer C"];
+        assert_eq!(texts(&key), want);
+        conn.execute("UPDATE chat_session_messages SET payload_json = ?1, updated_at = ?2 WHERE message_id = 'assistant:t3'", rusqlite::params![says("answer C and more").to_string(), BEGUN + 9_000]).unwrap();
+        assert_eq!((sync_chat(&state, &key).await, texts(&key).len()), (Ok(0), want.len()));
+        turn(4, "D");
+        assert_eq!(sync_chat(&state, &key).await, Ok(2));
+        assert_eq!(texts(&key)[want.len()..], ["D", "answer D"]);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn listing_reads_the_database_and_skips_cli_copies() {
         let dir = temp_dir("list");

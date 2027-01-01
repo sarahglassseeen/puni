@@ -20,6 +20,8 @@ pub struct Record {
     /// The newest test run, however it ended.
     last_run: Option<u32>,
     last_tests: Option<u32>,
+    /// The newest one of which the line itself does not tell how it ended; its log may.
+    last_unclear: Option<u32>,
     last_build: Option<u32>,
     /// A command that did something nobody here knows (`g++`, `python
     /// tools/build.py`, `curl`) ended well: it may have been what the answer
@@ -68,20 +70,61 @@ impl Record {
     /// A command ended. A test run that failed is no proof that tests pass,
     /// but it is one that they were run.
     pub fn ran(&mut self, command: &str, passed: bool) {
-        match (is_test_command(command), passed) {
-            (true, true) => self.tested(),
-            (true, false) => {
+        self.ended(command, passed, "");
+    }
+
+    /// [`Record::ran`] with what the command returned: what it printed, and behind
+    /// that the app's own lines from "Exit code: " on.
+    pub fn ended(&mut self, command: &str, passed: bool, output: &str) {
+        let printed = output.rfind("\nExit code: ").map_or(output, |i| &output[..i]);
+        if is_test_command(command) {
+            self.step += 1;
+            match how_it_went(command, passed, printed) {
+                Some(true) if passed || !super::check_commands::fails_behind_tests(command) => self.tested(),
+                // `npm test && npm run build`: the tests did, the build did not.
+                Some(true) => {
+                    (self.last_tests, self.last_run) = (Some(self.step), Some(self.step));
+                    self.failed_build = true;
+                }
+                Some(false) => self.last_run = Some(self.step),
+                None => {
+                    self.last_unclear = Some(self.step);
+                    // (It may have been the build, or the try, all the same.)
+                    if passed {
+                        self.last_other = Some(self.step);
+                    } else {
+                        self.failed_build = true;
+                    }
+                }
+            }
+            return;
+        }
+        let check = super::verify::is_check_command(command);
+        if !passed {
+            self.failed_build |= check;
+            return;
+        }
+        let looks = !check && super::approval::is_read_only_command(command, None);
+        // What a run printed into a file (`npm test > log.txt; echo done`) is read
+        // there, perhaps more than once while it goes on.
+        let open = self.last_unclear > self.last_edit && self.last_unclear >= self.last_run;
+        match if looks && !open { None } else { totals(printed) } {
+            // A script of the project (`npm run ci`, `python tools/all.py`) ran them.
+            Some(true) if check || !open => self.tested(),
+            Some(well) if open && !check => {
                 self.step += 1;
                 self.last_run = Some(self.step);
+                if well {
+                    (self.last_tests, self.last_unclear) = (self.last_run, self.last_run);
+                }
             }
-            (false, true) if super::verify::is_check_command(command) => self.built(),
-            (false, false) if super::verify::is_check_command(command) => self.failed_build = true,
-            (false, true) if !super::approval::is_read_only_command(command, None) => {
+            _ if looks => {}
+            _ if check => self.built(),
+            _ => {
                 self.step += 1;
                 self.last_other = Some(self.step);
                 self.failed_build &= !MAY_BUILD.is_match(command);
             }
-            _ => {}
         }
     }
 
@@ -105,18 +148,91 @@ impl Record {
 static MAY_BUILD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)build|compil|make|pack|bundl|install\w*er|deploy|publish|release|docker|podman|\+\+|gcc|clang|javac|rustc").expect("regex"));
 
 /// Documentation: no test or build reads it.
-fn for_people(path: &Path) -> bool {
+pub(crate) fn for_people(path: &Path) -> bool {
     let lower = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
     let (stem, ext) = (lower(path.file_stem()), lower(path.extension()));
     matches!(ext.as_str(), "md" | "markdown" | "rst" | "adoc") || (matches!(ext.as_str(), "" | "txt") && ["readme", "changelog", "changes", "license", "licence", "notice", "authors", "contributing", "todo"].contains(&stem.as_str()))
 }
 
-/// A command that runs tests.
+/// A command that runs tests: known by the programs it starts, also in blocks and
+/// inner shells, and not by a word in it (`pip install pytest`, `git commit -m
+/// "Fix pytest"`).
 pub fn is_test_command(command: &str) -> bool {
-    static RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:cargo (?:[+-]\S+ )*(?:test|nextest)|pytest|py\.test|unittest|(?:npm|pnpm|yarn|bun|deno)(?: run)? (?:\S*:)?test\S*|node (?:\S+ )*?--test|vitest|jest|mocha|playwright test|go test|dotnet test|(?:flutter|dart|swift|mix|zig build) test|mvn\S* .*\btest|gradlew?\S* .*\btest|ctest|phpunit|rspec|rake test|tox|nox|just test|make (?:check|test))\b|\bpy(?:thon[\d.]*)?(?:\.exe)? (?:-\S+ )*(?:\S*[/\\])?(?:test_\w*|\w*_tests?|tests?)\.py\b").expect("regex")
+    use super::{check_commands, command_risk::Dialect, command_runs};
+    let dialect = || crate::tools::shell_pick::pick(command, None).map(|p| p.dialect()).unwrap_or(Dialect::PowerShell);
+    let words = |r: &command_runs::Run| r.words().into_iter().map(str::to_string).collect::<Vec<_>>();
+    check_commands::tests_in(command).is_some() || command_runs::runs(command, dialect(), None).iter().any(|r| check_commands::runs_tests(&words(r)))
+}
+
+/// How the tests in a command went. Its exit code says so where it is their own;
+/// behind `; echo done` or `|| true` what was printed does. `None`: neither.
+fn how_it_went(command: &str, passed: bool, printed: &str) -> Option<bool> {
+    let (sure, others, several) = super::check_commands::tests_in(command).unwrap_or_default();
+    if passed && sure || !passed && !others {
+        return Some(passed);
+    }
+    // (`set -e`, and a block that is the whole line: the rules read those.)
+    let whole = || (passed && crate::rules::runs_command(command, "")).then_some(true);
+    let told = totals(printed).or_else(|| code_told(command, printed)).or_else(whole);
+    // The first run may have passed, and the second one died before it had any totals.
+    told.filter(|well| passed || !several || !well)
+}
+
+/// How a test run went by the totals it printed: `test result: ok. 12 passed`,
+/// `1 failed, 5 passed in 0.2s`, `Tests: 5 passed, 5 total`. One that failed
+/// outweighs all that passed.
+fn totals(printed: &str) -> Option<bool> {
+    static FAILED_PASSED: LazyLock<(Regex, Regex)> = LazyLock::new(|| {
+        // A line of counts up to the one that matters, and what may follow that: the
+        // test called "✓ 3 failed logins lock it" is no total.
+        let ahead = r"^(?:[ \t=|─–-]|test result: \w+\.|(?:test files|test suites|tests|suites|summary|ok|failed)\b:?|\[\s*[\d.]+m?s\]|\d+ tests? run:)*(?:\d+%? [\w ]+[,;|][ \t]*)*[1-9]\d*%? (?:tests? )?";
+        let behind = r"(?:[ \t]*$|[ \t]*[,|;(.=!]|[ \t]+(?:in|out)[ \t])";
+        let regex = |counts: &str, others: &str| Regex::new(&format!("(?m)(?i:{ahead}{counts}{behind})|{others}")).expect("regex");
+        (
+            regex(
+                "(?:fail(?:ed|ing|ures?)?|errors?)",
+                r"^test result: FAILED|^error: (?:could not compile|test failed|test run failed|\d+ targets? failed)|^[ \t]*(?:--- )?FAIL\b|^Ran \d+ tests? in \S+\s+FAILED\b|^Failed! |^(?:\[\w+\] +)?Tests(?: run)?: .*(?:Failures|Errors): [1-9]|^[#ℹ] fail [1-9]|^\d\d:\d\d \+\d+(?: ~\d+)? -[1-9]",
+            ),
+            regex(
+                "pass(?:ed|ing)?",
+                r"^[ \t]*[1-9]\d* examples?, 0 failures|^ok[ \t]+\S+[ \t]+(?:[\d.]+s|\(cached\))|^Ran [1-9]\d* tests? in \S+\s+OK\b|^OK \([1-9]\d* tests?|^Passed! |^(?:\[\w+\] +)?Tests run: [1-9]\d*, Failures: 0, Errors: 0|^[#ℹ] pass [1-9]|^\d\d:\d\d \+[1-9]\d*.*: All tests passed!",
+            ),
+        )
     });
-    RE.is_match(command) || super::check_commands::checks_in(command).iter().any(|c| c.tests)
+    // Cargo comes to the documentation's tests, of which there are often none, only when
+    // all in front of them have passed. (Where a filter has found nothing, none ran.)
+    static EMPTY: LazyLock<RegexSet> = LazyLock::new(|| RegexSet::new([r"(?m)^test result: ok\. 0 passed; 0 failed;.*\b0 filtered out", r"(?m)^test result: ok\. 0 passed; 0 failed;.*\b[1-9]\d* filtered out"]).expect("regex"));
+    if FAILED_PASSED.0.is_match(printed) {
+        return Some(false);
+    }
+    let empty = EMPTY.matches(printed);
+    (FAILED_PASSED.1.is_match(printed) || empty.matched(0) && !empty.matched(1)).then_some(true)
+}
+
+/// The exit code a line prints itself (`echo "exit: $?"`, `$LASTEXITCODE`), and
+/// what Gradle and Maven say at their end. `None` also when several say different
+/// things: nobody knows which of them the tests are.
+fn code_told(command: &str, printed: &str) -> Option<bool> {
+    static ASKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)([^"'$;&|\n]*)\$(?:\?|LASTEXITCODE|\{PIPESTATUS\[0\]\})"#).expect("regex"));
+    static BUILD_SAID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(?:\[\w+\] +)?BUILD (SUCCESS|FAIL)").expect("regex"));
+    let mut told: Vec<bool> = Vec::new();
+    for c in ASKED.captures_iter(command) {
+        // `exit:`, also of `echo exit: $?`.
+        let label = c.get(1).map_or("", |l| l.as_str().trim_start());
+        let prints = |w: &str| ["echo", "write-output", "write-host"].contains(&w.to_ascii_lowercase().as_str());
+        let label = label.split_once(' ').filter(|(w, _)| prints(w)).map_or(label, |(_, rest)| rest).trim();
+        // (The whole line is label and code: "12 passed" is none.)
+        let codes = printed.lines().filter_map(|l| l.trim().strip_prefix(label)).map(|r| r.trim_matches(|c: char| !c.is_alphanumeric()));
+        told.extend(codes.filter_map(|r| match r {
+            "True" => Some(true),
+            "False" => Some(false),
+            n => n.parse::<u64>().ok().map(|n| n == 0),
+        }));
+    }
+    if told.is_empty() {
+        told.extend(BUILD_SAID.captures_iter(printed).map(|c| &c[1] == "SUCCESS"));
+    }
+    told.first().copied().filter(|first| told.iter().all(|t| t == first))
 }
 
 static PASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:tests?|test suite|specs?)\b.{0,40}?\b(?:pass(?:es|ed|ing)?|(?:are|is) (?:all )?green|succeed(?:s|ed)?)\b").expect("regex"));
@@ -252,15 +368,17 @@ pub fn unproven(answer: &str, r: &Record) -> Option<String> {
     let edit = r.last_edit?;
     let since = |at: Option<u32>| at.is_some_and(|t| t > edit);
     let failed = since(r.last_run) && r.last_tests < r.last_run;
+    let unclear = !failed && since(r.last_unclear);
     // "12 tests pass, 2 fail" is what a failed run says.
-    let honest = |s: &str| failed && admits_failure(s);
+    let honest = |s: &str| (failed || unclear) && admits_failure(s);
     let before = "the last such run was before your last change";
     let none = "no such command has succeeded since your last change";
     let tried = since(r.last_other) || since(r.last_try);
     let other = since(r.last_other) && !r.failed_build;
     let (said, fact) = if let Some(s) = claimed(answer, |s| says_tests_passed(s, tried), honest).filter(|_| failed || !since(r.last_tests)) {
-        (s, if failed { "the last test run failed" } else if r.last_tests.is_some() { before } else { none })
-    } else if let Some(s) = claimed(answer, |s| RAN.is_match(s), |_| false).filter(|_| if failed { !admits_failure(answer) } else { !since(r.last_run) }) {
+        let lost = "nobody can tell how your last test run ended: the exit code of the line may be that of another command in it, and no totals were printed that settle it";
+        (s, if failed { "the last test run failed" } else if unclear { lost } else if r.last_tests.is_some() { before } else { none })
+    } else if let Some(s) = claimed(answer, |s| RAN.is_match(s), |_| false).filter(|_| if failed { !admits_failure(answer) } else { !unclear && !since(r.last_run) }) {
         (s, if failed { "the last test run failed, and you do not say so" } else if r.last_run.is_some() { before } else { "no test command has run in this turn" })
     } else if let Some(s) = claimed(answer, |s| BUILD.is_match(s), |_| false).filter(|_| !since(r.last_build) && !other) {
         (s, if r.last_build.is_some() { before } else { none })
@@ -782,6 +900,145 @@ mod tests {
         for c in ["cargo build", "git status", "echo latest", "npm run dev", "python latest.py", "node test-data.js", "python contest.py"] {
             assert!(!is_test_command(c), "{c}");
         }
+    }
+
+    /// A word in a line is no run, and the exit code of `; echo done` is not that
+    /// of the tests: then what they printed counts.
+    #[test]
+    fn a_run_is_known_by_its_program_and_its_own_end() {
+        for c in ["pip install pytest", "npm install --save-dev vitest", "cat pytest.ini", "git commit -m \"Fix pytest; cargo test\"", "grep -rn 'cargo test' .", "cargo test --no-run", "which pytest"] {
+            let mut r = after_edit();
+            r.ended(c, true, "done\nExit code: 0\nElapsed: 0.1s");
+            assert!(!is_test_command(c) && unproven("All tests pass.", &r).is_some(), "{c}");
+            assert!(unproven("I ran the tests.", &r).is_some(), "{c}");
+        }
+        let ended = |c: &str, code: i32, printed: &str| {
+            let mut r = after_edit();
+            r.ended(c, code == 0, &format!("{printed}\nExit code: {code}\nElapsed: 3.1s"));
+            let (all, some) = (unproven("All tests pass.", &r), unproven("12 tests pass, 2 fail.", &r));
+            // It ran, whatever came of it.
+            assert!(!unproven("I ran the tests.", &r).is_some_and(|t| t.contains("no test command")), "{c}: {printed}");
+            assert_eq!(unproven("Đã build thành công.", &r).is_some(), all.as_ref().is_some_and(|t| t.contains("run failed")), "{c}: {printed}");
+            (all, some)
+        };
+        const TAIL: &str = "cargo test 2>&1 | tail -20; echo \"exit: $?\"";
+        let no_doc_tests = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n    Finished `dev` profile in 0.20s";
+        let found_nothing = format!("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n\n{no_doc_tests}");
+        // Plainly passed: no question.
+        for (c, printed) in [
+            (TAIL, "test result: ok. 12 passed; 0 failed; 0 ignored\nexit: 0"),
+            (TAIL, "exit: 0"),
+            ("cargo test; echo done", "test result: ok. 12 passed; 0 failed; 0 ignored\n\ntest result: ok. 0 passed; 0 failed\ndone"),
+            ("pytest -q; git status", "5 passed, 1 warning in 0.12s\nOn branch main"),
+            ("pytest a; pytest b", "5 passed in 0.12s\n3 passed in 0.10s"),
+            ("npm test || true", " Test Files  1 passed (1)\n      Tests  12 passed (12)"),
+            ("npx jest; echo ok", "Tests:       2 skipped, 5 passed, 7 total\nok"),
+            ("npx mocha; ls", "    ✓ 3 failed logins lock it\n\n  12 passing (30ms)\n  1 pending"),
+            ("go test ./...; ls", "ok  \texample.com/demo\t0.531s\na.txt"),
+            ("npm test; echo $?", "fine\n0"),
+            ("npm test; echo ma=$?", "fine\nma=0"),
+            ("python -m unittest; echo x", "Ran 2 tests in 0.001s\n\nOK\nx"),
+            ("dotnet test; $LASTEXITCODE", "0"),
+            ("./gradlew test; ls", "BUILD SUCCESSFUL in 3s\na.txt"),
+            ("(cd web && npm test)", "fine"),
+            ("set -e\nnpm test\necho done", "done"),
+            ("make check", "fine"),
+            // A script of the project's own.
+            ("python tools/all.py", "===== 5 passed in 0.12s ====="),
+            ("npm run ci", "  5 passed (3.2s)"),
+            ("git commit -m \"Fix pytest\"", "Tests  3 passed (3)\n[main 3f2a] Fix pytest"),
+            // (The end of what cargo printed.)
+            ("cargo test 2>&1 | tail -5; cargo clippy 2>&1 | tail -3", no_doc_tests),
+            ("npm test && npm run build", "built in 1.2s"),
+        ] {
+            assert_eq!(ended(c, 0, printed).0, None, "{c}: {printed}");
+        }
+        assert_eq!(ended("cargo test && git push", 1, "test result: ok. 3 passed; 0 failed\nerror: failed to push").0, None);
+        // It failed, though the line ended well.
+        for (c, printed) in [
+            (TAIL, "test result: FAILED. 12 passed; 2 failed; 0 ignored\nexit: 0"),
+            (TAIL, "exit: 101"),
+            ("cargo test; echo done", "test result: ok. 3 passed; 0 failed\nerror: test failed, to rerun pass `--test x`\ndone"),
+            ("pytest a; pytest b", "1 failed, 5 passed in 0.12s\n3 passed in 0.10s"),
+            ("npx vitest run; ls", " FAIL  src/a.test.ts > adds\n      Tests  1 failed | 10 passed (11)"),
+            ("go test ./...; ls", "FAIL\texample.com/demo\t0.531s"),
+        ] {
+            let (all, some) = ended(c, 0, printed);
+            assert!(all.is_some_and(|t| t.contains("the last test run failed")) && some.is_none(), "{c}: {printed}");
+        }
+        // Neither: only the claim that they pass is asked about.
+        for (c, printed) in [("cargo test; echo done", "done"), ("pytest > log.txt; ls", "log.txt"), ("npm test; echo \"a: $?\"; ls; echo \"b: $?\"", "a: 1\nb: 0"), ("cargo test x; ls", "test result: ok. 0 passed; 0 failed; 9 filtered out"), ("cargo test x; ls", found_nothing.as_str())] {
+            let (all, some) = ended(c, 0, printed);
+            assert!(all.is_some_and(|t| t.contains("nobody can tell")) && some.is_none(), "{c}: {printed}");
+        }
+        // One that is known to have failed stays so.
+        let mut r = after_edit();
+        r.ran("cargo test", false);
+        r.ended("cargo test; echo done", true, "done");
+        assert!(unproven("All tests pass.", &r).is_some_and(|t| t.contains("the last test run failed")));
+    }
+
+    /// The tests of a line and its build are two things.
+    #[test]
+    fn a_build_behind_the_tests_may_have_failed() {
+        for (c, printed, tests) in [
+            ("npm test && npm run build", "      Tests  12 passed (12)\nerror during build:\nx is not exported", true),
+            ("npx mocha 2>&1 | tail -5 && node build.js", "  12 passing (30ms)\nboom", true),
+            ("pytest && mypy .", "5 passed in 0.12s\na.py:1: error: x\nFound 1 error in 1 file", true),
+            // It stopped before the tests.
+            ("npx tsc --noEmit && npx vitest run && npm run build", "src/a.ts(1,1): error TS2304: x", false),
+            // Or in the second run of them, which has no totals.
+            ("npm run test:unit && npm run test:e2e", "      Tests  12 passed (12)\nError: http://localhost:3000 is already used", false),
+            ("pytest tests/unit; pytest tests/all", "5 passed in 0.12s\nERROR: file or directory not found: tests/all", false),
+            ("npm run test:unit && echo \"exit: $?\" && npm run test:e2e", "exit: 0\nError: Cannot find module 'x'", false),
+        ] {
+            let mut r = after_edit();
+            r.ended(c, false, &format!("{printed}\nExit code: 1\nElapsed: 3.1s"));
+            assert!(unproven("Đã build thành công.", &r).is_some_and(|t| t.contains("no such command has succeeded")), "{c}");
+            assert_eq!(unproven("All tests pass.", &r).is_none(), tests, "{c}");
+            assert_eq!(unproven("Test đều qua, nhưng build còn lỗi.", &r), None, "{c}");
+            r.ran("npm run build", true);
+            assert_eq!(unproven("Đã build thành công.", &r), None, "{c}");
+        }
+    }
+
+    /// `npm test > log.txt 2>&1; echo done`, and then the log.
+    #[test]
+    fn a_log_that_is_read_tells_how_the_run_went() {
+        const GOOD: &str = " Test Files  1 passed (1)\n      Tests  12 passed (12)\nExit code: 0";
+        const BAD: &str = " FAIL  src/a.test.ts > adds\n      Tests  1 failed | 11 passed (12)\nExit code: 0";
+        let asked = |r: &Record| unproven("All tests pass.", r);
+        for run in ["npm test > log.txt 2>&1; echo done", "npm test > log.txt 2>&1 &"] {
+            let mut r = after_edit();
+            r.ended(run, true, "done\nExit code: 0");
+            r.ended("cat a.txt", true, "nothing\nExit code: 0");
+            assert!(asked(&r).is_some_and(|t| t.contains("nobody can tell")), "{run}");
+            r.ended("tail -5 log.txt", true, GOOD);
+            assert_eq!(asked(&r), None, "{run}");
+            // It went on, and a later look shows more; that stands.
+            for printed in [BAD, GOOD] {
+                r.ended("cat log.txt", true, printed);
+                assert!(asked(&r).is_some_and(|t| t.contains("the last test run failed")), "{run}");
+            }
+            r.ran("npm test", true);
+            r.ended("cat log.txt", true, BAD);
+            assert_eq!(asked(&r), None, "{run}: the log is older than that run");
+            r.edited();
+            r.ended("cat log.txt", true, GOOD);
+            assert!(asked(&r).is_some_and(|t| t.contains("before your last change")), "{run}");
+        }
+        // The build that failed behind that run is not settled by its log.
+        let mut r = after_edit();
+        r.ended("npm test > log.txt && npm run build", false, "error during build:\nExit code: 1");
+        r.ended("tail -5 log.txt", true, GOOD);
+        assert!(asked(&r).is_none() && unproven("Đã build thành công.", &r).is_some());
+        // Without such a run it is some text.
+        let mut r = after_edit();
+        r.ended("cat notes.txt", true, GOOD);
+        assert!(asked(&r).is_some());
+        r.ran("cargo test", true);
+        r.ended("cat notes.txt", true, BAD);
+        assert_eq!(asked(&r), None);
     }
 
     #[test]

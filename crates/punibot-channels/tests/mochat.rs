@@ -92,6 +92,10 @@ async fn fake_api(log: Log) -> u16 {
                         if sid == "session_a" && body["cursor"] == 4 {
                             let p = json!({ "messageId": "m6", "author": "u1", "content": "via http" });
                             json!({ "sessionId": sid, "cursor": 5, "events": [{ "seq": 5, "type": "message.add", "payload": p }] })
+                        } else if sid == "session_a" && body["cursor"] == 0 {
+                            // Asked by somebody who has read nothing yet: all there is.
+                            let p = json!({ "messageId": "m7", "author": "u1", "content": "while it was off" });
+                            json!({ "sessionId": sid, "cursor": 9, "events": [{ "seq": 9, "type": "message.add", "payload": p }] })
                         } else {
                             json!({ "sessionId": sid, "cursor": body["cursor"], "events": [] })
                         }
@@ -295,6 +299,53 @@ async fn mochat_end_to_end() {
     let last = sends(&api_log.lock().unwrap()).last().cloned().unwrap();
     assert_eq!(last["body"], json!({ "panelId": "p1", "content": "ping", "groupId": "g1" }));
 
+    // It takes no files: the words go alone, without a path of this PC, and
+    // whoever sent them hears it.
+    let file = [std::path::PathBuf::from("C:/secret place/report.pdf")];
+    let e = channels::send_outbound(&state, "mochat", "p1", "the report", &file, &[]).await.unwrap_err();
+    assert_eq!(e, "The message went out, but without report.pdf (PUNI cannot send files to Mochat)");
+    let sent = sends(&api_log.lock().unwrap());
+    assert_eq!(sent.last().unwrap()["body"]["content"], "the report");
+    let e = channels::send_outbound(&state, "mochat", "p1", " ", &file, &[]).await.unwrap_err();
+    assert!(e.starts_with("Nothing was sent: report.pdf ("), "{e}");
+    assert_eq!(sends(&api_log.lock().unwrap()).len(), sent.len());
+
+    // Nor has it buttons: they are there to be read.
+    let choices = [vec!["Plan A".to_string(), "Plan B".to_string()], vec!["Neither".to_string()]];
+    for (text, shown) in [("Which plan?", "Which plan?\n[Plan A] [Plan B]\n[Neither]"), ("", "[Plan A] [Plan B]\n[Neither]")] {
+        channels::send_outbound(&state, "mochat", "session_a", text, &[], &choices).await.unwrap();
+        assert_eq!(sends(&api_log.lock().unwrap()).last().unwrap()["body"], json!({ "sessionId": "session_a", "content": shown }));
+    }
+
+    // What several people write in a panel goes to the model in one go, each line with
+    // the name of who wrote it, and none in front of them all. One message has its own.
+    let mut waits = section.clone();
+    for (k, v) in [("replyDelayMode", json!("non-mention")), ("allowFrom", json!(["u1", "u2"]))] {
+        waits[k] = v;
+    }
+    cfg.channels.insert("mochat".into(), waits);
+    state.channels.sync_channel(&state, &cfg, "mochat").await;
+    for _ in 0..200 {
+        if state.channels.status("mochat").await.state == ChannelState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let said = |id: &str, who: &str, name: &str, words: &str| {
+        let payload = message(id, who, words, json!({ "groupId": "g2", "authorInfo": { "nickname": name } }));
+        push.send(event("claw.panel.events", json!({ "sessionId": "p1", "events": [payload] }))).unwrap();
+    };
+    said("m10", "u1", "Alice", "Giá áo thun?");
+    said("m11", "u2", "Bình", "Còn size M không?");
+    said("m12", "u1", "Alice", "trả lời giúp @bot1");
+    let read = |l: &[Value], words: &str| l.iter().flat_map(|r| r["messages"].as_array().cloned().unwrap_or_default()).map(|m| m.to_string()).find(|m| m.contains(words));
+    let log = wait_for(&llm_log, "the three messages", |l| read(l, "trả lời giúp").is_some()).await;
+    let three = read(&log, "trả lời giúp").unwrap();
+    assert!(three.contains(r"Alice: Giá áo thun?\nBình: Còn size M không?\nAlice: trả lời giúp @bot1") && !three.contains("[from "), "{three}");
+    said("m13", "u2", "Bình", "còn giao hàng @bot1?");
+    let log = wait_for(&llm_log, "the single message", |l| read(l, "còn giao hàng").is_some()).await;
+    assert!(read(&log, "còn giao hàng").unwrap().contains("[from Bình] còn giao hàng @bot1?"));
+
     // Session cursors are saved.
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.join("mochat").join("session_cursors.json")).unwrap()).unwrap();
     assert_eq!(saved["cursors"]["session_a"], 4);
@@ -303,11 +354,23 @@ async fn mochat_end_to_end() {
     state.channels.stop_all().await;
     let mut section = section;
     section["socketUrl"] = json!("http://127.0.0.1:1");
-    cfg.channels.insert("mochat".into(), section);
+    cfg.channels.insert("mochat".into(), section.clone());
     state.channels.sync_channel(&state, &cfg, "mochat").await;
-    let log = wait_for(&api_log, "answer via HTTP polling", |l| sends(l).iter().filter(|s| s["body"]["sessionId"] == "session_a").count() >= 2).await;
+    let log = wait_for(&api_log, "answer via HTTP polling", |l| sends(l).iter().filter(|s| s["body"]["sessionId"] == "session_a").count() >= 4).await;
     assert!(log.iter().any(|r| r["path"] == "/api/claw/sessions/watch" && r["body"]["timeoutMs"] == 25000));
     assert_eq!(state.channels.status("mochat").await.detail.as_deref(), Some("Mochat (HTTP polling)"));
+
+    // It has read on where it had stopped. Switched off by the owner it forgets that:
+    // what was written until it is on again is not answered.
+    let cursors = home.join("mochat").join("session_cursors.json");
+    for on in [false, true] {
+        assert_eq!(cursors.exists(), !on, "before it is switched {on}");
+        section["enabled"] = json!(on);
+        cfg.channels.insert("mochat".into(), section.clone());
+        state.channels.sync_channel(&state, &cfg, "mochat").await;
+    }
+    wait_for(&api_log, "a look behind what was written", |l| l.iter().any(|r| r["path"] == "/api/claw/sessions/watch" && r["body"]["cursor"] == 9)).await;
+    assert!(!llm_log.lock().unwrap().iter().any(|p| p.to_string().contains("while it was off")));
 
     state.channels.stop_all().await;
     let _ = std::fs::remove_dir_all(root);

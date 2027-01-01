@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::{clip, content_text, count_turns, first_subject, read_lines, subject, typed_text, Candidate, Msg};
+use super::{clip, content_text, count_turns, first_subject, opens, read_lines, subject, typed_text, without_blocks, Candidate, Msg};
 
 /// What WorkBuddy's own database says about a session.
 #[derive(Debug, Clone, Default)]
@@ -252,22 +252,6 @@ fn find_open(s: &str, tag: &str) -> Option<usize> {
     None
 }
 
-/// The text without `<tag …>…</tag>` elements; one left open ends the text.
-fn drop_elements(text: &str, tag: &str) -> String {
-    let close = format!("</{tag}>");
-    let mut s = text.to_string();
-    while let Some(start) = find_open(&s, tag) {
-        match s[start..].find(&close) {
-            Some(end) => s.replace_range(start..start + end + close.len(), ""),
-            None => {
-                s.truncate(start);
-                break;
-            }
-        }
-    }
-    s
-}
-
 /// The `<user_query>` blocks of a user message, those inside a
 /// `<system-reminder>` (the harness may name the tag) not counted.
 fn queries(text: &str) -> Vec<String> {
@@ -325,11 +309,7 @@ fn user_text(content: &Value) -> String {
     let joined = texts.join("\n");
     let found = queries(&joined);
     let mut typed = if found.is_empty() {
-        let mut s = joined;
-        for tag in ["system-reminder", "image_local_path"] {
-            s = drop_elements(&s, tag);
-        }
-        typed_text(&s)
+        typed_text(&without_blocks(&joined, |at| opens(at, &["system-reminder", "image_local_path"], true)))
     } else {
         found.join("\n\n")
     };

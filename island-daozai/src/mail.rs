@@ -523,6 +523,7 @@ pub fn meetings_of(calendar: &str) -> Vec<Meeting> {
             lines.push(line.to_string());
         }
     }
+    let lines = zones::settle(lines);
 
     let mut out = Vec::new();
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -618,6 +619,451 @@ fn ics_text(v: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+/// The time zones of other programs, put into names that everything here can read. Outlook and
+/// Exchange write those of Windows ("SE Asia Standard Time"), which the tz database does not know:
+/// a meeting with one was left out, and nobody was told.
+pub(crate) mod zones {
+    use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone};
+    use chrono_tz::{Tz, TZ_VARIANTS};
+    use std::collections::HashMap;
+
+    /// The zones of Windows 10 and 11 without their " Standard Time", each with a place that keeps its time.
+    const WINDOWS: &[(&str, &str)] = &[
+        ("Dateline", "Etc/GMT+12"), ("UTC-11", "Etc/GMT+11"), ("Aleutian", "America/Adak"),
+        ("Hawaiian", "Pacific/Honolulu"), ("Marquesas", "Pacific/Marquesas"), ("Alaskan", "America/Anchorage"),
+        ("UTC-09", "Etc/GMT+9"), ("Pacific (Mexico)", "America/Tijuana"), ("UTC-08", "Etc/GMT+8"),
+        ("Pacific", "America/Los_Angeles"), ("US Mountain", "America/Phoenix"), ("Mountain (Mexico)", "America/Mazatlan"),
+        ("Mountain", "America/Denver"), ("Yukon", "America/Whitehorse"), ("Central America", "America/Guatemala"),
+        ("Central", "America/Chicago"), ("Easter Island", "Pacific/Easter"), ("Central (Mexico)", "America/Mexico_City"),
+        ("Canada Central", "America/Regina"), ("SA Pacific", "America/Bogota"), ("Eastern (Mexico)", "America/Cancun"),
+        ("Eastern", "America/New_York"), ("Haiti", "America/Port-au-Prince"), ("Cuba", "America/Havana"),
+        ("US Eastern", "America/Indiana/Indianapolis"), ("Turks And Caicos", "America/Grand_Turk"),
+        ("Paraguay", "America/Asuncion"), ("Atlantic", "America/Halifax"), ("Venezuela", "America/Caracas"),
+        ("Central Brazilian", "America/Cuiaba"), ("SA Western", "America/La_Paz"), ("Pacific SA", "America/Santiago"),
+        ("Newfoundland", "America/St_Johns"), ("Tocantins", "America/Araguaina"), ("E. South America", "America/Sao_Paulo"),
+        ("SA Eastern", "America/Cayenne"), ("Argentina", "America/Argentina/Buenos_Aires"), ("Greenland", "America/Nuuk"),
+        ("Montevideo", "America/Montevideo"), ("Magallanes", "America/Punta_Arenas"), ("Saint Pierre", "America/Miquelon"),
+        ("Bahia", "America/Bahia"), ("UTC-02", "Etc/GMT+2"), ("Mid-Atlantic", "Etc/GMT+2"), ("Azores", "Atlantic/Azores"),
+        ("Cape Verde", "Atlantic/Cape_Verde"), ("UTC", "Etc/UTC"), ("GMT", "Europe/London"), ("Greenwich", "Atlantic/Reykjavik"),
+        ("Sao Tome", "Africa/Sao_Tome"), ("Morocco", "Africa/Casablanca"), ("W. Europe", "Europe/Berlin"),
+        ("Central Europe", "Europe/Budapest"), ("Romance", "Europe/Paris"), ("Central European", "Europe/Warsaw"),
+        ("W. Central Africa", "Africa/Lagos"), ("Jordan", "Asia/Amman"), ("GTB", "Europe/Bucharest"),
+        ("Middle East", "Asia/Beirut"), ("Egypt", "Africa/Cairo"), ("E. Europe", "Europe/Chisinau"), ("Syria", "Asia/Damascus"),
+        ("West Bank", "Asia/Hebron"), ("South Africa", "Africa/Johannesburg"), ("FLE", "Europe/Kiev"),
+        ("Israel", "Asia/Jerusalem"), ("South Sudan", "Africa/Juba"), ("Kaliningrad", "Europe/Kaliningrad"),
+        ("Sudan", "Africa/Khartoum"), ("Libya", "Africa/Tripoli"), ("Namibia", "Africa/Windhoek"), ("Arabic", "Asia/Baghdad"),
+        ("Turkey", "Europe/Istanbul"), ("Arab", "Asia/Riyadh"), ("Belarus", "Europe/Minsk"), ("Russian", "Europe/Moscow"),
+        ("E. Africa", "Africa/Nairobi"), ("Volgograd", "Europe/Volgograd"), ("Iran", "Asia/Tehran"), ("Arabian", "Asia/Dubai"),
+        ("Astrakhan", "Europe/Astrakhan"), ("Azerbaijan", "Asia/Baku"), ("Russia Time Zone 3", "Europe/Samara"),
+        ("Mauritius", "Indian/Mauritius"), ("Saratov", "Europe/Saratov"), ("Georgian", "Asia/Tbilisi"),
+        ("Caucasus", "Asia/Yerevan"), ("Afghanistan", "Asia/Kabul"), ("West Asia", "Asia/Tashkent"),
+        ("Qyzylorda", "Asia/Qyzylorda"), ("Ekaterinburg", "Asia/Yekaterinburg"), ("Pakistan", "Asia/Karachi"),
+        ("India", "Asia/Kolkata"), ("Sri Lanka", "Asia/Colombo"), ("Nepal", "Asia/Kathmandu"), ("Central Asia", "Asia/Bishkek"),
+        ("Bangladesh", "Asia/Dhaka"), ("Omsk", "Asia/Omsk"), ("Myanmar", "Asia/Yangon"), ("SE Asia", "Asia/Bangkok"),
+        ("Altai", "Asia/Barnaul"), ("W. Mongolia", "Asia/Hovd"), ("North Asia", "Asia/Krasnoyarsk"),
+        ("N. Central Asia", "Asia/Novosibirsk"), ("Tomsk", "Asia/Tomsk"), ("China", "Asia/Shanghai"),
+        ("North Asia East", "Asia/Irkutsk"), ("Singapore", "Asia/Singapore"), ("W. Australia", "Australia/Perth"),
+        ("Taipei", "Asia/Taipei"), ("Ulaanbaatar", "Asia/Ulaanbaatar"), ("Aus Central W.", "Australia/Eucla"),
+        ("Transbaikal", "Asia/Chita"), ("Tokyo", "Asia/Tokyo"), ("North Korea", "Asia/Pyongyang"), ("Korea", "Asia/Seoul"),
+        ("Yakutsk", "Asia/Yakutsk"), ("Cen. Australia", "Australia/Adelaide"), ("AUS Central", "Australia/Darwin"),
+        ("E. Australia", "Australia/Brisbane"), ("AUS Eastern", "Australia/Sydney"), ("West Pacific", "Pacific/Port_Moresby"),
+        ("Tasmania", "Australia/Hobart"), ("Vladivostok", "Asia/Vladivostok"), ("Lord Howe", "Australia/Lord_Howe"),
+        ("Bougainville", "Pacific/Bougainville"), ("Russia Time Zone 10", "Asia/Srednekolymsk"), ("Magadan", "Asia/Magadan"),
+        ("Norfolk", "Pacific/Norfolk"), ("Sakhalin", "Asia/Sakhalin"), ("Central Pacific", "Pacific/Guadalcanal"),
+        ("Russia Time Zone 11", "Asia/Kamchatka"), ("Kamchatka", "Asia/Kamchatka"), ("New Zealand", "Pacific/Auckland"),
+        ("UTC+12", "Etc/GMT-12"), ("Fiji", "Pacific/Fiji"), ("Chatham Islands", "Pacific/Chatham"), ("UTC+13", "Etc/GMT-13"),
+        ("Tonga", "Pacific/Tongatapu"), ("Samoa", "Pacific/Apia"), ("Line Islands", "Pacific/Kiritimati"),
+    ];
+
+    /// One STANDARD or DAYLIGHT part of a VTIMEZONE: at `start`, and again as `rule` says, clocks go
+    /// from `from` to `to` (seconds ahead of UTC).
+    #[derive(Clone)]
+    struct Part { start: NaiveDateTime, rule: String, from: i32, to: i32, standard: bool }
+
+    #[derive(Clone)]
+    enum Zone {
+        Named(Tz),
+        /// Known by its offsets only, and a place that keeps the same time these years, if there is one.
+        Offsets(Vec<Part>, Option<Tz>),
+    }
+
+    /// The (unfolded) lines of a calendar with every time of its events in a zone of the tz database or
+    /// in UTC. Where nobody can tell the zone, the time counts as this PC's own and the title says so:
+    /// a meeting shown at a doubtful hour can be asked about, one that is missing cannot.
+    pub(crate) fn settle(mut lines: Vec<String>) -> Vec<String> {
+        let blocks = blocks(&lines);
+        let mut known: HashMap<String, Option<Zone>> = HashMap::new();
+        let mut at = 0;
+        while at < lines.len() {
+            at += 1;
+            if !lines[at - 1].eq_ignore_ascii_case("BEGIN:VEVENT") { continue; }
+            let edge = |line: &String| ["BEGIN:VEVENT", "END:VEVENT"].iter().any(|edge| line.eq_ignore_ascii_case(edge));
+            let end = lines[at..].iter().position(edge).map_or(lines.len(), |n| at + n);
+            let event = &mut lines[at..end];
+            let mut zone_of = |id: &str| known.entry(id.to_string()).or_insert_with(|| zone(id, &blocks)).clone();
+            // The guess goes by the start: an end or an exception in some other unknown zone would only seem to fit.
+            let guess = event.iter().filter(|line| property(line) == "DTSTART").find_map(|line| {
+                let (_, id, _, value) = taken_apart(line)?;
+                (is_local(value) && zone_of(&id).is_none()).then_some(id)
+            });
+            let repeats = event.iter().any(|line| property(line) == "RRULE");
+            for line in event.iter_mut() {
+                let Some((before, id, after, value)) = taken_apart(line) else { continue };
+                let named = |zone: Tz| format!("{before};TZID={}{after}:{value}", zone.name());
+                let bare = |value: &str| format!("{before}{after}:{value}");
+                let settled = match zone_of(&id) {
+                    Some(Zone::Named(zone)) => named(zone),
+                    // (A date is a date everywhere, and a time in UTC needs no zone.)
+                    _ if !is_local(value) => bare(value),
+                    // What repeats keeps its hour through the summer, which UTC does not.
+                    Some(Zone::Offsets(_, Some(twin))) if repeats => named(twin),
+                    Some(Zone::Offsets(parts, _)) => match in_utc(&parts, value) { Some(value) => bare(&value), None => continue },
+                    None if guess.as_ref() == Some(&id) => bare(value),
+                    None => continue,
+                };
+                *line = settled;
+            }
+            if guess.is_some() { mark(&mut lines, at, end); }
+        }
+        lines
+    }
+
+    /// Whether the zone of a line that `settle` has seen can be read.
+    pub(crate) fn readable(line: &str) -> bool {
+        taken_apart(line).is_none_or(|(_, id, _, _)| id.parse::<Tz>().is_ok())
+    }
+
+    /// Say at the event's title that its zone is unknown.
+    fn mark(lines: &mut Vec<String>, at: usize, end: usize) {
+        let word = crate::tr!("时区未知", "Time zone unknown", "Chưa rõ múi giờ");
+        let mut depth = 0;
+        let title = (at..end).find(|&i| match property(&lines[i]).as_str() {
+            "BEGIN" => { depth += 1; false }
+            "END" => { depth -= 1; false }
+            // (A reminder inside the event may have a title of its own.)
+            "SUMMARY" => depth == 0,
+            _ => false,
+        });
+        match title.and_then(|i| Some((i, lines[i].find(':')?))) {
+            Some((i, colon)) => lines[i].insert_str(colon + 1, &format!("{word} · ")),
+            None => lines.insert(at, format!("SUMMARY:{word}")),
+        }
+    }
+
+    fn property(line: &str) -> String {
+        line[..line.find([':', ';']).unwrap_or(line.len())].to_ascii_uppercase()
+    }
+
+    fn clean(id: &str) -> String {
+        id.trim().trim_matches('"').replace('\\', "").trim().to_string()
+    }
+
+    fn is_local(value: &str) -> bool {
+        value.contains('T') && !value.ends_with(['Z', 'z'])
+    }
+
+    fn wall(value: &str) -> Option<NaiveDateTime> {
+        NaiveDateTime::parse_from_str(value.trim(), "%Y%m%dT%H%M%S").ok().filter(|at| (1..=9999).contains(&at.year()))
+    }
+
+    /// A line of an event with a zone: what stands before the zone, the zone, what stands behind it, the time.
+    fn taken_apart(line: &str) -> Option<(&str, String, &str, &str)> {
+        if !["DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE", "RDATE"].contains(&property(line).as_str()) { return None; }
+        // The zone may hold a colon ("(UTC+07:00) Bangkok, Hanoi, Jakarta"), the time never does.
+        let (head, value) = line.rsplit_once(':')?;
+        let at = head.to_ascii_uppercase().find(";TZID=")?;
+        let id = &head[at + ";TZID=".len()..];
+        let len = match id.strip_prefix('"') {
+            Some(inside) => inside.find('"').map_or(id.len(), |n| n + 2),
+            None => id.find(';').unwrap_or(id.len()),
+        };
+        Some((&head[..at], clean(&id[..len]), &id[len..], value.trim()))
+    }
+
+    fn zone(id: &str, blocks: &HashMap<String, Vec<Part>>) -> Option<Zone> {
+        if let Some(zone) = place(id).or_else(|| windows(id)) { return Some(Zone::Named(zone)); }
+        match blocks.get(id) {
+            Some(parts) => Some(Zone::Offsets(parts.clone(), twin(parts))),
+            None => label(id),
+        }
+    }
+
+    /// A name of the tz database, also behind that of a program ("/mozilla.org/20070129_1/Europe/Berlin").
+    fn place(id: &str) -> Option<Tz> {
+        let name = id.replace(' ', "_");
+        let parts: Vec<&str> = name.split('/').collect();
+        (parts.len().saturating_sub(3)..parts.len()).find_map(|from| {
+            let name = parts[from..].join("/");
+            TZ_VARIANTS.iter().copied().find(|zone| zone.name().eq_ignore_ascii_case(&name))
+        })
+    }
+
+    fn windows(id: &str) -> Option<Tz> {
+        let short = id.replacen(" Standard Time", "", 1).replacen(" Daylight Time", "", 1);
+        (short != id || id.starts_with("UTC") || id.starts_with("Russia Time Zone")).then(|| by_short_name(&short)).flatten()
+    }
+
+    fn by_short_name(short: &str) -> Option<Tz> {
+        WINDOWS.iter().find(|(name, _)| name.eq_ignore_ascii_case(short)).and_then(|(_, place)| place.parse().ok())
+    }
+
+    /// The names Windows shows ("(UTC+07:00) Bangkok, Hanoi, Jakarta", in older Outlooks
+    /// "(GMT-05.00) Eastern Time (US & Canada)") and plain offsets ("GMT+0700").
+    fn label(id: &str) -> Option<Zone> {
+        let (head, words) = match id.strip_prefix('(') { Some(rest) => rest.split_once(')')?, None => (id, "") };
+        let head = head.trim().to_ascii_uppercase();
+        let digits = head.trim_start_matches("UTC").trim_start_matches("GMT").trim();
+        let seconds = if digits.is_empty() && !head.is_empty() { 0 } else { offset(digits)? };
+        // The label tells the winter's offset only; a place that is named in it knows the summer's too.
+        let year = chrono::Utc::now().year();
+        let winter = |zone: &Tz| [1, 7].iter().filter_map(|month| {
+            let day = NaiveDate::from_ymd_opt(year, *month, 1)?.and_hms_opt(12, 0, 0)?;
+            Some(zone.offset_from_utc_datetime(&day).fix().local_minus_utc())
+        }).min();
+        let city = |city: &str| {
+            let city = city.trim().replace(' ', "_");
+            TZ_VARIANTS.iter().copied().find(|zone| zone.name().rsplit('/').next() == Some(city.as_str()) && winter(zone) == Some(seconds))
+        };
+        let zone = words.split_once(" Time").and_then(|(name, _)| by_short_name(name.trim())).or_else(|| words.split([',', '&']).find_map(city));
+        Some(match zone {
+            Some(zone) => Zone::Named(zone),
+            None => {
+                let parts = vec![Part { start: NaiveDateTime::default(), rule: String::new(), from: seconds, to: seconds, standard: true }];
+                let twin = twin(&parts);
+                Zone::Offsets(parts, twin)
+            }
+        })
+    }
+
+    /// "+0700", "-03:30", "-05.00" or "+7" in seconds.
+    fn offset(text: &str) -> Option<i32> {
+        let (sign, digits) = match text.strip_prefix('+') { Some(rest) => (1, rest), None => (-1, text.strip_prefix(['-', '−'])?) };
+        let mut digits: String = digits.chars().filter(|c| !matches!(c, ':' | '.')).collect();
+        if digits.len() % 2 == 1 { digits.insert(0, '0'); }
+        if !(2..=6).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let hours: i32 = digits[..2].parse().ok()?;
+        let minutes: i32 = digits.get(2..4).unwrap_or("0").parse().ok()?;
+        (hours <= 14 && minutes < 60).then_some(sign * (hours * 3600 + minutes * 60))
+    }
+
+    /// The VTIMEZONE blocks of a calendar by their names.
+    fn blocks(lines: &[String]) -> HashMap<String, Vec<Part>> {
+        let mut found = HashMap::new();
+        let (mut id, mut parts) = (String::new(), Vec::new());
+        let mut fields: Option<HashMap<String, String>> = None;
+        for line in lines {
+            let Some((_, value)) = line.split_once(':') else { continue };
+            let is = |what: &str| value.trim().eq_ignore_ascii_case(what);
+            match property(line).as_str() {
+                "BEGIN" if is("VTIMEZONE") => (id, parts, fields) = (String::new(), Vec::new(), None),
+                "BEGIN" if is("STANDARD") || is("DAYLIGHT") => fields = Some(HashMap::new()),
+                "END" if is("STANDARD") || is("DAYLIGHT") => parts.extend(fields.take().and_then(|fields| part(&fields, is("STANDARD")))),
+                "END" if is("VTIMEZONE") => if !parts.is_empty() { found.insert(std::mem::take(&mut id), std::mem::take(&mut parts)); },
+                "TZID" => id = clean(value),
+                name => if let Some(fields) = &mut fields { fields.insert(name.to_string(), value.trim().to_string()); },
+            }
+        }
+        found
+    }
+
+    fn part(fields: &HashMap<String, String>, standard: bool) -> Option<Part> {
+        let to = offset(fields.get("TZOFFSETTO")?)?;
+        Some(Part {
+            start: wall(fields.get("DTSTART")?)?,
+            rule: fields.get("RRULE").map(|rule| rule.to_ascii_uppercase()).unwrap_or_default(),
+            from: fields.get("TZOFFSETFROM").and_then(|from| offset(from)).unwrap_or(to),
+            to,
+            standard,
+        })
+    }
+
+    /// The changes of the clocks around `year`: when (by the clock before the change), from what, to what.
+    fn changes(parts: &[Part], year: i32) -> Vec<(NaiveDateTime, i32, i32)> {
+        let mut out = Vec::new();
+        for part in parts {
+            if !part.rule.contains("FREQ=YEARLY") {
+                out.push((part.start, part.from, part.to));
+                continue;
+            }
+            // Outlook's rules begin in 1601: two years earlier are enough. A rule that has ended is
+            // refused here, and leaves the changes to the other parts.
+            let first = part.start.year().max(year - 2);
+            let rule = format!("DTSTART:{first:04}{}Z\nRRULE:{}", part.start.format("%m%dT%H%M%S"), part.rule);
+            let Ok(rule) = rule.parse::<rrule::RRuleSet>() else { continue };
+            out.extend(rule.all(5).dates.iter().map(|at| (at.naive_utc(), part.from, part.to)));
+        }
+        out.sort();
+        out
+    }
+
+    /// The offset before the first change, and after a rule that has ended: standard time.
+    fn at_rest(parts: &[Part]) -> i32 {
+        parts.iter().rev().find(|part| part.standard).or(parts.last()).map_or(0, |part| part.to)
+    }
+
+    /// The times of a line ("20261230T140000,…") in UTC; `None` when they are no plain times.
+    fn in_utc(parts: &[Part], value: &str) -> Option<String> {
+        let times: Option<Vec<String>> = value.split(',').map(|time| {
+            let wall = wall(time)?;
+            let ahead = changes(parts, wall.year()).iter().rev().find(|(at, ..)| *at <= wall).map_or_else(|| at_rest(parts), |(.., to)| *to);
+            Some((wall - Duration::seconds(ahead.into())).format("%Y%m%dT%H%M%SZ").to_string())
+        }).collect();
+        Some(times?.join(","))
+    }
+
+    /// A place whose clocks go like these this year and the next: an event that repeats needs one by name.
+    fn twin(parts: &[Part]) -> Option<Tz> {
+        let year = chrono::Utc::now().year();
+        let first = NaiveDate::from_ymd_opt(year, 1, 1)?.and_hms_opt(12, 0, 0)?;
+        let changes = changes(parts, year);
+        let weeks: Vec<(NaiveDateTime, i32)> = (0..104).map(|week| {
+            let at = first + Duration::weeks(week);
+            let last = changes.iter().rev().find(|(change, from, _)| *change - Duration::seconds((*from).into()) <= at);
+            (at, last.map_or_else(|| at_rest(parts), |(.., to)| *to))
+        }).collect();
+        TZ_VARIANTS.iter().copied().find(|zone| weeks.iter().all(|(at, ahead)| zone.offset_from_utc_datetime(at).fix().local_minus_utc() == *ahead))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::WINDOWS;
+        use crate::mail::{meeting_of, Meeting};
+
+        fn event(zone: &str, start: &str, end: &str) -> String {
+            format!("BEGIN:VEVENT\r\nUID:040000008200E0-demo\r\nSUMMARY;LANGUAGE=vi:Họp dự án\r\nDTSTART;TZID={zone}:{start}\r\nDTEND;TZID={zone}:{end}\r\nBEGIN:VALARM\r\nSUMMARY:Reminder\r\nTRIGGER;RELATED=START:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\n")
+        }
+
+        /// An invitation as Outlook sends it: its zone in a block (or none), then the event.
+        fn invitation(block: &str, event: &str) -> Meeting {
+            meeting_of(&format!("BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n{block}{event}END:VCALENDAR\r\n")).expect("the meeting is there")
+        }
+
+        /// When an event at `wall` in `zone` begins, in UTC; its zone has to be known.
+        fn begins(zone: &str, block: &str, wall: &str) -> String {
+            let meeting = invitation(block, &event(zone, wall, wall));
+            assert_eq!(meeting.title, "Họp dự án", "{zone}");
+            chrono::DateTime::from_timestamp(meeting.start, 0).unwrap().format("%Y%m%dT%H%M").to_string()
+        }
+
+        /// A VTIMEZONE; each part: its kind, its start, from, to, its rule.
+        fn block(name: &str, parts: &[[&str; 5]]) -> String {
+            let parts: String = parts.iter().map(|[kind, start, from, to, rule]| {
+                let rule = if rule.is_empty() { String::new() } else { format!("RRULE:{rule}\r\n") };
+                format!("BEGIN:{kind}\r\nDTSTART:{start}\r\nTZOFFSETFROM:{from}\r\nTZOFFSETTO:{to}\r\n{rule}END:{kind}\r\n")
+            }).collect();
+            format!("BEGIN:VTIMEZONE\r\nTZID:{name}\r\n{parts}END:VTIMEZONE\r\n")
+        }
+
+        #[test]
+        fn an_outlook_invitation_is_a_meeting() {
+            let block = block("SE Asia Standard Time", &[["STANDARD", "16010101T000000", "+0700", "+0700", ""]]);
+            let meeting = invitation(&block, &event("SE Asia Standard Time", "20261230T140000", "20261230T153000"));
+            assert_eq!(meeting.title, "Họp dự án");
+            assert_eq!(meeting.start, chrono::DateTime::parse_from_rfc3339("2026-12-30T07:00:00Z").unwrap().timestamp());
+            assert_eq!(meeting.end, Some(meeting.start + 5400));
+            // The name alone is enough, summer and winter; other programs' names go on as before.
+            for (zone, wall, utc) in [
+                ("SE Asia Standard Time", "20261230T140000", "20261230T0700"),
+                ("\"W. Europe Standard Time\"", "20260701T140000", "20260701T1200"),
+                ("W. Europe Standard Time", "20261230T140000", "20261230T1300"),
+                ("Eastern Standard Time", "20260701T090000", "20260701T1300"),
+                ("Central Standard Time (Mexico)", "20260701T090000", "20260701T1500"),
+                ("UTC-11", "20261230T090000", "20261230T2000"),
+                ("Asia/Ho_Chi_Minh", "20261230T140000", "20261230T0700"),
+                ("\"Asia/Shanghai\"", "20261230T140000", "20261230T0600"),
+            ] {
+                assert_eq!(begins(zone, "", wall), utc, "{zone}");
+            }
+        }
+
+        #[test]
+        fn every_zone_of_windows_has_a_place() {
+            assert_eq!(WINDOWS.len(), 141);
+            for (short, place) in WINDOWS {
+                assert!(place.parse::<chrono_tz::Tz>().is_ok(), "{place}");
+                let full = match short.split_once(" (") {
+                    _ if short.starts_with("UTC") || short.starts_with("Russia Time") => short.to_string(),
+                    Some((name, land)) => format!("{name} Standard Time ({land}"),
+                    None => format!("{short} Standard Time"),
+                };
+                assert_eq!(begins(&full, "", "20261230T140000"), begins(place, "", "20261230T140000"), "{full}");
+            }
+        }
+
+        #[test]
+        fn a_zone_of_ones_own_goes_by_the_block_of_the_calendar() {
+            let name = "Customized Time Zone";
+            let berlin = block(name, &[
+                ["STANDARD", "16010101T030000", "+0200", "+0100", "FREQ=YEARLY;WKST=MO;INTERVAL=1;BYMONTH=10;BYDAY=-1SU"],
+                ["DAYLIGHT", "16010101T020000", "+0100", "+0200", "FREQ=YEARLY;WKST=MO;INTERVAL=1;BYMONTH=3;BYDAY=-1SU"],
+            ]);
+            for (wall, utc) in [
+                ("20260701T140000", "20260701T1200"), ("20261230T140000", "20261230T1300"), ("20260115T140000", "20260115T1300"),
+                ("20261024T140000", "20261024T1200"), ("20261025T140000", "20261025T1300"), ("20260329T140000", "20260329T1200"),
+            ] {
+                assert_eq!(begins(name, &berlin, wall), utc, "{wall}");
+            }
+            // Summer over the turn of the year, and a first Sunday that falls before the day the rule began.
+            let sydney = block(name, &[
+                ["STANDARD", "20080406T030000", "+1100", "+1000", "FREQ=YEARLY;BYDAY=1SU;BYMONTH=4"],
+                ["DAYLIGHT", "20081005T020000", "+1000", "+1100", "FREQ=YEARLY;BYDAY=1SU;BYMONTH=10"],
+            ]);
+            for (wall, utc) in [("20270110T090000", "20270109T2200"), ("20280110T090000", "20280109T2200"), ("20270701T090000", "20270630T2300")] {
+                assert_eq!(begins(name, &sydney, wall), utc, "{wall}");
+            }
+            // One offset for ever, and summer time that was given up.
+            let hanoi = block("Giờ Hà Nội", &[["STANDARD", "19700101T000000", "+0700", "+0700", ""]]);
+            assert_eq!(begins("Giờ Hà Nội", &hanoi, "20261230T140000"), "20261230T0700");
+            let ended = block(name, &[
+                ["DAYLIGHT", "19950326T020000", "+0100", "+0200", "FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3;UNTIL=20100328T010000Z"],
+                ["STANDARD", "19951029T030000", "+0200", "+0100", "FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10;UNTIL=20101031T010000Z"],
+            ]);
+            assert_eq!(begins(name, &ended, "20260701T140000"), "20260701T1300");
+        }
+
+        #[test]
+        fn zones_are_read_out_of_labels_and_longer_names() {
+            for (zone, wall, utc) in [
+                ("\"(UTC+07:00) Bangkok, Hanoi, Jakarta\"", "20261230T140000", "20261230T0700"),
+                ("(UTC+07:00) Bangkok, Hanoi, Jakarta", "20261230T140000", "20261230T0700"),
+                ("\"(GMT-05.00) Eastern Time (US & Canada)\"", "20260701T140000", "20260701T1800"),
+                ("\"(UTC+01:00) Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna\"", "20260701T140000", "20260701T1200"),
+                ("(UTC) Coordinated Universal Time", "20261230T140000", "20261230T1400"),
+                ("\"(UTC+05:30) Somewhere\"", "20261230T140000", "20261230T0830"),
+                ("GMT+0700", "20261230T140000", "20261230T0700"),
+                ("/mozilla.org/20070129_1/Europe/Berlin", "20260701T140000", "20260701T1200"),
+                ("/example.org/America/Argentina/Buenos_Aires", "20261230T140000", "20261230T1700"),
+                ("tzone://Microsoft/Utc", "20261230T140000", "20261230T1400"),
+            ] {
+                assert_eq!(begins(zone, "", wall), utc, "{zone}");
+            }
+            // Where the calendar explains its label, that counts.
+            let own = block("(UTC+07:00) Bangkok\\, Hanoi\\, Jakarta", &[["STANDARD", "16010101T000000", "+0800", "+0800", ""]]);
+            assert_eq!(begins("\"(UTC+07:00) Bangkok, Hanoi, Jakarta\"", &own, "20261230T140000"), "20261230T0600");
+        }
+
+        #[test]
+        fn an_unknown_zone_is_said_at_the_meeting() {
+            use crate::locale::Language;
+            let here = chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap().and_hms_opt(14, 0, 0).unwrap()
+                .and_local_timezone(chrono::Local).earliest().unwrap().timestamp();
+            let unknown = event("Giờ Sao Hoả", "20261230T140000", "20261230T153000");
+            for (language, word) in [(Language::Vietnamese, "Chưa rõ múi giờ"), (Language::English, "Time zone unknown"), (Language::Chinese, "时区未知")] {
+                crate::locale::set(language);
+                let meeting = invitation("", &unknown);
+                assert_eq!((meeting.start, meeting.end), (here, Some(here + 5400)));
+                assert_eq!(meeting.title, format!("{word} · Họp dự án"));
+                assert_eq!(invitation("", &unknown.replace("SUMMARY;LANGUAGE=vi:Họp dự án\r\n", "")).title, word);
+            }
+            // Broken blocks help nobody, and a whole day needs no zone.
+            let broken = "BEGIN:VTIMEZONE\r\nTZID:Giờ Sao Hoả\r\nBEGIN:STANDARD\r\nDTSTART:+2621420101T000000\r\nTZOFFSETTO:+99\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n";
+            assert_eq!(invitation(broken, &unknown).title, "时区未知 · Họp dự án");
+            let day = invitation("", "BEGIN:VEVENT\r\nSUMMARY:Nghỉ lễ\r\nDTSTART;TZID=Giờ Sao Hoả;VALUE=DATE:20261230\r\nEND:VEVENT\r\n");
+            assert!(day.all_day && day.title == "Nghỉ lễ");
+        }
+    }
 }
 
 use crate::otp;
@@ -1781,8 +2227,10 @@ END:VCALENDAR\r\n";
         let ics = "BEGIN:VEVENT\nSUMMARY:跨时区会议\nDTSTART;TZID=America/New_York:20261030T090000\nEND:VEVENT\n";
         let m = meeting_of(ics).unwrap();
         assert_eq!(m.start, chrono::DateTime::parse_from_rfc3339("2026-10-30T13:00:00Z").unwrap().timestamp());
-        let unknown = "BEGIN:VEVENT\nDTSTART;TZID=Unknown/Zone:20261030T090000\nEND:VEVENT\n";
-        assert!(meeting_of(unknown).is_none());
+        // Nobody knows this zone: the hour of this PC, and a word about it.
+        let unknown = meeting_of("BEGIN:VEVENT\nSUMMARY:会议\nDTSTART;TZID=Unknown/Zone:20261030T090000\nEND:VEVENT\n").unwrap();
+        assert_eq!(unknown.at, "10-30 09:00");
+        assert_eq!(unknown.title, "时区未知 · 会议");
     }
 
     #[test]

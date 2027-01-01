@@ -277,6 +277,19 @@ fn follow(map: &mut HashMap<String, LiveStream>, chat_id: &str, event: AgentEven
                 }
             }
         }
+        // The history has the thought from here on. (No `stream_end` need follow: a
+        // reply that only calls a tool has no words.)
+        AgentEvent::ReasoningEnd { stream_id, .. } => {
+            if let Some(cur) = map.get_mut(chat_id) {
+                if cur.reasoning_stream_id.is_empty() || cur.reasoning_stream_id == stream_id {
+                    cur.reasoning_stream_id.clear();
+                    cur.reasoning.clear();
+                }
+                if cur.text.is_empty() && cur.reasoning.is_empty() {
+                    map.remove(chat_id);
+                }
+            }
+        }
         AgentEvent::StreamEnd { stream_id, .. } => {
             if let Some(cur) = map.get(chat_id) {
                 if cur.stream_id.is_empty() || cur.stream_id == stream_id {
@@ -431,4 +444,36 @@ pub async fn handle_ws_upgrade(
     conns.unregister(&device_id, conn_id);
     let _ = tokio::time::timeout(SEND_WAIT, ws_tx.close()).await;
     state.broadcast_all(&json!({ "event": "remote_changed" })).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn told(events: &[Value]) -> HashMap<String, LiveStream> {
+        let mut streams = HashMap::new();
+        for e in events {
+            follow(&mut streams, "c", AgentEvent::from_value(e));
+        }
+        streams
+    }
+
+    /// A phone that opens a chat gets the thought with the history: it is not
+    /// written any more, although the tool that was called may run for minutes.
+    #[test]
+    fn a_thought_that_has_ended_is_not_written_any_more() {
+        let thinks = json!({ "event": "reasoning_delta", "stream_id": "r1", "text": "build " });
+        let on = json!({ "event": "reasoning_delta", "stream_id": "r1", "text": "it" });
+        let ends = json!({ "event": "reasoning_end", "stream_id": "r1", "text": "build it", "ms": 1200 });
+        let tool = json!({ "event": "message", "kind": "tool_hint", "text": "exec", "tool_events": [{ "id": "c1", "name": "exec", "status": "running" }] });
+        assert_eq!(told(&[thinks.clone(), on.clone()])["c"].reasoning, "build it");
+        assert!(told(&[thinks.clone(), on.clone(), ends.clone(), tool]).is_empty());
+
+        // The answer behind it goes on being written, and so does the next thought.
+        let says = json!({ "event": "delta", "stream_id": "a1", "text": "Done" });
+        let live = told(&[thinks.clone(), on, says, ends.clone()]);
+        assert_eq!((live["c"].text.as_str(), live["c"].reasoning.as_str()), ("Done", ""));
+        let next = json!({ "event": "reasoning_delta", "stream_id": "r2", "text": "and test" });
+        assert_eq!(told(&[thinks, next, ends])["c"].reasoning, "and test");
+    }
 }

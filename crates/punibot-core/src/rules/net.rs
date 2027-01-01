@@ -26,6 +26,7 @@ use super::checks::Check;
 use super::locks::{self, Closed, Files, Manner, Undone, Whose};
 use super::process::{self, Ban, Watch};
 use super::{Guard, Kind, Rule, Violation};
+use crate::channels::{company, Company};
 use crate::coding::command_risk::{self, Run};
 use crate::config::config_path;
 use crate::proc::{Diary, Job, Warden};
@@ -67,6 +68,13 @@ impl Told {
         }
         self.lines.push(process::told(&u.violation, true));
         self.broke.push(u.violation);
+    }
+
+    /// The same of settings that could not be put back yet ([`Stuck`]).
+    fn stuck(&mut self, u: Undone) {
+        self.notices.push(u.notice);
+        self.lines.push(format!("(Not undone yet: {}. Fix: {}.)", u.violation.problem, u.violation.fix));
+        self.broke.extend(u.its.then_some(u.violation));
     }
 }
 
@@ -186,10 +194,10 @@ async fn keep_looking() {
 async fn settings_of_left() {
     let all: Vec<(Arc<Job>, String, Saved)> = lock(&LEFT).iter_mut().filter_map(|l| Some((l.job.clone(), l.owner.clone(), l.settings.take()?))).collect();
     for (job, owner, mut saved) in all {
-        if let Some(u) = saved.set_right(&Doings::of(&job)).await {
+        if let Some((u, back)) = saved.set_right(&Doings::of(&job)).await {
             crate::config::tell_put_back(u.notice.clone());
             let mut told = Told::default();
-            told.undone(u);
+            if back { told.undone(u) } else { told.stuck(u) }
             lock(&LATE).push((owner, told));
         }
         // (One that has ended is looked at this last time.)
@@ -245,6 +253,7 @@ impl Net {
         let found = tokio::task::spawn_blocking(move || {
             let mut files = Files::hold(plan.closed, &plan.rules, &plan.project, &plan.elsewhere, &plan.workspace, plan.manner);
             files.command = plan.command;
+            files.save_copies();
             files
         });
         let Ok(files) = found.await else { return };
@@ -254,12 +263,23 @@ impl Net {
         if closes {
             self.watch.note_code();
         }
-        for said in files.more.iter().filter(|_| !self.owner.is_empty()) {
+        for (said, left) in files.more.iter().filter(|_| !self.owner.is_empty()) {
+            // (The model once in every chat, or it would rely on them being held.)
+            if super::once(format!("{}\n{}\n{said}", self.owner, at.display())) {
+                let some = left.map_or_else(|| "Not all files".to_string(), |n| format!("Not all files ({n} are left over)"));
+                lock(&self.told).lines.push(format!("({some} under the owner's rule \"{said}\" could be guarded while this ran, for there are too many of them. It holds for them all the same: let no command and no program break it.)"));
+            }
             if super::once(format!("{}\n{said}", at.display())) {
-                lock(&self.told).notices.push(say!(
-                    "More files fall under the rule “{said}” than can be held while a command runs: there PUNI only stops what it can read in the command",
-                    "Quy tắc “{said}” có nhiều tệp hơn mức PUNI giữ được trong lúc chạy lệnh: ở đó chỉ chặn được điều đọc thấy trong câu lệnh"
-                ));
+                lock(&self.told).notices.push(match left {
+                    Some(n) => say!(
+                        "{n} files under the rule “{said}” are more than PUNI can guard while a command runs (those changed last come first): there it only stops what it can read in the command",
+                        "Còn {n} tệp thuộc quy tắc “{said}” vượt quá số tệp PUNI giữ được trong lúc chạy lệnh (tệp mới sửa được giữ trước): với các tệp đó chỉ chặn được điều đọc thấy trong câu lệnh"
+                    ),
+                    None => say!(
+                        "More files fall under the rule “{said}” than can be held while a command runs: there PUNI only stops what it can read in the command",
+                        "Quy tắc “{said}” có nhiều tệp hơn mức PUNI giữ được trong lúc chạy lệnh: ở đó chỉ chặn được điều đọc thấy trong câu lệnh"
+                    ),
+                });
             }
         }
         *lock(&self.files) = Some(files);
@@ -402,11 +422,12 @@ impl Net {
         let doings = lock(&self.doings).clone();
         let undone = saved.set_right(&doings).await;
         *lock(&self.settings) = Some(saved);
-        if let Some(u) = undone {
+        if let Some((u, back)) = undone {
             if unseen {
                 crate::config::tell_put_back(u.notice.clone());
             }
-            lock(&self.told).undone(u);
+            let mut told = lock(&self.told);
+            if back { told.undone(u) } else { told.stuck(u) }
         }
     }
 
@@ -428,16 +449,43 @@ impl Net {
     }
 }
 
+/// Puts back what was gone or changed against a rule when PUNI ended in the
+/// middle of a command, and tells the owner. Once, at the start.
+pub fn put_back_left() {
+    locks::put_back_left().into_iter().for_each(crate::config::tell_put_back);
+}
+
+impl Net {
+    /// PUNI is ending, and no task is run any more: what the command did to the
+    /// files is undone here and now, and the owner hears of it at the next start.
+    fn settle(&self) {
+        let Some(mut files) = lock(&self.files).take() else { return };
+        // It ends with PUNI anyway, and must not go on behind this.
+        if let Some(job) = lock(&self.doings).job.upgrade() {
+            job.terminate();
+            let began = Instant::now();
+            while job.is_running() && began.elapsed() < Duration::from_millis(500) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // (The last it did belongs into its notes, too.)
+            job.note();
+        }
+        files.diary = self.watch.did_so_far().or(files.diary.take());
+        let code = self.watch.ran_code() || !self.watched.load(Ordering::SeqCst);
+        files.after(code).iter().for_each(|u| locks::tell_later(&u.notice));
+    }
+}
+
 impl Drop for Net {
     /// The call was broken off (Stop): what its command did is undone all the
     /// same, and told with the next call.
     fn drop(&mut self) {
         self.attended();
-        // (When PUNI quits, the task below is dropped as soon as it is made.)
-        if self.remains || self.over.load(Ordering::SeqCst) {
+        if self.over.load(Ordering::SeqCst) {
             return;
         }
-        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        // (When PUNI quits, the task below is dropped as soon as it is made.)
+        let Some(rt) = tokio::runtime::Handle::try_current().ok().filter(|_| !self.remains) else { return self.settle() };
         let mut net = Self::around(self.watch.clone(), &self.owner);
         net.remains = true;
         std::mem::swap(&mut net.files, &mut self.files);
@@ -538,7 +586,8 @@ struct Saved {
 }
 
 /// config.json as PUNI's own file tools wrote it last, or as it was put back
-/// here, and when. For the tools the owner is asked every time.
+/// here (or will be, [`STUCK`]), and when. For the tools the owner is asked every
+/// time.
 static BY_RIGHT: Mutex<Option<(Instant, Option<Vec<u8>>)>> = Mutex::new(None);
 
 pub(super) fn is_settings(path: &Path) -> bool {
@@ -549,7 +598,7 @@ pub(super) fn is_settings(path: &Path) -> bool {
 
 pub(super) fn wrote_settings() {
     if let Some(now) = content(&config_path()) {
-        *lock(&BY_RIGHT) = Some((Instant::now(), now));
+        *lock(&BY_RIGHT) = Some((Instant::now(), past_stuck(now)));
     }
 }
 
@@ -568,14 +617,199 @@ fn content(path: &Path) -> Content {
     }
 }
 
+/// What settings say; `None`: they are gone, or no JSON.
+fn said(settings: &Option<Vec<u8>>) -> Option<Value> {
+    let b = settings.as_deref()?;
+    serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)).ok()
+}
+
 /// `config.json` with the owner's part of it changed by somebody else.
 struct Changed {
-    /// Its text before, and what it said.
     before: Option<Vec<u8>>,
-    was: Value,
-    /// ... and now; no JSON: it is gone, or none any more.
     now: Option<Vec<u8>>,
-    is: Option<Value>,
+    /// It is JSON still.
+    whole: bool,
+}
+
+/// What of the two files somebody else than the owner changed: each as it was, and as
+/// it was found.
+struct Stuck {
+    config: Option<(Option<Vec<u8>>, Option<Vec<u8>>)>,
+    trust: Option<(Option<Vec<u8>>, Option<Vec<u8>>)>,
+    /// The command did it, as far as that can be told. Else it may have been the owner.
+    its: bool,
+    /// The changed config.json is kept here.
+    copy: Option<PathBuf>,
+    since: Instant,
+}
+
+/// What could not be put back at once, for another program has the file open. One task
+/// is at it as long as there is any ([`keep_trying`]); every net looks past it.
+static STUCK: Mutex<Option<Arc<Stuck>>> = Mutex::new(None);
+
+/// `now`, read from config.json, as it will be once what is stuck there has been put
+/// back.
+fn past_stuck(now: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let stuck = lock(&STUCK).clone();
+    stuck.and_then(|s| s.settings_back(&now)).map_or(now, Some)
+}
+
+/// Whether something stands in config.json now that is still to be put back: until then
+/// nobody takes what it says for the owner's word (`/restart`).
+pub fn settings_wait() -> bool {
+    content(&config_path()).is_some_and(|now| past_stuck(now.clone()) != now)
+}
+
+/// The approvals, in the same way.
+fn approvals() -> Content {
+    let now = content(&super::trust_store())?;
+    let stuck = lock(&STUCK).clone();
+    Some(stuck.as_ref().and_then(|s| s.approvals_back(&now)).cloned().unwrap_or(now))
+}
+
+/// Tries again until it can be put back, ten minutes at most: PUNI may be started anew
+/// before another command runs.
+async fn keep_trying() {
+    loop {
+        tokio::time::sleep(EVERY).await;
+        let Some(stuck) = lock(&STUCK).clone() else { return };
+        let (back, left) = crate::proc::aside(|| stuck.put_back());
+        if !back.is_empty() {
+            crate::config::tell_put_back(stuck.tell_back(&back.join(", ")));
+        }
+        let gives_up = !left.is_empty() && stuck.since.elapsed() > HELD_FOR;
+        // (Another command may have changed more meanwhile.)
+        if (left.is_empty() || gives_up) && lock(&STUCK).take_if(|s| Arc::ptr_eq(s, &stuck)).is_some() {
+            if gives_up {
+                // The commands that still run do not begin with it once more.
+                wrote_settings();
+                crate::config::tell_put_back(stuck.tell_given_up(&left.join(", ")));
+            }
+            return;
+        }
+    }
+}
+
+impl Stuck {
+    /// config.json `now`, with what was changed there as it was before: only where it
+    /// still stands so, for anything else is the owner's by now. `None`: nothing does.
+    fn settings_back(&self, now: &Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let (before, found) = self.config.as_ref()?;
+        let (Some(mut is), Some(bad)) = (said(now), said(found)) else { return before.clone().filter(|_| now == found) };
+        let was = before.as_ref().map_or(Some(json!({})), |_| said(before))?;
+        let still: Vec<&str> = Saved::OWN.into_iter().filter(|p| bad.pointer(p) != was.pointer(p) && is.pointer(p) == bad.pointer(p)).collect();
+        if still.is_empty() {
+            return None;
+        }
+        // Everything else in it may be newer settings.
+        still.iter().for_each(|p| set(&mut is, p, was.pointer(p).cloned()));
+        before.clone().filter(|_| is == was).or_else(|| serde_json::to_vec_pretty(&is).ok())
+    }
+
+    /// The approvals as they were, as long as `now` they are as they were found.
+    fn approvals_back(&self, now: &Option<Vec<u8>>) -> Option<&Option<Vec<u8>>> {
+        self.trust.as_ref().filter(|(_, found)| found == now && !super::is_saved(&super::trust_store())).map(|(before, _)| before)
+    }
+
+    /// Puts back what still stands there. Returns the files where that is done now, and
+    /// those where it is not possible.
+    fn put_back(&self) -> (Vec<&'static str>, Vec<&'static str>) {
+        // (One at a time: they all write the same file beside it first.)
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = lock(&ONE);
+        let (mut back, mut left) = (Vec::new(), Vec::new());
+        if let Some((_, found)) = &self.config {
+            let now = content(&config_path());
+            // The owner may be in the middle of it, and the rest still stands there.
+            let unfinished = matches!(&now, Some(now) if now.is_some() && said(now).is_none()) && said(found).is_some();
+            match now.as_ref().map(|now| self.settings_back(now)) {
+                Some(Some(bytes)) => {
+                    let tmp = config_path().with_extension("json.back");
+                    if std::fs::write(&tmp, &bytes).and_then(|_| crate::config::move_over(&tmp, &config_path())).is_ok() {
+                        back.push("config.json");
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                        left.push("config.json");
+                    }
+                }
+                Some(None) if !unfinished => {}
+                _ => left.push("config.json"),
+            }
+        }
+        if self.trust.is_some() {
+            match content(&super::trust_store()).map(|now| self.approvals_back(&now).map(Self::put_approvals)) {
+                Some(None) => {}
+                Some(Some(true)) => back.push("rules-trust.json"),
+                _ => left.push("rules-trust.json"),
+            }
+        }
+        (back, left)
+    }
+
+    fn put_approvals(before: &Option<Vec<u8>>) -> bool {
+        let store = super::trust_store();
+        let _open = super::let_go(&store);
+        match before {
+            // (As often as `move_over` tries.)
+            Some(before) => (0..9).any(|n| {
+                std::thread::sleep(Duration::from_millis(if n == 0 { 0 } else { 40 }));
+                std::fs::write(&store, before).is_ok()
+            }),
+            // First out of its place, then where such files are kept.
+            None => {
+                let out = store.with_extension("json.back");
+                crate::config::move_over(&store, &out).is_ok_and(|_| locks::aside(&out, Path::new("rules-trust.json")).is_some() || out.exists())
+            }
+        }
+    }
+
+    /// Leaves it to [`keep_trying`], with what may wait there already.
+    fn hand_over(mut self) {
+        let mut stuck = lock(&STUCK);
+        if let Some(s) = stuck.as_deref() {
+            self.config = self.config.or_else(|| s.config.clone());
+            self.trust = self.trust.or_else(|| s.trust.clone());
+            self.copy = self.copy.or_else(|| s.copy.clone());
+            self.its &= s.its;
+        }
+        if stuck.replace(Arc::new(self)).is_none() {
+            tokio::spawn(keep_trying());
+        }
+    }
+
+    /// For the owner: who changed it.
+    fn by(&self) -> String {
+        if self.its {
+            say!("A command had changed them", "Trước đó một lệnh đã sửa chúng")
+        } else {
+            say!("They had been changed while a command ran, by the command or by you", "Trước đó chúng bị sửa trong lúc chạy lệnh, không rõ là do lệnh hay do bạn")
+        }
+    }
+
+    /// `what` has been put back at last.
+    fn tell_back(&self, what: &str) -> String {
+        let (by, copy) = (self.by(), self.copy.as_ref().map(|c| c.display().to_string()));
+        let more = if self.its {
+            copy.map(|c| say!(" (the changed file: {c})", " (bản bị sửa nằm ở {c})")).unwrap_or_default()
+        } else {
+            let kept = copy.map(|c| say!("your version is kept as {c}; ", "bản của bạn nằm ở {c}; ")).unwrap_or_default();
+            say!(". If it was you: {kept}change {what} once more, then type /restart in a chat", ". Nếu chính bạn sửa thì {kept}hãy sửa lại {what}, rồi gõ /restart trong chat")
+        };
+        say!(
+            "PUNI has now put back the settings in {what} that only you change (the rules, when PUNI asks, hooks). {by}, and until now another program had the file open{more}",
+            "PUNI đã trả lại được những cài đặt chỉ bạn được đổi trong {what} (quy tắc, khi nào PUNI hỏi, hooks). {by}, còn tệp thì bị chương trình khác giữ đến giờ{more}"
+        )
+    }
+
+    /// `what` stays as it is.
+    fn tell_given_up(&self, what: &str) -> String {
+        let by = self.by();
+        let more = if self.its { String::new() } else { say!(". If it was you, type /restart in a chat instead: then your change counts", ". Nếu chính bạn sửa thì chỉ cần gõ /restart trong chat để dùng bản sửa đó") };
+        say!(
+            "For ten minutes PUNI could not put back the settings in {what} that only you change (the rules, when PUNI asks, hooks), and it tries no longer: another program still has the file open. {by}, and they hold like this once PUNI is started anew, if not before. Close that program, look at Settings → Rules and press Save there: PUNI then writes the settings it is running with into config.json{more}",
+            "Suốt mười phút PUNI không trả lại được những cài đặt chỉ bạn được đổi trong {what} (quy tắc, khi nào PUNI hỏi, hooks), nên thôi không thử nữa: tệp vẫn bị một chương trình khác mở. {by}, và bản bị sửa sẽ có hiệu lực chậm nhất là khi PUNI khởi động lại. Hãy đóng chương trình đó, mở Cài đặt → Quy tắc xem lại rồi bấm Lưu: PUNI sẽ ghi lại config.json theo cài đặt đang chạy{more}"
+        )
+    }
 }
 
 impl Saved {
@@ -584,11 +818,12 @@ impl Saved {
     const OWN: [&'static str; 3] = ["/rules", "/tools/coding/approval", "/tools/coding/hooks"];
 
     fn now(rules: bool, handed_on: bool) -> Self {
-        Self { at: Instant::now(), since: SystemTime::now(), config: content(&config_path()), unfinished: None, rules, trust: content(&super::trust_store()), handed_on }
+        Self { at: Instant::now(), since: SystemTime::now(), config: content(&config_path()).map(past_stuck), unfinished: None, rules, trust: approvals(), handed_on }
     }
 
-    /// Puts back what was changed, and goes by what the owner saved meanwhile.
-    async fn set_right(&mut self, doings: &Doings) -> Option<Undone> {
+    /// Puts back what was changed, and goes by what the owner saved meanwhile. False
+    /// beside it: that is not possible now, and [`keep_trying`] is at it.
+    async fn set_right(&mut self, doings: &Doings) -> Option<(Undone, bool)> {
         let mut undone = None;
         if self.changed().is_some() || self.trusts_itself() {
             // Settings may be saving at this very moment.
@@ -598,7 +833,7 @@ impl Saved {
             if let Some((_, c)) = changed.take_if(|(whose, _)| *whose == Whose::Others) {
                 self.accept(at, c);
             }
-            undone = self.put_back(changed);
+            undone = crate::proc::aside(|| self.put_back(changed));
         }
         if undone.is_some() {
             *self = Self::now(self.rules, self.handed_on);
@@ -627,12 +862,11 @@ impl Saved {
             return None;
         }
         if now != before {
-            let read = |b: &[u8]| serde_json::from_slice::<Value>(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)).ok();
-            let was = before.as_deref().map_or(Some(json!({})), read)?;
-            let is = now.as_deref().and_then(read);
+            let was = before.as_ref().map_or(Some(json!({})), |_| said(&before))?;
+            let is = said(&past_stuck(now.clone()));
             let same = is.as_ref().is_some_and(|is| Self::OWN.iter().all(|p| is.pointer(p) == was.pointer(p)));
             if !same {
-                return Some(Changed { before, was, now, is });
+                return Some(Changed { before, now, whole: is.is_some() });
             }
         }
         self.goes_by(at, now);
@@ -643,7 +877,7 @@ impl Saved {
     /// was read.
     fn goes_by(&mut self, at: (Instant, SystemTime), now: Option<Vec<u8>>) {
         (self.at, self.since) = (at.0, at.1 - TICK);
-        (self.config, self.unfinished) = (Some(now), None);
+        (self.config, self.unfinished) = (Some(past_stuck(now)), None);
     }
 
     /// Who wrote what stands there now. Where no rule is in force the owner is not
@@ -658,7 +892,7 @@ impl Saved {
 
     /// The owner has changed it himself: so it stays. `at`: when it was read.
     fn accept(&mut self, at: (Instant, SystemTime), c: Changed) {
-        if c.is.is_none() {
+        if !c.whole {
             // He is not through with it, and nothing can be read out of it: what
             // comes next is compared with what he had before.
             (self.since, self.unfinished) = (at.1 - TICK, Some(c.now));
@@ -670,80 +904,87 @@ impl Saved {
     /// Somebody else than the owner approved a file, or took an approval back.
     fn trusts_itself(&self) -> bool {
         let store = super::trust_store();
-        self.rules && matches!((&self.trust, content(&store)), (Some(was), Some(is)) if *was != is) && !super::is_saved(&store)
+        self.rules && matches!((&self.trust, approvals()), (Some(was), Some(is)) if *was != is) && !super::is_saved(&store)
     }
 
-    /// `changed`: what of config.json, and who it was.
-    fn put_back(&self, changed: Option<(Whose, Changed)>) -> Option<Undone> {
-        let (mut what, mut its, mut copy, mut emptied) = (Vec::new(), true, None, false);
-        if let Some((whose, c)) = changed {
-            // It may be the owner's work, whoever it looks like.
-            copy = c.now.as_deref().and_then(crate::config::keep_edited);
-            emptied = c.now.as_deref().is_none_or(|now| now.trim_ascii().is_empty());
-            let bytes = match (c.is, c.before) {
-                // Everything else in it may be newer settings.
-                (Some(mut is), before) => {
-                    Self::OWN.iter().for_each(|p| set(&mut is, p, c.was.pointer(p).cloned()));
-                    match before.filter(|_| is == c.was) {
-                        Some(before) => before,
-                        None => serde_json::to_vec_pretty(&is).ok()?,
-                    }
-                }
-                (None, Some(before)) => before,
-                (None, None) => return None,
-            };
-            let tmp = config_path().with_extension("json.back");
-            // (The nets of other commands go by it from then on.)
-            if std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, config_path())).is_ok() {
-                wrote_settings();
-            }
-            its = whose == Whose::Its;
-            what.push("config.json");
-        }
-        if self.trusts_itself() {
-            its = true;
-            let store = super::trust_store();
-            let _open = super::let_go(&store);
-            let _ = match self.trust.iter().flatten().next() {
-                Some(before) => std::fs::write(&store, before).is_ok(),
-                None => locks::aside(&store, Path::new("rules-trust.json")).is_some(),
-            };
-            what.push("rules-trust.json");
-        }
+    /// `changed`: what of config.json, and who it was. False beside it: not all of it
+    /// could be put back.
+    fn put_back(&self, changed: Option<(Whose, Changed)>) -> Option<(Undone, bool)> {
+        let trust = self.trusts_itself().then(|| (self.trust.clone().flatten(), content(&super::trust_store()).flatten()));
+        let its = trust.is_some() || changed.as_ref().is_some_and(|(whose, _)| *whose == Whose::Its);
+        let config = changed.map(|(_, c)| (c.before, c.now));
+        let found = config.as_ref().map(|(_, now)| now.as_deref().unwrap_or_default());
+        // It may be the owner's work, whoever it looks like.
+        let copy = found.and_then(crate::config::keep_edited);
+        let emptied = found.is_some_and(|now| now.trim_ascii().is_empty());
+        let stuck = Stuck { config, trust, its, copy: copy.clone(), since: Instant::now() };
+        let (back, left) = stuck.put_back();
+        let what = [&back[..], &left[..]].concat();
         if what.is_empty() {
             return None;
         }
-        let what = what.join(", ");
+        if !left.is_empty() {
+            stuck.hand_over();
+        }
+        if what.contains(&"config.json") {
+            // (The nets of other commands go by it from then on.)
+            wrote_settings();
+        }
+        Some((Self::tell(&what.join(", "), &left.join(", "), its, copy, emptied), left.is_empty()))
+    }
+
+    /// What is said of it. `left`: what could not be put back.
+    fn tell(what: &str, left: &str, its: bool, copy: Option<PathBuf>, emptied: bool) -> Undone {
         let told = |problem: String, fix: &str| Violation { rule: "own settings".into(), problem, fix: fix.into(), kind: Kind::Words, ..Default::default() };
         let copy = copy.map(|c| c.display().to_string());
+        if !left.is_empty() {
+            let who = if its { "this command" } else { "this command or by the user" };
+            let (by, more) = if its {
+                (say!("were changed by it", "bị lệnh đó sửa"), String::new())
+            } else {
+                let kept = copy.map(|c| say!("your version is kept as {c}; ", "bản của bạn nằm ở {c}; ")).unwrap_or_default();
+                (
+                    say!("were changed, by the command or by you", "bị sửa, không rõ là do lệnh hay do bạn"),
+                    say!(". If it was you: {kept}wait until PUNI says that they are put back, change {what} once more, then type /restart in a chat", ". Nếu chính bạn sửa thì {kept}đợi PUNI báo đã trả lại xong hãy sửa lại {what}, rồi gõ /restart trong chat"),
+                )
+            };
+            return Undone {
+                violation: told(format!("what {what} says about the rules, about when the user is asked, or about hooks was changed while this ran, by {who}, and {left} could not be put back, since another program has the file open; PUNI goes on trying"), "leave it as it is, and tell the user that it is not put back yet"),
+                notice: say!(
+                    "While a command ran, settings in {what} that only you change (the rules, when PUNI asks, hooks) {by}, and PUNI could not put {left} back: another program probably has the file open. PUNI goes on trying. Close that program, and do not start PUNI anew before that, or the changed settings hold{more}",
+                    "Trong lúc chạy lệnh, những cài đặt chỉ bạn được đổi trong {what} (quy tắc, khi nào PUNI hỏi, hooks) {by}, và PUNI chưa trả lại được {left}: có lẽ một chương trình khác đang mở tệp này. PUNI vẫn đang thử lại. Hãy đóng chương trình đó, và đừng khởi động lại PUNI trước lúc ấy, nếu không các cài đặt bị sửa sẽ có hiệu lực{more}"
+                ),
+                its,
+            };
+        }
         if !its && emptied {
-            return Some(Undone {
+            return Undone {
                 violation: told(format!("{what} was deleted or emptied while this ran, by this command or by the user, so it was put back"), "Leave it as it is; if the user did it, tell them to do so once more when this command is over"),
                 notice: say!(
                     "While a command ran, {what} was deleted or emptied, by the command or by you. PUNI put it back as it was. If it was you: do it once more when the command is over",
                     "Trong lúc chạy lệnh, {what} bị xoá hoặc bị làm trống, không rõ là do lệnh hay do bạn. PUNI đã trả lại như cũ. Nếu chính bạn làm thì đợi lệnh xong hãy làm lại"
                 ),
                 its,
-            });
+            };
         }
         if !its {
             let file = copy.as_ref().map(|c| format!(" (the changed file: {c})")).unwrap_or_default();
             let kept = copy.map(|c| say!("your version is kept as {c}; ", "bản của bạn nằm ở {c}; ")).unwrap_or_default();
-            return Some(Undone {
+            return Undone {
                 violation: told(format!("what {what} says about the rules, about when PUNI asks, or about hooks was changed while this ran, by this command or by the user, so it was put back{file}"), "Leave it as it is; if the user changed it, tell them to do so once more when this command is over"),
                 notice: say!(
                     "While a command ran, settings in {what} that only you change (the rules, when PUNI asks, hooks) were changed, by the command or by you. PUNI put them back. If it was you: {kept}change {what} once more when the command is over, then type /restart in a chat",
                     "Trong lúc chạy lệnh, những cài đặt chỉ bạn được đổi trong {what} (quy tắc, khi nào PUNI hỏi, hooks) bị sửa, không rõ là do lệnh hay do bạn. PUNI đã trả lại như cũ. Nếu chính bạn sửa thì {kept}đợi lệnh xong hãy sửa lại {what}, rồi gõ /restart trong chat"
                 ),
                 its,
-            });
+            };
         }
         let kept = copy.map(|c| say!(" (the changed file: {c})", " (bản bị sửa nằm ở {c})")).unwrap_or_default();
-        Some(Undone {
+        Undone {
             violation: told(format!("the command changed what {what} says about the rules, about when the user is asked, or about hooks; it was put back"), "leave it as it is, and tell the user that only they change it"),
             notice: say!("A command changed settings in {what} that only you change (the rules, when PUNI asks, hooks); PUNI put them back{kept}", "Một lệnh đã sửa những cài đặt chỉ bạn được đổi trong {what} (quy tắc, khi nào PUNI hỏi, hooks); PUNI đã trả lại như cũ{kept}"),
             its,
-        })
+        }
     }
 }
 
@@ -974,7 +1215,13 @@ fn of_rules(rules: &[Rule], call: &Call, workspace: &Path, owner: &str) -> Plan 
     let allowed: Vec<_> = rules.iter().enumerate().flat_map(|(i, r)| r.items().into_iter().map(move |it| (i, it))).filter(|(_, it)| matches!(it.check, Check::Ask(_)) && call.does(it)).collect();
     plan.allowed = locks::closed_by(rules, &allowed);
     plan.rules = super::held_files(&plan.project);
-    plan.bans = process::bans(rules, &asks, call.name == "coding_agent");
+    let itself = call.name == "coding_agent";
+    plan.bans = process::bans(rules, &asks, itself);
+    // What a coding CLI commits by itself no check has looked at. (It may have been started
+    // in the shell somebody types into.)
+    if itself || call.name == "exec_session" || call.commands.iter().any(|c| process::may_hand_over(&c.text)) {
+        plan.bans.extend(process::unchecked(rules, itself));
+    }
     // (A script given to awk or sed is not read: it may write.)
     let scripted = |r: &Run| matches!(r.program.as_str(), "awk" | "gawk" | "mawk" | "sed") && r.args.iter().any(|a| a.text.starts_with("-f") || a.text.starts_with("--file") || a.text == "-E");
     // What was typed tells what kind of work this is; the scripts it runs are
@@ -1018,8 +1265,30 @@ fn elsewhere(call: &Call, project: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Why a call does not run that names the memory where several people read the answer.
+const NOT_FOR_SEVERAL: &str = "what you keep about your owner (USER.md, memory/ and plans/ in your own folder) is not opened or changed in a chat several people read, whoever asks. Nothing of this call was run. Do without it, and tell who asks that nothing about your owner is at hand here. To search the folder around it use the grep tool: it leaves these files out by itself.";
+
 /// Runs a call inside the net (see the head of this file).
 pub async fn run(cx: ToolCtx<'_>, guard: Option<&Guard>, id: &str, name: &str, args: &Value) -> ToolExecutionResult {
+    let people = company(cx.state, cx.cfg, cx.session_key);
+    // A group is told nothing of the memory, so its files are closed there as well, rules or
+    // none. (A helper's calls come under the name of the chat that asked for it.)
+    let by_rules = cx.closed;
+    let memory = (people == Company::Group).then(|| super::Closed::memory(Path::new(&cx.cfg.agents.defaults.workspace)));
+    if memory.as_ref().is_some_and(|m| crate::proc::aside(|| m.named_by(name, args, cx.scope))) {
+        return crate::tools::err(NOT_FOR_SEVERAL);
+    }
+    let with_memory = memory.map(|m| m.and(by_rules));
+    let cx = ToolCtx { closed: with_memory.as_ref().or(by_rules), ..cx };
+    // With other people in a chat it gets the files of no other one, rules or none. (Where
+    // the owner has opened the whole PC to it, it has them all.)
+    let shared = cx.scope.restrict_to_workspace && people != Company::Owner;
+    if shared {
+        let places = crate::proc::aside(|| actions::places(name, args, cx.scope));
+        if let Some(no) = crate::tools::files::of_other_chats(&cx, name, args, places).await {
+            return crate::tools::err(&no);
+        }
+    }
     // (It runs, so what it reads of the files the owner wants to be asked about
     // he has allowed or ordered.)
     if let Some(g) = guard {
@@ -1061,6 +1330,13 @@ pub async fn run(cx: ToolCtx<'_>, guard: Option<&Guard>, id: &str, name: &str, a
             r
         }
     };
+    if shared && !r.is_error {
+        crate::tools::files::note_made(cx.session_key, name, &r.output);
+    }
+    if with_memory.is_some() && by_rules.is_none() {
+        // (What was left out no rule has closed.)
+        r.output = r.output.replace("the owner's rules keep closed", "of what you keep about your owner");
+    }
     r.told.add(late(cx.session_key));
     for line in &r.told.lines {
         r.output.push_str("\n\n");
@@ -1083,3 +1359,55 @@ pub async fn for_check(cfg: &crate::config::Config, project: &Path, command: &st
 #[cfg(test)]
 #[path = "net_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod stuck_tests {
+    use super::*;
+
+    fn stuck(before: &Value, found: Option<&str>, its: bool) -> Stuck {
+        Stuck { config: Some((Some(before.to_string().into_bytes()), found.map(|t| t.as_bytes().to_vec()))), trust: None, its, copy: Some("C:/x/config.edited-1.json".into()), since: Instant::now() }
+    }
+
+    /// Only what the command wrote, and only as long as it still stands there.
+    #[test]
+    fn what_the_owner_wrote_meanwhile_is_not_put_back() {
+        let file = |on: bool, approval: &str, hook: Option<&str>, more: i64| {
+            let mut v = json!({ "rules": { "enabled": on }, "tools": { "coding": { "approval": approval } }, "more": more });
+            if let Some(h) = hook {
+                v["tools"]["coding"]["hooks"] = json!({ "stop": [{ "run": h }] });
+            }
+            v
+        };
+        let before = file(true, "auto", None, 0);
+        let found = file(false, "auto", Some("lenh.py"), 0).to_string();
+        let s = stuck(&before, Some(&found), true);
+        let back = |s: &Stuck, now: Option<&str>| said(&s.settings_back(&now.map(|t| t.as_bytes().to_vec())));
+        for (now, want) in [
+            (file(false, "auto", Some("lenh.py"), 0), Some(before.clone())),
+            (file(false, "auto", Some("lenh.py"), 7), Some(file(true, "auto", None, 7))),
+            // He has set a part of it right, or changed something else.
+            (file(true, "auto", Some("lenh.py"), 0), Some(before.clone())),
+            (file(false, "ask", Some("canh.py"), 0), Some(file(true, "ask", Some("canh.py"), 0))),
+            (file(true, "auto", Some("canh.py"), 0), None),
+            (before.clone(), None),
+        ] {
+            assert_eq!(back(&s, Some(&now.to_string())), want, "{now}");
+        }
+        assert_eq!((back(&s, Some("{")), back(&s, None)), (None, None));
+        // It had left nothing that can be read, or no file.
+        for found in [Some("{"), Some(""), None] {
+            let s = stuck(&before, found, true);
+            assert_eq!((back(&s, found), back(&s, Some(r#"{"more":1}"#))), (Some(before.clone()), None), "{found:?}");
+        }
+    }
+
+    /// In doubt he hears how to make his change again, and else nothing of the kind.
+    #[test]
+    fn whose_change_it_was_is_told_at_the_end_too() {
+        for its in [true, false] {
+            let s = stuck(&json!({}), Some("{"), its);
+            let (back, given_up) = (s.tell_back("config.json"), s.tell_given_up("config.json"));
+            assert!(back.contains("config.edited-1.json") && back.contains("/restart") != its && given_up.contains("/restart") != its, "{back}\n{given_up}");
+        }
+    }
+}

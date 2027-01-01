@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::util::{is_image, save_bytes};
+use crate::util::{self, is_image, save_bytes};
 
 const ACTION_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_TEXT: usize = 4000;
@@ -72,6 +72,7 @@ impl ChannelFactory for Factory {
             self_id: AtomicI64::new(0),
             seen: Mutex::new(VecDeque::new()),
             bot_msgs: Mutex::new(VecDeque::new()),
+            chats: Default::default(),
         }))
     }
 
@@ -286,7 +287,7 @@ fn parse_chat(chat_id: &str) -> Option<(bool, i64)> {
 /// NapCat's `file` segment; local files are inlined as base64 so NapCat may
 /// run on another host.
 fn media_segment(path: &Path) -> Result<Value, String> {
-    let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let data = std::fs::read(path).map_err(|e| format!("cannot be read: {e}"))?;
     let file = format!("base64://{}", base64::engine::general_purpose::STANDARD.encode(data));
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
     Ok(if is_image(path) {
@@ -328,11 +329,13 @@ pub struct Napcat {
     seen: Mutex<VecDeque<i64>>,
     /// Ids of messages the bot sent (a reply to one addresses the bot).
     bot_msgs: Mutex<VecDeque<i64>>,
+    chats: util::InOrder,
 }
 
 enum CallError {
     NotConnected,
-    Timeout,
+    /// It was handed over, and the answer never came.
+    NoAnswer,
     Failed(String),
 }
 
@@ -340,7 +343,7 @@ impl From<CallError> for SendError {
     fn from(e: CallError) -> Self {
         match e {
             CallError::NotConnected => SendError::retry("NapCat is not connected"),
-            CallError::Timeout => SendError::retry("NapCat did not answer in time"),
+            CallError::NoAnswer => util::unknown("NapCat"),
             CallError::Failed(m) => SendError::fatal(m),
         }
     }
@@ -352,6 +355,10 @@ impl Napcat {
     }
 
     async fn call(&self, action: &str, params: Value) -> Result<Value, CallError> {
+        self.call_within(ACTION_TIMEOUT, action, params).await
+    }
+
+    async fn call_within(&self, time: Duration, action: &str, params: Value) -> Result<Value, CallError> {
         let echo = new_echo();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(echo.clone(), tx);
@@ -361,13 +368,22 @@ impl Napcat {
             self.pending.lock().unwrap().remove(&echo);
             return Err(CallError::NotConnected);
         }
-        let r = tokio::time::timeout(ACTION_TIMEOUT, rx).await;
+        let r = tokio::time::timeout(time, rx).await;
         self.pending.lock().unwrap().remove(&echo);
         match r {
             Ok(Ok(resp)) => action_ok(action, &resp).map(|_| resp).map_err(CallError::Failed),
-            Ok(Err(_)) => Err(CallError::NotConnected),
-            Err(_) => Err(CallError::Timeout),
+            // (The connection has dropped meanwhile, or the time is over.)
+            Ok(Err(_)) | Err(_) => Err(CallError::NoAnswer),
         }
+    }
+
+    /// NapCat answers once QQ has the message, with all its files: `bytes` of them.
+    async fn send_msg(&self, params: Value, bytes: u64) -> Result<(), SendError> {
+        let resp = self.call_within(util::time_for(bytes), "send_msg", params).await?;
+        if let Some(mid) = id_num(resp["data"].get("message_id")) {
+            push_bounded(&self.bot_msgs, mid);
+        }
+        Ok(())
     }
 
     /// One connection: log in, then handle frames until it drops.
@@ -441,9 +457,12 @@ impl Napcat {
             self.self_id.store(id, Ordering::Relaxed);
         }
         match frame.get("post_type").and_then(Value::as_str).unwrap_or("") {
+            // Each chat gets its messages in the order they come in.
             "message" => {
-                let me = self.clone();
-                tokio::spawn(async move { me.on_message(frame).await });
+                let kind = frame.get("message_type").and_then(Value::as_str).unwrap_or("");
+                let id = id_str(frame.get(if kind == "group" { "group_id" } else { "user_id" })).unwrap_or_default();
+                let (chat, words) = (format!("{kind}:{id}"), parse_segments(&segments(frame.get("message")), self.self_id()).text);
+                self.chats.run(&chat, &words, |place| self.clone().on_message(frame, place));
             }
             "notice" => {
                 let me = self.clone();
@@ -456,7 +475,7 @@ impl Napcat {
         }
     }
 
-    async fn on_message(self: Arc<Self>, ev: Value) {
+    async fn on_message(self: Arc<Self>, ev: Value, place: util::Place) {
         if let Some(mid) = ev.get("message_id").and_then(Value::as_i64) {
             if self.seen.lock().unwrap().contains(&mid) {
                 return;
@@ -472,32 +491,34 @@ impl Napcat {
         let sender = ev.get("sender").cloned().unwrap_or(Value::Null);
         let nick = ["card", "nickname"].iter().find_map(|k| sender.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).map(str::to_string);
 
-        let (chat_id, text) = if kind == "group" {
+        // (Who writes in a group core puts in front of his words.)
+        let text = parsed.text.clone();
+        let chat_id = if kind == "group" {
             let Some(group) = id_str(ev.get("group_id")) else { return };
             let to_bot = parsed.reply_to.is_some_and(|r| self.bot_msgs.lock().unwrap().contains(&r));
             let policy = self.overrides.get(&group).copied().unwrap_or(self.policy);
             if !policy.allows(parsed.mentioned_self || to_bot, random_unit()) {
                 return;
             }
-            // Commands stay bare so core recognises them.
-            let text = if parsed.text.starts_with('/') || parsed.text.is_empty() {
-                parsed.text.clone()
-            } else {
-                format!("{}: {}", nick.as_deref().unwrap_or(&user), parsed.text)
-            };
-            (format!("group:{group}"), text)
+            format!("group:{group}")
         } else {
-            (format!("private:{user}"), parsed.text.clone())
+            format!("private:{user}")
         };
 
+        // Nothing of a stranger is fetched. A picture without words is a message of
+        // his all the same: core answers it with the pairing code.
+        let allowed = self.ctx.is_allowed(&user);
         let mut media = Vec::new();
-        for (url, file, size) in &parsed.images {
-            match self.download_image(url, file.as_deref(), *size).await {
-                Ok(p) => media.push(p),
-                Err(e) => eprintln!("napcat: image skipped: {e}"),
+        if allowed {
+            for (url, file, size) in &parsed.images {
+                match self.download_image(url, file.as_deref(), *size).await {
+                    Ok(p) => media.push(p),
+                    Err(e) => eprintln!("napcat: image skipped: {e}"),
+                }
             }
         }
-        if text.is_empty() && media.is_empty() {
+        let no_picture = if allowed { media.is_empty() } else { parsed.images.is_empty() };
+        if text.is_empty() && no_picture {
             return;
         }
         let msg = Inbound {
@@ -508,8 +529,12 @@ impl Napcat {
             media,
             is_dm: kind == "private",
             meta: json!({ "message_id": ev.get("message_id") }),
+            authorized: Some(allowed),
             ..Default::default()
         };
+        if allowed && util::calls_off(&self.ctx, &*self, &msg, &place).await || !place.goes_on() {
+            return;
+        }
         let ch: Arc<dyn Channel> = self.clone();
         self.ctx.receive(ch, msg).await;
     }
@@ -536,6 +561,7 @@ impl Napcat {
             sender_id: user.to_string(),
             chat_id: format!("group:{group}"),
             text: format!("[group event] new member {name} joined group {group}"),
+            sender_name: Some(name),
             meta: json!({ "event": "group_increase" }),
             ..Default::default()
         };
@@ -603,22 +629,28 @@ impl Channel for Napcat {
             }
         }
         let has_reply = !first.is_empty();
+        let mut parts = util::Parts::new();
+        let mut bytes = 0;
         for p in &msg.media {
             match media_segment(p) {
-                Ok(seg) => first.push(seg),
-                Err(e) => eprintln!("napcat: {e}"),
+                Ok(seg) => {
+                    first.push(seg);
+                    bytes += std::fs::metadata(p).map_or(0, |m| m.len());
+                }
+                Err(e) => parts.leave_out(p, e),
             }
         }
         let chunks = if text.is_empty() { Vec::new() } else { split_message(&text, MAX_TEXT, false) };
-        let mut messages: Vec<Vec<Value>> = Vec::new();
+        let mut messages: Vec<(Vec<Value>, String)> = Vec::new();
         for (i, chunk) in chunks.into_iter().enumerate() {
             let seg = json!({ "type": "text", "data": { "text": chunk } });
-            if i == 0 { first.push(seg) } else { messages.push(vec![seg]) }
+            if i == 0 { first.push(seg) } else { messages.push((vec![seg], chunk)) }
         }
         if first.len() > usize::from(has_reply) {
-            messages.insert(0, first);
+            let said = first.last().and_then(|s| s["data"]["text"].as_str()).unwrap_or("").to_string();
+            messages.insert(0, (first, said));
         }
-        for segs in messages {
+        for (segs, said) in messages {
             let mut params = json!({ "message": segs });
             if group {
                 params["message_type"] = json!("group");
@@ -627,12 +659,11 @@ impl Channel for Napcat {
                 params["message_type"] = json!("private");
                 params["user_id"] = json!(id);
             }
-            let resp = self.call("send_msg", params).await?;
-            if let Some(mid) = id_num(resp["data"].get("message_id")) {
-                push_bounded(&self.bot_msgs, mid);
-            }
+            while parts.piece(&said, self.send_msg(params.clone(), bytes).await).await? {}
+            // (The files went with the first of them.)
+            bytes = 0;
         }
-        Ok(())
+        parts.end()
     }
 }
 
@@ -674,6 +705,196 @@ mod tests {
         assert!(!Policy::Chance(0.5).allows(false, 0.7));
         let r = random_unit();
         assert!((0.0..1.0).contains(&r));
+    }
+
+    fn driver(root: &Path) -> (Napcat, mpsc::UnboundedReceiver<Message>) {
+        let cfg = punibot_core::config::Config::default();
+        let state = punibot_core::state::AppState::new(cfg.clone(), punibot_core::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let (tx, sent) = mpsc::unbounded_channel();
+        let nap = Napcat {
+            ctx: ChannelContext::new(state, "napcat", Map::new(), &cfg),
+            url: String::new(),
+            token: String::new(),
+            policy: Policy::Mention,
+            overrides: HashMap::new(),
+            welcome: false,
+            max_image: 1,
+            http: reqwest::Client::new(),
+            out: Mutex::new(Some(tx)),
+            pending: Mutex::new(HashMap::new()),
+            self_id: AtomicI64::new(1),
+            seen: Mutex::new(VecDeque::new()),
+            bot_msgs: Mutex::new(VecDeque::new()),
+            chats: Default::default(),
+        };
+        (nap, sent)
+    }
+
+    /// NapCat has got a file and never says what became of it: the file is not
+    /// handed over a second time, and whoever sent it hears that nobody knows.
+    #[tokio::test(start_paused = true)]
+    async fn what_was_handed_over_is_not_sent_again() {
+        punibot_core::island::set_lang("en");
+        let root = std::env::temp_dir().join(format!("napcat-slow-{}", new_echo()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (nap, mut sent) = driver(&root);
+        let file = root.join("report.zip");
+        std::fs::File::create(&file).unwrap().set_len(3 << 20).unwrap();
+        let mut msg = Outbound::text(punibot_core::channels::Target::new("private:20002"), "Here it is", OutKind::Answer);
+        msg.media = vec![file];
+        msg.proactive = true;
+        let began = tokio::time::Instant::now();
+        let e = punibot_core::channels::send_with_retry(&Default::default(), &nap, &msg).await.unwrap_err();
+        assert!(!e.retryable && e.message.contains("not known whether it arrived"), "{e}");
+        assert_eq!(began.elapsed().as_secs(), 60 + 49, "a file of 3 MB has more than a minute");
+        let mut files = 0;
+        while let Ok(m) = sent.try_recv() {
+            files += usize::from(m.to_string().contains("\"type\":\"file\""));
+        }
+        assert_eq!(files, 1);
+        // Nothing was handed over: that can be tried again.
+        *nap.out.lock().unwrap() = None;
+        assert!(nap.send(&msg).await.unwrap_err().retryable);
+        // A file that cannot be read does not cost the words.
+        msg.media = vec![root.join("gone.zip")];
+        msg.text.clear();
+        let e = nap.send(&msg).await.unwrap_err();
+        assert!(e.message.starts_with("Nothing was sent: gone.zip (cannot be read"), "{e}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Nobody knows whether the first piece of a long answer is there: the others
+    /// go all the same, and once the line is down it is said which did not.
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_without_an_answer_holds_no_other_back() {
+        punibot_core::island::set_lang("en");
+        let root = std::env::temp_dir().join(format!("napcat-long-{}", new_echo()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (nap, mut sent) = driver(&root);
+        let nap = Arc::new(nap);
+        let line = nap.clone();
+        // Says nothing to the first of each three; the second time it hangs up.
+        let napcat = tokio::spawn(async move {
+            let mut got = 0;
+            while let Some(m) = sent.recv().await {
+                let echo = serde_json::from_str::<Value>(m.to_text().unwrap()).unwrap()["echo"].as_str().unwrap().to_string();
+                got += 1;
+                if got == 4 {
+                    *line.out.lock().unwrap() = None;
+                    line.pending.lock().unwrap().clear();
+                } else if got > 1 {
+                    let answer = line.pending.lock().unwrap().remove(&echo).unwrap();
+                    let _ = answer.send(json!({ "status": "ok", "retcode": 0, "data": { "message_id": got } }));
+                }
+            }
+            got
+        });
+        let text = ["ONE", "TWO", "THREE"].map(|n| format!("{}{n}", "word ".repeat(700))).join("\n\n");
+        let msg = Outbound::text(punibot_core::channels::Target::new("private:20002"), text, OutKind::Answer);
+        let e = nap.send(&msg).await.unwrap_err();
+        assert!(!e.retryable && e.message.starts_with("This message went out, but it is not known whether the part that ends with ") && e.message.contains("word ONE\" arrived"), "{e}");
+        assert_eq!(nap.bot_msgs.lock().unwrap().len(), 2);
+
+        let e = nap.send(&msg).await.unwrap_err();
+        assert!(!e.retryable && e.message.contains("word ONE\": NapCat is not connected. What stands behind that was not sent, and can still be sent."), "{e}");
+        assert_eq!(napcat.await.unwrap(), 4);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// NapCat takes the next message of PUNI and says so; what stands in it.
+    async fn takes(nap: &Napcat, sent: &mut mpsc::UnboundedReceiver<Message>) -> String {
+        let m = tokio::time::timeout(Duration::from_secs(10), sent.recv()).await.expect("nothing was sent").unwrap();
+        let call: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        let answer = nap.pending.lock().unwrap().remove(call["echo"].as_str().unwrap()).unwrap();
+        let _ = answer.send(json!({ "status": "ok", "retcode": 0, "data": { "message_id": 1 } }));
+        call["params"]["message"].to_string()
+    }
+
+    /// A driver that lets 20002 in, and in place of QQ's picture server, which needs
+    /// `time` for each of them, a proxy on this PC: nothing goes online.
+    async fn with_pictures(root: &Path, time: Duration) -> (Arc<Napcat>, mpsc::UnboundedReceiver<Message>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                tokio::time::sleep(time).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\npicture").await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let (nap, sent) = driver(root);
+        let section = json!({ "allowFrom": ["20002"] }).as_object().unwrap().clone();
+        let ctx = ChannelContext::new(nap.ctx.state.clone(), &format!("napcat-{}", new_echo()), section, &Default::default());
+        let http = reqwest::Client::builder().proxy(reqwest::Proxy::http(&proxy).unwrap()).build().unwrap();
+        (Arc::new(Napcat { ctx, http, policy: Policy::Open, max_image: 1000, ..nap }), sent)
+    }
+
+    /// What comes right behind a picture waits until that is there. `/stop` does not:
+    /// neither the picture nor what stands behind it goes on. (All of these are
+    /// commands, so that no model is asked.)
+    #[tokio::test]
+    async fn nothing_overtakes_a_picture_but_a_stop() {
+        punibot_core::island::set_lang("en");
+        let root = std::env::temp_dir().join(format!("napcat-order-{}", new_echo()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (nap, mut sent) = with_pictures(&root, Duration::from_millis(400)).await;
+        let says = |id: i64, words: &str, picture: bool| {
+            let mut message = vec![json!({ "type": "text", "data": { "text": words } })];
+            if picture {
+                message.push(json!({ "type": "image", "data": { "url": "http://93.184.216.34/p.png", "file": "p.png" } }));
+            }
+            let event = json!({ "post_type": "message", "message_type": "private", "message_id": id, "user_id": 20002, "self_id": 1, "message": message });
+            nap.dispatch(&event.to_string(), &mut None);
+        };
+        says(1, "/goal", true);
+        says(2, "/help", false);
+        for reply in ["Usage: /goal", "/cancel_goal"] {
+            let said = takes(&nap, &mut sent).await;
+            assert!(said.contains(reply), "{reply}: {said}");
+        }
+        says(3, "/goal", true);
+        says(4, "/help", false);
+        says(5, "/stop", false);
+        let said = takes(&nap, &mut sent).await;
+        assert!(said.contains("Stopped. Messages sent earlier"), "{said}");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(sent.try_recv().is_err(), "the picture or what stood behind it went on");
+        says(6, "/help", false);
+        assert!(takes(&nap, &mut sent).await.contains("/cancel_goal"));
+        let _ = std::fs::remove_dir_all(nap.ctx.media_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Somebody who is not let in leaves no picture on this PC, neither in a group
+    /// nor in private, where he gets his code all the same. Whoever is let in is
+    /// understood as before.
+    #[tokio::test]
+    async fn pictures_of_strangers_are_not_fetched() {
+        let root = std::env::temp_dir().join(format!("napcat-strangers-{}", new_echo()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (nap, mut sent) = with_pictures(&root, Duration::ZERO).await;
+        let folder = nap.ctx.media_dir();
+        let message = |id: i64, kind: &str, user: i64, text: &str| {
+            let picture = json!({ "type": "image", "data": { "url": "http://93.184.216.34/p.png", "file": "p.png" } });
+            json!({ "message_type": kind, "message_id": id, "group_id": 555, "user_id": user, "message": [{ "type": "text", "data": { "text": text } }, picture] })
+        };
+        let kept = || -> Vec<Vec<u8>> { std::fs::read_dir(&folder).unwrap().flatten().map(|f| std::fs::read(f.path()).unwrap()).collect() };
+
+        let alone = util::Place::alone;
+        nap.clone().on_message(message(1, "group", 30003, "look"), alone()).await;
+        assert!(sent.try_recv().is_err(), "a group hears nothing of it");
+        let (_, said) = tokio::join!(nap.clone().on_message(message(2, "private", 30003, ""), alone()), takes(&nap, &mut sent));
+        assert!(said.contains("pairing code"), "{said}");
+        assert!(kept().is_empty(), "{:?}", kept());
+
+        // (A command, so that no model is asked.)
+        let (_, said) = tokio::join!(nap.clone().on_message(message(3, "private", 20002, "/help"), alone()), takes(&nap, &mut sent));
+        assert!(said.contains("/stop"), "{said}");
+        assert_eq!(kept(), vec![b"picture".to_vec()]);
+        let _ = std::fs::remove_dir_all(folder);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! replies becomes Signal text styles.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,12 +19,12 @@ use std::time::Duration;
 use base64::Engine;
 use futures_util::StreamExt;
 use punibot_core::channels::text::split_message;
-use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, Outbound, SendError, Stop, Target};
+use punibot_core::channels::{async_trait, too_large, Channel, ChannelContext, ChannelFactory, Inbound, Outbound, SendError, Stop, Target};
 use regex::{Captures, Regex};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
-use crate::util::{backoff, unique_path};
+use crate::util::{self, backoff, unique_path};
 
 const MAX_MESSAGE_LEN: usize = 64_000;
 const TYPING_REFRESH: Duration = Duration::from_secs(10);
@@ -363,7 +363,7 @@ fn patterns() -> &'static Patterns {
     P.get_or_init(|| {
         let r = |s: &str| Regex::new(s).expect("static regex");
         Patterns {
-            code_block: r(r"```(?:\w+)?\n?([\s\S]*?)```"),
+            code_block: r(r"```(?:[^`\n]*\n)?([\s\S]*?)```"),
             inline_code: r(r"`([^`\n]+)`"),
             header: r(r"(?m)^#{1,6}\s+(.+)$"),
             quote: r(r"(?m)^>\s*(.*)$"),
@@ -610,8 +610,10 @@ struct Rpc {
 
 impl Rpc {
     fn new(base: &str) -> Self {
-        // No overall timeout: the event stream stays open.
-        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).no_proxy().build().unwrap_or_default();
+        // No overall timeout: the event stream stays open. No connection is used
+        // twice: one the daemon closes at that moment would look like a message
+        // that it has got and never answered.
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).pool_max_idle_per_host(0).no_proxy().build().unwrap_or_default();
         Rpc { http, base: base.to_string(), next_id: Arc::new(AtomicU64::new(1)) }
     }
 
@@ -625,17 +627,27 @@ impl Rpc {
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, SendError> {
+        self.call_within(RPC_TIMEOUT, method, params).await
+    }
+
+    async fn call_within(&self, time: Duration, method: &str, params: Value) -> Result<Value, SendError> {
+        // Once the daemon is reached a message counts as handed over: it goes on
+        // with it, whether anybody still waits for the answer or not.
+        let lost = |e: reqwest::Error| match method {
+            "send" if !e.is_connect() => util::unknown("signal-cli"),
+            _ => SendError::retry(format!("signal-cli {method}: {e}")),
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut req = json!({ "jsonrpc": "2.0", "method": method, "id": id });
         if !params.is_null() {
             req["params"] = params;
         }
-        let resp = self.http.post(format!("{}/api/v1/rpc", self.base)).timeout(RPC_TIMEOUT).json(&req).send().await?;
+        let resp = self.http.post(format!("{}/api/v1/rpc", self.base)).timeout(time).json(&req).send().await.map_err(lost)?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(SendError::from_status(status, format!("signal-cli {method}: HTTP {status}")));
         }
-        let body: Value = resp.json().await.map_err(|e| SendError::retry(format!("signal-cli {method}: {e}")))?;
+        let body: Value = resp.json().await.map_err(lost)?;
         if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
             let msg = err.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| err.to_string());
             let lower = msg.to_lowercase();
@@ -783,14 +795,14 @@ impl Signal {
                 return;
             }
             let body = strip_bot_mention(&text, &mentions, &aliases);
-            // Commands stay bare so core recognises them.
+            // Who writes core puts in front of it all, so what the others have
+            // written is told apart from his own words. Commands stay bare, so
+            // that core recognises them.
             let mut content = String::new();
             if !is_command && !context.is_empty() {
-                content = format!("[Recent group messages for context:]\n{context}\n---\n");
+                content = format!("[Recent group messages for context:]\n{context}\n---\nCurrent message:\n");
             }
-            if !body.is_empty() {
-                content.push_str(&if is_command { body } else { format!("[{display}]: {body}") });
-            }
+            content.push_str(&body);
             (chat_id, content, None)
         } else {
             if !self.cfg.dm_enabled {
@@ -882,6 +894,18 @@ impl Signal {
     }
 }
 
+/// The size of a file that Signal takes, or why it does not.
+fn sendable(path: &Path) -> Result<u64, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot be read: {e}"))?;
+    if !meta.is_file() {
+        return Err("it is not a file".into());
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(too_large(MAX_ATTACHMENT_BYTES as u64, "Signal"));
+    }
+    Ok(meta.len())
+}
+
 fn matches_group(group: &str, allow: &[String]) -> bool {
     allow.iter().any(|a| a == "*" || a == group)
 }
@@ -914,8 +938,19 @@ impl Channel for Signal {
             text.push_str(&format!("\n{}", row.iter().map(|b| format!("[{b}]")).collect::<Vec<_>>().join(" ")));
         }
         let (plain, styles) = markdown_to_signal(&text);
-        if plain.trim().is_empty() && msg.media.is_empty() {
-            return Ok(());
+        let mut parts = util::Parts::new();
+        let (mut files, mut bytes) = (Vec::new(), 0);
+        for p in &msg.media {
+            match sendable(p) {
+                Ok(n) => {
+                    files.push(p.to_string_lossy().to_string());
+                    bytes += n;
+                }
+                Err(why) => parts.leave_out(p, why),
+            }
+        }
+        if plain.trim().is_empty() && files.is_empty() {
+            return parts.end();
         }
         let group = is_group_target(&msg.target);
         let chunks = if plain.trim().is_empty() { vec![String::new()] } else { split_message(&plain, MAX_MESSAGE_LEN, false) };
@@ -930,12 +965,15 @@ impl Channel for Signal {
             if let Some(st) = chunk_styles.get(i).filter(|s| !s.is_empty()) {
                 params["textStyle"] = json!(st);
             }
-            if i == 0 && !msg.media.is_empty() {
-                params["attachments"] = json!(msg.media.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>());
+            // The daemon answers once all of it is on its way, files included.
+            let mut time = util::time_for(0);
+            if i == 0 && !files.is_empty() {
+                params["attachments"] = json!(files);
+                time = util::time_for(bytes);
             }
-            self.rpc.call("send", params).await?;
+            while parts.piece(chunk, self.rpc.call_within(time, "send", params.clone()).await.map(|_| ())).await? {}
         }
-        Ok(())
+        parts.end()
     }
 
     async fn turn_started(&self, target: &Target) {
@@ -981,6 +1019,58 @@ mod tests {
 
     fn aliases() -> HashSet<String> {
         variants("+15550001|abcd-uuid")
+    }
+
+    /// signal-cli has got a message with a file and is still uploading it: it is
+    /// not handed over again. (Here it hangs up instead of letting us wait.)
+    #[tokio::test]
+    async fn what_was_handed_over_is_not_sent_again() {
+        use punibot_core::channels::{send_with_retry, OutKind};
+        use tokio::io::AsyncReadExt;
+        punibot_core::island::set_lang("en");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let taken = Arc::new(AtomicU64::new(0));
+        let count = taken.clone();
+        let daemon = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (mut got, mut tmp) = (String::new(), [0u8; 4096]);
+                while !got.contains("\"method\":\"send\"") {
+                    match sock.read(&mut tmp).await {
+                        Ok(n) if n > 0 => got.push_str(&String::from_utf8_lossy(&tmp[..n])),
+                        _ => break,
+                    }
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let root = std::env::temp_dir().join(format!("signal-slow-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = punibot_core::config::Config::default();
+        let state = punibot_core::state::AppState::new(cfg.clone(), punibot_core::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let section = json!({ "phoneNumber": "+15550001", "daemonHost": "127.0.0.1", "daemonPort": port });
+        let signal = Factory.create(ChannelContext::new(state, "signal", section.as_object().unwrap().clone(), &cfg)).unwrap();
+        let video = root.join("video.mp4");
+        std::fs::write(&video, "x").unwrap();
+        let mut msg = Outbound::text(Target::new("+15550002"), "", OutKind::Answer);
+        msg.media = vec![video];
+        let e = send_with_retry(&cfg, signal.as_ref(), &msg).await.unwrap_err();
+        assert!(!e.retryable && e.message.contains("not known whether it arrived"), "{e}");
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+        // Files that Signal does not take, and no words: nothing is handed over.
+        let big = root.join("big.mp4");
+        std::fs::File::create(&big).unwrap().set_len(101 << 20).unwrap();
+        msg.media = vec![big, root.join("gone.mp4")];
+        let e = signal.send(&msg).await.unwrap_err();
+        assert!(e.message.starts_with("Nothing was sent: big.mp4 (larger than 100 MB, the most Signal takes), gone.mp4 ("), "{e}");
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+        // The daemon does not run: that can be tried again.
+        daemon.abort();
+        let _ = daemon.await;
+        msg.media.clear();
+        msg.text = "hi".into();
+        assert!(signal.send(&msg).await.unwrap_err().retryable);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

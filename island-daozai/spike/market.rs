@@ -803,8 +803,8 @@ fn checked_project(path: &Path) -> Result<Package> {
 pub(super) fn validate_project(path: &Path) -> Result<String> {
     let package = checked_project(path)?;
     validate_material(&package)?;
-    Ok(format!(
-        "{} v{} 校验通过",
+    Ok(crate::tr!(
+        "{} v{} 校验通过", "{} v{} has passed the check", "{} v{} đã qua kiểm tra";
         package.manifest.id, package.manifest.version
     ))
 }
@@ -889,7 +889,7 @@ pub(super) fn create_template(
     let project = parent.join(id);
     let path = target_path(&project)?;
     if fs::symlink_metadata(&path).is_ok() {
-        return Err(fail("同名文件或目录已存在，请更换插件 ID 或保存位置"));
+        return Err(fail(crate::tr!("同名文件或目录已存在，请更换插件 ID 或保存位置", "There is a file or folder of this name already. Choose another plugin ID or another place.", "Đã có tệp hoặc thư mục trùng tên. Hãy đổi ID plugin hoặc chọn nơi lưu khác.")));
     }
     let tmp = loop {
         let tmp = temporary_sibling(&path);
@@ -909,8 +909,8 @@ pub(super) fn create_template(
             let _ = fs::remove_file(tmp.join(name));
         }
         let _ = fs::remove_dir(&tmp);
-        return Err(fail(&format!(
-            "无法创建插件目录 {}：{error}",
+        return Err(fail(&crate::tr!(
+            "无法创建插件目录 {}：{error}", "The plugin folder {} could not be made: {error}", "Không tạo được thư mục plugin {}: {error}";
             project.display()
         )));
     }
@@ -1173,6 +1173,11 @@ pub(super) fn submit(input: &Path, path: &Path) -> Result<()> {
 }
 
 pub(in crate::sdk_spike) fn author_command(args: &[OsString]) -> Option<ExitCode> {
+    // PUNI.exe knows the island, and with it these commands, only behind the word `island`.
+    let args = match args {
+        [_, word, ..] if word == "island" => &args[1..],
+        _ => args,
+    };
     let operation = args.get(1)?.to_str()?;
     if !matches!(
         operation,

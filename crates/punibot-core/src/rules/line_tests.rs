@@ -107,6 +107,7 @@ fn a_command_of_a_rule_is_known_in_its_spellings() {
     ] {
         assert!(runs_command(t, want), "{t}");
     }
+    assert!(runs_command("npm test -- src/alias.test.ts", "npm test"), "a file, and no alias made on the spot");
     for (t, want) in [("python other.py", "python check.py"), ("npm run lint", "npm run lint && npm test"), ("cargo check", "cargo clippy"), ("git commit -m 'python check.py'", "python check.py"),
         ("f=other.py; python $f", "python check.py"), ("$x = 'true'; & $x run lint", "npm run lint"), ("git -c alias.grep=status grep one", "git grep one"),
         ("uv run echo pytest", "pytest"), ("uv add pytest", "pytest"), ("npx cowsay eslint .", "eslint ."), ("docker compose exec web echo pytest", "pytest"), ("docker run --name pytest alpine true", "pytest"), ("uv run pytest --collect-only", "pytest"), ("python -m pip install pytest", "pytest"),
@@ -191,5 +192,12 @@ fn a_commit_in_a_script_is_one_too() {
     // A Git server's tool commits as well; it has no line to run a check in.
     let mcp = |t: &str| d.call("Trước khi commit: test", t, json!({ "repo_path": d.0.to_string_lossy(), "message": "x" })).len();
     assert_eq!((mcp("mcp_git_git_commit"), mcp("mcp_github_list_commits"), mcp("mcp_github_get_commit")), (1, 0, 0));
+    // By its server or by what it is given, never by a word in its name alone.
+    for (rule, tool, args, waits) in [
+        ("push", "mcp_pushover_send_message", json!({ "message": "Xong rồi" }), 0), ("push", "mcp_firebase_send_push_notification", json!({ "title": "Xong", "body": "x" }), 0), ("commit", "mcp_db_commit_transaction", json!({ "id": "t1" }), 0),
+        ("push", "mcp_git_git_push", json!({ "repo_path": "." }), 1), ("push", "mcp_kho_push", json!({ "repo": "web", "branch": "main" }), 1), ("push", "mcp_github_push_files", json!({ "owner": "a", "repo": "b", "branch": "main", "message": "x", "files": [] }), 1), ("commit", "mcp_github_create_commit_on_branch", json!({ "branch": "main" }), 1),
+    ] {
+        assert_eq!(d.call(&format!("Trước khi {rule}: test"), tool, args).len(), waits, "{tool}");
+    }
     assert_eq!(d.call("Trước khi commit: test", "call_tool", json!({ "name": "exec", "arguments": { "command": "git commit -m x" } })).len(), 1);
 }

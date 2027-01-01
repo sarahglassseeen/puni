@@ -336,6 +336,23 @@ async fn a_check_that_ends_in_the_background_counts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_owner_saves_while_a_check_runs_is_not_checked() {
+    let slow = "ping -n 3 127.0.0.1";
+    let commit = || exec("git add -A && git commit -m x");
+    let w = World::new(&format!("## Git\nTrước khi commit: `{slow}`"), vec![exec(slow), commit(), exec(slow), commit()]).await;
+    let chat = w.chat().await;
+    let mut bus = w.state.subscribe();
+    let saves = async {
+        // As soon as the first step runs.
+        while !bus.recv().await.unwrap().payload["tool_events"].as_array().is_some_and(|l| l.iter().any(|t| t["status"] == "running")) {}
+        w.put("a.txt", "two\n");
+    };
+    tokio::join!(w.say(&chat, "kiểm tra rồi commit"), saves);
+    assert_eq!((w.refused(), w.commits()), (vec![false, true, false, false], 2), "{:?}", w.results());
+    assert!(w.results()[1].contains("`a.txt` changed while it ran"), "{}", w.results()[1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_without_tests_leaves_it_to_the_owner() {
     // npm's placeholder is no test.
     let package = r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#;

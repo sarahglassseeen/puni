@@ -647,6 +647,16 @@ fn as_command(words: &[String], bash: bool) -> (String, Option<&'static str>) {
     }
 }
 
+/// Whether a value holds no text at all: `""`, `[]`, `{}`, `null`.
+fn is_nothing(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Object(_) => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.iter().all(is_nothing),
+        _ => false,
+    }
+}
+
 /// Other CLIs' conventions that are more than a name.
 fn special_cases(name: &str, args: &mut Map<String, Value>) {
     let num = |v: Option<&Value>| v.and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
@@ -679,10 +689,11 @@ fn special_cases(name: &str, args: &mut Map<String, Value>) {
             }
         }
         "exec" => {
-            // A blank `command` beside a `cmd` would leave the shell running
-            // `cmd` while every check read the blank one: one name only.
-            for real in ["command", "working_dir"] {
-                if args.get(real).and_then(Value::as_str).is_some_and(|v| v.trim().is_empty()) {
+            // A `command` without a text beside a `cmd` would leave the shell
+            // running `cmd` while every check read the empty one: one name only.
+            for (alias, real) in [("cmd", "command"), ("workdir", "working_dir")] {
+                let twice = args.contains_key(alias);
+                if args.get(real).is_some_and(|v| (twice || v.is_string()) && is_nothing(v)) {
                     args.remove(real);
                 }
             }
@@ -965,7 +976,7 @@ fn from_editor(name: &str, raw_args: &str) -> Option<(&'static str, Value)> {
 /// they ask for something those do not do.
 fn from_rg(words: &[String]) -> Option<(&'static str, Value)> {
     let mut args = Map::new();
-    let (mut globs, mut types, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut globs, mut types, mut patterns, mut plain) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut names_only, mut flags_end) = (false, false);
     let mut it = words.iter();
     while let Some(w) = it.next() {
@@ -998,7 +1009,7 @@ fn from_rg(words: &[String]) -> Option<(&'static str, Value)> {
                 "-u" | "--no-ignore" => drop(args.insert("include_ignored".into(), json!(true))),
                 "-g" | "--glob" | "--iglob" => globs.push(next()?),
                 "-t" | "--type" => types.push(next()?),
-                "-e" | "--regexp" => drop(args.insert("pattern".into(), json!(next()?))),
+                "-e" | "--regexp" => patterns.push(next()?),
                 "-A" | "--after-context" => drop(args.insert("context_after".into(), json!(next()?.parse::<u64>().ok()?))),
                 "-B" | "--before-context" => drop(args.insert("context_before".into(), json!(next()?.parse::<u64>().ok()?))),
                 "-C" | "--context" => {
@@ -1011,8 +1022,22 @@ fn from_rg(words: &[String]) -> Option<(&'static str, Value)> {
             }
         }
     }
+    // Any of several patterns counts: one after the other as ripgrep itself puts
+    // them together. (A bar as `[|]`: `grep` tries `\|` as "or", too.)
+    if patterns.len() > 1 {
+        let literal = args.remove("fixed_strings").is_some();
+        let each: Vec<String> = patterns.iter().map(|p| if literal { regex::escape(p).replace(r"\|", "[|]") } else { p.clone() }).collect();
+        let any = format!("(?:{})", each.join(")|(?:"));
+        // What is wrong with one of them ripgrep says best.
+        if names_only || each.iter().chain([&any]).any(|p| regex::Regex::new(p).is_err()) {
+            return None;
+        }
+        patterns = vec![any];
+    }
     let mut plain = plain.into_iter();
-    if !names_only && !args.contains_key("pattern") {
+    if let Some(p) = patterns.pop() {
+        args.insert("pattern".into(), json!(p));
+    } else if !names_only {
         args.insert("pattern".into(), json!(plain.next()?));
     }
     if let Some(p) = plain.next() {
@@ -1239,6 +1264,19 @@ mod tests {
         assert_eq!(p.args, json!({ "command": "pwd", "working_dir": "web" }));
     }
 
+    /// Whoever judges a call and the shell that runs it read the same command.
+    #[test]
+    fn a_command_stands_under_one_name() {
+        for nothing in ["\"\"", "\" \"", "[]", "[\"\"]", "{}", "null", "[{}]"] {
+            let p = ready("exec", &format!(r#"{{"command":{nothing},"cmd":"git reset --hard","working_dir":{nothing},"workdir":"web"}}"#));
+            assert_eq!(p.args, json!({ "command": "git reset --hard", "working_dir": "web" }), "{nothing}");
+        }
+        // What `command` says counts, also when it is no text yet.
+        let p = ready("exec", r#"{"command":["ls -la"],"cmd":"git push"}"#);
+        assert_eq!(p.args["command"], "ls -la");
+        assert_eq!(ready("exec", r#"{"cmd":"ls","workdir":"web"}"#).args, json!({ "command": "ls", "working_dir": "web" }));
+    }
+
     #[test]
     fn a_search_with_a_regex_is_grep() {
         let p = ready("search_files", r#"{"path":".","regex":"not_in_any_file","file_pattern":"*.sh"}"#);
@@ -1260,8 +1298,16 @@ mod tests {
         assert_eq!(rg(json!("TODO x")), to("grep", json!({ "pattern": "TODO x" })));
         assert_eq!(rg(json!("[\"-l\",\"--\",\"-v\"]")), to("grep", json!({ "pattern": "-v", "output_mode": "files_with_matches" })));
         assert_eq!(rg(json!(["--files", "-g", "*.md", "docs"])), to("find_files", json!({ "glob": "*.md", "path": "docs" })));
-        // More than grep can do: it runs as it is.
-        for more in [json!(["-o", "x"]), json!(["x", "a", "b"]), json!(["--replace", "y", "x"])] {
+        // Several patterns: a line with any of them.
+        assert_eq!(rg(json!(["-n", "-e", "TODO", "-e", "FIXME|XXX", "--regexp=^a", "src"])), to("grep", json!({ "pattern": "(?:TODO)|(?:FIXME|XXX)|(?:^a)", "path": "src" })));
+        let (_, plain) = rg(json!(["-e", "a.b(", "-e", "c||d", "-F", "-i"]));
+        assert_eq!(plain, json!({ "pattern": r"(?:a\.b\()|(?:c[|][|]d)", "case_insensitive": true }));
+        let re = regex::Regex::new(plain["pattern"].as_str().unwrap()).unwrap();
+        assert!(re.is_match("x a.b(1)") && re.is_match("if c||d") && !re.is_match("aXb(") && !re.is_match("c"));
+        assert_eq!(rg(json!(["-F", "-e", "a.b("])), to("grep", json!({ "pattern": "a.b(", "fixed_strings": true })));
+        // More than grep can do, or a pattern ripgrep has something to say about:
+        // it runs as it is.
+        for more in [json!(["-o", "x"]), json!(["x", "a", "b"]), json!(["--replace", "y", "x"]), json!(["-e", "x", "-e", "f("]), json!(["-e", "x", "-e", "y", "a", "b"])] {
             assert_eq!(rg(more.clone()), to("rg", json!({ "args": more })));
         }
         assert_eq!(ready("rg", r#"{"pattern":"x"}"#).name, "grep");

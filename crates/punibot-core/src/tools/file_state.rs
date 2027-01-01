@@ -12,7 +12,7 @@
 //! - the text of a whole-file write that was refused for that reason: to go
 //!   ahead, nobody has to write it again ([`keep_refused`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -171,6 +171,24 @@ pub fn was_written(reader: &str, path: &Path, content: u64) {
     });
 }
 
+/// Files have other names now (from, to): what was seen of them is known there, too.
+/// All of them at once, for under an old name there may be another file by now.
+pub fn was_moved(reader: &str, moves: &[(&Path, &Path)]) {
+    let known: Vec<_> = with(reader, |r| moves.iter().filter_map(|(from, to)| r.files.get(&key(from)).map(|s| (*to, s.hash, s.lines.clone()))).collect());
+    let there: Vec<(String, Seen)> = known.into_iter().map(|(to, hash, lines)| (key(to), seen(to, hash, lines))).collect();
+    with(reader, |r| r.files.extend(there));
+}
+
+/// The reader has deleted the file or moved it away: that is no change somebody
+/// else made ([`changed_elsewhere`]). (Something may have come in its place.)
+pub fn was_removed(reader: &str, path: &Path) {
+    if meta_of(path).is_none() {
+        with(reader, |r| {
+            r.files.remove(&key(path));
+        });
+    }
+}
+
 /// The reader changed parts of the file (`old` and `new`: text and hash). It
 /// knows the lines it wrote and those it had seen before, not the others.
 pub fn was_edited(reader: &str, path: &Path, old: (&str, u64), new: (&str, u64)) {
@@ -179,12 +197,20 @@ pub fn was_edited(reader: &str, path: &Path, old: (&str, u64), new: (&str, u64))
         vec![ALL]
     } else {
         let (a, b): (Vec<&str>, Vec<&str>) = (old.0.lines().collect(), new.0.lines().collect());
+        let ops = super::edit_match::line_ops(&a, &b);
+        let count = |sign: char| ops.iter().filter(|(op, _)| *op == sign).count();
+        // Two changes too far apart to compare what is between them: all of that
+        // counts as taken out and put in again. Written is only what was not there.
+        // (A text like `}` stands in many places: whoever has read one knows it.)
+        let far = count('-') * count('+') > super::edit_match::MOST_PAIRS;
+        let texts = |seen: bool| -> HashSet<&str> { a.iter().enumerate().filter(|(i, _)| far && covers(&known, i + 1) == seen).map(|(_, l)| *l).collect() };
+        let (read, unread) = (texts(true), texts(false));
         let (mut before, mut after) = (0, 0);
         let mut out = Lines::new();
-        for (op, _) in super::edit_match::line_ops(&a, &b) {
-            before += usize::from(op != '+');
-            after += usize::from(op != '-');
-            if op == '-' || op == ' ' && !covers(&known, before) {
+        for (op, line) in &ops {
+            before += usize::from(*op != '+');
+            after += usize::from(*op != '-');
+            if *op == '-' || *op == ' ' && !covers(&known, before) || *op == '+' && unread.contains(line) && !read.contains(line) {
                 continue;
             }
             match out.last_mut() {

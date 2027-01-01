@@ -1025,7 +1025,7 @@ const YELLOW_SOFT: Color32 = Color32::from_rgb(255, 214, 92);
 // 时段文字弱化，数字保持原有字号与字重。
 fn clock_parts(text: &str) -> (&str, &str, bool) {
     match text.rsplit_once(' ') {
-        Some((digits, period @ ("AM" | "PM"))) => (digits, period, true),
+        Some((digits, period @ ("AM" | "PM" | "SA" | "CH"))) => (digits, period, true),
         Some((period, digits)) => (digits, period, false),
         None => (text, "", false),
     }

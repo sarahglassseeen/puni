@@ -113,6 +113,12 @@ pub enum AgentEvent {
         #[serde(default)]
         text: String,
     },
+    /// A message that waited was taken back before the turn read it, in the
+    /// window or on a phone. Only on the bus, never stored.
+    InputUnqueued {
+        #[serde(default)]
+        input_id: String,
+    },
     /// The sustained goal of a chat changed (`goal` is null when there is none).
     GoalState {
         #[serde(default)]
@@ -267,7 +273,9 @@ pub enum AgentEvent {
         #[serde(default)]
         remarks: String,
     },
-    /// Plan mode, or "ask before each change", was switched in a chat.
+    /// Plan mode, or "ask before each change", was switched in a chat. (The
+    /// event also says the chat's own approval mode, `approval`; null: it goes
+    /// by the settings.)
     PlanMode {
         #[serde(default)]
         on: bool,
@@ -364,6 +372,7 @@ mod tests {
         assert!(matches!(asked, AgentEvent::QuestionResolved { answers, .. } if answers[0].picked == ["SQLite"]));
         assert!(matches!(AgentEvent::from_value(&json!({"event": "plan", "id": "p", "title": "T", "plan": "x"})), AgentEvent::Plan { path, .. } if path.is_empty()));
         assert!(matches!(AgentEvent::from_value(&json!({"event": "plan_mode", "on": true})), AgentEvent::PlanMode { on: true, asking: false }));
+        assert!(matches!(AgentEvent::from_value(&json!({"event": "plan_mode", "on": false, "asking": true, "approval": "ask"})), AgentEvent::PlanMode { on: false, asking: true }));
     }
 
     #[test]

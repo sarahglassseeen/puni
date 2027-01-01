@@ -10,12 +10,18 @@ use punibot_core::state::AppState;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 type Log = Arc<Mutex<Vec<String>>>;
+
+/// As long as this is set the model thinks; and whether it has been asked meanwhile.
+/// (The tests take turns: `PAIRING`.)
+static THINKS: AtomicBool = AtomicBool::new(false);
+static ASKED: AtomicBool = AtomicBool::new(false);
 
 /// OpenAI-compatible server that always answers `answer`.
 async fn fake_llm(answer: &'static str) -> String {
@@ -45,6 +51,10 @@ async fn fake_llm(answer: &'static str) -> String {
                         break;
                     }
                 }
+                while THINKS.load(Ordering::SeqCst) && String::from_utf8_lossy(&buf).contains("\"messages\"") {
+                    ASKED.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 let mut body = String::new();
                 for c in [
                     json!({"choices": [{"delta": {"content": answer}}]}),
@@ -69,6 +79,8 @@ struct Mailbox {
     validity: u32,
     /// Whether SELECT tells the next UID, or only STATUS does.
     tells_next: bool,
+    /// Mails that are said to be so large.
+    large: BTreeMap<u32, usize>,
 }
 
 impl Mailbox {
@@ -126,10 +138,18 @@ async fn fake_imap(mailbox: Arc<Mutex<Mailbox>>, log: Log) -> u16 {
                         // The newest mail is always in `n:*`, also when it lies below n.
                         let uids: Vec<String> = mb.mails.iter().filter(|(u, m)| (**u >= from || **u == mb.newest()) && !m.1).map(|(u, _)| u.to_string()).collect();
                         format!("* SEARCH {}\r\n{tag} OK done\r\n", uids.join(" ")).into_bytes()
+                    } else if let Some(uids) = up.strip_prefix("UID SEARCH UID ").and_then(|r| r.strip_suffix(" UNDELETED")) {
+                        let mb = mailbox.lock().unwrap();
+                        let there: Vec<&str> = uids.split(',').filter(|u| u.parse::<u32>().is_ok_and(|u| mb.mails.contains_key(&u))).collect();
+                        format!("* SEARCH {}\r\n{tag} OK done\r\n", there.join(" ")).into_bytes()
                     } else if let Some(rest) = up.strip_prefix("UID FETCH ") {
                         let (uid, item) = rest.split_once(' ').unwrap_or((rest, ""));
-                        let raw = mailbox.lock().unwrap().mails.get(&uid.parse().unwrap_or(0)).map(|m| m.0.clone());
+                        let (raw, large) = {
+                            let (mb, uid) = (mailbox.lock().unwrap(), uid.parse::<u32>().unwrap_or(0));
+                            (mb.mails.get(&uid).map(|m| m.0.clone()), mb.large.get(&uid).copied())
+                        };
                         match raw {
+                            Some(raw) if item == "(RFC822.SIZE)" => format!("* 1 FETCH (UID {uid} RFC822.SIZE {})\r\n{tag} OK done\r\n", large.unwrap_or(raw.len())).into_bytes(),
                             Some(raw) => {
                                 let data = if item.contains("HEADER") { header_part(&raw) } else { raw };
                                 let mut v = format!("* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n", data.len()).into_bytes();
@@ -269,7 +289,7 @@ impl World {
         let root = std::env::temp_dir().join(format!("punibot-email-{}", uuid::Uuid::new_v4().simple()));
         let ws = root.join("workspace");
         std::fs::create_dir_all(&ws).unwrap();
-        let mailbox = Arc::new(Mutex::new(Mailbox { mails: BTreeMap::new(), validity: 7, tells_next: true }));
+        let mailbox = Arc::new(Mutex::new(Mailbox { mails: BTreeMap::new(), validity: 7, tells_next: true, large: BTreeMap::new() }));
         let (imap_log, smtp_log) = (Log::default(), Log::default());
         let sent = Arc::new(Mutex::new(Vec::new()));
         let imap_port = fake_imap(mailbox.clone(), imap_log.clone()).await;
@@ -330,6 +350,16 @@ impl World {
     /// UIDs of the mails that were marked as read.
     fn seen(&self) -> Vec<u32> {
         self.mailbox.lock().unwrap().mails.iter().filter(|(_, m)| m.1).map(|(u, _)| *u).collect()
+    }
+
+    /// The last mail from this address, as the model has read it.
+    fn read(&self, address: &str) -> String {
+        let chat = self.state.db.lock().unwrap().get_messages(&format!("email:{address}")).unwrap();
+        chat.into_iter().rfind(|m| m.role == "user").expect("a mail").content
+    }
+
+    fn set(&mut self, key: &str, value: Value) {
+        self.cfg.channels.get_mut("email").unwrap()[key] = value;
     }
 
     fn sent_to(&self, address: &str) -> Vec<String> {
@@ -418,6 +448,67 @@ async fn answers_allowed_mail_and_pairs_unknown_senders() {
     assert!(!w.fetched(12, "BODY.PEEK[])") && !w.fetched(13, "BODY.PEEK[])"));
     assert!(!w.fetched(1, "") && !w.fetched(2, ""));
     w.off().await;
+}
+
+/// Somebody asks about several things in mails of their own before he has an answer:
+/// each of these threads gets one. A mail of another thread stays unread in the
+/// mailbox until then, so it is not lost when PUNI is closed, nor when the owner opens
+/// it himself; only when he deletes it. One of the same thread goes along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_thread_is_answered_in_its_own() {
+    let _turn = PAIRING.lock().await;
+    let w = World::new().await;
+    w.on().await;
+    w.off().await;
+    let from = |subject: &str, id: &str| mail("alice@example.com", subject, &format!("<{id}@example.com>"), "How much is it?");
+    let thinks = |on: bool| {
+        ASKED.store(false, Ordering::SeqCst);
+        THINKS.store(on, Ordering::SeqCst);
+    };
+    let until = async |what: &str, holds: &dyn Fn() -> bool| {
+        for _ in 0..1000 {
+            if holds() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}: {:?}", w.imap_log.lock().unwrap());
+    };
+    thinks(true);
+    w.put(21, from("Printer", "m21"));
+    w.on().await;
+    until("the model is asked", &|| ASKED.load(Ordering::SeqCst)).await;
+    w.put(22, from("Warranty", "m22"));
+    w.put(23, with("References: <m21@example.com> <x@example.com>", from("Re: Printer", "m23")));
+    w.put(24, from("Colour", "m24"));
+    until("the next look", &|| w.seen() == [21, 23]).await;
+    thinks(false);
+    w.wait_sent(2).await;
+    // PUNI is closed before anything is said about the warranty, and the owner has a
+    // look at his mail.
+    w.off().await;
+    assert_eq!(w.seen(), [21, 23]);
+    {
+        let mut mb = w.mailbox.lock().unwrap();
+        mb.mails.get_mut(&22).unwrap().1 = true;
+        mb.mails.remove(&24);
+    }
+
+    thinks(true);
+    w.put(25, from("Address", "m25"));
+    // (A program that names only the mail it answers.)
+    w.put(26, with("In-Reply-To: <m22@example.com>", from("Re: Warranty", "m26")));
+    w.on().await;
+    assert_eq!(w.seen(), [21, 22, 23, 26]);
+    thinks(false);
+    w.wait_sent(5).await;
+    w.off().await;
+    let sent = w.sent_to("alice@example.com");
+    for (mail, (subject, id)) in sent.iter().zip([("Printer", "m21"), ("Printer", "m23"), ("Warranty", "m22"), ("Warranty", "m26"), ("Address", "m25")]) {
+        assert!(mail.contains(&format!("Subject: Re: {subject}\r\n")) && mail.contains(&format!("In-Reply-To: <{id}@example.com>\r\n")), "{id}: {mail}");
+    }
+    let book: Value = serde_json::from_str(&std::fs::read_to_string(kept("email/mailbox.json")).unwrap()).unwrap();
+    assert_eq!(book["waiting"], json!([]), "nothing waits any more");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -591,4 +682,142 @@ async fn new_uids_make_a_new_mailbox() {
     assert!(w.sent_to("alice@example.com")[1].contains("Subject: Re: Later"));
     assert_eq!(w.seen(), [4]);
     w.off().await;
+}
+
+const WITH_PDF: &str = "From: Alice <alice@example.com>\r\nTo: bot@example.com\r\nSubject: Hop dong\r\nMessage-ID: <p1@example.com>\r\nDate: Thu, 03 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nAnh xem giup hop dong dinh kem\r\n--b1\r\nContent-Type: application/pdf; name=\"giay-to.pdf\"\r\nContent-Disposition: attachment; filename=\"giay-to.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b1--\r\n";
+
+/// A mail that cannot be read whole is read as far as its words, and holds up
+/// none behind it. Nor is it deleted: the rest of it is nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_that_is_too_large_is_read_in_part() {
+    let _turn = PAIRING.lock().await;
+    let mut w = World::new().await;
+    w.set("allowFrom", json!(["alice@example.com", "an@example.com"]));
+    w.set("postAction", json!("delete"));
+    w.on().await;
+    w.off().await;
+    w.put(1, WITH_PDF.as_bytes().to_vec());
+    w.mailbox.lock().unwrap().large.insert(1, 70 << 20);
+    w.put(2, mail("An <an@example.com>", "Hello", "<p2@example.com>", "Hi"));
+    w.on().await;
+    w.wait_sent(2).await;
+    w.off().await;
+    assert!(!w.fetched(1, "BODY.PEEK[])") && w.fetched(1, "BODY.PEEK[]<0.") && w.fetched(2, "BODY.PEEK[])"), "{:?}", w.imap_log.lock().unwrap());
+    let said = w.read("alice@example.com");
+    for told in ["Anh xem giup hop dong dinh kem", "[attachment: giay-to.pdf (application/pdf) — not kept: ", "[this mail is too large to be read: it has 73.4 MB"] {
+        assert!(said.contains(told), "{told}: {said}");
+    }
+    assert!(!w.read("an@example.com").contains("not kept"));
+    let deleted = |uid: u32| w.imap_log.lock().unwrap().iter().any(|l| l.contains(&format!("UID STORE {uid} +FLAGS (\\Deleted)")));
+    assert_eq!((w.seen(), deleted(1), deleted(2)), (vec![1, 2], false, true));
+}
+
+/// Whatever the settings keep out is named to the model, with the reason: it must
+/// not answer that there was no attachment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_not_kept_of_a_mail_is_told() {
+    let _turn = PAIRING.lock().await;
+    let pdf = ("allowedAttachmentTypes", json!(["application/pdf"]));
+    for (settings, why) in [
+        (vec![], "names no types"),
+        (vec![("allowedAttachmentTypes", json!(["image/*"]))], "its type is not among"),
+        (vec![pdf.clone(), ("maxAttachmentSize", json!(4))], "(maxAttachmentSize) allows"),
+        (vec![pdf.clone(), ("maxAttachmentsPerEmail", json!(0))], "(maxAttachmentsPerEmail) allows 0"),
+        (vec![pdf], ""),
+    ] {
+        let mut w = World::new().await;
+        for (key, value) in settings {
+            w.set(key, value);
+        }
+        w.on().await;
+        w.off().await;
+        w.put(1, WITH_PDF.as_bytes().to_vec());
+        w.on().await;
+        w.wait_sent(1).await;
+        w.off().await;
+        let said = w.read("alice@example.com");
+        assert!(said.contains("Anh xem giup hop dong dinh kem"), "{said}");
+        if why.is_empty() {
+            assert!(said.contains("giay-to.pdf — saved to ") && !said.contains("not kept") && !said.contains("you do not have it"), "{said}");
+        } else {
+            let line = said.lines().find(|l| l.starts_with("[attachment: giay-to.pdf (application/pdf, 1 KB) — not kept: ")).unwrap_or_else(|| panic!("{said}"));
+            assert!(line.contains(why) && said.contains("Do not say that there was no attachment"), "{why}: {said}");
+        }
+    }
+}
+
+/// Replies switched off: PUNI reads the mails, and mails nothing of its own accord,
+/// neither an answer nor what a job or another chat begins there. A report goes out
+/// only where the chat is surely the owner's, and what was ordered with the
+/// `message` tool to everybody, also to somebody who has written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_replies_only_what_was_ordered_is_mailed() {
+    use punibot_core::agent::{deliver_background, InputOrigin, TurnInput};
+    use punibot_core::channels::{stored_target, OutKind, Outbound, Target};
+    let _turn = PAIRING.lock().await;
+    let mut w = World::new().await;
+    w.set("autoReplyEnabled", json!(false));
+    w.on().await;
+    w.off().await;
+    // (One without a subject and an id is answered as little as any other.)
+    let key = "email:alice@example.com";
+    let answers = || w.state.db.lock().unwrap().get_messages(key).unwrap().iter().filter(|m| m.role == "assistant").count();
+    w.put(20, mail("Alice <Alice@Example.com>", "", "", "Please pay"));
+    w.on().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while answers() == 0 || punibot_core::sessions::is_running(&w.state, key).await {
+        assert!(std::time::Instant::now() < deadline, "the mail was not read");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for (n, origin) in [InputOrigin::Session, InputOrigin::Cron].into_iter().enumerate() {
+        let word = TurnInput::background(origin, "What does she need?".into(), "What does she need?".into());
+        assert_eq!(deliver_background(&w.state, key, word).await.unwrap().outcome, "completed");
+        assert_eq!(answers(), n + 2);
+    }
+    w.wait_sent(0).await;
+    // Where somebody else is let in as well, nobody can say that the chat is the
+    // owner's. (Another test has let one in for good.)
+    for (channel, id) in punibot_core::pairing::approved_list() {
+        punibot_core::pairing::revoke(&channel, &id);
+    }
+    for (people, mails) in [(json!(["alice@example.com", "lan@example.com"]), 0), (json!(["alice@example.com"]), 1)] {
+        w.state.config.write().await.channels.get_mut("email").unwrap()["allowFrom"] = people;
+        punibot_core::automation::post_assistant_message(&w.state, key, "a report", "heartbeat").await;
+        w.wait_sent(mails).await;
+    }
+
+    let (email, _) = w.state.channels.get("email").await.unwrap();
+    let lan = Target::new("lan@example.com");
+    for (n, to) in [stored_target(&w.state, key).unwrap(), lan].into_iter().enumerate() {
+        let own = Outbound { proactive: true, ..Outbound::text(to, "As ordered", OutKind::Answer) };
+        assert!(email.send(&own).await.unwrap_err().message.contains("Auto reply enabled"));
+        email.send(&Outbound { ordered: true, ..own }).await.unwrap();
+        w.wait_sent(n + 2).await;
+    }
+    let hers = w.sent_to("alice@example.com");
+    assert!(hers.len() == 2 && hers[0].contains("a report") && hers[1].contains("As ordered") && w.sent_to("lan@example.com").len() == 1, "{hers:?}");
+    w.off().await;
+}
+
+/// The mail goes out once, and whoever sent it hears which file is not in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_cannot_go_is_told() {
+    let _turn = PAIRING.lock().await;
+    let w = World::new().await;
+    w.on().await;
+    let dir = std::env::temp_dir().join(format!("punibot-email-files-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [dir.join("big.zip"), dir.join("small.txt")];
+    std::fs::File::create(&files[0]).unwrap().set_len(3_000_000).unwrap();
+    std::fs::write(&files[1], "x").unwrap();
+    let send = async |text: &str, files: &[PathBuf]| punibot_core::channels::send_outbound(&w.state, "email", "lan@example.com", text, files, &[]).await.unwrap_err();
+    let e = send("Here is the report", &files).await;
+    assert_eq!(e, "The message went out, but without big.zip (it has 3.0 MB, and the setting maxAttachmentSize of the email channel allows 2.0 MB)");
+    let e = send("", &files[..1]).await;
+    assert!(e.starts_with("Nothing was sent: big.zip ("), "{e}");
+    let sent = w.sent_to("lan@example.com");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("Here is the report") && sent[0].contains("[attachment: big.zip - too large]") && sent[0].contains("filename=\"small.txt\""), "{}", sent[0]);
+    w.off().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

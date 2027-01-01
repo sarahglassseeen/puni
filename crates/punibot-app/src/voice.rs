@@ -372,6 +372,11 @@ impl Mic {
         self.shared.voiced_ms.store(voiced_ms, Ordering::Relaxed);
         self.shared.quiet_ms.store(quiet_ms, Ordering::Relaxed);
     }
+
+    /// It is unplugged, and there is no other one.
+    pub fn unplug(&self) {
+        *self.shared.error.lock().unwrap() = Some("No microphone found.".into());
+    }
 }
 
 impl Drop for Mic {
@@ -430,13 +435,17 @@ impl Recorder {
         self.from
     }
 
+    /// Why the microphone hears nothing any more, if so: the counted quiet stands
+    /// still then, and no pause ends the recording.
+    pub fn error(&self) -> Option<String> {
+        self.mic.error()
+    }
+
     /// The sound from a position of the microphone until now, and where it ends.
     /// It is kept until it was [`Recorder::understood`]: a piece that could not
-    /// be transcribed is asked for again.
+    /// be transcribed is asked for again. (Of a microphone that has gone it is
+    /// what was heard before.)
     pub fn take(&self, from: u64) -> Result<(Vec<i16>, u64), String> {
-        if let Some(e) = self.mic.error() {
-            return Err(e);
-        }
         let (at, samples) = self.mic.read(from.max(self.from));
         let end = at + samples.len() as u64;
         if samples.len() >= SAMPLE_RATE as usize / 2 && !self.mic.shared.alive.load(Ordering::Relaxed) {
@@ -448,6 +457,14 @@ impl Recorder {
     /// The words up to here are known: their sound is not needed any more.
     pub fn understood(&self, upto: u64) {
         self.mic.shared.kept.lock().unwrap().keep = Some(upto.saturating_sub(SAMPLE_RATE as u64));
+    }
+}
+
+#[cfg(test)]
+impl Recorder {
+    /// As if it had run for as long as it may.
+    pub fn fill(&mut self) {
+        self.started = self.started.checked_sub(MAX_DURATION).expect("the PC has run for five minutes");
     }
 }
 

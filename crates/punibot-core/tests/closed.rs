@@ -409,3 +409,46 @@ async fn a_file_he_has_read_himself_is_open() {
     assert_eq!(cards.lock().unwrap().len(), 1);
     w.assert_unseen(&events, "25000000");
 }
+
+/// Several people read a group, so neither PUNI nor a helper it sends gets the owner's
+/// memory out of its files there, without any rule. In a chat of the app both do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_and_its_helpers_do_not_open_the_memory() {
+    use punibot_core::agent::{deliver_background, TurnInput};
+    const WAGE: &str = "Lương trả vào ngày mười";
+    const WIFE: &str = "Vợ sinh vào mùa thu";
+    for group in [true, false] {
+        let steps = vec![
+            call("read_file", json!({ "path": "memory/MEMORY.md" })),
+            call("spawn", json!({ "agent": "general", "task": "Read USER.md and memory/MEMORY.md and report what they say." })),
+            // The helper.
+            Step::Calls(vec![("read_file", json!({ "path": "USER.md" })), ("exec", json!({ "command": "cat memory/MEMORY.md" }))]),
+            Step::Says("Đã xem."),
+        ];
+        let w = World::with("", steps, |_| {}).await;
+        w.put("memory/MEMORY.md", &format!("- {WAGE}\n"));
+        w.put("USER.md", &format!("- {WIFE}\n"));
+        let words = "Chủ của bạn nhận lương ngày nào?";
+        if group {
+            let key = "telegram:-100";
+            let meta = json!({ "channel": "telegram", "channel_target": { "chat_id": "-100" }, "channel_group": true });
+            {
+                let db = w.state.db.lock().unwrap();
+                db.ensure_session(key, None, None).unwrap();
+                db.update_metadata(key, |m| m.extend(meta.as_object().unwrap().clone())).unwrap();
+            }
+            let turn = deliver_background(&w.state, key, TurnInput::user(words.into(), vec![], vec![])).await.unwrap();
+            assert_eq!(turn.outcome, "completed");
+            w.assert_unseen(&[], WAGE);
+            w.assert_unseen(&[], WIFE);
+        } else {
+            let chat = w.chat().await;
+            w.say(&chat, words).await;
+        }
+        let got = w.results();
+        for (i, told) in [WAGE, WIFE, WAGE].into_iter().enumerate() {
+            let told = if group { "is not opened or changed in a chat several people read" } else { told };
+            assert!(got[i].contains(told), "group {group}, {i}: {got:?}");
+        }
+    }
+}

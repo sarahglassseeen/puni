@@ -1,7 +1,7 @@
 //! Markdown → Telegram HTML, plain-text previews for streaming, and
 //! splitting so every message fits Telegram's 4096 UTF-16 unit limit.
 
-use punibot_core::channels::text::{escape_html, split_message};
+use punibot_core::channels::text::{escape_html, open_fence, split_message};
 use regex::{Captures, Regex};
 use std::collections::VecDeque;
 use std::sync::OnceLock;
@@ -59,7 +59,9 @@ fn replace_fenced_code(text: &str, rep: &mut dyn FnMut(&str) -> String) -> Strin
         i += 1;
     }
     let joined = out.join("\n");
-    re!(r"```(?:[^\n]*\n)?([\s\S]*?)```").replace_all(&joined, |c: &Captures| rep(&c[1])).into_owned()
+    // (No backtick in the name of the language: in "```a```" and, some lines on,
+    // "```b```" what stands between the two is no code, and `a` no language.)
+    re!(r"```(?:[^`\n]*\n)?([\s\S]*?)```").replace_all(&joined, |c: &Captures| rep(&c[1])).into_owned()
 }
 
 /// `_italic_`, but not underscores inside identifiers such as `some_var_name`.
@@ -313,13 +315,9 @@ pub fn cut_point(seg: &str, max: usize) -> usize {
 /// Close a code block left open in `piece`; returns the closed piece and
 /// the fence line to reopen in the next message ("" when none).
 pub fn close_fence(piece: &str) -> (String, String) {
-    let piece = piece.trim_end();
-    let fences: Vec<&str> = piece.lines().filter(|l| l.trim_start().starts_with("```")).collect();
-    if fences.len() % 2 == 1 {
-        let opener = fences.last().map(|l| l.trim().to_string()).unwrap_or_else(|| "```".into());
-        (format!("{piece}\n```"), format!("{opener}\n"))
-    } else {
-        (piece.to_string(), String::new())
+    match open_fence(piece) {
+        Some((close, again)) => (format!("{piece}{close}"), format!("{again}\n")),
+        None => (piece.trim_end().to_string(), String::new()),
     }
 }
 
@@ -348,6 +346,19 @@ mod tests {
         assert_eq!(markdown_to_html("Use ```ls -la``` now"), "Use <pre><code>ls -la</code></pre> now");
         assert_eq!(markdown_to_html("Use ```<tag>``` here"), "Use <pre><code>&lt;tag&gt;</code></pre> here");
         assert_eq!(markdown_to_html("```c++\nint main() { return 0; }\n```"), "<pre><code>int main() { return 0; }\n</code></pre>");
+    }
+
+    /// The first command was lost, and the words between the two became code.
+    #[test]
+    fn blocks_on_one_line_keep_their_words() {
+        let text = "Run\n```npm install```\nthen\n```npm start``` **now**";
+        assert_eq!(markdown_to_html(text), "Run\n<pre><code>npm install</code></pre>\nthen\n<pre><code>npm start</code></pre> <b>now</b>");
+        assert_eq!(strip_markdown(text), "Run\nnpm install\nthen\nnpm start now");
+        // They leave no block open where a long answer is cut.
+        assert_eq!(close_fence("Run\n```npm install```\nthen"), ("Run\n```npm install```\nthen".to_string(), String::new()));
+        assert_eq!(close_fence("```npm i```\n```sh\nls").1, "```sh\n");
+        // The language of a block that ends behind its last line still goes.
+        assert_eq!(markdown_to_html("See ```sh\nls -la```"), "See <pre><code>ls -la</code></pre>");
     }
 
     #[test]
@@ -412,6 +423,19 @@ mod tests {
         let (piece, reopen) = close_fence(&seg[..cut]);
         assert!(piece.ends_with("\n```"));
         assert_eq!(reopen, "```rust\n");
-        assert_eq!(close_fence("plain"), ("plain".to_string(), String::new()));
+        assert_eq!(close_fence("plain "), ("plain".to_string(), String::new()));
+        // Code on the line of the fence is not said again, and shown where it stands.
+        let (piece, reopen) = close_fence(&format!("```{}", "x".repeat(3_000)));
+        assert_eq!((markdown_to_html(&piece), reopen.as_str()), (format!("<pre><code>{}</code></pre>", "x".repeat(3_000)), "```\n"));
+    }
+
+    /// Of a long block on one line every letter arrives, once.
+    #[test]
+    fn a_long_block_on_one_line_is_shown_whole() {
+        let chunks = html_chunks(&format!("Chạy:\n```{}```\nxong", "x".repeat(9_000)));
+        assert_eq!(chunks.len(), 3);
+        let html: Vec<&str> = chunks.iter().map(|c| c.html.as_deref().unwrap()).collect();
+        assert!(html.iter().all(|h| units(h) <= MAX_LEN && h.contains("<pre><code>")));
+        assert_eq!(html.concat().matches('x').count(), 9_000 + 1);
     }
 }

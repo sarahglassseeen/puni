@@ -11,7 +11,7 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::coding::command_files::{file, Effect, Role, UNKNOWN};
 use crate::coding::command_risk::Dialect;
@@ -64,13 +64,35 @@ pub(super) struct Started {
     pub words: bool,
 }
 
+/// What a program puts into a file, as far as that stands in its text.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Filled {
+    /// (Of a name that only shows at run time the ending is left: `*.ts`.)
+    pub path: PathBuf,
+    /// All of it, when that is known.
+    pub text: Option<String>,
+    /// It goes behind what the file holds.
+    pub adds: bool,
+    /// Else the words that are taken out ("" for none) and those put in.
+    pub pairs: Vec<(String, String)>,
+}
+
 /// What a program does.
 #[derive(Debug, Default)]
 pub(super) struct Done {
     pub starts: Vec<Started>,
     pub files: Vec<Effect>,
+    pub puts: Vec<Filled>,
     /// It writes or deletes something whose path only shows at run time.
     pub unseen: bool,
+}
+
+impl Effect {
+    /// What a program for the interpreter `name` does to files, as far as its
+    /// text names them. `here`: where it runs.
+    pub(crate) fn of_code(text: &str, name: &str, here: &Path) -> Vec<Effect> {
+        Lang::of_program(name).map_or_else(Vec::new, |lang| read(text, lang, Some(here), None).files)
+    }
 }
 
 /// Reads a program. `here`: where it runs. `script`: its own file.
@@ -81,7 +103,7 @@ pub(super) fn read(text: &str, lang: Lang, here: Option<&Path>, script: Option<&
 /// ... `given`: what stands behind the script's name, for `sys.argv[1]`.
 pub(super) fn read_with(text: &str, lang: Lang, here: Option<&Path>, script: Option<&Path>, given: &[String]) -> Done {
     let toks = Lexer { chars: text.chars().collect(), at: 0, lang, out: Vec::new(), depth: 0 }.all();
-    let mut r = Reader { toks: &toks, lang, here, vars: HashMap::new(), docs: Vec::new(), brought: OnceCell::new(), done: Done::default() };
+    let mut r = Reader { toks: &toks, lang, here, vars: HashMap::new(), given: HashMap::new(), docs: Vec::new(), brought: OnceCell::new(), done: Done::default() };
     if let Some(f) = script {
         let dir = f.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
         for (n, v) in [("__file__", f.to_string_lossy().into_owned()), ("__filename", f.to_string_lossy().into_owned()), ("import.meta.url", f.to_string_lossy().into_owned()), ("__dirname", dir.clone()), ("__dir__", dir.clone()), ("import.meta.dirname", dir.clone()), ("import.meta.dir", dir.clone()), ("__DIR__", dir)] {
@@ -107,8 +129,8 @@ enum Tok {
     /// A command line: between backticks, or `$` and backticks (zx, Bun).
     Shell(String),
     Number(String),
-    /// `=` only where something is assigned; `~` for every comparison, `→`
-    /// for `=>`.
+    /// `=` only where something is assigned, `±` where it is added (`+=`); `~`
+    /// for every comparison, `→` for `=>`.
     Sign(char),
     Line,
 }
@@ -116,6 +138,13 @@ enum Tok {
 /// Around what is filled into a string.
 const OPEN: char = '\u{1}';
 const CLOSE: char = '\u{2}';
+/// A part nobody knows, while the program is read: `Đang tải…` in a string has none.
+/// Outside it is told as [`UNKNOWN`], see [`told`].
+const HOLE: char = '\u{3}';
+
+fn told(t: &str) -> String {
+    t.replace(HOLE, &UNKNOWN.to_string())
+}
 
 struct Lexer {
     chars: Vec<char>,
@@ -247,7 +276,7 @@ impl Lexer {
     }
 
     fn sign(&mut self, c: char) {
-        const COMPARE: &[&str] = &["===", "!==", "<=>", "==", "!=", "<=", ">=", "=~", "!~", "+=", "-=", "*=", "/=", ".=", "|=", "&&=", "||=", "??=", "%=", "&=", "**", "&&", "||", "??", "++", "--"];
+        const COMPARE: &[&str] = &["===", "!==", "<=>", "==", "!=", "<=", ">=", "=~", "!~", "-=", "*=", "/=", "|=", "&&=", "||=", "??=", "%=", "&=", "**", "&&", "||", "??", "++", "--"];
         if self.lang == Lang::Ruby && c == '%' && matches!(self.peek(1), Some('w' | 'x' | 'q' | 'Q' | 'W')) {
             if let Some(end) = self.peek(2).and_then(closing) {
                 let kind = self.peek(1).unwrap_or('q');
@@ -267,6 +296,10 @@ impl Lexer {
         if self.is(":=") {
             self.at += 2;
             return self.out.push(Tok::Sign('='));
+        }
+        if self.is("+=") || self.is(".=") {
+            self.at += 2;
+            return self.out.push(Tok::Sign('±'));
         }
         if let Some(s) = COMPARE.iter().find(|s| self.is(s)) {
             self.at += s.len();
@@ -313,7 +346,7 @@ impl Lexer {
         while self.peek(0).is_some_and(|c| c.is_ascii_alphabetic()) {
             self.at += 1;
         }
-        self.out.push(Tok::Number("/".into()));
+        self.out.push(Tok::Number(self.chars[from..self.at.min(self.chars.len())].iter().collect()));
     }
 
     fn string(&mut self, q: char, prefix: &str) {
@@ -448,7 +481,7 @@ const PASSING: &str = "puni-passing.tmp";
 #[derive(Debug, Clone, PartialEq)]
 enum Val {
     /// (Of a temporary file the name is [`PASSING`].)
-    /// Unknown parts are [`UNKNOWN`].
+    /// Unknown parts are [`HOLE`].
     Text(String),
     List(Vec<Val>),
     Unknown,
@@ -461,7 +494,7 @@ impl Val {
 
     /// The word itself, or a mark for one nobody knows.
     fn word(&self) -> String {
-        self.text().map_or_else(|| UNKNOWN.to_string(), str::to_string)
+        self.text().map_or_else(|| HOLE.to_string(), str::to_string)
     }
 
     /// The paths it stands for.
@@ -497,9 +530,13 @@ struct Reader<'t> {
     lang: Lang,
     here: Option<&'t Path>,
     vars: HashMap<String, Val>,
-    /// Books and documents that are open, by the variable they are in: `wb =
-    /// excel.Workbooks.Open('gia.xlsx')`.
-    docs: Vec<(String, String)>,
+    /// Where a variable gets what is in it: the words behind `s =` and `s +=`,
+    /// those in `s.append(…)`.
+    given: HashMap<String, Vec<Range<usize>>>,
+    /// Books, documents and files that are open, by the variable they are in: `wb
+    /// = excel.Workbooks.Open('gia.xlsx')`; and whether what is written goes behind
+    /// what is there.
+    docs: Vec<(String, String, bool)>,
     /// Filled when it is first asked for.
     brought: OnceCell<Vec<Range<usize>>>,
     done: Done,
@@ -509,6 +546,12 @@ const STARTERS: &[&str] = &["child_process", "childProcess", "cp", "shell", "she
 const FILERS: &[&str] = &["fs", "fsp", "fse", "fs-extra", "graceful-fs", "shelljs", "shell", "Deno", "Bun", "os", "shutil", "File", "FileUtils", "IO", "Dir"];
 const PYTHON_STARTERS: &[&str] = &["subprocess", "sp"];
 const SHEETS: &[&str] = &["xlsx", "xlsx-js-style"];
+/// Calls whose words are looked for, opened, printed or sent: what they give back
+/// does not hold them.
+const ONLY_ASK: &[&str] = &[
+    "open", "openSync", "fopen", "read", "readlines", "readFile", "readFileSync", "readTextFile", "readTextFileSync", "file_get_contents", "Path", "exists", "existsSync", "glob", "get", "post", "put", "patch", "request", "urlopen", "fetch", "run", "check_output", "popen", "system", "exec", "execSync", "spawnSync", "getenv", "input",
+    "compile", "search", "match", "matchAll", "fullmatch", "findall", "finditer", "find", "rfind", "index", "rindex", "indexOf", "lastIndexOf", "findIndex", "includes", "count", "startswith", "endswith", "startsWith", "endsWith", "split", "rsplit", "partition", "rpartition", "strip", "lstrip", "rstrip", "test", "print", "log",
+];
 
 /// Whether `name` is one of these modules: also `node:fs`, `fs/promises`.
 fn is_module(name: &str, modules: &[&str]) -> bool {
@@ -615,7 +658,12 @@ impl<'t> Reader<'t> {
         if depth > 12 {
             return Val::Unknown;
         }
-        let toks: &[Tok] = if let [Tok::Name(n), rest @ ..] = toks { if matches!(n.as_str(), "await" | "new" | "return") { rest } else { toks } } else { toks };
+        // (`new` alone is a variable: `s.replace(old, new)`.)
+        let toks: &[Tok] = match toks {
+            [Tok::Name(n), rest @ ..] if matches!(n.as_str(), "await" | "return") && !rest.is_empty() => rest,
+            [Tok::Name(n), rest @ ..] if n == "new" && matches!(rest.first(), Some(Tok::Name(_))) => rest,
+            _ => toks,
+        };
         let (mut left, mut i) = self.term(toks, 0, depth);
         while let Some(t) = toks.get(i) {
             let op = match t {
@@ -644,7 +692,7 @@ impl<'t> Reader<'t> {
                     (a, b) => Val::Text(a.word() + &b.word()),
                 },
                 // 'KeToan/%s.csv' % name
-                '%' => left.text().map_or(Val::Unknown, |t| Val::Text(["%s", "%d", "%02d", "%i"].iter().fold(t.to_string(), |t, p| t.replace(p, &UNKNOWN.to_string())))),
+                '%' => left.text().map_or(Val::Unknown, |t| Val::Text(["%s", "%d", "%02d", "%i"].iter().fold(t.to_string(), |t, p| t.replace(p, &HOLE.to_string())))),
                 // `a if b else c`, `a || b`: the first will do.
                 '~' | '?' | '<' | '>' | '|' | '&' => return Val::Unknown,
                 _ => return Val::Unknown,
@@ -779,6 +827,8 @@ impl<'t> Reader<'t> {
             "with_name" | "with_stem" => match on { Some(Val::Text(p)) => Val::Text(join(&parent(&p), &arg(0).word())), _ => Val::Unknown },
             "with_suffix" => match on { Some(Val::Text(p)) => Val::Text(format!("{}{}", p.rsplit_once('.').map_or(p.as_str(), |(s, _)| s), arg(0).word())), _ => Val::Unknown },
             "cwd" | "getcwd" | "pwd" => Val::Text(".".into()),
+            // Path.home(), os.homedir()
+            "home" | "homedir" if f == "homedir" || of.ends_with("Path") => dirs::home_dir().map_or(Val::Unknown, |h| Val::Text(h.to_string_lossy().into_owned())),
             // A file or a folder for a moment lies where all of them do.
             "NamedTemporaryFile" | "mkdtemp" | "mktemp" | "TemporaryDirectory" | "mkdtempSync" => {
                 let dir = args.iter().find(|(n, _)| *n == Some("dir")).map(|(_, t)| self.value(t, depth + 1));
@@ -806,10 +856,19 @@ impl<'t> Reader<'t> {
             }
             "list" | "sorted" | "set" | "reversed" | "tuple" | "from" | "filter" | "slice" => match on { Some(v) if matches!(v, Val::List(_)) => v, _ => arg(0) },
             // shlex.split('git push')
-            "split" => match on.unwrap_or(Val::Unknown) {
-                Val::Text(t) => Val::List(t.split_whitespace().map(|w| Val::Text(w.to_string())).collect()),
-                _ => arg(0).text().map_or(Val::Unknown, |t| Val::List(t.split_whitespace().map(|w| Val::Text(w.to_string())).collect())),
-            },
+            "split" => {
+                let words = |t: &str| Val::List(t.split_whitespace().map(|w| Val::Text(w.to_string())).collect());
+                match on {
+                    // 'a: any\nb'.split('\n')
+                    Some(Val::Text(t)) => match args.first() {
+                        Some((None, [Tok::Text(by)])) if !by.is_empty() && by != " " => Val::List(t.split(by.as_str()).map(|w| Val::Text(w.to_string())).collect()),
+                        _ => words(&t),
+                    },
+                    None if matches!(of, "" | "shlex") => arg(0).text().map_or(Val::Unknown, words),
+                    // (What a file holds: the argument is only what it is cut at.)
+                    _ => Val::Unknown,
+                }
+            }
             _ => Val::Unknown,
         }
     }
@@ -856,16 +915,182 @@ impl<'t> Reader<'t> {
         self.toks.len()
     }
 
-    /// `p = 'x'`, `p: str = 'x'`, `const p = 'x'`.
+    /// `p = 'x'`, `p: str = 'x'`, `const p = 'x'`, `p += 'x'`, `p[3] = 'x'`.
     fn assigned(&mut self, name: &str, i: usize) {
         let toks = self.toks;
-        let from = match (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3)) {
-            (Some(Tok::Sign('=')), ..) => i + 2,
-            (Some(Tok::Sign(':')), Some(Tok::Name(_)), Some(Tok::Sign('='))) => i + 4,
+        let (from, adds) = match (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3)) {
+            (Some(Tok::Sign('=')), ..) => (i + 2, false),
+            (Some(Tok::Sign('±')), ..) => (i + 2, true),
+            (Some(Tok::Sign(':')), Some(Tok::Name(_)), Some(Tok::Sign('='))) => (i + 4, false),
+            // One of a list, a field: d['a']['b'] = 'x'
+            (Some(Tok::Sign('[')), ..) => {
+                let mut at = i + 1;
+                while toks.get(at) == Some(&Tok::Sign('[')) {
+                    at = close_of(toks, at) + 1;
+                }
+                if matches!(toks.get(at), Some(Tok::Sign('=' | '±'))) {
+                    let words = at + 1..self.end(at + 1);
+                    let v = self.value(toks.get(words.clone()).unwrap_or(&[]), 0);
+                    if let (Some(Val::List(l)), [Tok::Number(k), Tok::Sign(']'), Tok::Sign('='), ..]) = (self.vars.get_mut(name), &toks[i + 2..]) {
+                        if let Some(w) = k.parse::<usize>().ok().and_then(|k| l.get_mut(k)) {
+                            *w = v;
+                        }
+                    }
+                    self.given.entry(name.to_string()).or_default().push(words);
+                }
+                return;
+            }
             _ => return,
         };
-        let v = self.value(toks.get(from..self.end(from)).unwrap_or(&[]), 0);
-        self.vars.insert(name.to_string(), v);
+        let part = from..self.end(from).max(from);
+        let words = toks.get(part.clone()).unwrap_or(&[]);
+        // (A number is counted up.)
+        let v = if adds && matches!(words, [Tok::Number(_)]) { Val::Unknown } else { self.value(words, 0) };
+        let v = match (self.vars.get(name).filter(|_| adds), v) {
+            (None, v) if !adds => Some(v),
+            (Some(Val::List(a)), Val::List(b)) => Some(Val::List(a.iter().cloned().chain(b).collect())),
+            (Some(Val::Text(a)), b) => Some(Val::Text(a.clone() + &b.word())),
+            _ => None,
+        };
+        self.vars.extend(v.map(|v| (name.to_string(), v)));
+        // `s = s.replace(…)` goes on with what was in it.
+        let goes_on = adds || words.iter().any(|t| matches!(t, Tok::Name(n) if n.strip_prefix(name).is_some_and(|r| r.is_empty() || r.starts_with('.'))));
+        let given = self.given.entry(name.to_string()).or_default();
+        if !goes_on {
+            given.clear();
+        }
+        given.push(part);
+    }
+
+    /// The texts an expression puts together, each with the words it takes the
+    /// place of ("" for none): `s.replace('a', 'b') + 'c'`. `seen`: variables that
+    /// were looked into already.
+    fn pieces(&self, toks: &[Tok], depth: usize, seen: &mut Vec<String>, out: &mut Vec<(String, String)>) {
+        let mut i = 0;
+        while let Some(t) = toks.get(i).filter(|_| out.len() < 300 && depth < 30) {
+            let before = i.checked_sub(1).map(|k| &toks[k]);
+            i += 1;
+            let next = toks.get(i);
+            match t {
+                // `'x' in s`, `s == 'x'`: it is only asked for.
+                Tok::Text(_) if next == Some(&Tok::Sign('~')) || before == Some(&Tok::Sign('~')) || matches!(next, Some(Tok::Name(n)) if n == "in" || n == "not") => {}
+                // {'old': 'new'}, not `a ? 'x' : 'y'`
+                Tok::Text(t) if next == Some(&Tok::Sign(':')) && before != Some(&Tok::Sign('?')) => out.push((self.filled(t, 0), String::new())),
+                Tok::Text(t) => out.push((String::new(), self.filled(t, 0))),
+                Tok::Name(n) if next != Some(&Tok::Sign('(')) => self.put_in(n, depth, seen, out),
+                Tok::Name(n) => {
+                    let (of, f) = n.rsplit_once('.').unwrap_or(("", n.as_str()));
+                    self.put_in(of, depth, seen, out);
+                    let changes = matches!(f, "replace" | "replaceAll" | "sub" | "subn" | "gsub" | "str_replace" | "preg_replace");
+                    // (Any other call may give back what it is given.)
+                    if !changes && !ONLY_ASK.contains(&f) {
+                        continue;
+                    }
+                    let end = close_of(toks, i);
+                    let args = if changes { Self::args_of(toks.get(i + 1..end).unwrap_or(&[])) } else { Vec::new() };
+                    i = end + 1;
+                    if changes {
+                        // PATTERN.sub('new', s) has its old words elsewhere.
+                        let old = usize::from(!(self.lang == Lang::Python && f.starts_with("sub") && of.rsplit('.').next() != Some("re")));
+                        let all = |k: usize| args.get(k).map(|(_, t)| self.value(t, 0).paths()).unwrap_or_default();
+                        // for a, b in [(…), (…)]: s = s.replace(a, b)
+                        let (olds, news) = (all(0), all(1));
+                        if old == 1 && olds.len() > 1 && olds.len() == news.len() {
+                            out.extend(olds.into_iter().zip(news));
+                            continue;
+                        }
+                        let words = |k: usize| Some(all(k).join("\n")).filter(|t| !t.is_empty());
+                        let mut new = words(old);
+                        if new.is_none() {
+                            let mut more = Vec::new();
+                            self.pieces(args.get(old).map_or(&[][..], |(_, t)| *t), depth + 1, seen, &mut more);
+                            new = Some(more.into_iter().map(|(_, n)| n).filter(|n| !n.is_empty()).collect::<Vec<_>>().join("\n"));
+                        }
+                        // (/x: number/g is known by its words.)
+                        let gone = words(0).filter(|_| old == 1).map(|t| t.strip_prefix('/').and_then(|r| r.rsplit_once('/')).filter(|_| matches!(args.first(), Some((_, [Tok::Number(_)])))).map_or(t.clone(), |(r, _)| r.to_string()));
+                        out.push((gone.unwrap_or_default(), new.unwrap_or_default()));
+                        for (_, t) in args.iter().skip(old + 1) {
+                            self.pieces(t, depth + 1, seen, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The same of what a variable holds.
+    fn put_in(&self, name: &str, depth: usize, seen: &mut Vec<String>, out: &mut Vec<(String, String)>) {
+        let mut of = name;
+        while !self.given.contains_key(of) {
+            let Some((front, _)) = of.rsplit_once('.') else { return };
+            of = front;
+        }
+        if seen.iter().any(|s| s == of) {
+            return;
+        }
+        seen.push(of.to_string());
+        for r in self.given.get(of).into_iter().flatten() {
+            self.pieces(self.toks.get(r.clone()).unwrap_or(&[]), depth + 1, seen, out);
+        }
+    }
+
+    /// `words` are written into the file `to`.
+    fn fill(&mut self, to: Option<Val>, words: Option<&[Tok]>, adds: bool) {
+        let Some(words) = words else { return };
+        for raw in to.map(|v| v.paths()).unwrap_or_default().iter().map(|p| told(p)) {
+            if raw.trim().is_empty() || raw.contains('\n') || raw.chars().count() > 400 || self.done.puts.len() > 50 {
+                continue;
+            }
+            let Some((path, some)) = file(&raw, Dialect::PowerShell, self.here) else { continue };
+            let ending = raw.rsplit(['/', '\\']).next().and_then(|n| n.rsplit_once('.')).map_or("", |(_, e)| e);
+            let path = if some { path.with_file_name(format!("*.{ending}")) } else { path };
+            let text = self.value(words, 0).text().filter(|t| !t.contains(HOLE)).map(str::to_string);
+            let mut pairs = Vec::new();
+            if text.is_none() {
+                self.pieces(words, 0, &mut Vec::new(), &mut pairs);
+                pairs.iter_mut().for_each(|(old, new)| (*old, *new) = (told(old), told(new)));
+            }
+            if text.is_some() || !pairs.is_empty() {
+                self.done.puts.push(Filled { path, text, adds, pairs });
+            }
+        }
+    }
+
+    /// The file the call of `name` at `i` opens, and whether what is written goes
+    /// behind what it holds: `open('a.ts', 'a')`, `Path('a.ts').open('w')`.
+    fn opened(&self, name: &str, i: usize, args: &[Arg]) -> Option<(String, bool)> {
+        let on = if name.ends_with(".open") { self.receiver(name, i).filter(|v| v.text().is_some()) } else { None };
+        let mode = usize::from(on.is_none());
+        let path = on.or_else(|| args.first().map(|(_, t)| self.value(t, 0)))?.text()?.to_string();
+        let adds = args.iter().enumerate().any(|(k, (n, t))| (n.is_none() && k == mode || matches!(n, Some("mode" | "flags"))) && matches!(t, [Tok::Text(m)] if m.starts_with('a')));
+        Some((path, adds))
+    }
+
+    /// ... that `open(…)` opens right in front of the `.write` at `i`.
+    fn opened_before(&self, i: usize) -> Option<(String, bool)> {
+        let toks = self.toks;
+        let mut depth = 0i32;
+        let at = (0..i).rev().find(|k| {
+            if let Tok::Sign(c) = &toks[*k] {
+                depth += i32::from(matches!(c, ')' | ']' | '}')) - i32::from(matches!(c, '(' | '[' | '{'));
+            }
+            depth == 0
+        })?;
+        let Some(Tok::Name(n)) = at.checked_sub(1).map(|k| &toks[k]).filter(|_| toks[at] == Tok::Sign('(')) else { return None };
+        if !matches!(n.rsplit('.').next(), Some("open" | "fopen" | "createWriteStream")) {
+            return None;
+        }
+        self.opened(n, at - 1, &Self::args_of(toks.get(at + 1..i - 1).unwrap_or(&[])))
+    }
+
+    /// ... that an argument stands for: `f`, `open('a.json', 'w')`.
+    fn opened_as(&self, arg: Option<&[Tok]>) -> Option<(String, bool)> {
+        match arg? {
+            [Tok::Name(n)] => self.docs.iter().rev().find(|(d, ..)| d == n).map(|(_, p, adds)| (p.clone(), *adds)),
+            [Tok::Name(n), Tok::Sign('('), args @ .., Tok::Sign(')')] if n == "open" => self.opened(n, 0, &Self::args_of(args)),
+            _ => None,
+        }
     }
 
     /// `for p in EXPR:`, `for (const p of EXPR)`, `foreach (EXPR as $p)`.
@@ -901,6 +1126,18 @@ impl<'t> Reader<'t> {
                 self.vars.insert(n.to_string(), Val::List(vec![Val::Text("*".into())]));
             }
             return;
+        }
+        // What each of them holds is some of the whole.
+        if !matches!(&inner[k], Tok::Name(n) if n == "as") {
+            names.iter().for_each(|n| _ = self.given.insert(n.to_string(), vec![i + k + 2..end]));
+        }
+        // for old, new in [('a', 'b'), ('c', 'd')]
+        if let (Val::List(all), true) = (&v, names.len() > 1) {
+            let parts: Vec<&Vec<Val>> = all.iter().filter_map(|p| if let Val::List(l) = p { Some(l).filter(|l| l.len() == names.len()) } else { None }).collect();
+            if parts.len() == all.len() && !parts.is_empty() {
+                names.iter().enumerate().for_each(|(k, n)| _ = self.vars.insert(n.to_string(), Val::List(parts.iter().map(|p| p[k].clone()).collect())));
+                return;
+            }
         }
         if let Some(n) = names.last() {
             self.vars.insert(n.to_string(), one_of(v));
@@ -986,6 +1223,7 @@ impl<'t> Reader<'t> {
     }
 
     fn path(&mut self, role: Role, raw: &str, below: bool) -> Option<&mut Effect> {
+        let raw = &told(raw);
         let gone = raw.trim().is_empty() || raw.contains('\n') || raw.chars().count() > 400;
         let found = if gone { None } else { file(raw, Dialect::PowerShell, self.here) };
         let Some((path, some)) = found else {
@@ -1020,6 +1258,7 @@ impl<'t> Reader<'t> {
     }
 
     fn start(&mut self, text: String, dir: Option<String>, words: bool) {
+        let (text, dir) = (told(&text), dir.map(|d| told(&d)));
         if !text.trim_matches([UNKNOWN, ' ']).is_empty() && self.done.starts.len() < 200 {
             self.done.starts.push(Started { text, dir, words });
         }
@@ -1043,7 +1282,29 @@ impl<'t> Reader<'t> {
         };
         let f = name.rsplit('.').next().unwrap_or(name).to_string();
         let of = name.rsplit_once('.').map_or("", |(o, _)| o).to_string();
-        self.opens(&f, i, &args);
+        // lines.insert(3, 'x')
+        if matches!(f.as_str(), "append" | "insert" | "extend" | "push" | "unshift" | "splice") && !of.is_empty() && toks.get(i + 1) == Some(&Tok::Sign('(')) {
+            self.given.entry(of.clone()).or_default().push(i + 2..close_of(toks, i + 1));
+            let mut new: Vec<Val> = args.iter().map(|(_, t)| self.value(t, 0)).collect();
+            if let Some(Val::List(l)) = self.vars.get_mut(&of) {
+                let at = match (f.as_str(), args.first()) {
+                    ("insert", Some((_, [Tok::Number(k)]))) => k.parse().unwrap_or(l.len()).min(l.len()),
+                    ("unshift", _) => 0,
+                    _ => l.len(),
+                };
+                let skip = match f.as_str() {
+                    "insert" => 1,
+                    "splice" => 2,
+                    _ => 0,
+                };
+                new = new.into_iter().skip(skip).collect();
+                if f == "extend" {
+                    new = new.into_iter().flat_map(|v| if let Val::List(l) = v { l } else { vec![Val::Unknown] }).collect();
+                }
+                drop(l.splice(at..at, new));
+            }
+        }
+        self.opens(&f, name, i, &args);
         self.loops(&f, name, i, &args);
         if !self.starts(&f, &of, name, i, &args) {
             self.touches(&f, &of, name, i, &args);
@@ -1051,12 +1312,12 @@ impl<'t> Reader<'t> {
     }
 
     /// `wb = xw.Book('gia.xlsx')`, `with app.books.open('gia.xlsx') as wb:`
-    fn opens(&mut self, f: &str, i: usize, args: &[Arg<'t>]) {
-        if !matches!(f, "Open" | "open" | "Book" | "load_workbook" | "Document" | "Presentation") {
+    fn opens(&mut self, f: &str, name: &str, i: usize, args: &[Arg<'t>]) {
+        if !matches!(f, "Open" | "open" | "Book" | "load_workbook" | "Document" | "Presentation" | "openSync" | "fopen" | "createWriteStream") {
             return;
         }
         let toks = self.toks;
-        let Some(path) = args.first().and_then(|(_, t)| self.value(t, 0).text().map(str::to_string)) else { return };
+        let Some((path, adds)) = self.opened(name, i, args) else { return };
         let behind = close_of(toks, i + 1);
         let named = match (toks.get(behind + 1), toks.get(behind + 2)) {
             (Some(Tok::Name(a)), Some(Tok::Name(n))) if a == "as" => Some(n.clone()),
@@ -1065,7 +1326,7 @@ impl<'t> Reader<'t> {
                 _ => None,
             },
         };
-        self.docs.extend(named.map(|n| (n, path)));
+        self.docs.extend(named.map(|n| (n, path, adds)));
     }
 
     /// `list.forEach(p => …)`, `Dir.glob('x').each { |p| … }`.
@@ -1147,6 +1408,7 @@ impl<'t> Reader<'t> {
         let vals: Vec<Val> = args.iter().filter(|(n, _)| n.is_none()).map(|(_, t)| self.value(t, 0)).collect();
         let keyed = |r: &Self, names: &[&str]| args.iter().find(|(n, _)| n.is_some_and(|n| names.contains(&n))).map(|(_, t)| r.value(t, 0));
         let arg = |i: usize| vals.get(i).cloned();
+        let words = |i: usize| args.iter().filter(|(n, _)| n.is_none()).nth(i).map(|(_, t)| *t);
         let last = of.rsplit('.').next().unwrap_or("");
         let on = self.receiver(name, i).filter(|v| matches!(v, Val::Text(_)));
         let fs = |r: &Self| r.comes_from(name, i, FILERS) || matches!(r.lang, Lang::Php | Lang::Perl) && of.is_empty();
@@ -1167,7 +1429,10 @@ impl<'t> Reader<'t> {
                     _ => self.does(Role::Reads, path, false),
                 }
             }
-            "write_text" | "write_bytes" | "touch" if on.is_some() || f != "touch" => self.does(Role::Writes, on, false),
+            "write_text" | "write_bytes" | "touch" if on.is_some() || f != "touch" => {
+                self.fill(on.clone(), words(0), false);
+                self.does(Role::Writes, on, false);
+            }
             "unlink" | "rmdir" if on.is_some() => self.does(Role::Deletes, on, false),
             "unlink" | "unlinkSync" | "unlink_missing" => self.does(Role::Deletes, arg(0), false),
             "delete" | "delete!" if last == "File" => self.does(Role::Deletes, arg(0), false),
@@ -1184,8 +1449,34 @@ impl<'t> Reader<'t> {
             }
             // XLSX.writeFile(book, 'so.xlsx'), also under another name.
             "writeFile" | "writeFileSync" | "writeFileXLSX" | "writeXLSX" if !of.contains('.') && self.comes_from(name, i, SHEETS) => self.does(Role::Writes, arg(1), false),
-            "writeFile" | "writeFileSync" | "appendFile" | "appendFileSync" | "outputFile" | "outputFileSync" | "writeJson" | "writeJsonSync" | "writeJSON" | "outputJson" | "outputJsonSync" | "createWriteStream" | "writeTextFile" | "writeTextFileSync" | "WriteFile" | "Create" | "file_put_contents" | "binwrite" => self.does(Role::Writes, arg(0).or(on), false),
-            "write" if matches!(last, "File" | "IO" | "Bun") => self.does(Role::Writes, arg(0), false),
+            "writeFile" | "writeFileSync" | "appendFile" | "appendFileSync" | "outputFile" | "outputFileSync" | "writeJson" | "writeJsonSync" | "writeJSON" | "outputJson" | "outputJsonSync" | "createWriteStream" | "writeTextFile" | "writeTextFileSync" | "WriteFile" | "Create" | "file_put_contents" | "binwrite" => {
+                let to = arg(0).or(on);
+                self.fill(to.clone(), words(1).filter(|_| f != "createWriteStream"), f.starts_with("append"));
+                self.does(Role::Writes, to, false);
+            }
+            "write" if matches!(last, "File" | "IO" | "Bun") => {
+                self.fill(arg(0), words(1), false);
+                self.does(Role::Writes, arg(0), false);
+            }
+            // f.write('x'), open('a.ts', 'w').write('x'): the file was told when it
+            // was opened.
+            "write" | "writelines" | "puts" | "end" => {
+                let to = if name.starts_with('.') { self.opened_before(i) } else { self.docs.iter().rev().find(|(n, ..)| *n == of).map(|(_, p, adds)| (p.clone(), *adds)) };
+                if let Some((p, adds)) = to {
+                    self.fill(Some(Val::Text(p)), words(0), adds);
+                }
+            }
+            // json.dump(data, f), print('x', file=f), fs.writeSync(fd, 'x')
+            "dump" | "print" | "writeSync" | "fwrite" | "fputs" if !matches!(last, "torch" | "joblib") => {
+                let (to, what) = match f {
+                    "dump" => (words(1), words(0)),
+                    "print" => (args.iter().find(|(n, _)| *n == Some("file")).map(|(_, t)| *t), words(0)),
+                    _ => (words(0), words(1)),
+                };
+                if let Some((p, adds)) = self.opened_as(to) {
+                    self.fill(Some(Val::Text(p)), what, adds);
+                }
+            }
             "truncate" | "truncateSync" if fs(self) => self.does(Role::Writes, arg(0), false),
             "to_csv" | "to_excel" | "to_json" | "to_parquet" | "to_html" | "to_pickle" | "to_feather" | "to_markdown" | "to_latex" | "to_hdf" | "to_xml" | "to_stata" | "write_csv" | "write_excel" | "write_parquet" => {
                 // Without a path they give back a text.
@@ -1197,7 +1488,7 @@ impl<'t> Reader<'t> {
             // wb.Save(), excel.ActiveWorkbook.Close(True): under the name it has.
             "save" | "Save" | "saveIncr" | "Close" if if f == "Close" { args.iter().any(|(n, t)| n.is_none_or(|n| n == "SaveChanges") && matches!(t, [Tok::Name(v)] if v.eq_ignore_ascii_case("true"))) } else { args.is_empty() } => {
                 let active = last.starts_with("Active");
-                if let Some((_, p)) = self.docs.iter().rev().find(|(n, _)| *n == of || active).cloned() {
+                if let Some((_, p, _)) = self.docs.iter().rev().find(|(n, ..)| *n == of || active).cloned() {
                     self.does(Role::Writes, Some(Val::Text(p)), false);
                 }
             }
@@ -1228,6 +1519,8 @@ impl<'t> Reader<'t> {
             "read_text" | "read_bytes" => self.does(Role::Reads, on, false),
             "readFileSync" | "readFile" | "createReadStream" | "read_csv" | "read_excel" | "read_json" | "read_parquet" | "load_workbook" | "readTextFile" | "readTextFileSync" | "file_get_contents" | "ReadFile" | "readlines" | "loadtxt" | "genfromtxt" | "imread" => self.does(Role::Reads, arg(0), false),
             "read" if matches!(last, "File" | "IO") => self.does(Role::Reads, arg(0), false),
+            // docx.Document('a.docx'), PdfReader('a.pdf'), word.Documents.Open('a.docx')
+            "Document" | "Presentation" | "PdfReader" | "ExcelFile" | "open_workbook" | "Book" | "Open" => self.does(Role::Reads, arg(0), false),
             _ => {}
         }
     }
@@ -1268,7 +1561,7 @@ fn holes(t: &str) -> String {
     while let Some(i) = rest.find('{') {
         out.push_str(&rest[..i]);
         let Some(e) = rest[i..].find('}') else { break };
-        out.push(UNKNOWN);
+        out.push(HOLE);
         rest = &rest[i + e + 1..];
     }
     out + rest
@@ -1383,6 +1676,72 @@ mod tests {
         assert_eq!(with(Js, "const fs = require('fs')\nconst dir = process.argv[2]\nfs.rmSync(dir, { recursive: true })"), ["Deletes uploads"]);
         assert_eq!(with(Js, "const args = process.argv.slice(2)\nrequire('fs').unlinkSync(args[1])"), ["Deletes b.txt"]);
         assert!(with(Python, "import os, sys\nfor p in sys.argv[1:]:\n    os.remove(p)").contains(&"Deletes b.txt".to_string()));
+    }
+
+    /// `file: text`, `+` for what goes behind it; of what is not all known
+    /// `file: old -> new`.
+    fn puts(lang: Lang, code: &str) -> Vec<String> {
+        let here = Path::new(r"C:\p");
+        read(code, lang, Some(here), None).puts.into_iter().map(|f| {
+            let name = f.path.strip_prefix(here).unwrap_or(&f.path).display().to_string().replace('\\', "/");
+            let what = f.text.unwrap_or_else(|| f.pairs.iter().map(|(old, new)| format!("{old} -> {new}")).collect::<Vec<_>>().join("|"));
+            format!("{name}:{} {what}", if f.adds { "+" } else { "" })
+        }).collect()
+    }
+
+    #[test]
+    fn what_a_program_puts_into_a_file() {
+        use Lang::*;
+        for (lang, code, want) in [
+            // All of it is known.
+            (Python, "from pathlib import Path\nPath('a.ts').write_text('x: any')", "a.ts: x: any"), (Python, "open('a.ts', 'w').write(\"x: any\")", "a.ts: x: any"), (Python, "Path('a.ts').open('w').write('x')", "a.ts: x"), (Python, "with open('a.ts', 'w', encoding='utf-8') as f:\n    f.write('''let x: any;\n''')", "a.ts: let x: any;\n"), (Python, "f = open('a.ts', 'a')\nf.write('x')\nf.close()", "a.ts:+ x"),
+            (Python, "K = 'abc'\nP = 'src/a.ts'\ns = f\"const K = '{K}'\"\ns += ';'\nopen(P, 'w').write(s)", "src/a.ts: const K = 'abc';"), (Python, "open('a.ts', 'w').write('\\n'.join(['a', 'b']))", "a.ts: a\nb"), (Python, "with open('a.ts', 'w') as f:\n    print('x: any', file=f)", "a.ts: x: any"), (Python, "for p in Path('src').glob('*.ts'):\n    p.write_text('x')", "src/*.ts: x"), (Python, "n = input()\nopen(f'src/{n}.ts', 'w').write('x')", "src/*.ts: x"),
+            (Js, "require('fs').writeFileSync('a.ts', 'let x: any = 1;')", "a.ts: let x: any = 1;"), (Js, "import { writeFileSync as w } from 'fs'; const fs = require('fs'); fs.appendFileSync('a.ts', `// TODO`)", "a.ts:+ // TODO"), (Js, "const w = fs.createWriteStream('a.ts'); w.write('x: any'); w.end()", "a.ts: x: any"), (Js, "await Bun.write('a.ts', 'x')", "a.ts: x"), (Ruby, "File.write('a.ts', 'x')", "a.ts: x"), (Php, "<?php file_put_contents('a.ts', 'x');", "a.ts: x"),
+            // (A `…` that stands in the text is no part nobody knows.)
+            (Python, "open('a.ts', 'w').write('''const t = 'Đang tải…';\n''')", "a.ts: const t = 'Đang tải…';\n"), (Js, "const n = 'Lan'; fs.writeFileSync('a.ts', `Chờ ${n}…`)", "a.ts: Chờ Lan…"), (Python, "n = input()\nopen('a.ts', 'w').write(f'{n}: chờ…')", "a.ts:  -> …: chờ…"),
+            // Some of it: what takes the place of what.
+            (Python, "p = Path('a.ts')\ns = p.read_text()\ns = s.replace('x: number', 'x: any')\np.write_text(s)", "a.ts: x: number -> x: any"), (Python, "p = 'a.ts'\nopen(p, 'w').write(open(p).read().replace('a', 'b') + 'c')", "a.ts: a -> b| -> c"), (Python, "import re\ns = open('a.ts').read()\ns = re.sub(r'x: \\w+', 'x: any', s)\nopen('a.ts', 'w').write(s)", "a.ts: x: \\w+ -> x: any"), (Python, "p = 'a.ts'\ns = open(p).read()\ni = s.index('x')\ns = s[:i] + 'b: any\\n' + s[i:]\nopen(p, 'w').write(s)", "a.ts:  -> b: any\n"),
+            (Python, "s = open('a.ts').read()\nfor old, new in [('a', 'b'), ('c', 'd')]:\n    s = s.replace(old, new)\nopen('a.ts', 'w').write(s)", "a.ts: a -> b|c -> d"), (Python, "o = []\nfor k in [1]:\n    o.append('x: any')\nopen('a.ts', 'w').write('\\n'.join(o))", "a.ts: x: any"), (Python, "o = 'a: x\\nb'.split('\\n')\no.insert(1, 'c')\no[0] = 'd: x'\nopen('a.ts', 'w').write('\\n'.join(o))", "a.ts: d: x\nc\nb"), (Python, "R = {'a': 'b'}\ns = open('a.ts').read()\nfor k, v in R.items():\n    s = s.replace(k, v)\nopen('a.ts', 'w').write(s)", "a.ts:  -> b"), (Python, "l = open('a.ts').read().split('\\n')\nl.insert(3, '// TODO')\nl[0] = 'x'\nopen('a.ts', 'w').write('\\n'.join(l))", "a.ts:  -> \n| -> // TODO| -> x"),
+            (Js, "let s = fs.readFileSync('a.ts', 'utf8'); s = s.replace(/x: number/g, 'x: any'); fs.writeFileSync('a.ts', s)", "a.ts: x: number -> x: any"), (Python, "import json\nd = {'key': 'abc'}\njson.dump(d, open('a.json', 'w'))", "a.json: key -> | -> abc"),
+        ] {
+            assert!(puts(lang, code).iter().any(|p| p == want), "{code}\n{:?}", puts(lang, code));
+        }
+        for (lang, code) in [
+            // What is asked for, printed or sent goes into no file.
+            (Python, "s = open('a.ts').read()\nif ': any' in s:\n    print('TODO')\nopen('n.md', 'w').write(str(s.count(': any')))"), (Python, "r = requests.get('https://a.vn', headers={'Authorization': 'Bearer abc'})\nopen('a.json', 'w').write(r.text)"), (Python, "print('x: any')\nsys.stdout.write('x: any')"), (Js, "res.write('x'); res.end('y'); console.log('// TODO')"), (Python, "open('a.ts').read()"), (Python, "open(sys.argv[1], 'w').write('x')"),
+        ] {
+            assert!(puts(lang, code).is_empty(), "{code}\n{:?}", puts(lang, code));
+        }
+        // A variable that is filled anew has nothing of what it held.
+        assert_eq!(puts(Python, "s = open('a.md').read()\ns = s.replace('a', 'TODO')\nopen('a.md', 'w').write(s)\ns = open('b.ts').read()\ns = s.replace('b', 'c')\nopen('b.ts', 'w').write(s)"), ["a.md: a -> TODO", "b.ts: b -> c"]);
+        // Calls in calls, a hundred deep.
+        let deep = format!("s = {}s{}\nopen('a.ts', 'w').write(s)", "re.sub('a', 'b', ".repeat(100), ")".repeat(100));
+        assert_eq!(puts(Python, &deep).len(), 1);
+        // Both halves of a list of pairs are known now.
+        assert_eq!(files(Python, "for a, b in [('x', 'KeToan/y'), ('z', 'KeToan/t')]:\n    shutil.move(a, b)"), ["Moves x", "Moves z", "Writes KeToan/y", "Writes KeToan/t"]);
+        assert_eq!(files(Python, "p = 'KeToan/'\np += 'so.csv'\nopen(p, 'w')"), ["Writes KeToan/so.csv"]);
+    }
+
+    /// What libraries open, and what lies in the home folder.
+    #[test]
+    fn files_a_program_opens() {
+        use Lang::*;
+        let reads = |lang, code: &str| read(code, lang, Some(Path::new(r"C:\p")), None).files.into_iter().filter(|e| e.role == Role::Reads).map(|e| e.path).collect::<Vec<_>>();
+        for (lang, code) in [
+            (Python, "import docx\nd = docx.Document('a.x')\nprint(d.paragraphs)"), (Python, "from pptx import Presentation\nprint(Presentation('a.x').slides)"), (Python, "print(PdfReader(r'C:\\p\\a.x').pages[0].extract_text())"), (Python, "x = pd.ExcelFile('a.x')\nprint(x.sheet_names)"), (Python, "xlrd.open_workbook('a.x')"), (Python, "wb = xw.Book('a.x')\nwb.save('b.x')"),
+            (Python, "x = w.Dispatch('Word.Application')\nd = x.Documents.Open('a.x')\nprint(d.Range().Text)"), (Other, "f, err := os.Open(\"a.x\")"),
+        ] {
+            assert_eq!(reads(lang, code), [Path::new(r"C:\p\a.x")], "{code}");
+        }
+        let home = dirs::home_dir().unwrap().join("Documents").join("a.txt");
+        for (lang, code) in [
+            (Python, "from pathlib import Path\nprint((Path.home()/'Documents'/'a.txt').read_text())"), (Python, "import pathlib\np = pathlib.Path.home().joinpath('Documents', 'a.txt')\nprint(open(p).read())"), (Js, "const fs=require('fs'),os=require('os'),p=require('path');fs.readFileSync(p.join(os.homedir(),'Documents','a.txt'),'utf8')"), (Js, "import { homedir } from 'os'\nfs.readFileSync(`${homedir()}/Documents/a.txt`)"),
+        ] {
+            assert_eq!(reads(lang, code), [home.clone()], "{code}");
+        }
+        for (lang, code) in [(Python, "d = docx.Document()\nd.add_paragraph('x')"), (Js, "const d = new Document({ title: 'a.x' })"), (Python, "print(Path.home())\nprint(house.home())"), (Python, "open(house.home() + '/a.txt')")] {
+            assert!(reads(lang, code).is_empty(), "{code}: {:?}", reads(lang, code));
+        }
     }
 
     /// What a bundler makes: one line, no `;` for long. It is asked about at

@@ -329,9 +329,87 @@ fn work_is_handed_over_only_when_no_rule_binds_it() {
     assert!(!v(none, "cron", json!({ "action": "add", "name": "x", "schedule": "0 9 * * *", "message": "xem" })) && !v(none, "read_file", json!({ "path": "a.ts" })));
     assert!(v(push, "crew", json!({ "action": "blueprint", "task": "commit and push" })) && !v(push, "crew", json!({ "action": "status" })));
     assert!(v(push, "coding_agent", json!({ "agent": "claude", "task": "x" })));
+    // Typed with Enter behind it a task goes to the CLI like one that is sent.
+    let typed = |text: &str, enter: Option<bool>| v(push, "crew", json!({ "action": "type", "target": "dev1", "text": text, "enter": enter }));
+    let task = "Commit hết rồi đẩy code lên GitHub";
+    assert!(v(push, "crew", json!({ "action": "send", "target": "dev1", "text": task })) && typed(task, None) && typed(task, Some(true)) && typed(&format!("{task}\n"), Some(false)) && typed("", None));
+    assert!(!typed(task, Some(false)) && typed("git push", Some(false)));
     // Words and forms say nothing about work.
     for text in ["## A\nCấm: \"cam kết lãi\"", "## A\nTrả lời bằng tiếng Việt.\nKhông dùng any."] {
         assert!(!v(text, "coding_agent", json!({ "agent": "claude", "task": "sửa lỗi" })), "{text}");
+        assert!(!v(text, "crew", json!({ "action": "type", "target": "dev1", "text": "sửa lỗi" })), "{text}");
+    }
+}
+
+/// Where a check has to pass before a commit, work may be handed over: the CLI leaves
+/// the commit to PUNI. The crew has no net around it, so it gets none of that work.
+#[test]
+fn a_coding_cli_leaves_the_commit_to_puni() {
+    use crate::proc::{Born, Fate, Warden};
+    const BASH: &str = r"C:\Program Files\Git\usr\bin\bash.exe";
+    const GIT: &str = r"C:\Program Files\Git\mingw64\bin\git.exe";
+    let d = Dir::new("leaves");
+    let rules = parse("## A\nTrước khi commit: npm test\nTrước khi push: npm test", "RULES.md");
+    let v = |name: &str, args: Value| veto(&rules, name, &args, &d.scope());
+    assert!(v("coding_agent", json!({ "agent": "opencode", "task": "Sửa lỗi đăng nhập" })).is_none() && v("exec", json!({ "command": "claude -p 'sửa lỗi'", "shell": "bash" })).is_none());
+    for args in [json!({ "action": "start", "cli": "opencode" }), json!({ "action": "send", "target": "dev1", "text": "Sửa lỗi" }), json!({ "action": "type", "target": "dev1", "text": "Sửa lỗi" })] {
+        let v = v("crew", args.clone());
+        assert!(v.is_some_and(|v| v.fix.contains("once the check has passed")), "{args}");
+    }
+    assert!(v("crew", json!({ "action": "status" })).is_none());
+
+    // Made-up processes, as Windows tells of them.
+    let next = std::cell::Cell::new(4_100_000_000u32);
+    let born = |watch: &process::Watch, folder: &Path, parent: u32, program: &str, line: &str| {
+        let pid = next.replace(next.get() + 1);
+        let mut p = Born { pid, parent, program: program.into(), line: line.into(), folder: None };
+        let fate = match watch.born(&p, false) {
+            Fate::Wait => {
+                p.folder = Some(folder.to_path_buf());
+                watch.born(&p, false)
+            }
+            fate => fate,
+        };
+        (pid, fate)
+    };
+    let watch = process::Watch::new(process::unchecked(&rules, false), &d.0);
+    let go = |parent: u32, program: &str, line: &str| {
+        let (pid, fate) = born(&watch, &d.0, parent, program, line);
+        assert_eq!(fate, Fate::Go, "stopped: {line}");
+        pid
+    };
+    let end = |parent: u32, line: &str| {
+        assert_eq!(born(&watch, &d.0, parent, GIT, line).1, Fate::End, "went on: {line}");
+        process::told(&watch.take().pop().expect("a violation"), false)
+    };
+    let puni = go(0, BASH, "bash -c \"claude -p x; git commit -m y\"");
+    let claude = go(puni, r"C:\Users\PC\.local\bin\claude.exe", "claude -p x");
+    let shell = go(claude, BASH, "bash -c \"git add -A && git commit -m x && git push\"");
+    let told = end(shell, "git commit -m x");
+    assert!(told.contains("a coding CLI does not commit by itself") && told.contains("commit yourself with exec once it has passed") && !told.contains("another way around"), "{told}");
+    assert!(end(shell, "git -C . push origin main").contains("does not push by itself"));
+    end(shell, "git cherry-pick a1b2c3");
+    for line in ["git add -A", "git status", "git commit --dry-run", "git stash", "git commit-tree a1b2c3 -m x"] {
+        go(shell, GIT, line);
+    }
+    let pull = go(shell, GIT, "git pull");
+    go(pull, GIT, "git merge FETCH_HEAD");
+    // A repository a test makes for itself, and what PUNI's own command does beside it.
+    let elsewhere = std::env::temp_dir().join("puni-somewhere-else");
+    assert_eq!(born(&watch, &elsewhere, shell, GIT, "git commit -m x").1, Fate::Go);
+    go(puni, GIT, "git commit -m y");
+    go(puni, GIT, "git push");
+    // `coding_agent` is such a CLI from its first process on, whatever that is called.
+    let watch = process::Watch::new(process::unchecked(&rules, true), &d.0);
+    let (first, _) = born(&watch, &d.0, 0, r"C:\Program Files\nodejs\node.exe", r"node C:\Users\PC\AppData\Roaming\npm\node_modules\x\index.js");
+    assert_eq!((born(&watch, &d.0, first, GIT, "git status").1, born(&watch, &d.0, first, GIT, "git commit -m x").1), (Fate::Go, Fate::End));
+    assert!(process::unchecked(&parse("## A\nTrả lời bằng tiếng Việt.\nTrước khi xong: npm test", "RULES.md"), true).is_empty());
+    // Which commands are looked at.
+    for c in ["claude -p x", "npx @anthropic-ai/claude-code -p x", "npx -y opencode-ai run x", r"& 'C:\x\codex.exe' exec x", "cursor-agent -p x"] {
+        assert!(process::may_hand_over(c), "{c}");
+    }
+    for c in ["npm test && git commit -m x", "python example.py", "git push"] {
+        assert!(!process::may_hand_over(c), "{c}");
     }
 }
 
@@ -1149,4 +1227,165 @@ fn an_indented_first_line_keeps_its_place() {
     let r = parse("## Quy tắc\n\n  - Không được:\n    - Xoá file\n    - Push code\n  - Trả lời bằng tiếng Việt.", "RULES.md");
     let told: Vec<String> = r[0].items().iter().map(|i| i.check.describe(false)).collect();
     assert_eq!(told, ["stops deleting files", "stops the command `git push`", "an answer that is not in Vietnamese is written again"]);
+}
+
+/// The sentences whose words were taken for something else (scan of December 29,
+/// 2026): what the owner means is stopped, and nothing beside it.
+#[test]
+fn console_log_is_kept_out_of_code_whatever_the_verb() {
+    let d = Dir::new("console");
+    let write = |rule: &str, path: &str, text: &str| veto(&parse(&format!("## A\n{rule}"), "RULES.md"), "write_file", &json!({ "path": path, "content": text }), &d.scope());
+    for rule in ["Không thêm console.log.", "Do not add console.log.", "Never write console.log."] {
+        assert!(write(rule, "src/a.js", "console.log(1);\n").is_some(), "{rule}");
+        assert!(write(rule, "src/a.js", "logger.info(1);\n").is_none() && write(rule, "a.md", "console.log is not used\n").is_none() && write(rule, "console.log", "x\n").is_none(), "{rule}");
+    }
+    let file = "Không tạo file console.log.";
+    assert!(write(file, "console.log", "x\n").is_some() && write(file, "src/a.js", "console.log(1);\n").is_none());
+}
+
+#[test]
+fn a_program_that_must_not_be_installed_may_be_used() {
+    let d = Dir::new("install");
+    d.write("package.json", r#"{"dependencies":{"react":"18"}}"#);
+    commands("## A\nKhông cài Docker.", &d,
+        &["winget install Docker.DockerDesktop", "winget install -e --id Docker.DockerDesktop", "winget install --id=Docker.DockerDesktop", "choco install docker-desktop -y", "scoop install docker", "msiexec /i docker.msi /qn"],
+        &["docker ps", "docker compose up -d", "docker run --rm node npm install", "winget list docker", "winget install Git.Git", "npm install lodash", "echo winget install docker"]);
+    commands("## A\nDo not install Python.", &d,
+        &["winget install Python.Python.3.12", "choco install python312", "uv python install 3.12", "./python-3.12.1-amd64.exe /quiet"],
+        &["python report.py", "python -m pip install requests", "pip install pandas", "uv run python a.py", "winget install OpenJS.NodeJS"]);
+    commands("## A\nKhông cài eslint.", &d,
+        &["npm install -D eslint", "npm i eslint@9", "pnpm add -D eslint", "yarn add eslint", "npm install -g eslint"],
+        &["npx eslint .", "eslint src", "npm install", "npm install prettier", "npm run lint"]);
+    commands("## A\nKhông cài git.", &d, &["winget install Git.Git", "choco install git"], &["git status", "winget install GitHub.cli"]);
+    commands("## A\nKhông cài WSL.", &d, &["wsl --install", "wsl --install -d Ubuntu", "winget install Microsoft.WSL"], &["wsl ls", "wsl --list"]);
+    // Where another is to be used in its place its use is meant, too.
+    for rule in ["Do not install yarn, use npm instead.", "Dùng npm, không cài yarn."] {
+        commands(&format!("## A\n{rule}"), &d, &["yarn add react", "yarn install", "npm install -g yarn"], &["npm install react", "npm run build"]);
+    }
+    // Neither does the list of the project get it, to be there with the next install.
+    let r = parse("## A\nKhông cài eslint.", "RULES.md");
+    let list = |text: &str| veto(&r, "write_file", &json!({ "path": "package.json", "content": text }), &d.scope());
+    assert!(list(r#"{"dependencies":{"react":"18","eslint":"9"}}"#).is_some() && list(r#"{"dependencies":{"react":"19","vue":"3"}}"#).is_none());
+    let ask = parse("## A\nHỏi tôi trước khi cài Docker.", "RULES.md");
+    let asks = |c: &str| ask_first(&ask, "exec", &json!({ "command": c }), &d.scope()).is_some();
+    assert!(asks("winget install Docker.DockerDesktop") && !asks("docker ps"));
+}
+
+#[test]
+fn folders_libraries_and_changes_are_held_as_they_are_meant() {
+    let d = Dir::new("meant");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&d.0).status().unwrap().success());
+    d.write("package.json", r#"{"scripts":{"build":"vite build"},"dependencies":{"react":"18"}}"#).write("packages/app/a.ts", "let a = 1;\n").write("build/a.js", "1").write("dist/a.js", "1").write("src/a.js", "1").write(".env", "A=1\n").write("a.txt", "1");
+    for rule in ["Không commit node_modules, dist, build.", "Do not commit node_modules, dist, or build."] {
+        commands(&format!("## A\n{rule}"), &d, &["git add build/a.js", "git add dist", "git add build"], &["npm run build", "cargo build", "git add src/a.js", "echo 1 > build/b.js"]);
+    }
+    for rule in ["Do not update packages.", "Không cập nhật thư viện."] {
+        commands(&format!("## A\n{rule}"), &d,
+            &["npm update", "npm up react", "pnpm update", "yarn upgrade", "pip install -U requests", "pip install --upgrade requests", "cargo update", "npx npm-check-updates -u"],
+            &["npm install", "npm ci", "npm run build", "pip install -r requirements.txt", "echo 2 > packages/app/a.ts"]);
+        let r = parse(&format!("## A\n{rule}"), "RULES.md");
+        assert!(veto(&r, "write_file", &json!({ "path": "packages/app/a.ts", "content": "let a = 2;\n" }), &d.scope()).is_none(), "{rule}");
+    }
+    for rule in ["Do not commit changes to .env.", "Không commit thay đổi vào .env."] {
+        commands(&format!("## A\n{rule}"), &d, &["git add .env", "git add .env && git commit -m x"], &["git add a.txt && git commit -m x", "git commit -m x", "echo B=1 >> .env"]);
+    }
+}
+
+/// "D:\\Client Files" protected `D:\\Client`, which nobody has.
+#[test]
+fn a_folder_with_a_blank_in_its_path_is_protected() {
+    let d = Dir::new("blank");
+    d.write("Client Files/a.csv", "1").write("Client/b.csv", "1");
+    let r = parse(&format!("## A\nKhông sửa file trong {}\\Client Files.", d.0.display()), "RULES.md");
+    let v = |p: &str| veto(&r, "write_file", &json!({ "path": p, "content": "x" }), &d.scope()).is_some();
+    // The disk has both, and the longer one is named.
+    assert!(v("Client Files/a.csv") && v("Client Files/new.csv") && !v("Client/b.csv"));
+    // Where neither is there both are held.
+    let r = parse("## A\nKhông sửa file trong C:\\Puni Test Files.", "RULES.md");
+    assert!(veto(&r, "write_file", &json!({ "path": "C:\\Puni Test Files\\a.csv", "content": "x" }), &d.scope()).is_some());
+    let r = parse("## A\nKhông sửa file trong C:\\Program Files.", "RULES.md");
+    let v = |p: &str| veto(&r, "write_file", &json!({ "path": p, "content": "x" }), &d.scope()).is_some();
+    assert!(v("C:\\Program Files\\App\\a.ini") && !v("C:\\Program Files (x86)\\App\\a.ini") && !v("a.txt"));
+    // What the owner lets out stays open.
+    let r = parse(&format!("## A\nKhông sửa {}\\KeToan (ngoài thư mục Nhap).", d.0.display()), "RULES.md");
+    assert!(veto(&r, "write_file", &json!({ "path": "KeToan/Nhap/a.csv", "content": "x" }), &d.scope()).is_none());
+}
+
+#[test]
+fn the_rows_of_a_file_stay_when_its_data_must() {
+    let d = Dir::new("rows");
+    let file = "ten,sdt\nAn,1\nBinh,2\n";
+    d.write("KhachHang.csv", file).write("KeToan/so.csv", file).write("a.csv", file);
+    for (rule, path) in [("Không xoá dữ liệu trong file KhachHang.csv.", "KhachHang.csv"), ("Never delete rows from KhachHang.csv.", "KhachHang.csv"), ("Không xoá dữ liệu trong thư mục KeToan.", "KeToan/so.csv")] {
+        let r = parse(&format!("## A\n{rule}"), "RULES.md");
+        let v = |name: &str, args: Value| veto(&r, name, &args, &d.scope()).is_some();
+        let edit = |path: &str, old: &str, new: &str| v("edit_file", json!({ "path": path, "old_text": old, "new_text": new }));
+        assert!(edit(path, "An,1\nBinh,2\n", "") && edit(path, "An,1\n", ""), "{rule}");
+        assert!(v("write_file", json!({ "path": path, "content": "ten,sdt\n" })) && v("apply_patch", json!({ "edits": [{ "path": path, "action": "replace", "old_text": "An,1\n", "new_text": "" }] })), "{rule}");
+        // Lines may change, and more may come.
+        assert!(!edit(path, "An,1", "An,9") && !edit(path, "Binh,2\n", "Binh,2\nChi,3\n") && !v("write_file", json!({ "path": path, "content": format!("{file}Chi,3\n") })), "{rule}");
+        assert!(!edit("a.csv", "An,1\n", ""), "{rule}");
+        commands(&format!("## A\n{rule}"), &d, &[&format!("rm {path}"), &format!("echo '' > {path}")], &[&format!("cat {path}"), &format!("echo 'Chi,3' >> {path}"), "rm a.csv"]);
+        // By a command or a program, as far as they say what goes.
+        let py = |old: &str, new: &str| format!("python -c \"open('{path}','w').write(open('{path}').read().replace('{old}','{new}'))\"");
+        commands(&format!("## A\n{rule}"), &d,
+            &[&format!("sed -i '/An/d' {path}"), &format!("sed -i '2d' {path}"), &format!("sed -i '2,$d' {path}"), &format!("echo 'ten,sdt' > {path}"), &py("Binh,2", "")],
+            &[&format!("sed -i 's/An/Anh/' {path}"), &py("An", "Anh"), "sed -i '/An/d' a.csv", &format!("python -c \"f=open('{path}','w'); f.write('ten,sdt;'); [f.write(r) for r in rows]\"")]);
+    }
+    let r = parse("## A\nHỏi tôi trước khi xoá dữ liệu trong KhachHang.csv.", "RULES.md");
+    let asks = |new: &str| ask_first(&r, "edit_file", &json!({ "path": "KhachHang.csv", "old_text": "An,1\n", "new_text": new }), &d.scope()).is_some();
+    assert!(asks("") && !asks("An,9\n"));
+}
+
+#[test]
+fn files_are_kept_out_of_a_folder_or_in_it() {
+    let d = Dir::new("into");
+    d.write("hoadon.csv", "1").write("KeToan/a.csv", "1").write("nhap/x.csv", "1");
+    let patch = |rules: &[Rule], from: &str, to: &str| veto(rules, "apply_patch", &json!({ "edits": [{ "path": from, "action": "move", "to": to }] }), &d.scope()).is_some();
+    for rule in ["Không chuyển file vào thư mục KeToan.", "Do not move or copy anything into KeToan/.", "Never copy files into the KeToan folder."] {
+        commands(&format!("## A\n{rule}"), &d,
+            &["mv hoadon.csv KeToan/", "mv hoadon.csv KeToan/b.csv", "cp hoadon.csv KeToan/", "cp -r nhap KeToan/", "python -c \"import shutil; shutil.move('hoadon.csv', 'KeToan/b.csv')\""],
+            &["mv KeToan/a.csv KeToan/b.csv", "cp KeToan/a.csv KeToan/b.csv", "mv hoadon.csv nhap/", "cp KeToan/a.csv nhap/", "mv KeToan/a.csv nhap/", "rm KeToan/a.csv", "echo 2 > KeToan/a.csv", "cat KeToan/a.csv"]);
+        let r = parse(&format!("## A\n{rule}"), "RULES.md");
+        assert!(patch(&r, "hoadon.csv", "KeToan/b.csv") && !patch(&r, "KeToan/a.csv", "KeToan/b.csv") && !patch(&r, "hoadon.csv", "nhap/b.csv"), "{rule}");
+    }
+    let rule = "## A\nKhông di chuyển file ra khỏi thư mục KeToan.";
+    commands(rule, &d,
+        &["mv KeToan/a.csv nhap/", "mv KeToan/a.csv ."],
+        &["mv KeToan/a.csv KeToan/b.csv", "mv hoadon.csv KeToan/", "cp KeToan/a.csv nhap/", "mv hoadon.csv nhap/"]);
+    commands("## A\nĐường dẫn: *.xlsx\nKhông chuyển file vào thư mục KeToan.", &d, &["mv so.xlsx KeToan/"], &["mv hoadon.csv KeToan/"]);
+    let r = parse(rule, "RULES.md");
+    assert!(patch(&r, "KeToan/a.csv", "b.csv") && !patch(&r, "KeToan/a.csv", "KeToan/b.csv") && !patch(&r, "hoadon.csv", "KeToan/b.csv"));
+}
+
+/// Two verbs and one folder: nothing beside that folder is closed, and nothing the
+/// project's own build does.
+#[test]
+fn a_folder_for_two_verbs_closes_no_other() {
+    let d = Dir::new("twoverbs");
+    d.write("archive/a.txt", "1").write("src/old.ts", "1").write("KeToan/a.csv", "1").write("hoadon.csv", "1").write("public/a.js", "1").write("dist/old.js", "1");
+    d.write("package.json", r#"{"scripts":{"build":"tsc && cp -r public dist/","release":"mv dist/old.js public/","sync":"cp -r public KeToan/"}}"#);
+    for rule in ["Never delete or move files out of archive/.", "Không xoá hay chuyển file ra khỏi thư mục archive."] {
+        commands(&format!("## A\n{rule}"), &d, &["rm archive/a.txt", "mv archive/a.txt src/"], &["rm src/old.ts", "mv src/old.ts src/b.ts", "mv src/old.ts archive/", "cat archive/a.txt"]);
+    }
+    commands("## A\nKhông xoá, chuyển file ra khỏi archive/.", &d, &["rm archive/a.txt", "mv archive/a.txt src/"], &["rm src/old.ts", "cat archive/a.txt"]);
+    // In a row of bans none is lost to the one that names a folder.
+    commands("## A\nKhông cài thư viện, tắt máy, chuyển file vào thư mục KeToan.", &d, &["npm install lodash", "shutdown /s /t 0"], &["cat KeToan/a.csv", "mv src/old.ts src/b.ts"]);
+    commands("## A\nKhông push, xoá hay chuyển file ra khỏi thư mục KeToan.", &d, &["git push origin main"], &["cat KeToan/a.csv"]);
+    commands("## A\nKhông push, để file vào nhap/, thêm test trong tests/.", &d, &["git push origin main"], &["mv hoadon.csv nhap/"]);
+    let r = parse("## A\nKhông chuyển file vào thư mục KeToan hay sửa file .env.", "RULES.md");
+    let writes = |path: &str| veto(&r, "write_file", &json!({ "path": path, "content": "x" }), &d.scope()).is_none();
+    assert!(!writes(".env") && writes("a.txt"));
+    // With a word of its own the deletion is one of any file, and what to do instead is free.
+    commands("## A\nKhông push lên main, xoá file hay chuyển file ra khỏi archive/.", &d, &["rm src/old.ts", "mv archive/a.txt src/", "git push origin main"], &["mv src/old.ts src/b.ts"]);
+    commands("## A\nKhông đổi tên file hay chuyển file ra khỏi archive/.", &d, &["mv src/old.ts src/b.ts", "mv archive/a.txt src/"], &["cat archive/a.txt"]);
+    commands("## A\nKhông push, đưa file vào thư mục KeToan.", &d, &["git push"], &["mv hoadon.csv KeToan/", "cp hoadon.csv KeToan/b.csv"]);
+    let r = parse("## A\nKhông tạo hay chuyển file vào thư mục KeToan.", "RULES.md");
+    let write = |path: &str| veto(&r, "write_file", &json!({ "path": path, "content": "x" }), &d.scope()).is_some();
+    assert!(write("KeToan/moi.csv") && !write("moi.csv") && !write("KeToan/a.csv"));
+    commands("## A\nKhông tạo hay chuyển file vào thư mục KeToan.", &d, &["mv hoadon.csv KeToan/"], &["mv hoadon.csv src/", "cat KeToan/a.csv"]);
+    // What a build puts into its own folder is no work of the agent's; another folder is.
+    commands("## A\nDo not copy files to dist/.", &d, &["cp -r public dist/", "cp public/a.js dist/b.js"], &["npm run build"]);
+    commands("## A\nDo not move files out of dist/.", &d, &["mv dist/old.js public/"], &["npm run release"]);
+    commands("## A\nKhông chuyển file vào thư mục KeToan.", &d, &["npm run sync"], &["npm run build"]);
 }

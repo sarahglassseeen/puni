@@ -203,6 +203,10 @@ texts are inside the APK, in `assets/licenses/`.
 
 The server uses the crates `rcgen` and `rustls-pki-types` (MIT OR Apache-2.0).
 
+## Time zones (December 30, 2026)
+
+The table of Windows time zone names in `island-daozai/src/mail.rs` follows the public mapping of Unicode CLDR (`windowsZones`, https://github.com/unicode-org/cldr, Unicode License v3). It was written by hand; no file was copied.
+
 ## nanobot
 
 - Source: https://github.com/HKUDS/nanobot (MIT). The provider registry, tool

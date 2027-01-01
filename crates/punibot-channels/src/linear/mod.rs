@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use punibot_core::channels::{
-    async_trait, Channel, ChannelContext, ChannelFactory, Inbound, Login, LoginStep, OutKind, Outbound, SendError, Stop, Target,
+    async_trait, Channel, ChannelContext, ChannelFactory, ChannelState, Inbound, Login, LoginStep, OutKind, Outbound, SendError, Stop, Target,
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -40,6 +40,8 @@ use state::{now, Store};
 const MAX_WEBHOOK_BYTES: usize = 1024 * 1024;
 const MAX_WEBHOOK_AGE: f64 = 60.0;
 const MAX_PROMPT_ATTACHMENTS: usize = 10;
+/// How long a sign-in waits for the port of its callback.
+const PORT_WAIT: Duration = Duration::from_secs(3);
 const WEBHOOK_TYPES: &[&str] = &["AgentSessionEvent", "OAuthApp", "OAuthAuthorization", "PermissionChange"];
 
 // ---------------------------------------------------------------------------
@@ -246,6 +248,12 @@ fn res() -> &'static [Regex; 5] {
             Regex::new(r"(?i)(\b(?:[a-z0-9]+[._-])*(?:api[._ -]?key|cookie|credential|password|secret|token)\s*[:=]\s*)[^\s,;]+").unwrap(),
         ]
     })
+}
+
+/// Whether these words empty the conversation (`commands::channel_command`).
+fn begins_anew(text: &str) -> bool {
+    let command = text.split_whitespace().next().and_then(|c| c.split('@').next()).unwrap_or("");
+    command.eq_ignore_ascii_case("/new") || command.eq_ignore_ascii_case("/reset")
 }
 
 fn redact(text: &str) -> String {
@@ -494,15 +502,18 @@ impl Linear {
             return Ok(());
         }
         let allowed = self.member_allowed(&org, &sender);
-        if allowed && self.client.list_members(&org, Some(&sender)).await?.is_empty() {
+        let member = if allowed { self.client.list_members(&org, Some(&sender)).await? } else { Vec::new() };
+        if allowed && member.is_empty() {
             return Err(Fail::Payload("sender is not active in an accessible Linear team".into()));
         }
+        let session_key = format!("linear:{org}:{session_id}");
         let mut inbound = Inbound {
             sender_id: sender,
+            sender_name: member.first().and_then(|m| m["name"].as_str()).map(str::to_string),
             chat_id: session_id.clone(),
             is_dm: true,
             authorized: Some(allowed),
-            session_key: Some(format!("linear:{org}:{session_id}")),
+            session_key: Some(session_key.clone()),
             meta: route.clone(),
             ..Default::default()
         };
@@ -520,7 +531,9 @@ impl Linear {
             let (media, warnings) = self.download_prompt_media(&org, &content, delivery).await;
             inbound.media = media;
             if !issue_ctx.is_empty() && !prompt.is_empty() && !content.starts_with('/') {
-                if self.issue_contexts.lock().unwrap().get(&session_id) == Some(&issue_ctx) {
+                // (Nothing is left of what was told there when the owner has deleted the chat.)
+                let empty = self.ctx.state.db.lock().unwrap().count_messages(&session_key).is_ok_and(|n| n == 0);
+                if !empty && self.issue_contexts.lock().unwrap().get(&session_id) == Some(&issue_ctx) {
                     content = prompt_text(payload, session, &activity, action, "");
                 }
                 context_delivered = true;
@@ -529,11 +542,15 @@ impl Linear {
                 content = std::iter::once(content).chain(warnings).collect::<Vec<_>>().join("\n\n");
             }
         }
+        let anew = begins_anew(&content);
         inbound.text = content;
         let ch: Arc<dyn Channel> = self.clone();
-        self.ctx.receive(ch, inbound).await;
+        let heard = self.ctx.receive(ch, inbound).await;
         if context_delivered {
             capped_insert(&self.issue_contexts, session_id, issue_ctx);
+        } else if anew && heard {
+            // The issue is gone with the rest: the next message tells it again.
+            self.issue_contexts.lock().unwrap().remove(&session_id);
         }
         Ok(())
     }
@@ -598,7 +615,7 @@ impl Channel for Linear {
             return Err("Connect at least one Linear workspace (Settings → Sign in) before enabling the channel.".into());
         }
         self.store.recover_processing();
-        let listener = webhook::bind(&self.cfg.host, self.cfg.port).await?;
+        let listener = webhook::bind_again(&self.cfg.host, self.cfg.port).await?;
         let me = self.clone();
         let mut s2 = stop.clone();
         let server = tokio::spawn(webhook::serve(listener, MAX_WEBHOOK_BYTES, move |req| me.clone().handle(req), async move { s2.wait().await }));
@@ -643,31 +660,32 @@ impl Channel for Linear {
         }
         let mut parts = vec![msg.text.trim().to_string()];
         let org = route.get("organization_id").and_then(Value::as_str).unwrap_or("");
+        let mut left_out = Vec::new();
         for p in &msg.media {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            parts.push(match self.client.upload_file(org, p).await {
-                Ok(url) => format!("{}[{}]({})", if util::is_image(p) { "!" } else { "" }, markdown_label(&name), markdown_target(&url)),
-                Err(e) => {
-                    eprintln!("linear: cannot attach {name}: {e}");
-                    format!("[Unable to attach {}]", markdown_label(&name))
-                }
-            });
+            match self.client.upload_file(org, p).await {
+                Ok(url) => parts.push(format!("{}[{}]({})", if util::is_image(p) { "!" } else { "" }, markdown_label(&name), markdown_target(&url))),
+                Err(e) => left_out.push((p.as_path(), e.message)),
+            }
         }
+        // What is said once the rest is there.
+        let missing = |went: bool| if left_out.is_empty() { Ok(()) } else { Err(SendError::without_files(&left_out, went)) };
         let body = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
         let options: Vec<Value> = msg.buttons.iter().flatten().map(|l| l.trim()).filter(|l| !l.is_empty()).map(|l| json!({ "label": l, "value": l })).collect();
         let (org, session) = (org.to_string(), route.get("agent_session_id").and_then(Value::as_str).unwrap_or("").to_string());
         if !options.is_empty() {
             let body = if body.is_empty() { "Choose an option.".to_string() } else { body };
-            return self
-                .client
+            self.client
                 .create_activity(&org, &session, json!({ "type": "elicitation", "body": body }), false, Some("select"), Some(json!({ "options": options })))
                 .await
-                .map_err(to_send_error);
+                .map_err(to_send_error)?;
+            return missing(true);
         }
         if body.is_empty() {
-            return Ok(());
+            return missing(false);
         }
-        self.activity(&route, json!({ "type": "response", "body": body }), false).await.map_err(to_send_error)
+        self.activity(&route, json!({ "type": "response", "body": body }), false).await.map_err(to_send_error)?;
+        missing(true)
     }
 }
 
@@ -709,28 +727,39 @@ impl ChannelFactory for Factory {
         let (state, verifier) = oauth::create_flow();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let callback_path = cfg.callback_path.clone();
-        match webhook::bind(&cfg.host, cfg.port).await {
-            Ok(listener) => {
-                let handler = move |req: Request| {
-                    let path = callback_path.clone();
-                    async move {
-                        match (req.method.as_str(), req.path.as_str()) {
-                            ("GET", p) if p == path => oauth::callback(&req),
-                            ("GET", "/linear/health") => Response::json(200, &json!({ "ok": true })),
-                            _ => Response::text(404, "not found"),
-                        }
-                    }
-                };
-                tokio::spawn(webhook::serve(listener, 64 * 1024, handler, async move {
-                    let _ = stop_rx.await;
-                }));
+        // A sign-in begun before this one is cancelled by now, but holds the port
+        // until it has noticed that.
+        let until = tokio::time::Instant::now() + PORT_WAIT;
+        let listener = loop {
+            let e = match webhook::bind(&cfg.host, cfg.port).await {
+                Ok(listener) => break Some(listener),
+                Err(e) => e,
+            };
+            // The running channel listens on this port and handles the callback. (One
+            // that is switched on but has failed listens to nobody.)
+            let running = ctx.state.channels.get("linear").await;
+            if running.is_some_and(|(_, c)| c.status().state == ChannelState::Running && c.int("port", 3979) == i64::from(cfg.port)) {
+                break None;
             }
-            // The running channel listens on this port and handles the callback.
-            Err(_) if ctx.state.channels.get("linear").await.is_some() => {}
-            Err(e) => {
+            if tokio::time::Instant::now() >= until || !login.sleep(Duration::from_millis(100)).await {
                 oauth::remove(&state);
                 return Err(format!("{e} (needed to receive the Linear authorization callback)"));
             }
+        };
+        if let Some(listener) = listener {
+            let handler = move |req: Request| {
+                let path = callback_path.clone();
+                async move {
+                    match (req.method.as_str(), req.path.as_str()) {
+                        ("GET", p) if p == path => oauth::callback(&req),
+                        ("GET", "/linear/health") => Response::json(200, &json!({ "ok": true })),
+                        _ => Response::text(404, "not found"),
+                    }
+                }
+            };
+            tokio::spawn(webhook::serve(listener, 64 * 1024, handler, async move {
+                let _ = stop_rx.await;
+            }));
         }
         login.show(LoginStep::OpenUrl {
             url: oauth::authorization_url(&cfg, &state, &verifier),
@@ -866,6 +895,8 @@ mod tests {
         assert_eq!(prompt_text(&json!({}), &session, &json!({ "body": "/help" }), "prompted", &ctx), "/help");
         let full = json!({ "issue": { "id": "i", "identifier": "CHE-6", "title": "Update docs" } });
         assert!(issue_context(&full).contains("\"identifier\": \"CHE-6\""));
+        assert!(["/new", " /NEW ", "/reset now", "/new@puni\n\n[Attachment unavailable: a.png]"].into_iter().all(begins_anew));
+        assert!(!["", "new", "/news", "/stop", "see /new"].into_iter().any(begins_anew));
     }
 
     #[test]

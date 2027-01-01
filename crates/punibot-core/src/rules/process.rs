@@ -20,8 +20,9 @@ use std::time::SystemTime;
 use super::actions::{command_matches, into_git, loose, reaches_branch, run_matches, Command, CODING_CLIS, FIX};
 use super::beyond;
 use super::checks::{Check, GitStep, Item};
+use super::line;
 use super::locks::{is_remote, Held};
-use super::reach::{Disk, Home, Meets, Target};
+use super::reach::{link_itself, Disk, Home, Meets, Target};
 use super::text::truncate_chars;
 use super::{real_path, Kind, Rule, Violation, REFUSED};
 use crate::coding::command_risk::{self, Dialect, Run, BUILD_DIRS};
@@ -57,8 +58,13 @@ enum Bar {
     Delete(String),
     /// Goes online, deletes data, sets up a program: whichever it is.
     Does(fn(&Run, &str) -> bool),
+    /// Installs the program of this name.
+    Installs(String),
     /// A coding CLI, whose own commands and edits nobody here sees.
     HandOver,
+    /// A commit, or a push, by a coding CLI: whether the check that has to come first has
+    /// passed only PUNI knows. `itself`: the command is such a CLI from its first process on.
+    Unchecked { push: bool, itself: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +116,7 @@ pub(super) fn bans(rules: &[Rule], asks: &[(usize, Item)], itself: bool) -> Vec<
             Check::Send => Bar::Does(|r, _| beyond::sends_message(r)),
             Check::Data => Bar::Does(beyond::clears_data),
             Check::Software => Bar::Does(|r, _| beyond::sets_up(r)),
+            Check::Install(p) => Bar::Installs(p.clone()),
             _ => continue,
         };
         out.push(Ban { bar, rule: rules[i].label(i + 1), said: item.line.clone(), ask });
@@ -118,6 +125,26 @@ pub(super) fn bans(rules: &[Rule], asks: &[(usize, Item)], itself: bool) -> Vec<
         out.push(Ban { bar: Bar::HandOver, rule: rules[i].label(i + 1), said, ask: false });
     }
     out
+}
+
+/// What a coding CLI must not do by itself where a check has to have passed first
+/// (`Trước khi commit`, `Trước khi push`): PUNI does that once it has. For commands that may
+/// hand work over ([`may_hand_over`]); `itself`: see [`Bar::Unchecked`].
+pub(super) fn unchecked(rules: &[Rule], itself: bool) -> Vec<Ban> {
+    let push = |c: &Check| match c {
+        Check::BeforeCommit(_) => Some(false),
+        Check::BeforePush(_) => Some(true),
+        _ => None,
+    };
+    let items = rules.iter().enumerate().flat_map(|(i, r)| r.items().into_iter().map(move |it| (i, it)));
+    items.filter_map(|(i, it)| Some(Ban { bar: Bar::Unchecked { push: push(&it.check)?, itself }, rule: rules[i].label(i + 1), said: it.line, ask: false })).collect()
+}
+
+/// Whether a command may start a coding CLI, by its words: `claude -p x`, `npx
+/// @openai/codex exec x`. (Being wrong only costs a look at its processes.)
+pub(super) fn may_hand_over(command: &str) -> bool {
+    let named = |w: &str| CODING_CLIS.iter().any(|c| w.strip_prefix(c).is_some_and(|r| r.is_empty() || r.starts_with('-')));
+    command.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '-').any(named)
 }
 
 /// A process as far as it matters for what it starts.
@@ -141,11 +168,13 @@ struct Node {
     works: bool,
     /// A program with a window, opened for the owner, or what it started.
     window: bool,
+    /// A coding CLI, or something one has started.
+    cli: bool,
 }
 
 impl Node {
     fn new(code: Code) -> Self {
-        Self { code, runner: false, launcher: false, shown: String::new(), git: String::new(), told: String::new(), program: PathBuf::new(), line: String::new(), ended: false, works: code != Code::Tool, window: false }
+        Self { code, runner: false, launcher: false, shown: String::new(), git: String::new(), told: String::new(), program: PathBuf::new(), line: String::new(), ended: false, works: code != Code::Tool, window: false, cli: false }
     }
 
     /// Whether a tool was told to run this: `awk 'BEGIN{system("git reset
@@ -312,9 +341,9 @@ impl Ban {
         match &self.bar {
             Bar::Command { program, .. } => is(program) || program.starts_with("docker") && is("docker"),
             Bar::Branch { .. } => is("git") || is("gh"),
-            Bar::KeepOut(_) => is("git"),
+            Bar::KeepOut(_) | Bar::Unchecked { .. } => is("git"),
             Bar::Delete(_) => is("git") || is("find") || names.iter().any(|n| DELETERS.contains(&n.as_str())),
-            Bar::Does(_) => m.node.code != Code::Tool,
+            Bar::Does(_) | Bar::Installs(_) => m.node.code != Code::Tool,
             Bar::HandOver => m.names.iter().any(|n| CODING_CLIS.contains(&n.as_str())),
         }
     }
@@ -427,12 +456,17 @@ fn own_business(run: &Run, parent: &Node, place: &Place) -> Result<bool, NeedsFo
         if parent.code == Code::Own {
             return Ok(false);
         }
-        return Ok(place.folder()?.is_some_and(|f| place.is_made(&args.windows(2).find(|w| w[0] == "-C").map_or_else(|| f.to_path_buf(), |w| f.join(native_path(&w[1]))))));
+        return Ok(place.folder()?.is_some_and(|f| place.is_made(&repository(run, f))));
     }
     if parent.code != Code::Own && DELETERS.contains(&run.program.as_str()) {
         return Ok(parent.code == Code::Tool || deletes(run, place.folder()?).is_some_and(|(paths, unknown)| !unknown && paths.iter().all(|p| place.is_spare(p))));
     }
     Ok(false)
+}
+
+/// The folder Git works in that was started in `folder`: `git -C <folder>`.
+fn repository(run: &Run, folder: &Path) -> PathBuf {
+    run.args.windows(2).find(|w| w[0].text == "-C").map_or_else(|| folder.to_path_buf(), |w| folder.join(native_path(&w[1].text)))
 }
 
 fn breaks(ban: &Ban, run: &Run, line: &str, m: &Meant, parent: &Node, place: &Place) -> Result<bool, NeedsFolder> {
@@ -471,9 +505,12 @@ fn breaks(ban: &Ban, run: &Run, line: &str, m: &Meant, parent: &Node, place: &Pl
             }
             let home = Home::new(&place.project.to_string_lossy());
             let named = Target::new(p, &ban.said, &home);
-            Ok(paths.iter().any(|x| (is_remote(x) || x.exists()) && (named.meets(&real_path(x)) != Meets::No || below(x))))
+            // (Of a link the link itself goes, and nothing it leads to.)
+            let at = |x: &Path| link_itself(x).unwrap_or_else(|| real_path(x));
+            Ok(paths.iter().any(|x| (is_remote(x) || x.exists()) && (named.meets(&at(x)) != Meets::No || below(x))))
         }
         // (What a tool of the project fetches for itself is its own business.)
+        Bar::Installs(p) => Ok(parent.code != Code::Tool && super::checks::installs(run, p)),
         Bar::Does(it) => {
             if parent.code == Code::Tool || !it(run, line) {
                 return Ok(false);
@@ -489,6 +526,15 @@ fn breaks(ban: &Ban, run: &Run, line: &str, m: &Meant, parent: &Node, place: &Pl
             Ok(!own_business(run, parent, place)?)
         }
         Bar::HandOver => Ok(m.names.iter().any(|n| CODING_CLIS.contains(&n.as_str()))),
+        // (What Git does inside a pull is its own business, and with `commit-tree` some of
+        // them only note how the files stood: it is on no branch.)
+        Bar::Unchecked { push, itself } => {
+            if !(*itself || parent.cli) || GIT_STARTS.contains(&parent.git.as_str()) || run.args.iter().any(|a| a.text == "commit-tree") {
+                return Ok(false);
+            }
+            let at = repository(run, place.folder()?.unwrap_or(place.project));
+            Ok(!place.is_made(&at) && if *push { line::pushes(run, &at) } else { line::commits(run, &at, &|| Vec::new()) })
+        }
     }
 }
 
@@ -497,6 +543,7 @@ fn violation(ban: &Ban, what: &str, parent: &Node) -> Violation {
     let by = if parent.shown.is_empty() { "the command".to_string() } else { format!("`{}`", truncate_chars(&parent.shown, 80)) };
     let more = match &ban.bar {
         Bar::HandOver => ": a coding CLI, whose own commands and edits this rule cannot check".to_string(),
+        Bar::Unchecked { push, .. } => format!(": a coding CLI does not {} by itself under this rule, for a check has to pass first", if *push { "push" } else { "commit" }),
         Bar::KeepOut(p) if p == super::checks::SECRETS => ": with it a key or a password may get into Git".to_string(),
         Bar::KeepOut(p) => format!(": with it a file this rule keeps out of Git ({}) may get in", super::names::shown(p)),
         _ => String::new(),
@@ -504,11 +551,12 @@ fn violation(ban: &Ban, what: &str, parent: &Node) -> Violation {
     let fix = match (ban.ask, &ban.bar) {
         (true, _) => format!("run `{what}` as a command of its own, so that the owner can be asked first"),
         (_, Bar::HandOver) => "do the work with PUNI's own tools, which the rules check".to_string(),
+        (_, Bar::Unchecked { push, .. }) => format!("look at what it has changed, run the check, and {} yourself with exec once it has passed", if *push { "push" } else { "commit" }),
         (_, Bar::KeepOut(_)) => "name the other files in git add, or put this one into .gitignore".to_string(),
         (_, Bar::Branch { .. }) => "work on a branch of its own and tell the user it is ready there".to_string(),
         _ => FIX.to_string(),
     };
-    Violation { rule: ban.rule.clone(), problem: format!("{by} started `{what}`{more}; it was stopped before it did anything, the rest went on"), quote: what, fix, said: ban.said.clone(), kind: if ban.ask { Kind::Other } else { Kind::Words } }
+    Violation { rule: ban.rule.clone(), problem: format!("{by} started `{what}`{more}; it was stopped before it did anything, the rest went on"), quote: what, fix, said: ban.said.clone(), kind: if ban.ask || matches!(ban.bar, Bar::Unchecked { .. }) { Kind::Other } else { Kind::Words } }
 }
 
 /// What the model is told of something that was stopped in the middle of a
@@ -564,13 +612,14 @@ impl Warden for Watch {
             self.ran_code.store(true, Ordering::SeqCst);
         }
         let (works, window) = (is_code || m.node.works, parent.window || m.is_for_owner(&self.project));
+        let cli = parent.cli || m.names.iter().any(|n| CODING_CLIS.contains(&n.as_str()));
         let shown = if first { String::new() } else { m.shown() };
         let told = match (m.node.code, parent.code) {
             (Code::Tool, Code::Tool) => parent.told,
             (Code::Tool, _) => split_line(&p.line).join(" "),
             _ => String::new(),
         };
-        tree.insert(p.pid, Node { shown, told, works, window, ..m.node });
+        tree.insert(p.pid, Node { shown, told, works, window, cli, ..m.node });
         Fate::Go
     }
 

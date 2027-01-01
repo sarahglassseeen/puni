@@ -683,12 +683,27 @@ pub struct Compact<'a> {
     pub cancel: watch::Receiver<bool>,
 }
 
+/// The last step, when a tool of it still runs (`/compact` in the middle of a
+/// turn): its calls are stored, and the results come behind them. After a message
+/// of the user none come any more. When it is the first step of the turn, it
+/// begins with the request: summed up alone that only gets longer, and his own
+/// words are gone while they are being worked on.
+fn open_step(messages: &[StoredMessage]) -> Option<usize> {
+    let (at, calls) = messages.iter().enumerate().rev().find_map(|(i, m)| Some((i, m.tool_calls.as_ref()?.as_array().filter(|c| !c.is_empty())?)))?;
+    let behind = &messages[at + 1..];
+    let has_result = |c: &Value| behind.iter().any(|m| m.role == "tool" && m.tool_call_id.as_deref() == c["id"].as_str());
+    let asked = messages[..at].iter().rev().take_while(|m| m.role == "user").count();
+    (!calls.iter().all(has_result) && !behind.iter().any(|m| m.role == "user")).then_some(at - asked)
+}
+
 /// Where the kept part begins: at a user message or at a step of the
 /// assistant, never between a call and its result. `None` when too little is
 /// older than that.
 fn cut_at(messages: &[StoredMessage], from: usize, keep: Keep) -> Option<usize> {
     let cut = match keep {
-        Keep::Nothing => messages.len(),
+        // (A result that comes behind the cut would have lost its call, and
+        // `repair` leaves it out.)
+        Keep::Nothing => from + open_step(messages.get(from..)?).unwrap_or(messages.len() - from),
         Keep::Tail(tokens) => {
             let mut sum = 0;
             let mut cut = None;
@@ -975,8 +990,8 @@ pub(crate) fn stop_summing(state: &AppState, session_key: &str) {
     }
 }
 
-/// [`compact`] outside a turn (`/compact`, idle chats). The error is empty when
-/// the conversation was ended meanwhile: then there is nobody to tell.
+/// [`compact`] outside a turn (`/compact`). The error is empty when the
+/// conversation was ended meanwhile: then there is nobody to tell.
 pub async fn compact_session(state: &AppState, session_key: &str, rt: &ResolvedModelRuntime, keep: Keep, focus: &str) -> Result<Option<String>, String> {
     let (stop, cancel) = watch::channel(false);
     {
@@ -1398,6 +1413,40 @@ mod tests {
         // The archive goes first, as a user message, and the steps after it stay.
         let w = wire_from(&h, &Archive { summary: "S".into(), upto: cut, ..Default::default() }, false, None);
         assert_eq!((w.len(), w[0]["role"].as_str(), w[1]["role"].as_str()), (3, Some("user"), Some("assistant")));
+    }
+
+    /// `/compact` in a new chat while its first command runs: the output is there
+    /// for the turns that follow, and what was asked for stands there as it was said.
+    #[test]
+    fn a_step_that_still_runs_stays_out_of_the_checkpoint() {
+        let asked = stored("user", "build and tell me the warnings");
+        let [call, result] = step("c1", "exec", json!({"command": "build"}), "warning: unused variable x");
+        // Of the request alone there is nothing to sum up, however it was sent.
+        for h in [vec![asked.clone(), call.clone()], vec![asked.clone(), stored("user", "all of them"), call.clone(), stored("assistant", "Đã gửi tệp.")]] {
+            assert_eq!((cut_at(&h, 0, Keep::Tail(1_000)), cut_at(&h, 0, Keep::Nothing)), (None, None));
+        }
+        let mut h = vec![stored("user", "hi"), stored("assistant", "Hello."), asked.clone(), call.clone()];
+        let cut = cut_at(&h, 0, Keep::Nothing);
+        assert_eq!(cut, Some(2));
+        // (What PUNI writes meanwhile changes nothing about it.)
+        h.push(stored("assistant", "Đã gửi tệp."));
+        assert_eq!(cut_at(&h, 0, Keep::Nothing), cut);
+        // Behind that checkpoint nothing else is there.
+        assert_eq!(cut_at(&h, 2, Keep::Nothing), None);
+        h.extend([result.clone(), stored("assistant", "One warning."), stored("user", "which one?")]);
+        let w = wire_from(&h, &Archive { summary: "S".into(), upto: 2, ..Default::default() }, false, None);
+        assert!(w.iter().any(|m| m["role"] == "tool" && m["content"].to_string().contains("unused variable x")), "{w:?}");
+        assert!(w[1]["role"] == "user" && w[1]["content"].to_string().contains("tell me the warnings"), "{w:?}");
+        // With all its results a step can go, and so can one that was broken off.
+        for h in [vec![asked.clone(), call.clone(), result.clone()], vec![asked.clone(), call.clone(), asked.clone()], vec![asked.clone()]] {
+            assert_eq!(cut_at(&h, 0, Keep::Nothing), Some(h.len()));
+        }
+        // Of several calls every one has to be back.
+        let mut both = call.clone();
+        both.tool_calls = Some(json!([call.tool_calls.as_ref().unwrap()[0], { "id": "c2", "type": "function", "function": { "name": "exec", "arguments": "{}" } }]));
+        let [_, first] = step("c1", "exec", json!({}), "ok");
+        let more = [asked, call, result, both, first];
+        assert_eq!((cut_at(&more[..], 0, Keep::Nothing), cut_at(&more[3..], 0, Keep::Nothing)), (Some(3), None));
     }
 
     #[test]

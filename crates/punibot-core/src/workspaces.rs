@@ -358,6 +358,35 @@ pub fn in_network(path: &Path) -> bool {
     matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
 }
 
+/// Whether a look at `path` asks another machine: `\\server\share\…`, or a drive
+/// that leads there. One that is away takes half a minute to say nothing.
+pub(crate) fn is_remote(path: &Path) -> bool {
+    #[cfg(windows)]
+    if let Some(Component::Prefix(p)) = path.components().next() {
+        /// DRIVE_REMOTE
+        const REMOTE: u32 = 4;
+        if let Prefix::Disk(d) | Prefix::VerbatimDisk(d) = p.kind() {
+            let root = [d as u16, b':' as u16, b'\\' as u16, 0];
+            return unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } == REMOTE;
+        }
+    }
+    in_network(path)
+}
+
+/// Whether `path` is one of those that may always be read ([`read_roots`]).
+/// `follow`: as Windows reaches it; else its spelling alone counts, which is all
+/// there is for a root on another machine: that is not asked only to judge.
+pub(crate) fn is_handed_over(path: &Path, follow: bool) -> bool {
+    let real = if follow { canonical(path) } else { path.to_path_buf() };
+    read_roots().iter().any(|r| if follow && !is_remote(r) { path_is_within(&canonical(r), &real) } else { path_is_within(r, path) })
+}
+
+/// Whether `path` is the agent's own workspace itself (what lies in it is not).
+pub(crate) fn is_agent_workspace(path: &Path) -> bool {
+    let own = AGENT_WORKSPACE.lock().unwrap_or_else(|p| p.into_inner());
+    own.as_deref().is_some_and(|ws| path_is_within(ws, path) && path_is_within(path, ws))
+}
+
 /// Like [`resolve_file`] for reading: what is in [`read_roots`] may be read even
 /// in a restricted scope.
 pub fn resolve_read_path(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf, (u16, String)> {
@@ -374,6 +403,19 @@ pub fn resolve_read_path(raw: &str, scope: &WorkspaceScope) -> Result<PathBuf, (
             }
         }
         other => other,
+    }
+}
+
+/// [`resolve_file`] for a file that goes along with a message; `true` when only
+/// this lets a restricted chat reach it: PUNI's media folder, where the pictures
+/// and recordings it made lie, and what was pasted or sent to it.
+pub(crate) fn resolve_attachment(raw: &str, scope: &WorkspaceScope) -> Result<(PathBuf, bool), (u16, String)> {
+    match resolve_file(raw, scope) {
+        Err((403, msg)) => {
+            let path = resolve_file(raw, &WorkspaceScope { restrict_to_workspace: false, ..scope.clone() })?;
+            if path_is_within(&canonical(&crate::config::media_dir()), &path) { Ok((path, true)) } else { Err((403, msg)) }
+        }
+        found => found.map(|path| (path, false)),
     }
 }
 
@@ -562,6 +604,22 @@ mod boundary_tests {
         assert_eq!(resolve_command_folder("inner", &scope).unwrap(), resolve_file("inner", &scope).unwrap());
         assert!(resolve_command_folder("..", &scope).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file handed over in the office, on a server that is away in the evening.
+    #[cfg(windows)]
+    #[test]
+    fn no_server_is_asked_what_may_be_read() {
+        let (far, own) = (r"\\puni-no-such-server\chung\bang-gia.xlsx", std::env::temp_dir().join(format!("punibot-given-{}", uuid::Uuid::new_v4().simple())));
+        fs::create_dir_all(own.join("sub")).unwrap();
+        allow_reading(&[far.into(), own.to_string_lossy().into_owned()]);
+        let began = std::time::Instant::now();
+        let given = [is_handed_over(Path::new(far), false), is_handed_over(&own.join("sub/../sub"), true), is_handed_over(Path::new(r"C:\Windows\win.ini"), true)];
+        let took = began.elapsed();
+        ATTACHED.lock().unwrap().retain(|p| p != Path::new(far) && *p != own);
+        let _ = fs::remove_dir_all(&own);
+        assert_eq!(given, [true, true, false]);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 
     #[test]

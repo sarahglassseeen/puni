@@ -1016,6 +1016,35 @@ async fn approval_denied_reaches_the_model() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// PUNI's own files are asked about in every mode, however a command gets there;
+/// looking at them, copying them away and what only has such a name is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_changes_punis_own_files_is_asked_about() {
+    use punibot_core::coding::approval::{decide, Decision, Gate};
+    // (It also gives this program its data folder.)
+    let (_state, root) = test_state("http://127.0.0.1:9/v1");
+    let data = punibot_core::config::data_dir();
+    let (scope, exec) = (punibot_core::state::WorkspaceScope::new(r"C:\work\app", false), punibot_core::config::ExecToolConfig::default());
+    let one = |tool: &str, args: &Value| decide(&Gate { mode: "auto", scope: &scope, exec: &exec, can_ask: true, allowed: &[], mcp_reads: false }, tool, args);
+    let (posix, windows) = (data.to_string_lossy().replace('\\', "/"), data.to_string_lossy().replace('/', "\\"));
+    let bash = |c: &str| json!({ "command": c.replace("DATA", &posix), "shell": "bash" });
+    let powershell = |c: &str| json!({ "command": c.replace("DATA", &windows), "shell": "powershell" });
+    let there = json!({ "command": "echo x > pairing.json", "shell": "bash", "working_dir": windows });
+    let asked = ["cp pairing.json DATA/", "cd DATA && echo x > pairing.json", "tee DATA/pairing.json < a.json", "mv a.json DATA/pairing.json"].map(bash);
+    let in_powershell = ["Set-Content DATA\\pairing.json 'x'", "Copy-Item pairing.json DATA\\", "'x' | Out-File DATA\\pairing.json"].map(powershell);
+    for args in asked.iter().chain(&in_powershell).chain([&there]) {
+        assert!(matches!(one("exec", args), Decision::Ask { why, .. } if why == "changes PUNI's own settings or sign-ins"), "{args}");
+    }
+    for args in ["cp -r DATA/sessions /d/backup", "sqlite3 DATA/sessions/default/sessions.sqlite3 \"select count(*) from rs_messages\"", "echo x > DATA/workspace/triggers/update_stock.sql"].map(bash) {
+        assert_eq!(one("exec", &args), Decision::Run, "{args}");
+    }
+    let heartbeat = data.join("workspace").join("HEARTBEAT.md");
+    for path in [&*heartbeat.to_string_lossy(), ".punibot/commands/a.md", "cron/jobs.py", "triggers/triggers.json"] {
+        assert_eq!(one("write_file", &json!({ "path": path, "content": "x" })), Decision::Run, "{path}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// `code_search` over this repository (prints the ranking; `-- --ignored --nocapture`).
 #[test]
 #[ignore]
@@ -1109,14 +1138,21 @@ async fn live_look_after_an_edit() {
         }
     };
     assert_eq!(edit("pub fn add(a: i32) -> i32 { a }\n\npub fn two() -> i32 { add(1) }\n").await, None, "no server is started for it");
-    match lsp::tool(&scope, &json!({ "action": "symbols", "path": "src/lib.rs" })).await {
+    // (Only a server that may build is heard about types after an edit.)
+    match lsp::tool_for(&scope, &json!({ "action": "symbols", "path": "src/lib.rs" }), true).await {
         Ok(s) => eprintln!("{s}"),
         Err(e) => {
             eprintln!("skipped: {e}");
             return;
         }
     }
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    // (Until it has read the project it is not heard after an edit.)
+    for _ in 0..6 {
+        let known = lsp::tool_for(&scope, &json!({ "action": "diagnostics", "path": "src/lib.rs" }), true).await.unwrap();
+        if !known.contains("not known yet") {
+            break;
+        }
+    }
     assert_eq!(edit("pub fn add(a: i32) -> i32 { a }\n\npub fn two() -> i32 { add(3) }\n").await, None);
     let said = edit("pub fn add(a: i32) -> i32 { a }\n\npub fn two() -> i32 { add(3, 4) }\npub fn three() -> i32 { nothing }\n").await;
     assert!(said.unwrap().contains("src/lib.rs:"));

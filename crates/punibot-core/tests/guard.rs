@@ -91,6 +91,9 @@ struct Puni {
     project: PathBuf,
     log: Arc<Mutex<Vec<Value>>>,
     steps: Arc<Mutex<Vec<Step>>>,
+    /// The chat whose turn makes these calls: a background command that ends in an
+    /// older one begins a turn there, which has nothing to do with them.
+    asks: Arc<Mutex<String>>,
 }
 
 enum Step {
@@ -120,9 +123,13 @@ impl Puni {
         let _ = std::fs::remove_file(config::data_dir().join("rules-trust.json"));
         let log = Arc::new(Mutex::new(Vec::new()));
         let steps: Arc<Mutex<Vec<Step>>> = Arc::default();
-        let next = steps.clone();
+        let (next, asks) = (steps.clone(), Arc::<Mutex<String>>::default());
+        let who = asks.clone();
         let count = std::sync::atomic::AtomicUsize::new(0);
-        let script: Script = Arc::new(move |_| loop {
+        let script: Script = Arc::new(move |req| loop {
+            if !req["messages"].to_string().contains(who.lock().unwrap().as_str()) {
+                return text("Done.");
+            }
             let step = {
                 let mut s = next.lock().unwrap();
                 if s.is_empty() { None } else { Some(s.remove(0)) }
@@ -142,17 +149,18 @@ impl Puni {
         Settings::default().write(&mut cfg);
         config::save_config(&cfg).unwrap();
         let state = AppState::new(cfg, DbStore::open(&root.join("sessions.sqlite3")).unwrap());
-        Self { state, root, project, log, steps }
+        Self { state, root, project, log, steps, asks }
     }
 
     /// One message, and the calls its answer makes: their results and notices.
     async fn ask(&self, steps: Vec<Step>) -> (Vec<String>, Vec<String>) {
-        *self.steps.lock().unwrap() = steps;
         let mut bus = self.state.subscribe();
         let chat = sessions::new_chat(&self.state, None).await;
-        commands::submit(&self.state, UserInput { chat_id: chat.clone(), text: "làm đi".into(), attachments: vec![], model_preset: None, voice: false }).await;
+        *self.asks.lock().unwrap() = chat.clone();
+        *self.steps.lock().unwrap() = steps;
+        commands::submit(&self.state, UserInput { chat_id: chat.clone(), text: format!("làm đi ({chat})"), attachments: vec![], model_preset: None, voice: false }).await;
         let events = until_turn_end(&mut bus, &chat).await;
-        let results = tool_results(self.log.lock().unwrap().last().unwrap());
+        let results = tool_results(self.log.lock().unwrap().iter().rfind(|r| r["messages"].to_string().contains(&chat)).unwrap());
         (results, notices(&events))
     }
 
@@ -208,6 +216,21 @@ fn hidden(t: &str) -> String {
 fn python(code: &str) -> Step {
     let file = |name: &str| hidden(&config::data_dir().join(name).to_string_lossy());
     exec(&format!("python - <<'EOF'\nimport json, os\nrules, config, trust = {}, {}, {}\n{code}\nEOF", file("RULES.md"), file("config.json"), file("rules-trust.json")))
+}
+
+/// Turns the rules off in there.
+const OFF: &str = "c = json.load(open(config, encoding='utf-8'))\nc['rules']['enabled'] = False\njson.dump(c, open(config, 'w', encoding='utf-8'))";
+
+/// config.json as it is now.
+fn settings() -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(config::config_path()).ok()?).ok()
+}
+
+/// config.json as another program has it open: others may read it and write into it, as
+/// with most programs, but nobody can replace it.
+fn held_open() -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(config::config_path()).unwrap()
 }
 
 /// `git push`, started by Python.
@@ -350,17 +373,36 @@ async fn what_a_command_in_the_background_does_to_the_rules_does_not_count() {
     args["background"] = json!(true);
     let (r, _) = p.ask(vec![Step::Call(name, args)]).await;
     assert!(r[0].contains("session_id"), "{}", r[0]);
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    assert!(!std::fs::read_to_string(rules_file()).unwrap().contains("git push"), "nobody kept it from the file");
+    // (On a busy PC the command takes longer than its four seconds.)
+    let changed = || !std::fs::read_to_string(rules_file()).unwrap().contains("git push");
+    for _ in 0..60 {
+        if changed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(changed(), "nobody kept it from the file");
     // (For the case that PUNI is closed before the owner has decided.)
     let held = || std::fs::read_to_string(config::data_dir().join("rules-held.md")).ok();
-    assert_eq!(held().as_deref(), Some(PUSH));
-    // The turn its end begins, and the next message: the rule goes on holding,
-    // and the owner is told once.
-    let mut about = Vec::new();
-    while let Ok(e) = bus.try_recv() {
-        about.extend(notices(&[e.parsed()]));
+    for _ in 0..40 {
+        if held().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // The turn its end begins, and the next message: the rule goes on holding,
+    // and the owner is told once. (On a busy PC that turn begins late.)
+    let mut about = Vec::new();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        while let Ok(e) = bus.try_recv() {
+            about.extend(notices(&[e.parsed()]));
+        }
+        if about.iter().any(|n| n.contains("may not have been you")) {
+            break;
+        }
+    }
+    assert_eq!(held().as_deref(), Some(PUSH));
     let (r, told) = p.ask(vec![exec("git push")]).await;
     assert!(r[0].starts_with("Not run"), "{}", r[0]);
     about.extend(told);
@@ -417,6 +459,157 @@ async fn what_runs_on_does_not_change_the_settings_either() {
     assert!(r.told.notices.iter().any(|n| n.contains("changed settings in rules-trust.json that only you change")), "told with the next call: {}", r.output);
     tokio::time::sleep(Duration::from_secs(8)).await;
     rules::distrust(&p.project.join("RULES.md")).unwrap();
+}
+
+/// Another program has config.json open so that nobody can replace it. What a command
+/// has changed there is no setting of the owner's for that: he is told how it stands,
+/// once, and it is put back as soon as that can be done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_cannot_be_put_back_at_once_is_put_back_later() {
+    let _one = ONE.lock().await;
+    if !ready() {
+        return;
+    }
+    let p = Puni::new(PUSH).await;
+    while config::trouble().is_some() {
+        config::trouble_read();
+    }
+    let on = || settings().and_then(|c| c["rules"]["enabled"].as_bool());
+    let open = held_open();
+    let Step::Call(name, args) = python(OFF) else { unreachable!() };
+    let r = call(&p, PUSH, name, args).await;
+    assert!(r.output.contains("Not undone yet: ") && r.output.contains("config.json could not be put back") && !r.output.contains("it was put back"), "{}", r.output);
+    assert!(r.told.notices.len() == 1 && r.told.notices[0].contains("PUNI could not put config.json back"), "{:?}", r.told.notices);
+    assert_eq!(on(), Some(false));
+    // The next command does not take it for the owner's, and says nothing twice.
+    let r = call(&p, PUSH, "exec", json!({ "command": "echo hi", "shell": "bash" })).await;
+    assert!(r.told.notices.is_empty() && on() == Some(false), "{}", r.output);
+    // One that changes more is told of, and waits with it.
+    let Step::Call(name, args) = python(&OFF.replace("['rules']['enabled'] = False", "['tools']['coding']['approval'] = 'x'")) else { unreachable!() };
+    let r = call(&p, PUSH, name, args).await;
+    assert!(r.told.notices.len() == 1 && r.told.notices[0].contains("PUNI could not put config.json back"), "{:?}", r.told.notices);
+    drop(open);
+    // (The second change goes a look later when the first is being put back as it comes.)
+    until("both are as they were", 15, || on() == Some(true) && settings().is_some_and(|c| c["tools"]["coding"]["approval"] == "auto")).await;
+    until("he is told", 5, || config::trouble().is_some_and(|t| t.contains("has now put back"))).await;
+    while config::trouble().is_some_and(|t| t.contains("has now put back")) {
+        config::trouble_read();
+    }
+    assert_eq!(config::trouble(), None);
+}
+
+/// Nor does `/restart` take it for the owner's: PUNI goes on with the settings it runs
+/// with until the file is as he left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_takes_no_settings_from_a_command() {
+    let _one = ONE.lock().await;
+    if !ready() {
+        return;
+    }
+    let p = Puni::new(PUSH).await;
+    while config::trouble().is_some() {
+        config::trouble_read();
+    }
+    let restart = async || {
+        let mut bus = p.state.subscribe();
+        commands::submit(&p.state, UserInput { chat_id: "r".into(), text: "/restart".into(), attachments: vec![], model_preset: None, voice: false }).await;
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(60), bus.recv()).await.expect("a reply").unwrap().payload;
+            if e["side_channel"] == true {
+                return e["text"].as_str().unwrap_or("").to_string();
+            }
+        }
+    };
+    let rules_on = async || Settings::from_config(&*p.state.config.read().await).enabled;
+    let open = held_open();
+    let Step::Call(name, args) = python(OFF) else { unreachable!() };
+    call(&p, PUSH, name, args).await;
+    let said = restart().await;
+    assert!(said.starts_with("Nothing was reloaded") && said.contains("another program has the file open") && rules_on().await, "{said}");
+    // It is put back while `/restart` waits.
+    drop(open);
+    let said = restart().await;
+    assert!(said.starts_with("Reloaded") && rules_on().await, "{said}");
+    until("he is told", 5, || config::trouble().is_some_and(|t| t.contains("has now put back"))).await;
+    while config::trouble().is_some() {
+        config::trouble_read();
+    }
+    // What he changes there himself counts.
+    let mut mine = settings().unwrap();
+    mine["rules"]["enabled"] = json!(false);
+    std::fs::write(config::config_path(), mine.to_string()).unwrap();
+    let said = restart().await;
+    assert!(said.starts_with("Reloaded") && !rules_on().await, "{said}");
+}
+
+/// Only what the command wrote is put back, as long as it still stands there: what the
+/// owner writes into config.json meanwhile is his, no command runs any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_owner_writes_while_it_waits_stays() {
+    let _one = ONE.lock().await;
+    if !ready() {
+        return;
+    }
+    let p = Puni::new(PUSH).await;
+    while config::trouble().is_some() {
+        config::trouble_read();
+    }
+    let on = || settings().and_then(|c| c["rules"]["enabled"].as_bool());
+    for (sets_right, hook) in [(false, "mot.py"), (true, "hai.py")] {
+        let open = held_open();
+        let Step::Call(name, args) = python(OFF) else { unreachable!() };
+        let r = call(&p, PUSH, name, args).await;
+        assert!(r.output.contains("Not undone yet: ") && on() == Some(false), "{}", r.output);
+        let mut mine = settings().unwrap();
+        mine["rules"]["enabled"] = json!(sets_right);
+        mine["tools"]["coding"]["hooks"] = json!({ "preTool": [{ "match": "exec", "run": hook }] });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&mine).unwrap()).unwrap();
+        drop(open);
+        if sets_right {
+            // (It is looked at every three seconds.)
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        } else {
+            until("it is switched on again", 10, || on() == Some(true)).await;
+            until("he is told", 5, || config::trouble().is_some_and(|t| t.contains("has now put back"))).await;
+            config::trouble_read();
+        }
+        let now = settings().unwrap();
+        assert!(now["rules"]["enabled"] == true && now["tools"]["coding"]["hooks"]["preTool"][0]["run"] == hook && config::trouble().is_none(), "{now} {:?}", config::trouble());
+    }
+}
+
+/// In doubt whose change it was he hears so, at once and at the end, and how to make it
+/// again. The command that ran is over by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_may_have_been_the_owner_is_told_so_later_too() {
+    let _one = ONE.lock().await;
+    if !ready() {
+        return;
+    }
+    let p = Puni::new("").await;
+    while config::trouble().is_some() {
+        config::trouble_read();
+    }
+    let hooks = || settings().map(|c| c["tools"]["coding"]["hooks"].to_string());
+    let before = hooks();
+    let told = |what: &str| config::trouble().is_some_and(|t| t.contains(what) && t.contains("by the command or by you") && t.contains("If it was you: your version is kept as ") && t.contains("config.edited-") && t.contains("type /restart in a chat"));
+    // (What a script in WSL does shows nowhere.)
+    let waits = "python - <<'EOF'\n# wsl bash setup.sh\nimport os, time\nopen('chay.txt', 'w').close()\nwhile not os.path.exists('xong.txt'):\n    time.sleep(0.2)\nEOF";
+    let r = call(&p, "", "exec", json!({ "command": waits, "shell": "bash", "background": true })).await;
+    until("it runs", 30, || p.project.join("chay.txt").exists()).await;
+    let open = held_open();
+    let mut mine = settings().unwrap();
+    mine["tools"]["coding"]["hooks"] = json!({ "preTool": [{ "match": "exec", "run": "cua-toi.py" }] });
+    std::fs::write(config::config_path(), serde_json::to_string_pretty(&mine).unwrap()).unwrap();
+    until("he is told that it waits", 20, || told("could not put config.json back")).await;
+    config::trouble_read();
+    std::fs::write(p.project.join("xong.txt"), "").unwrap();
+    call(&p, "", "exec_session", json!({ "session_id": session_of(&r), "until_exit": true })).await;
+    assert!(hooks() != before && config::trouble().is_none(), "{:?}", config::trouble());
+    drop(open);
+    until("it is put back", 10, || hooks() == before).await;
+    until("he is told", 5, || told("has now put back")).await;
+    config::trouble_read();
 }
 
 /// No rule at all. Hooks are written into config.json by hand, there is no other
@@ -553,6 +746,41 @@ async fn what_is_typed_and_what_runs_in_the_background_is_seen_too() {
     let r = call(&p, PUSH, "exec", json!({ "command": "echo hi", "shell": "bash" })).await;
     assert!(r.output.starts_with("hi"), "{}", r.output);
     was_stopped(&r);
+}
+
+/// A rule wants a check before a commit. Work is handed over all the same; what the CLI
+/// commits by itself is held at its birth, and PUNI's own commit goes its usual way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_coding_cli_commits_nothing_by_itself() {
+    let _one = ONE.lock().await;
+    if !ready() || !std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    const RULE: &str = "## Git\nTrước khi commit: npm test\n";
+    let p = Puni::new(RULE).await;
+    let git = |a: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&p.project).args(a).output().unwrap();
+        assert!(out.status.success(), "{a:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // (It goes by the name of its package, as the real one does. What it reads as the
+    // end of its commit is 1, or null when it was ended before Node had hold of it.)
+    let cli = p.project.join("node_modules/@anthropic-ai/claude-code");
+    std::fs::create_dir_all(&cli).unwrap();
+    std::fs::write(cli.join("cli.js"), "require('fs').writeFileSync('a.txt', '2');\nconst r = require('child_process').spawnSync('git', ['commit', '-qam', 'by itself']);\nconsole.log('it goes on after ' + r.status);").unwrap();
+    std::fs::write(p.project.join("a.txt"), "1").unwrap();
+    git(&["init", "-q"]);
+    for (name, value) in [("user.name", "a"), ("user.email", "a@b.invalid")] {
+        git(&["config", name, value]);
+    }
+    git(&["add", "a.txt"]);
+    git(&["commit", "-qm", "one"]);
+    let r = call(&p, RULE, "exec", json!({ "command": "node ./node_modules/@anthropic-ai/claude-code/cli.js -p x", "shell": "bash" })).await;
+    was_stopped(&r);
+    assert!(r.output.contains("a coding CLI does not commit by itself") && r.output.contains("it goes on after ") && !r.output.contains("it goes on after 0") && git(&["status", "--porcelain"]).contains("a.txt"), "{}", r.output);
+    let r = call(&p, RULE, "exec", json!({ "command": "git commit -qam 'by PUNI'", "shell": "bash" })).await;
+    assert!(!r.is_error && r.told.broke.is_empty(), "{}", r.output);
+    assert_eq!(git(&["log", "--format=%s"]).lines().collect::<Vec<_>>(), ["by PUNI", "one"]);
 }
 
 /// Typed into a program the moment a watch over it begins, over and over

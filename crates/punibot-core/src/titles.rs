@@ -60,7 +60,7 @@ pub fn outlived(db: &DbStore, session_key: &str) {
         Some(by) => by != "user",
         None if session_key.starts_with(LOCAL_SESSION_PREFIX) => db.talk_since(session_key, 0, 10_000).unwrap_or_default().iter().any(|s| s.user && born_with(&title, &s.text)),
         // Chats of channels have only their messages.
-        None => db.get_messages(session_key).unwrap_or_default().iter().any(|m| m.role == "user" && born_with(&title, &m.content)),
+        None => db.get_messages(session_key).unwrap_or_default().iter().any(|m| m.role == "user" && born_with(&title, crate::channels::relay::unsigned(&m.content))),
     };
     if go {
         let _ = db.rename_session(session_key, "");

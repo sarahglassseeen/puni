@@ -3,11 +3,14 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use regex::{Regex, RegexSet};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
+use tokio::sync::watch;
 
 use crate::config::{find_provider_spec, mask_secret_hint, Config, ProviderConfig};
 
@@ -53,14 +56,13 @@ fn env_nonempty(k: &str) -> Option<String> {
 
 fn api_key(cfg: &Config, name: &str) -> String {
     if let Some(k) = non_empty(pcfg(cfg, name).and_then(|p| p.api_key.as_deref())) {
-        return k.to_string();
+        return crate::config::fill_env(k);
     }
-    let sf = if name == "siliconflow" { env_nonempty("SILICONFLOW_API_KEY") } else { None };
-    sf.or_else(|| known_spec(name).filter(|s| !s.1.is_empty()).and_then(|s| env_nonempty(s.1))).unwrap_or_default()
+    known_spec(name).filter(|s| !s.1.is_empty()).and_then(|s| env_nonempty(s.1)).unwrap_or_default()
 }
 
 fn api_base(cfg: &Config, name: &str) -> Option<String> {
-    non_empty(pcfg(cfg, name).and_then(|p| p.api_base.as_deref())).map(|b| b.trim_end_matches('/').to_string())
+    non_empty(pcfg(cfg, name).and_then(|p| p.api_base.as_deref())).map(|b| crate::config::fill_env(b).trim_end_matches('/').to_string())
 }
 
 fn provider_row(cfg: &Config, name: &str, label: &str, configured: bool, models: &[&str]) -> Value {
@@ -173,6 +175,109 @@ pub fn image_gen_providers_payload(cfg: &Config) -> Vec<Value> {
     rows
 }
 
+/// Whether a prompt orders a change to a picture that is there already: it
+/// speaks of one somebody gave, or begins with the order to change one. In doubt
+/// it does not ("vẽ ảnh một người đang sửa ảnh", "Crop circles from above"), for
+/// "this logo" may well be the one that is to be painted.
+fn asks_for_an_edit(prompt: &str) -> bool {
+    const KIND: &str = r"(?:image|photo|photograph|picture|pic|screenshot|selfie|portrait|drawing|painting|logo|scan)s?\b";
+    const DO: &str = r"^(?:please |can you |could you |just )*";
+    const THERE: &str = r"(?:this|that|these|my|our|the (?:original|existing|source|reference|same|previous|last))";
+    // Whose picture it is: "this photo of me" is never one still to be painted.
+    const OURS: &str = r"of (?:me|us|him|her|them|my|our|his|their)";
+    const PLACE: &str = r"(?:at|to|on|in|near|along|across) the (?:\w+ ){0,2}(?:top|bottom|left|right|side|corner|edge|middle|cent(?:er|re)|background|foreground) of";
+    const ANH: &str = r"(?:ảnh|hình|tranh|logo|chân dung)(?: \w+){0,2}";
+    const LAM: &str = r"^(?:hãy |vui lòng |làm ơn |nhờ |giúp |cho |bạn |em |mình |tôi |puni |ơi |thử )*";
+    const NAY: &str = r"(?:này|kia|đó|ấy|gốc|của (?:tôi|mình|em|anh|chị|bạn))";
+    static PLAIN: LazyLock<RegexSet> = LazyLock::new(|| {
+        let pic = format!(r"(?: \w+){{0,2}}(?: black and white)? {KIND}");
+        RegexSet::new([
+            format!(r"\b(?:the|this|that|these|my|our) (?:attached|uploaded|provided|supplied|user'?s){pic}"),
+            r"\b(?:image|photo|photograph|picture|pic|screenshot|selfie|logo)s? (?:that |which )?(?:i|you|the user|user) (?:have |has |had |just )*(?:attached|uploaded|sent|provided|shared)\b".into(),
+            format!(r"{DO}(?:edit|retouch|modify|remove|erase|delete|replace|crop|brighten) (?:the|this|that|these|those|my|our|his|her|its|their|all|any|every\w*|people|background|text|watermarks?)\b"),
+            format!(r"{DO}(?:restore|colou?ri[sz]e|recolou?r|upscale|enlarge|enhance|darken|lighten|sharpen|blur|rotate|flip|resize|convert|fix|improve|clean up|touch up|extend) (?:the|this|that|my|our){pic}"),
+            format!(r"\b{ANH} (?:đính kèm|gửi kèm|(?:mà )?(?:tôi|mình|em|anh|chị|bạn|người dùng|khách) (?:vừa |mới |đã )*(?:gửi|đưa|tải lên|đính kèm))\b"),
+            format!(r"{LAM}(?:xoá|xóa|loại bỏ|gỡ|bỏ) (?:người|vật|chữ|nền|phông nền|logo|watermark|hình mờ|cái|các|những|hết|mấy|đám|vết|mụn|bóng|dây|xe|cây|con|chiếc|tất cả)\b"),
+            format!(r"{LAM}(?:tách nền|cắt (?:bức |tấm |cái )?ảnh|(?:chỉnh sửa|sửa|chỉnh|phục hồi|khôi phục|phục chế|tô màu|lên màu|làm (?:sáng|tối|nét|rõ|mờ|mịn|đẹp)) (?:cho |lại |màu )*(?:bức |tấm |cái )?(?:ảnh|hình|tranh))\b"),
+        ])
+        .expect("regex")
+    });
+    // These speak of "this picture", and mean one that exists only when no
+    // description of it follows ("Make this picture look like a film: a fox").
+    static LOOSE: LazyLock<RegexSet> = LazyLock::new(|| {
+        let pic = format!(r"(?: \w+){{0,2}}(?: black and white)? {KIND}");
+        RegexSet::new([
+            format!(r"{DO}(?:restore|recolou?r|enhance|darken|lighten|sharpen|blur|rotate|flip|convert|improve|clean up|touch up|turn|transform|change|cut|take|swap|adjust|redraw|repaint) (?:(?:the|this|that|these|those|my|our|his|her|its|their|all|background|colou?rs?|faces?)\b[^.!?:,;\n]* )?{THERE}{pic}"),
+            format!(r#"{DO}(?:take|use|using|based on) {THERE}(?: \w+)? {KIND}(?:$|[.,;!?"\n]| (?:as|and|to|for|with|in|into|but|make|create|paint|draw|turn|then|so)\b)"#),
+            format!(r"{DO}(?:use|using|based on) (?:{THERE}(?: \w+)? {KIND} {OURS}|(?:this|that|these|my|our)(?: \w+)? {KIND} of)\b"),
+            format!(r#"{DO}(?:add|put|place)\b[^.!?:,;\n]* (?:to|on|onto|in|into|over|behind|around|under|{PLACE}) {THERE}(?: \w+)? {KIND}(?:$|[.!?"\n]| (?:as|and|so|but|with|for|please|{OURS})\b)"#),
+            format!(r"{DO}(?:add|put|place)\b[^.!?:,;\n]* (?:to|onto|{PLACE}) (?:this|that|my|our)(?: \w+)? (?:photo|photograph|selfie)s? of\b"),
+            format!(r"{DO}make (?:the|this|that|my|our){pic} (?:look|more|less|a (?:bit|little|lot)|much|slightly|\w+er|black|into|transparent|like)\b"),
+            // "Make the colors in this photo more vivid", or "… warm" and not a word more.
+            format!(
+                r"{DO}(?:make|give) (?:the|his|her|my|our)(?: \w+){{1,3}} (?:in|of) {THERE}(?: \w+)? {KIND}(?: {OURS} \w+(?: \w+)?)? (?:look|more|less|a (?:bit|little|lot)|much|slightly|(?:bett|bigg|bold|bright|clean|clear|cold|cool|dark|deep|larg|light|nic|old|rich|sharp|small|smooth|soft|strong|warm|whit|young)er)\b"
+            ),
+            format!(
+                r"{DO}(?:make|give) the (?:\w+ ){{0,3}}(?:(?:sun)?light|lighting|tones?|colou?rs?|contrast|mood|style|sky|text|side|top|bottom|middle|corner|cent(?:er|re)|foreground|background) (?:in|of) {THERE}(?: \w+)? {KIND}(?: {OURS} \w+)?(?: \w+){{1,4}}\W*$"
+            ),
+            format!(r"{LAM}làm (?:cho )?(?:bức |tấm |cái )?{ANH} (?:này|kia|đó) (?:sáng|tối|nét|rõ|mờ|mịn|đẹp|ấm|trong|to|nhỏ)\b"),
+            format!(
+                r"{LAM}(?:xoá|xóa|bỏ|gỡ|cắt|sửa|chỉnh|đổi|ghép|tách|làm (?:sáng|tối|nét|rõ|mờ|mịn|đẹp)|xoay|lật|vẽ lại|phóng to|thu nhỏ|thay (?:đổi )?(?:nền|phông|màu|phong cách|áo|quần|tóc|mặt|người|bầu trời|chữ|cái|chiếc|con))\b[^.!?:,;\n]* {ANH} {NAY}\b"
+            ),
+            format!(r#"{LAM}(?:thêm|tăng|giảm)\b[^.!?:,;\n]* {ANH} {NAY}(?:$|[.!?"\n ])"#),
+            format!(r"{LAM}(?:biến|chuyển|dùng|lấy|từ|dựa (?:vào|trên|theo))(?: (?:nền|phông|màu))?(?: (?:bức|tấm|cái))? {ANH} {NAY}\b"),
+            // Somebody in a photo, not "một con cáo trong bức tranh này, tuyết rơi".
+            format!(
+                r#"{LAM}(?:lấy|dùng|cho) (?:nét mặt|một (?:người|con|cái|chiếc|cô|chú|em|bé))\b[^.!?:,;\n]* (?:trong|ở|trên|từ) (?:bức |tấm |cái )?(?:ảnh|hình|chân dung)(?: \w+){{0,2}} {NAY}(?:$|[.!?"\n]| \w|, (?:đặt|ghép|đưa|để|cho|làm|biến|rồi)\b)"#
+            ),
+        ])
+        .expect("regex")
+    });
+    // Something in "this picture" is taken, moved or made into something else,
+    // whatever is said behind it.
+    static PARTS: LazyLock<RegexSet> = LazyLock::new(|| {
+        const WHO: &str = r"(?:(?:the|that|those|his|her|their|my)(?: \w+){1,3}|me|him|her|them)";
+        let there = format!(r"{THERE}(?: \w+)? {KIND}");
+        RegexSet::new([
+            format!(r"{DO}(?:use|using|take)\b[^.!?:,;\n]* {WHO} (?:in|from|of) {there}"),
+            format!(r"{DO}(?:give|dress|make) {WHO} (?:in|from) {there}"),
+            format!(r"{DO}(?:add|put|place)\b[^.!?:,;\n]* (?:to|on|onto|over|behind|beside|around) {WHO} (?:in|from) {there}"),
+            format!(r"{DO}(?:put|place) {WHO} (?:in|from) {there} (?:in|into|on|onto|at|to|next|near|behind|beside|under|against)\b"),
+            format!(r"{LAM}(?:biến|chuyển|lấy|dùng|cho|thay(?: thế)?)\b[^.!?:,;\n]* (?:trong|của|ở|trên|từ) (?:bức |tấm |cái )?{ANH} {NAY}\b"),
+        ])
+        .expect("regex")
+    });
+    // But how a new one is to look is said with the same words: "dùng gam màu
+    // lạnh trong bức tranh này", "add a tree on the left in this painting".
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"{LAM}(?:chuyển (?:động|mùa)|biến đổi|thay vì)\b|{LAM}(?:dùng|lấy|cho) (?:một|vài|nhiều|tông|gam|màu|ánh|nét|góc|bối cảnh|bố cục|phong cách|chất liệu|kỹ thuật)\b[^.!?:,;\n]* (?:trong|ở|trên) (?:bức |tấm |cái )?{ANH} {NAY}\b|\b(?:light|lighting|palette|style|tones?|colou?rs?|ratio|mood|composition|technique|angle|perspective|low|high|left|right|side|top|bottom|cent(?:er|re)|middle|corner|foreground|background) in {THERE} "
+        ))
+        .expect("regex")
+    });
+    // Where somebody stands says only who is meant: "the woman on the right in this photo".
+    static STANDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(the(?: \w+){1,3}) (?:on|at|in|to) the (?:left|right|top|bottom|middle|cent(?:er|re)|back|front|foreground|background)(?: side)?( (?:in|from) )").expect("regex")
+    });
+    static ORDER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\W*(?:add|remove|make|change|keep|replace|erase|delete|crop|brighten|darken|blur|turn|put|give|cut|thêm|xoá|xóa|bỏ|gỡ|đổi|thay|làm|giữ|cắt|tăng|giảm|chỉnh|sửa|chỉ|cho|để)\b").expect("regex")
+    });
+    let text = crate::workspaces::composed(prompt).to_lowercase();
+    let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let described = || text.split_once(':').is_some_and(|(_, what)| what.split_whitespace().nth(1).is_some() && !ORDER.is_match(what));
+    let who = STANDS.replace(text, "${1}${2}");
+    PLAIN.is_match(text) || (LOOSE.is_match(text) || PARTS.is_match(&who) && !LOOK.is_match(&who)) && !described()
+}
+
+/// The answer to such a prompt. No picture goes along with it, so another one
+/// would be painted and pass for the changed one.
+const NO_EDITS: &str = "Nothing was painted: the prompt asks for a change to a picture that is there already, and this tool gets words only, never a picture. It would paint a different one. Tell the user so. To crop, turn, scale, brighten or convert a picture, run a script with exec (Pillow, or System.Drawing in PowerShell). If a new picture is meant, describe everything there is to see in it and do not speak of one that exists.";
+
+/// Why there are no more pictures when the user did not want to wait for them.
+const PRESSED_STOP: &str = "the user pressed Stop before it was there. Do not order it again unless they ask for it";
+
+/// `cancel`: the user's Stop. It ends the painting, and what is there by then is
+/// told all the same.
 pub async fn generate_image(
     http: &reqwest::Client,
     cfg: &Config,
@@ -180,12 +285,24 @@ pub async fn generate_image(
     size: Option<&str>,
     aspect_ratio: Option<&str>,
     n: u32,
+    cancel: Option<&watch::Receiver<bool>>,
 ) -> Result<Value, String> {
-    generate_image_with_refs(http, cfg, prompt, size, aspect_ratio, n, &[]).await
+    if asks_for_an_edit(prompt) {
+        return Err(NO_EDITS.into());
+    }
+    generate_image_with_refs(http, cfg, prompt, size, aspect_ratio, n, &[], cancel).await
+}
+
+/// The pictures a result of `generate_image` names.
+pub(crate) fn pictures_in(result: &str) -> Vec<PathBuf> {
+    // (A hook of the owner's may have added words behind it.)
+    let answer = serde_json::Deserializer::from_str(result).into_iter::<Value>().next().and_then(Result::ok).unwrap_or_default();
+    arr(answer.get("paths")).iter().filter_map(Value::as_str).map(PathBuf::from).collect()
 }
 
 /// `generate_image` with reference images (already checked against the
 /// workspace boundary by the caller).
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_image_with_refs(
     http: &reqwest::Client,
     cfg: &Config,
@@ -194,6 +311,7 @@ pub async fn generate_image_with_refs(
     aspect_ratio: Option<&str>,
     n: u32,
     reference_images: &[PathBuf],
+    cancel: Option<&watch::Receiver<bool>>,
 ) -> Result<Value, String> {
     let ig = &cfg.tools.image_generation;
     let ctx = ImageCtx::new(http, cfg)?;
@@ -213,23 +331,61 @@ pub async fn generate_image_with_refs(
     let save_dir = PathBuf::from(&ig.save_dir);
     let _ = std::fs::create_dir_all(&save_dir);
     let mut paths: Vec<String> = Vec::new();
-    let mut media: Vec<String> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
-    while (paths.len() as u32) < count {
-        let (images, text) = ctx.generate(&model, prompt, &refs, ar, sz).await?;
+    // What was painted is there and may have been paid for: an error behind it
+    // (too many requests, a download that broke off) must not hide it.
+    let mut failed: Option<String> = None;
+    while (paths.len() as u32) < count && failed.is_none() {
+        let stop = async {
+            match cancel.cloned() {
+                Some(mut c) => crate::providers::stopped(&mut c).await,
+                None => std::future::pending().await,
+            }
+        };
+        // (After Stop no other one is ordered; one that has just come counts.)
+        let painted = if cancel.is_some_and(|c| *c.borrow()) {
+            Err(PRESSED_STOP.to_string())
+        } else {
+            tokio::select! {
+                biased;
+                r = ctx.generate(&model, prompt, &refs, ar, sz) => r,
+                _ = stop => Err(PRESSED_STOP.to_string()),
+            }
+        };
+        let (images, text) = match painted {
+            Ok(r) => r,
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        };
         if !text.is_empty() {
             texts.push(text);
         }
-        for url in images {
+        for image in images {
             if paths.len() as u32 >= count {
                 break;
             }
-            let s = save_data_url(&save_dir, &url)?.to_string_lossy().to_string();
-            media.push(format!("/api/media/local/{}", urlencoding::encode(&s)));
-            paths.push(s);
+            match image.and_then(|url| save_data_url(&save_dir, &url)) {
+                Ok(p) => paths.push(p.to_string_lossy().to_string()),
+                Err(e) => failed = failed.or(Some(e)),
+            }
         }
     }
-    let mut out = json!({ "ok": true, "provider": ctx.name, "model": model, "paths": paths, "media": media });
+    let (made, missing) = (paths.len(), count - paths.len() as u32);
+    if made == 0 {
+        return Err(failed.unwrap_or_default());
+    }
+    let mut out = json!({ "ok": true, "provider": ctx.name, "model": model, "paths": paths });
+    if let Some(e) = failed.filter(|_| missing > 0) {
+        out["missing"] = json!(missing);
+        out["note"] = json!(if e == PRESSED_STOP {
+            format!("{made} of {count} pictures are there, then the user pressed Stop. In a chat of the app he sees them already; in a chat channel send them with the message tool when he still wants them. Do not order again what is there, and the rest only when he asks for it.")
+        } else {
+            format!("{made} of {count} pictures are there, {missing} could not be made: \"error\" says why. Show the user what is there and tell him what is missing. Do not order again what is there.")
+        });
+        out["error"] = json!(e);
+    }
     if !texts.is_empty() {
         out["text"] = json!(texts.join("\n"));
     }
@@ -397,17 +553,23 @@ impl<'a> ImageCtx<'a> {
         if kind == "custom" && base.is_empty() {
             return Err(format!("Custom image generation API base is not configured. Set providers.{name}.apiBase."));
         }
+        // (`${NAME}` is filled in as for a chat, `resolve_model_runtime`.)
+        let filled = |(k, v): (&String, &String)| (k.clone(), crate::config::fill_env(v));
         let mut headers: Vec<(String, String)> = Vec::new();
         for h in [p.and_then(|p| p.extra_headers.as_ref()), ig.extra_headers.as_ref()].into_iter().flatten() {
-            headers.extend(h.iter().map(|(k, v)| (k.clone(), v.clone())));
+            headers.extend(h.iter().map(filled));
         }
-        let query = p.and_then(|p| p.extra_query.as_ref()).map(|q| q.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+        let query: Vec<(String, String)> = p.and_then(|p| p.extra_query.as_ref()).map(|q| q.iter().map(filled).collect()).unwrap_or_default();
+        if let Some(why) = crate::config::unset_env(&label, &base, [&key].into_iter().chain(headers.iter().chain(&query).map(|(_, v)| v))) {
+            return Err(why);
+        }
         let mut extra = Map::new();
         for b in [p.and_then(|p| p.extra_body.as_ref()), ig.extra_body.as_ref()].into_iter().flatten() {
             if let Some(o) = b.as_object() {
                 extra.extend(o.clone());
             }
         }
+        extra.values_mut().for_each(crate::config::fill_env_in);
         Ok(Self { http, cfg, name, kind, label, key, base, headers, query, extra })
     }
 
@@ -455,7 +617,8 @@ impl<'a> ImageCtx<'a> {
         self.read(resp).await
     }
 
-    /// One provider call. Returns image data URLs and any text the model sent.
+    /// One provider call. Returns image data URLs (or why one of them could not
+    /// be fetched) and any text the model sent.
     async fn generate(
         &self,
         model: &str,
@@ -463,7 +626,7 @@ impl<'a> ImageCtx<'a> {
         refs: &[RefImage],
         ar: Option<&str>,
         size: Option<&str>,
-    ) -> Result<(Vec<String>, String), String> {
+    ) -> Result<(Vec<Result<String, String>>, String), String> {
         let base = &self.base;
         let auth = format!("Bearer {}", self.key);
         let ct = ("Content-Type", "application/json");
@@ -723,7 +886,7 @@ impl<'a> ImageCtx<'a> {
 
         let mut out = Vec::with_capacity(images.len());
         for img in images {
-            out.push(if img.starts_with("data:") { img } else { download_image(self.cfg, &img).await? });
+            out.push(if img.starts_with("data:") { Ok(img) } else { download_image(self.cfg, &img).await });
         }
         if out.is_empty() {
             return Err(match payload.get("error").filter(|e| truthy(e)) {
@@ -1271,6 +1434,9 @@ pub async fn transcribe_audio_bytes(
     }
     let base = api_base(cfg, provider).or_else(|| default_base(provider));
     let base = base.as_deref();
+    if let Some(why) = crate::config::unset_env(label, base.unwrap_or_default(), [&key]) {
+        return Err(why);
+    }
     let mime = audio_mime(filename, mime);
     let t60 = Duration::from_secs(60);
     let t30 = Duration::from_secs(30);
@@ -1400,6 +1566,53 @@ mod tests {
         B64.encode(PNG)
     }
 
+    /// No picture goes along with a prompt: "remove the man behind her" would
+    /// give a picture of somebody else, and that would pass for the changed one.
+    #[tokio::test]
+    async fn a_picture_that_exists_is_not_painted_anew() {
+        for prompt in [
+            "Remove the person behind her in this photo", "Make this picture brighter", "Edit the attached image: add a red hat", "Edit the photo so that the sky is pink", "Please crop this image to a square",
+            "Change the background of my photo to a beach", "Turn this selfie into an anime drawing", "Using the uploaded photo, paint her as a knight", "Replace the sky with a sunset", "Add a Santa hat to the man in the photo I sent",
+            "Restore this old photograph", "A brighter version of the attached picture", "Remove background", "Blur the background of this picture",
+            "xoá người phía sau trong ảnh này", "Xóa người phía sau", "làm sáng ảnh này lên", "làm cho ảnh này sáng hơn", "chỉnh sửa bức ảnh đính kèm: thêm mũ", "đổi nền ảnh này thành màu trắng", "Hãy sửa ảnh này cho đẹp hơn",
+            "ghép mặt mình vào ảnh này", "phục hồi ảnh cũ của bà", "vẽ lại bức ảnh này theo phong cách anime", "thêm một cái mũ cho con mèo trong ảnh mình vừa gửi", "\"Sửa ảnh: xoá cột điện\"", "từ bức ảnh này vẽ thành tranh màu nước",
+            "Add a red hat to this photo", "Use this picture as a reference and paint it in oil", "Take this photo and make it look old", "Change this photo: make the sky pink", "Take the man out of this photo", "Convert this photo to black and white",
+            "Thêm mũ cho con mèo trong ảnh này", "Dùng ảnh này làm nền", "Dựa vào bức ảnh này, vẽ tranh sơn dầu", "Biến ảnh này thành tranh", "chuyển nền ảnh này sang màu trắng", "cắt ảnh cho vuông", "Đổi màu tóc trong ảnh này: cho thành màu nâu",
+            // Something in the picture, not the whole of it.
+            "Biến con mèo trong ảnh này thành con hổ", "Biến người trong ảnh này thành nhân vật anime", "Chuyển người trong ảnh này sang mặc áo dài", "Chuyển màu áo trong ảnh này sang đỏ", "Lấy người trong ảnh này đặt lên bãi biển",
+            "Thay thế con chó trong ảnh này bằng con mèo", "Thay logo trong ảnh này bằng chữ PUNI", "Thay khuôn mặt trong bức ảnh này bằng mặt mèo", "Cho người trong ảnh này đội nón lá", "Dùng màu của logo này làm bìa",
+            "Use the woman in this photo and dress her in an ao dai", "Put the man in this photo on a beach", "Add sunglasses to the man in this photo, keep everything else the same", "Give the woman in this photo red hair", "Make the man in this photo smile",
+            // Whose photo it is, where in it, and the words that tell of light and colours too.
+            "Use this photo of me and make me a superhero", "Use this photo of my dog and turn it into a cartoon", "Using the original photo of my dog, paint him in oil", "Add a hat to this photo of me", "Add snow to this photo of the Eiffel tower",
+            "Add the text \"SALE 50%\" at the top of this photo", "Place my logo in the top left corner of this photo", "Make the colors in this photo more vivid", "Make the lighting in this photo warmer", "Make the colors in this photo of my dog more vivid",
+            "Make the background of this photo white", "Give the background in this photo a warmer tone", "Put the woman on the right in this photo on a beach", "Put sunglasses on the tall man on the left in this photo", "Make the man in the middle in this photo smile",
+            "Lấy một người trong ảnh này đặt lên bãi biển", "Lấy một cô gái trong ảnh này, ghép vào phố cổ", "Lấy nét mặt trong ảnh này vẽ siêu nhân", "Cho một cái mũ lên đầu con mèo trong ảnh này", "Cho một người trong ảnh này đội nón lá",
+        ] {
+            assert!(asks_for_an_edit(prompt), "{prompt}");
+        }
+        for prompt in [
+            "vẽ ảnh con mèo", "vẽ ảnh một người đang sửa ảnh trên máy tính", "chân dung cô gái, xoá phông, ánh sáng ấm", "Xoá phông, chân dung cô gái", "tạo ảnh quảng cáo quán cà phê, thêm chữ \"Mở cửa\"", "Vẽ lại cảnh chợ nổi Cái Răng buổi sáng",
+            "làm ảnh bìa cho kênh YouTube", "Làm cho mình một bức ảnh con mèo", "vẽ cho mình ảnh này: con cáo trong tuyết", "Sửa xe máy ven đường, ảnh đời thường", "thay đổi khí hậu, áp phích", "Cô gái cầm bức ảnh của mẹ", "Thêm sắc vàng mùa thu, tranh phong cảnh Tây Bắc",
+            "A cat on a roof at night", "A photographer edits a photo on her laptop", "Crop circles in a wheat field from above", "An old photograph of Hanoi, sepia", "Make a picture of a cat", "Make this image: a red fox in snow",
+            "A vintage photo attached to a letter with a paper clip", "This image shows a lighthouse in a storm. Add fog around it.", "Poster with the words \"Remove the mask\"", "A fox in snow. Make this image look like film.", "Turn of the century portrait of a banker", "",
+            // "This picture" is the one that is to be painted.
+            "Use a flat vector style for this logo: a fox with an orange scarf", "Using warm evening light, a couple in Hoi An; the mood of this picture is nostalgic", "Use this palette for the logo: orange and cream, a fox", "Make this picture look like a film still: a fox in snow",
+            "Turn of the century mood in this picture, a banker", "Cut paper style for this logo, a fox", "Take a low angle for this picture of a lighthouse", "Add a slogan to this logo: a fox and the word Hello", "Put a small house in this painting of a snowy valley", "Using the same painting style, a cat on a roof",
+            "Dùng tông màu ấm cho bức tranh này, vẽ chợ nổi buổi sáng", "Lấy cảm hứng từ Van Gogh, bức tranh này vẽ cánh đồng lúa", "Từ trên cao nhìn xuống, bức tranh này là ruộng bậc thang", "Chuyển động nhanh của xe máy trong ảnh này, phố Hà Nội", "Thêm sắc vàng cho bức tranh này, phong cảnh Tây Bắc",
+            "Cắt hình trái tim từ giấy đỏ, nghệ thuật kirigami", "Dùng nét vẽ mềm cho logo này: con cáo quàng khăn cam", "Làm cho bức tranh này ấm áp: gia đình bên bếp lửa",
+            "Dùng gam màu lạnh trong bức tranh này, vẽ Hồ Gươm sáng sớm", "Cho một con cáo trong bức tranh này, tuyết rơi", "Biến đổi khí hậu trong bức tranh này, băng tan", "Thay lời chúc: hoa mai vàng trong ảnh này nở rộ",
+            "Use the golden light in this photo of a couple in Hoi An", "Put the horizon low in this photo of a lighthouse", "Add a tree on the left in this painting of a valley", "Place a lantern beside the river, night in Hoi An",
+            "Based on the last painting of Van Gogh, a wheat field with crows", "Add the word Hello at the top of this logo: a fox in a circle", "Add a tree in the background of this painting, a valley in snow", "Put a small boat in this painting of the Mekong",
+            "Make the light in this photo golden, a couple in Hoi An", "Make the background of this logo amber, a fox with an orange scarf", "Make the colors in this picture warm: a fox in snow", "Put the lighthouse on the left in this photo of a storm",
+            "Make the cover of my photo album", "Give the woman a red coat, portrait in the snow", "Make the woman on the right taller than the man, a wedding portrait", "Cho một con cáo trong ảnh này, nền tuyết trắng", "Cho một chút nắng trong ảnh này, phố cổ buổi sáng",
+            "Lấy một con thuyền làm điểm nhấn trong ảnh này, sông Hương sương sớm", "Dùng nét mặt vui tươi, chân dung em bé", "Cho một người đi xe đạp qua cầu, sương sớm",
+        ] {
+            assert!(!asks_for_an_edit(prompt), "{prompt}");
+        }
+        let e = generate_image(&reqwest::Client::new(), &Config::default(), "Xoá người phía sau trong ảnh này", None, None, 1, None).await.unwrap_err();
+        assert!(e.starts_with("Nothing was painted") && e.contains("Tell the user"), "{e}");
+    }
+
     #[test]
     fn size_mapping() {
         assert_eq!(aihubmix_size(Some("16:9"), Some("1K")), "1536x1024");
@@ -1506,6 +1719,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A server on this PC that gives these answers, one per connection (status 0:
+    /// none, it keeps the other side waiting).
+    fn serve(answers: Vec<(u16, Value)>) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let Ok((mut s, _)) = l.accept() else { return };
+                let (mut got, mut buf, body) = (Vec::new(), [0u8; 4096], body.to_string());
+                loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_lowercase();
+                    let whole = text.find("\r\n\r\n").is_some_and(|end| {
+                        let len = text.lines().find_map(|h| h.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                        got.len() >= end + 4 + len
+                    });
+                    if n == 0 || whole {
+                        break;
+                    }
+                }
+                if status == 0 {
+                    let _ = s.read(&mut buf);
+                    continue;
+                }
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.flush();
+            }
+        });
+        base
+    }
+
+    /// Pictures come from such a server, into a folder of their own.
+    fn painter(answers: Vec<(u16, Value)>) -> (reqwest::Client, Config, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("punibot-partly-{}", uuid::Uuid::new_v4().simple()));
+        let mut cfg = Config::default();
+        cfg.tools.image_generation.provider = "myImages".into();
+        cfg.tools.image_generation.model = "m".into();
+        cfg.tools.image_generation.save_dir = dir.to_string_lossy().to_string();
+        cfg.providers.insert("myImages".into(), ProviderConfig { api_base: Some(serve(answers)), ..Default::default() });
+        (reqwest::Client::builder().no_proxy().build().unwrap(), cfg, dir)
+    }
+
+    /// Stop while the second picture is painted: the first one is there, is told of
+    /// and is not ordered again.
+    #[tokio::test]
+    async fn stop_keeps_the_pictures_that_are_there() {
+        let good = || (200, json!({ "data": [{ "b64_json": png_b64() }] }));
+        let (http, cfg, dir) = painter(vec![good(), (0, Value::Null)]);
+        let there = || std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+        let (stop, cancel) = watch::channel(false);
+        let press = async {
+            while there().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = stop.send(true);
+        };
+        let (r, _) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(generate_image(&http, &cfg, "a logo", None, None, 2, Some(&cancel)), press) }).await.expect("Stop ends it");
+        let r = r.unwrap();
+        assert_eq!((pictures_in(&r.to_string()), &r["missing"]), (there(), &json!(1)), "{r}");
+        assert!(there().len() == 1 && r["note"].as_str().unwrap().starts_with("1 of 2 pictures are there, then the user pressed Stop"), "{r}");
+        // Pressed already: nothing is ordered.
+        assert_eq!(generate_image(&http, &cfg, "a logo", None, None, 1, Some(&cancel)).await.unwrap_err(), PRESSED_STOP);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(pictures_in(&format!("Error: {PRESSED_STOP}")).is_empty());
+        assert_eq!(pictures_in("{\"paths\": [\"C:\\\\a\\\\b.png\"]}\n\nwords of a hook"), [PathBuf::from(r"C:\a\b.png")]);
+    }
+
+    /// What was painted before an error is there, and nobody orders it twice.
+    #[tokio::test]
+    async fn pictures_before_an_error_are_told_of() {
+        let paint = async |answers: Vec<(u16, Value)>, count: u32| {
+            let (http, cfg, dir) = painter(answers);
+            let r = generate_image(&http, &cfg, "a logo", None, None, count, None).await;
+            let mut saved: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path().to_string_lossy().to_string()).collect();
+            saved.sort();
+            let _ = std::fs::remove_dir_all(&dir);
+            // Every picture that is there is named, and no other one.
+            let mut named: Vec<String> = r.iter().flat_map(|v| v["paths"].as_array().unwrap()).map(|p| p.as_str().unwrap().to_string()).collect();
+            named.sort();
+            assert_eq!(named, saved, "{r:?}");
+            r
+        };
+        let good = || (200, json!({ "data": [{ "b64_json": png_b64() }] }));
+        let busy = || (429, json!({ "error": { "message": "slow down" } }));
+        let r = paint(vec![good(), busy()], 2).await.unwrap();
+        assert_eq!((r["paths"].as_array().unwrap().len(), &r["missing"], &r["ok"]), (1, &json!(1), &json!(true)), "{r}");
+        assert!(r["error"].as_str().unwrap().contains("429") && r["note"].as_str().unwrap().starts_with("1 of 2 pictures are there, 1 could not be made"), "{r}");
+        // All of them: nothing is said of errors. None at all: an error, as ever.
+        let r = paint(vec![good(), good()], 2).await.unwrap();
+        assert!(r["paths"].as_array().unwrap().len() == 2 && r.get("missing").is_none() && r.get("error").is_none(), "{r}");
+        assert!(paint(vec![busy()], 2).await.unwrap_err().contains("429"));
+        // Two in one answer, and one of them cannot be fetched.
+        let mixed = || (200, json!({ "data": [{ "url": "http://127.0.0.1:9/a.png" }, { "b64_json": png_b64() }] }));
+        let r = paint(vec![mixed()], 2).await.unwrap();
+        assert!(r["missing"] == 1 && r["error"].as_str().unwrap().contains("blocked"), "{r}");
+        assert!(paint(vec![mixed()], 1).await.unwrap().get("missing").is_none(), "one was asked for and is there");
+        assert!(paint(vec![(200, json!({ "data": [{ "url": "http://127.0.0.1:9/a.png" }] }))], 1).await.unwrap_err().contains("blocked"));
+    }
+
     #[test]
     fn error_detail_extraction() {
         assert_eq!(error_detail(r#"{"error":{"message":"bad key"}}"#), "bad key");
@@ -1547,6 +1862,38 @@ mod tests {
         assert_eq!(resolve_transcription_provider("silicon").0, "siliconflow");
         assert_eq!(resolve_transcription_provider("whatever").0, "groq");
         assert_eq!(transcription_providers_payload(&cfg).len(), 7);
+    }
+
+    /// `${NAME}` works for pictures and speech as it does for a chat, and nothing
+    /// goes out while such a variable is not set.
+    #[tokio::test]
+    async fn values_from_the_environment_are_filled_in() {
+        std::env::set_var("PUNI_TEST_PICTURE_KEY", "k-1");
+        let http = reqwest::Client::new();
+        let map = |value: &str| Some(std::collections::HashMap::from([("X-Key".to_string(), value.to_string())]));
+        let cfg = |key: &str, base: &str, sent: &str, body: Value| {
+            let mut cfg = Config::default();
+            cfg.tools.image_generation.provider = "myImages".into();
+            let gw = ProviderConfig { api_key: Some(key.into()), api_base: Some(base.into()), extra_headers: map(sent), extra_query: map(sent), extra_body: Some(body), ..Default::default() };
+            cfg.providers.insert("myImages".into(), gw);
+            cfg
+        };
+        let mut good = cfg("p${ab}9x", "http://h/v1", "k=${PUNI_TEST_PICTURE_KEY}", json!({ "user": ["${PUNI_TEST_PICTURE_KEY}", 1], "say": "Hi ${PUNI_NOT_SET}" }));
+        good.tools.image_generation.extra_headers = Some(std::collections::HashMap::from([("X-Own".to_string(), "Bearer ${PUNI_TEST_PICTURE_KEY}".to_string())]));
+        let ctx = ImageCtx::new(&http, &good).unwrap();
+        let sent = ctx.request(Method::GET, "http://h/v1/x", &[], 1).build().unwrap();
+        assert_eq!((sent.headers()["x-key"].to_str().unwrap(), sent.headers()["x-own"].to_str().unwrap()), ("k=k-1", "Bearer k-1"));
+        assert!(sent.url().query_pairs().any(|(k, v)| k == "X-Key" && v == "k=k-1"));
+        assert_eq!((ctx.key.as_str(), &ctx.extra["user"], &ctx.extra["say"]), ("p${ab}9x", &json!(["k-1", 1]), &json!("Hi ${PUNI_NOT_SET}")));
+        for (key, base, sent) in [("${PUNI_NOT_SET}", "http://h/v1", "x"), ("k", "http://${PUNI_NOT_SET}/v1", "x"), ("k", "http://h/v1", "${PUNI_NOT_SET}")] {
+            let bad = cfg(key, base, sent, Value::Null);
+            assert!(ImageCtx::new(&http, &bad).err().is_some_and(|why| why.contains("PUNI_NOT_SET") && why.contains("my_images")), "{key} {base} {sent}");
+        }
+
+        let mut spoken = Config::default();
+        spoken.providers.insert("groq".into(), ProviderConfig { api_key: Some("${PUNI_NOT_SET}".into()), api_base: Some("http://127.0.0.1:9/v1".into()), ..Default::default() });
+        let why = transcribe_audio_bytes(&http, &spoken, "a.wav", "audio/wav", Vec::new()).await.unwrap_err();
+        assert!(why.contains("PUNI_NOT_SET") && why.contains("Groq"), "{why}");
     }
 
     #[test]

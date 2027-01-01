@@ -203,25 +203,55 @@ fn skip_blanks(t: &str, i: usize) -> usize {
     t.len() - t[i..].trim_start().len()
 }
 
-/// Whether closing markup is really meant where it stands, after `line` and
+/// Nothing but a number with a dot or a bracket, as a list has it. A year is none.
+fn is_number(line: &str) -> bool {
+    line.trim().strip_suffix(['.', ')']).is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `said` ends in the mark of a list ("2. </think>" names the tag), not in the
+/// end of a sentence. A number alone on its line may be a result as well ("The
+/// answer is\n42. </think>"): it is such a mark when it is 1, or when a line
+/// above begins with one.
+fn is_item(said: &str) -> bool {
+    let (above, line) = said.rsplit_once('\n').unwrap_or(("", said));
+    is_number(line) && (matches!(line.trim(), "1." | "1)") || above.lines().any(|l| l.split_whitespace().next().is_some_and(is_number)))
+}
+
+/// Whether closing markup is really meant where it stands, after `said` and
 /// before `after`: on its own, at the end of a line or glued to the words.
 /// "… ends with </think>" in a sentence only mentions it. `None`: more of the
 /// text is needed.
-fn is_meant(line: &str, after: &str, last: bool) -> Option<bool> {
+fn is_meant(said: &str, after: &str, last: bool) -> Option<bool> {
     const OPENS: &str = "([{<=|/\\“‘«";
     const QUOTES: &str = "\"'`*_";
     const SENTENCE_ENDS: &str = ".!?…。！？";
     const CLOSES: &str = ")]}>\"'`”’».,;:!?|/\\";
+    let line = said.rsplit('\n').next().unwrap_or("");
     let mut back = line.chars().rev();
     let (before, glued) = match back.next() {
         None => (true, false),
-        Some(c) if c.is_whitespace() => (line.trim_end().chars().next_back().is_none_or(|c| SENTENCE_ENDS.contains(c)), false),
+        Some(c) if c.is_whitespace() => (!is_item(said) && line.trim_end().chars().next_back().is_none_or(|c| SENTENCE_ENDS.contains(c)), false),
         // An opening quote stands after a blank, a closing one after a word.
         Some(c) if QUOTES.contains(c) => (back.next().is_some_and(|p| !p.is_whitespace() && !OPENS.contains(p)), true),
         Some(c) => (!OPENS.contains(c), true),
     };
     if !before {
         return Some(false);
+    }
+    // "**</think>**" is emphasis around the name of the tag. When the marks in
+    // front are a pair's second ones ("**42**</think>") they do not hold the tag.
+    // (The star of a list is no such mark.)
+    let marks = &line[line.trim_end_matches(['*', '_']).len()..];
+    let words = line.trim_start();
+    let words = words.strip_prefix("* ").unwrap_or(words);
+    if !marks.is_empty() && words.matches(marks).count() % 2 == 1 {
+        match after.strip_prefix(marks) {
+            Some("") if !last => return None,
+            // Before a letter they open the next words.
+            Some(rest) if !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '*' | '_')) => return Some(false),
+            None if !last && marks.starts_with(after) => return None,
+            _ => {}
+        }
     }
     let next = after.trim_start_matches([' ', '\t', '\r']);
     match next.chars().next() {
@@ -633,7 +663,7 @@ impl ThinkFilter {
                 self.mentioned -= 1;
                 Step::Text(n)
             }
-            Tag::Close(n) => match is_meant(&self.lines.line, &t[n..], last) {
+            Tag::Close(n) => match is_meant(&self.said, &t[n..], last) {
                 None => Step::Wait,
                 Some(true) => Step::Was(n),
                 Some(false) => Step::Text(n),
@@ -1647,8 +1677,7 @@ impl<'a> CallTag<'a> {
 /// Whether a tag of DeepSeek's calls between these texts is only talked about.
 fn is_mentioned(before: &str, tag: &str, after: &str) -> bool {
     let line = before.rsplit('\n').next().unwrap_or("").trim();
-    let numbered = line.strip_suffix(['.', ')']).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    let bullet = numbered || matches!(line, "-" | "*" | "+" | "•") || (!line.is_empty() && line.bytes().all(|b| b == b'#'));
+    let bullet = is_item(before) || matches!(line, "-" | "*" | "+" | "•") || (!line.is_empty() && line.bytes().all(|b| b == b'#'));
     let quoted = line.ends_with(['"', '“', '‘', '«', '(']);
     // The value of a parameter may begin with anything.
     let goes_on = !tag.contains("parameter") && after.trim_start_matches([' ', '\t']).starts_with([':', '—', '–', ',', '.', ';', ')', '"', '”', '’', '»', '|', '→', '=']);
@@ -2165,15 +2194,17 @@ pub fn strip_control_tokens(text: &str) -> String {
         let tag = |t: &str| text[p..].starts_with(t);
         let opened = |t: &str| before.contains(t) || out.contains(t);
         let at_end = next_token || ends_in_tokens(after);
+        // "1. <|im_end|>" and nothing else is an answer, no list.
+        let said = if at_end && is_number(before) && out.trim().is_empty() { "" } else { &text[..p] };
         let meant = match token {
             Control::Debris(_) => true,
             // <s>…</s> is also struck out text.
             Control::Start(_) if tag("<s>") => joined && after.find("</s>").is_none_or(|e| ends_in_tokens(&after[e..])),
             Control::End(_) if tag("</s>") && (opened("<s>") || !at_end) => false,
             // Left over from a call the server took out.
-            Control::End(_) if tag("<tool_call>") || tag("</tool_call") => !opened("<tool_call") && at_end && is_meant(line, "", true) == Some(true),
+            Control::End(_) if tag("<tool_call>") || tag("</tool_call") => !opened("<tool_call") && at_end && is_meant(said, "", true) == Some(true),
             Control::Start(_) => joined || (alone && tag("<")),
-            Control::End(_) => (joined && removed) || is_meant(line, if next_token { "" } else { after }, true) == Some(true),
+            Control::End(_) => (joined && removed) || is_meant(said, if next_token { "" } else { after }, true) == Some(true),
             Control::Other(_) if (joined && removed) || (alone && tag("<")) => {
                 out.push_str(before);
                 return out.trim().to_string();
@@ -2511,6 +2542,13 @@ mod tests {
             "The tag \"</think>\" ends it, (</think>) too.",
             "Write `a <think> b` or `</think>`\nand see.",
             "    <think>\n    code\n    </think>\n",
+            // The dot of a list's number ends no sentence.
+            "The end tokens are:\n1. </think>\n2. <|im_end|>\n3) </think>\n10. </think>\nThat is all.",
+            "Các thẻ đóng:\n\n1. </think>",
+            // Emphasis around the name of a tag.
+            "The end tokens are:\n1. **</think>**: ends the thoughts\n2. **<|im_end|>**: ends a turn",
+            "**</think>** closes it, and so does ***</think>***.\n- __</think>__",
+            "Thẻ đóng là:**</think>**.",
             "Harmony writes <|channel|>analysis<|message|> first.",
             "x <",
             "x </",
@@ -2533,6 +2571,15 @@ mod tests {
             ("I answer now.</think>Hello", "Hello"),
             ("I answer now. </think>\nHello", "Hello"),
             ("I say \"Hello!\"</think>\n\nHello!", "Hello!"),
+            ("1. I add.\n2. It is 42. </think>\n42", "42"),
+            ("It is\n42.</think>\n42", "42"),
+            ("The war ended in\n1945. </think>\nIn 1945.", "In 1945."),
+            ("6 times 7.\nSo the answer is\n42. </think>\n\n42", "42"),
+            ("So:\n**Answer: 42**</think>\n42", "42"),
+            ("It is **42**</think>**Done**", "**Done**"),
+            ("It is **42**</think>**✅ Xong**", "**✅ Xong**"),
+            ("**Answer:\n42**</think>**Done**", "**Done**"),
+            ("I look.\n*   Again: *right*</think>* One\n* Two", "* One\n* Two"),
             ("Run `ls`.\n```\nls\n```\n</think>\n**Done**", "**Done**"),
             ("only thoughts\n</think>", ""),
             ("<think>a</think>more thoughts\n</think>\nHi", "Hi"),
@@ -2716,6 +2763,7 @@ mod tests {
         for (text, want) in [
             ("I look.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=exec>\ndir", "I look."),
             ("I look.\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", "I look."),
+            ("It is\n42. <｜DSML｜ calls>\n<｜DSML｜ invoke name=exec>\ndir", "It is\n42."),
             ("<｜DSML｜ parameter name=\"command\" string=\"true\">dir</｜DSML｜ parameter>", ""),
             ("I look.<｜DSML｜", "I look."),
             ("I look <｜DSML｜ cal", "I look"),
@@ -2731,6 +2779,7 @@ mod tests {
             "```\n<｜DSML｜ calls>\n</｜DSML｜ calls>\n```",
             "DeepSeek writes <｜DSML｜ calls> before its calls.",
             "- <｜DSML｜ calls>: opens the block",
+            "Hai thẻ:\n1. <｜DSML｜ calls>\n2) </｜DSML｜ calls>\nHết.",
             "The mark (｜DSML｜) stands in every tag.",
             "| DSML | calls | 3 |",
             "Ví dụ:\n<｜DSML｜ calls>",
@@ -3252,6 +3301,14 @@ mod tests {
             ("<|observation|>", ""),
             ("Done.\n</tool_call>", "Done."),
             ("I look.\n<tool_call>", "I look."),
+            ("The answer is 42. <|im_end|>", "The answer is 42."),
+            ("1. Mở tệp.\n2. Lưu lại. <|im_end|>\n", "1. Mở tệp.\n2. Lưu lại."),
+            ("Vậy là:\n42.<|im_end|>", "Vậy là:\n42."),
+            ("42. <|im_end|>", "42."),
+            ("1. <|im_end|>", "1."),
+            ("Kết quả là:\n42. <|im_end|>", "Kết quả là:\n42."),
+            ("**Xong.**<|im_end|>", "**Xong.**"),
+            ("<|im_start|>assistant\n42. <|im_end|>\n", "42."),
         ] {
             assert_eq!(strip_control_tokens(text), want, "{text}");
         }
@@ -3260,6 +3317,10 @@ mod tests {
             "The token <|im_end|> ends a turn, <|im_start|> begins one.",
             "<|im_end|> ends a turn.",
             "It ends with <|im_end|>",
+            "Tokens:\n1. a\n2. <|im_end|>\n3. b",
+            "1. <|im_end|>\n2. <|eot_id|>",
+            "The end tokens are:\n1. **</think>**: ends the thoughts\n2. **<|im_end|>**: ends a turn",
+            "Lượt nói kết thúc bằng **<|im_end|>**",
             "```\n<|im_start|>user\nHi<|im_end|>\n```",
             "Price: <s>100k</s> 80k",
             "<s>100k</s> 80k",

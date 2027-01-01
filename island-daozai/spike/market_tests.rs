@@ -9,6 +9,22 @@ fn disk_image_cache_requires_a_content_hash() {
     assert!(!valid_image_cache_key("avatar-author.png"));
 }
 
+/// The guide names `PUNI.exe island --plugin-test …` inside PUNI, `daozai.exe --plugin-test …` else.
+#[test]
+fn author_commands_work_behind_the_word_island() {
+    let run = |words: &[&str]| author_command(&words.iter().map(|word| OsString::from(word)).collect::<Vec<_>>());
+    let good = concat!(env!("CARGO_MANIFEST_DIR"), "/spike/examples/payday/plugin.json");
+    let bad = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    for front in [&["PUNI.exe", "island"][..], &["daozai.exe"][..]] {
+        let check = |file: &str| run(&[front, &["--plugin-test", file][..]].concat());
+        assert!(check(good) == Some(ExitCode::SUCCESS) && check(bad) == Some(ExitCode::FAILURE));
+    }
+    // The island itself starts as before.
+    for words in [&["PUNI.exe", "island", "--punibot", "1", "--lang", "vi"][..], &["PUNI.exe", "island"][..], &["daozai.exe"][..]] {
+        assert!(run(words).is_none());
+    }
+}
+
 #[test]
 fn pet_body_example_survives_local_and_market_install_and_draws_the_png() -> Result<()> {
     use super::super::appearance_assets::Kind;

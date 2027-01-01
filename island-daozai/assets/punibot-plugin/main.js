@@ -27,7 +27,8 @@ function lineCount(text, maxw) {
 }
 
 // One bubble: [nodes, height]. `mine`: the user's (right, accent tint).
-function bubble(text, mine, y, state) {
+// `text` is what fits here; a click copies `copy`, all the page knows of it.
+function bubble({text, mine, state, copy, hint}, y) {
     const maxw = mine ? 250 : 300;
     const lines = Math.min(lineCount(text, maxw - 24), 9);
     const tw = lines > 1 ? maxw : Math.min(maxw, width(text, FONT) + 24);
@@ -43,7 +44,7 @@ function bubble(text, mine, y, state) {
         text: text, at: [x + 12, y + 7 + FONT], size: FONT,
         max_width: tw - 24, lines: lines,
         fill: state === "error" ? "#FCA5A5" : "$text",
-        hit: {copy: cut(text, 2000)}, hover: {hint: "Chép"}
+        hit: {copy: cut(copy, 2000)}, hover: {hint: hint}
     });
     return [nodes, h];
 }
@@ -89,16 +90,19 @@ function view(input, sent) {
     let y = LIST_BOTTOM;
     const chrono = items.slice(0, 4).reverse();
     const blocks = [];
+    const whole = t("Chép", "Copy");
+    // PUNI sends only the beginning of a long answer (it says so at its end).
+    const part = t("Chép phần đầu, còn lại ở trong app", "Copy the start, the rest is in PUNI");
     for (const it of chrono) {
-        blocks.push({text: cut(it.q || "", 220), mine: true});
-        if (it.a) blocks.push({text: cut(it.a, 420), mine: false, state: it.state});
-        else blocks.push({typing: true});
+        blocks.push({text: cut(it.q || "", 220), mine: true, copy: it.q || "", hint: whole});
+        if (it.a) blocks.push({text: cut(it.a, 420), mine: false, state: it.state, copy: it.a, hint: it.part ? part : whole});
+        else if (it.state === "running" || it.state === "read") blocks.push({typing: true});
     }
     if (sent && !(chrono.length && !chrono[chrono.length - 1].a)) blocks.push({typing: true});
     const drawn = [];
     for (let i = blocks.length - 1; i >= 0; i--) {
         const b = blocks[i];
-        const [n, h] = b.typing ? typing(0) : bubble(b.text, b.mine, 0, b.state);
+        const [n, h] = b.typing ? typing(0) : bubble(b, 0);
         if (y - h < TOP + 2) break;
         y -= h;
         drawn.push({group: n, translate: [0, y]});

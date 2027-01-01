@@ -123,12 +123,19 @@ pub fn instruction_files(project: &Path, closed: Option<&Closed>, skip: impl Fn(
     out
 }
 
-/// A path as one word of a PowerShell command (in Bash too, unless it holds a
-/// quote itself). PowerShell takes typographic quotes for plain ones.
+/// A path as one word of a command that PowerShell and Bash read the same way.
+/// PowerShell takes typographic quotes for plain ones.
 pub fn quoted(path: &str) -> String {
+    let single = |c: char| matches!(c, '\'' | '‘' | '’' | '‚' | '‛');
+    // Only PowerShell knows a doubled apostrophe as one: Bash looked for `OBrien`.
+    // Between double quotes both leave it alone. (`\\server` would lose one there.)
+    if path.contains(single) && !path.contains(['$', '`', '"', '“', '”', '„']) {
+        return format!("\"{}\"", path.replace('\\', "/"));
+    }
+    // One that has both is written for PowerShell; in Bash it names no file.
     let mut out = String::from("'");
     for c in path.chars() {
-        if matches!(c, '\'' | '‘' | '’' | '‚' | '‛') {
+        if single(c) {
             out.push(c);
         }
         out.push(c);
@@ -459,6 +466,9 @@ mod tests {
     #[test]
     fn a_path_cannot_end_its_quotes() {
         assert_eq!(quoted(r"C:\Dự án\a b.py"), r"'C:\Dự án\a b.py'");
-        assert_eq!(quoted("it's ’; calc ‘.py"), "'it''s ’’; calc ‘‘.py'");
+        assert_eq!(quoted("it's ’; calc ‘.py"), "\"it's ’; calc ‘.py\"");
+        assert_eq!(quoted(r"C:\Users\O'Brien\Dự án\a.py"), "\"C:/Users/O'Brien/Dự án/a.py\"");
+        assert_eq!(quoted("$(calc) `calc`.py"), "'$(calc) `calc`.py'");
+        assert_eq!(quoted("it's $(calc)”.py"), "'it''s $(calc)”.py'");
     }
 }

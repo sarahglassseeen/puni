@@ -439,6 +439,13 @@ fn without_secrets(before: &str, text: &str) -> String {
     out
 }
 
+/// `text` as it was let through while it came, with what only the whole of it shows
+/// to be a key or a password hidden, too.
+pub fn hiding<'a>(text: &str, rules: &[Rule], asked: impl Into<Asked<'a>>, spot: Spot) -> String {
+    let list = held(rules, &asked.into(), Some(text), spot);
+    if has(&list, |c| matches!(c, Check::Secret)) { without_secrets("", text) } else { text.to_string() }
+}
+
 /// ... and with the rest: as plain text where a rule wants that, and with what
 /// every answer must hold.
 fn finished(text: &str, list: &[Held]) -> String {
@@ -665,6 +672,10 @@ pub fn forced<'a>(text: &str, rules: &[Rule], asked: impl Into<Asked<'a>>) -> Fo
         shortened = true;
         // Half a JSON value is none.
         out = if wants_json(&list) { String::new() } else { blocks::without_bad(&out, &is_bad) };
+        // A line may be one only in this answer: the rest of it stays.
+        if is_bad(&out) {
+            out = blocks::without_bad_lines(&out, &is_bad).unwrap_or(out);
+        }
         if is_bad(&out) || is_bad(&finished(&out, &list)) || out.chars().filter(|c| c.is_alphanumeric()).count() < LEFT {
             return Forced { text: None, left: Vec::new(), shortened };
         }

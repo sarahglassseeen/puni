@@ -1,5 +1,6 @@
 //! Turns stored and live agent events into the items the chat view draws.
 
+use punibot_core::commands;
 use punibot_core::db::StoredMessage;
 use punibot_core::events::{AgentEvent, AnswerInfo, ToolEventInfo};
 use punibot_core::plan_mode::Proposed;
@@ -78,6 +79,12 @@ impl Item {
     }
 }
 
+/// Whether a step is that of a command the user runs himself behind `!`. It goes on
+/// beside the turns of the chat and belongs to none of them.
+pub fn is_own(step: &ToolEventInfo) -> bool {
+    step.id.starts_with(commands::OWN_STEP)
+}
+
 /// Calls that are drawn as what they ask, not as a step of the work.
 fn asks_the_user(tool: &str) -> bool {
     matches!(tool, "ask_user" | "present_plan")
@@ -122,7 +129,8 @@ pub struct Thread {
     /// An answer of that turn breaks off in the middle.
     cut: bool,
     /// The events the stored history had when it was read ([`stamp`]): one
-    /// that is on its way still, and comes in again, is not shown twice.
+    /// that is on its way still, and comes in again, is not shown twice. And the
+    /// messages a turn has read ([`read_mark`]).
     known: HashSet<String>,
     /// The id of the first event it was read from: what came before it is older.
     first: Value,
@@ -169,6 +177,12 @@ fn stamp(raw: &Value) -> Option<String> {
     }
 }
 
+/// Stands in `known` for a message a turn has read. The turn may be quicker than the
+/// word that the message waits: its card would stay for good.
+fn read_mark(input_id: &str) -> String {
+    format!("read/{input_id}")
+}
+
 /// One item of the agent's task list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Todo {
@@ -212,7 +226,7 @@ impl Thread {
                 // Of a long turn only the later part is read: its work says that
                 // it had begun.
                 AgentEvent::StreamEnd { .. } | AgentEvent::ReasoningEnd { .. } | AgentEvent::FileEdit { .. } => open_turn = open_turn.or(Some(true)),
-                AgentEvent::Message { kind: Some(k), .. } if k == "tool_hint" => open_turn = open_turn.or(Some(true)),
+                AgentEvent::Message { kind: Some(k), tool_events, .. } if k == "tool_hint" && !tool_events.iter().any(is_own) => open_turn = open_turn.or(Some(true)),
                 _ => {}
             }
             t.apply_stored(&ev, e);
@@ -308,9 +322,10 @@ impl Thread {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// The plan at the end of the chat that the user has not decided on.
+    /// The plan at the end of the chat that the user has not decided on. (He may
+    /// have tried something with a command of his own since, which is no word to it.)
     pub fn open_plan(&self) -> Option<&Proposed> {
-        self.items.iter().rev().take_while(|i| !matches!(i, Item::User { .. })).find_map(|i| match i {
+        self.items.iter().rev().take_while(|i| !matches!(i, Item::User { text, .. } if !text.starts_with('!'))).find_map(|i| match i {
             Item::Plan { plan, outcome, .. } => Some(outcome.is_empty().then_some(plan)),
             _ => None,
         })?
@@ -387,8 +402,12 @@ impl Thread {
         })
     }
 
-    /// A new turn begins at the first event that carries its id.
+    /// A new turn begins at the first event that carries its id. (What a command
+    /// says may come in the middle of one, and begins none.)
     fn note_turn(&mut self, raw: &Value) {
+        if raw["side_channel"] == true {
+            return;
+        }
         if let Some(id) = raw.get("turn_id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
             if self.turn.0 != id {
                 self.turn = (id.to_string(), self.items.len());
@@ -440,7 +459,7 @@ impl Thread {
         for item in &mut self.items {
             match item {
                 Item::Assistant { streaming, .. } | Item::Reasoning { streaming, .. } => *streaming = false,
-                Item::Tool { status, ended_ms, .. } if *status == ToolStatus::Running => {
+                Item::Tool { id, status, ended_ms, .. } if *status == ToolStatus::Running && !id.starts_with(commands::OWN_STEP) => {
                     *status = ToolStatus::Error;
                     *ended_ms = at;
                 }
@@ -471,6 +490,7 @@ impl Thread {
                     .filter_map(|m| m.get("path").or_else(|| m.get("name")).and_then(Value::as_str).map(ToString::to_string))
                     .collect();
                 self.queued.retain(|(id, _)| id != input_id);
+                self.known.insert(read_mark(input_id));
                 self.interrupted = false;
                 // A typed command that became a message was shown already, and so
                 // was one that took the place of an older message.
@@ -480,10 +500,11 @@ impl Thread {
                 self.items.push(Item::User { text: text.clone(), attachments, created_at_ms });
             }
             AgentEvent::InputQueued { input_id, text } => {
-                if !self.queued.iter().any(|(id, _)| id == input_id) {
+                if !self.queued.iter().any(|(id, _)| id == input_id) && !self.known.contains(&read_mark(input_id)) {
                     self.queued.push((input_id.clone(), text.clone()));
                 }
             }
+            AgentEvent::InputUnqueued { input_id } => self.queued.retain(|(id, _)| id != input_id),
             AgentEvent::StreamReset { stream_ids } => {
                 // Emptied in place, so a retry fills the same rows in the same
                 // order; a thought the retry does not have stays empty and
@@ -588,6 +609,9 @@ impl Thread {
                         }
                     }
                 }
+                // What he typed behind `!`, as it was shown then. Like that it has no
+                // time: it cannot be written anew.
+                Some(commands::OWN_COMMAND) => self.items.push(Item::User { text: text.clone(), attachments: Vec::new(), created_at_ms: 0 }),
                 Some("notice") | Some("waiting") => {
                     if !text.trim().is_empty() {
                         self.items.push(Item::Status { text: text.clone() });
@@ -674,7 +698,10 @@ impl Thread {
                 // Only this turn: from the item where its first event came
                 // (events of old versions have no turn id: back to the last
                 // message of the user or the last end).
-                let worked_on = |i: &Item| matches!(i, Item::Tool { .. } | Item::FileEdit { .. });
+                let worked_on = |i: &Item| match i {
+                    Item::Tool { id, .. } => !id.starts_with(commands::OWN_STEP),
+                    _ => matches!(i, Item::FileEdit { .. }),
+                };
                 let did_work = if !self.turn.0.is_empty() {
                     self.items[self.turn.1.min(self.items.len())..].iter().any(worked_on)
                 } else {
@@ -690,9 +717,8 @@ impl Thread {
                 }
                 // A retried stream may leave an empty bubble or thought behind.
                 self.items.retain(|i| !matches!(i, Item::Assistant { text, .. } | Item::Reasoning { text, .. } if text.trim().is_empty()));
-                if outcome == "cancelled" {
-                    self.queued.clear();
-                }
+                // (What waits stays on the screen, also after Stop: the next turn reads
+                // it. Each card goes with an event of its own.)
                 if outcome == "failed" {
                     if let Some(msg) = failure_message {
                         // Core also says it as a message, for those who do not
@@ -1040,6 +1066,41 @@ mod tests {
         assert_eq!(t.items.len(), 4, "{:?}", t.items);
     }
 
+    /// A long command behind `!` stands in the history with what it printed. It
+    /// belongs to no turn: nothing was broken off, a turn beside it counts its own
+    /// work and no other, and a plan still waits. What is on its way is not shown twice.
+    #[test]
+    fn a_command_of_his_own_is_part_of_the_history() {
+        let own = [
+            json!({"event": "message", "kind": "own_command", "role": "user", "text": "!npm install", "created_at_ms": 5}),
+            json!({"event": "message", "id": "own-exec-1", "kind": "tool_hint", "text": "exec(\"npm install\")", "tool_events": [{"id": "own-exec-1", "name": "exec", "status": "done", "started_ms": 2_000}], "created_at_ms": 9_000}),
+            json!({"event": "message", "id": "cmd-1", "turn_id": "cmd-1", "side_channel": true, "text": "added 3 packages", "created_at_ms": 9_000}),
+        ];
+        let mut t = Thread::from_events(&own);
+        let is_all = |items: &[Item]| matches!(items, [Item::User { text, created_at_ms: 0, .. }, Item::Tool { status: ToolStatus::Done, started_ms: 2_000, ended_ms: 9_000, .. }, Item::Notice { .. }] if text == "!npm install");
+        assert!(is_all(&t.items) && !t.interrupted, "{:?}", t.items);
+        for e in &own[1..] {
+            t.apply_raw(&ev(e.clone()), e);
+        }
+        assert!(is_all(&t.items), "{:?}", t.items);
+
+        let plan = json!({"event": "plan", "id": "p1", "title": "T", "plan": "- một", "turn_id": "t0", "turn_seq": 2});
+        let with_plan: Vec<Value> = [&[plan][..], &own[..]].concat();
+        assert!(Thread::from_events(&with_plan).open_plan().is_some());
+        assert!(Thread::from_events(&[&with_plan[..], &[json!({"event": "user_message", "text": "thôi"})][..]].concat()).open_plan().is_none());
+
+        // It ends between the last step of a turn and its answer.
+        let step = json!({"event": "message", "kind": "tool_hint", "text": "đọc", "tool_events": [{"id": "c1", "name": "read_file", "status": "done"}], "turn_id": "t1"});
+        let begun = [json!({"event": "user_message", "text": "sửa đi", "turn_id": "t1"}), step];
+        let end = [json!({"event": "turn_end", "outcome": "completed", "worked_ms": 3_000, "turn_id": "t1"})];
+        let t = Thread::from_events(&[&own[..1], &begun[..], &own[1..]].concat());
+        assert!(t.interrupted, "that turn has no end");
+        let t = Thread::from_events(&[&own[..1], &begun[..], &own[1..], &end[..]].concat());
+        assert!(!t.interrupted && matches!(t.items.last(), Some(Item::TurnDone { worked_ms: 3_000, .. })), "{:?}", t.items);
+        let t = Thread::from_events(&[&own[..1], &begun[..1], &own[1..], &end[..]].concat());
+        assert!(matches!(t.items.last(), Some(Item::Notice { .. })), "nothing was done in that turn: {:?}", t.items);
+    }
+
     /// "Show older messages": they go in front, and what was on the screen stays,
     /// also the reply of a command, which stands in no history.
     #[test]
@@ -1161,6 +1222,34 @@ mod tests {
         }
     }
 
+    /// Stop ends the answer, not what he has written meanwhile: the next turn begins
+    /// with that. No card outlives its message, whichever is told first.
+    #[test]
+    fn stop_leaves_the_waiting_messages_on_the_screen() {
+        let queued = |id: &str| json!({"event": "input_queued", "input_id": id, "text": id});
+        let read = |id: &str, turn: &str| json!({"event": "user_message", "text": id, "input_id": id, "turn_id": turn, "turn_seq": 1});
+        let end = |outcome: &str, turn: &str| json!({"event": "turn_end", "outcome": outcome, "turn_id": turn, "turn_seq": 9});
+        let mut t = Thread::default();
+        let mut tell = |e: Value| -> Vec<String> {
+            t.apply_raw(&ev(e.clone()), &e);
+            t.queued.iter().map(|(id, _)| id.clone()).collect()
+        };
+        tell(read("a", "t1"));
+        tell(queued("b"));
+        assert_eq!(tell(queued("c")), ["b", "c"]);
+        assert_eq!(tell(end("cancelled", "t1")), ["b", "c"]);
+        // The next turn begins with the first, and reads the other before it asks the model.
+        assert_eq!(tell(read("b", "t2")), ["c"]);
+        assert!(tell(read("c", "t2")).is_empty());
+        // Read before anybody was told that it waits.
+        tell(read("d", "t2"));
+        assert!(tell(queued("d")).is_empty());
+        // `/new` and a click on the phone take one away with a word of its own.
+        assert_eq!(tell(queued("e")), ["e"]);
+        assert!(tell(json!({"event": "input_unqueued", "input_id": "e"})).is_empty());
+        assert!(tell(end("completed", "t2")).is_empty());
+    }
+
     /// "Tiếp tục" has the model do work again: it is offered only where a turn
     /// really broke off.
     #[test]
@@ -1193,6 +1282,12 @@ mod tests {
         assert!(t.queued.is_empty());
         assert!(matches!(&t.items[1], Item::Assistant { text, .. } if text == "full"));
         assert!(matches!(&t.items[2], Item::Status { .. }));
+        // Taken back on the phone: the card of that message goes, and no other.
+        for id in ["c", "d"] {
+            t.apply(&ev(json!({"event": "input_queued", "input_id": id, "text": id})));
+        }
+        t.apply(&ev(json!({"event": "input_unqueued", "input_id": "c"})));
+        assert_eq!(t.queued, [("d".to_string(), "d".to_string())]);
 
         let stored = Thread::from_events(&[json!({"event": "user_message", "text": "x"}), json!({"event": "delta", "stream_id": "s", "text": "y"})]);
         assert!(stored.interrupted);

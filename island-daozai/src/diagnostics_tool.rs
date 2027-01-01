@@ -11,7 +11,10 @@ pub fn requested(mut args: impl Iterator<Item = String>) -> bool {
 
 /// 应用内按钮启动一次独立的收集进程，当前岛仔可以继续运行。
 pub fn launch() -> std::io::Result<()> {
+    // PUNI.exe runs the island only behind this word.
+    let word = crate::punibot_host::connected().then_some("island");
     std::process::Command::new(std::env::current_exe()?)
+        .args(word)
         .arg(ARG)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

@@ -582,6 +582,12 @@ impl Account {
                 "Gemini Web needs your browser cookies: open Settings → Providers → Gemini Web and paste the Cookie header from gemini.google.com.",
             ));
         }
+        // The name of a variable that is not set is no cookie, also where only one of
+        // them is taken from there.
+        let cookies = parse_cookie_header(&configured);
+        if let Some(why) = crate::config::unset_env(&crate::config::provider_label(&rt.provider_name), &rt.api_base, cookies.iter().map(|(_, v)| v)) {
+            return Err(ProviderError::new(ErrorKind::NoApiKey, why));
+        }
         let auth_user = rt.account.clone().unwrap_or_default().trim().to_string();
         let base = rt.api_base.trim().trim_end_matches('/').to_string();
         let base = if base.is_empty() { DEFAULT_BASE.to_string() } else { base };
@@ -1105,7 +1111,7 @@ async fn fetch_media(http: &reqwest::Client, url: reqwest::Url, cookie: &str, li
             return Err(format!("download returned HTTP {}", resp.status().as_u16()));
         }
         if !accept(&ct) {
-            return Err(format!("download returned {ct} instead of the file"));
+            return Err("download returned something else instead of the file".into());
         }
         if resp.content_length().is_some_and(|n| n as usize > limit) {
             return Err(format!("the file exceeds the {limit} byte limit"));
@@ -1123,6 +1129,8 @@ async fn fetch_media(http: &reqwest::Client, url: reqwest::Url, cookie: &str, li
     Err("too many redirects".into())
 }
 
+/// What Google says instead of an answer. It stands in one place of a frame
+/// without a payload: the words of an answer may name a "BardErrorInfo" too.
 fn bard_error(item: &Value) -> Option<String> {
     fn walk(v: &Value, codes: &mut Vec<i64>) -> bool {
         match v {
@@ -1143,17 +1151,15 @@ fn bard_error(item: &Value) -> Option<String> {
             _ => false,
         }
     }
-    for el in item.as_array()? {
-        let mut codes = Vec::new();
-        if walk(el, &mut codes) {
-            return Some(if codes.is_empty() {
-                "Gemini Web returned an error block (BardErrorInfo).".into()
-            } else {
-                format!("Gemini Web returned an error (BardErrorInfo code {codes:?}): usually an expired session, a rate limit, a too long conversation or a bot check.")
-            });
-        }
+    let mut codes = Vec::new();
+    if at(item, 2).as_str().is_some_and(|p| !p.is_empty()) || !walk(at(item, 5), &mut codes) {
+        return None;
     }
-    None
+    Some(if codes.is_empty() {
+        "Gemini Web returned an error block (BardErrorInfo).".into()
+    } else {
+        format!("Gemini Web returned an error (BardErrorInfo code {codes:?}): usually an expired session, a rate limit, a too long conversation or a bot check.")
+    })
 }
 
 fn find_usage(v: &Value) -> Option<&Map<String, Value>> {
@@ -1414,9 +1420,40 @@ pub fn conversation_prompt(system_prompt: &str, messages: &[Value]) -> String {
     out.trim().to_string()
 }
 
-/// Images (data URLs) of the newest user message, for upload.
+/// A note the app has put behind somebody's message, in the user's role. (What
+/// begins a turn, a report or a scheduled job too, has its time in front.)
+fn is_note(m: &Value) -> bool {
+    m.get("content").and_then(Value::as_str).is_some_and(crate::context::automatic)
+}
+
+/// What the newest message says that is no such note.
+fn latest_words(messages: &[Value]) -> String {
+    messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("user") && !is_note(m)).map(|m| content_text(m.get("content").unwrap_or(&Value::Null))).unwrap_or_default()
+}
+
+/// Images for upload: those of the newest message that has any since the last
+/// answer. An answer that only a note stands behind was not the last one: the app
+/// has sent it back (a check failed), and the work on the picture goes on.
 fn latest_images(messages: &[Value]) -> Vec<(String, Vec<u8>)> {
-    let Some(m) = messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("user")) else { return Vec::new() };
+    let mut asked = false;
+    for m in messages.iter().rev() {
+        match m.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                let found = images_of(m);
+                if !found.is_empty() {
+                    return found;
+                }
+                asked |= !is_note(m);
+            }
+            Some("assistant") if asked && m.get("tool_calls").and_then(Value::as_array).is_none_or(Vec::is_empty) => break,
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+/// Images (data URLs) in a message.
+fn images_of(m: &Value) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     for part in m.get("content").and_then(Value::as_array).into_iter().flatten() {
         let url = part.get("image_url").and_then(|u| u.get("url").or(Some(u))).and_then(Value::as_str).unwrap_or("");
@@ -1567,23 +1604,190 @@ pub fn parse_lenient(text: &str) -> Option<Value> {
     serde_json::from_str(text).ok().or_else(|| serde_json::from_str(&escape_string_controls(text)).ok())
 }
 
-/// A bridge payload: an object with `tool_calls` or `content`.
-fn bridge_payload(text: &str) -> Option<Value> {
-    let ok = |v: &Value| v.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) || v.get("content").is_some_and(|c| !c.is_null() && c.as_str() != Some(""));
-    if let Some(v) = parse_lenient(text).filter(|v| ok(v)) {
-        return Some(v);
+/// What a reply through the bridge holds.
+enum Found {
+    /// An object with `tool_calls` or `content`.
+    Message(Value),
+    /// Something meant as a call that cannot be read for certain.
+    Unclear,
+    /// Neither: the reply is the answer as it stands, also when it is JSON.
+    Words,
+}
+
+const ARGUMENTS: [&str; 4] = ["arguments", "args", "parameters", "input"];
+
+/// The function a call names, and its arguments.
+fn call_parts(tc: &Value) -> (String, Option<&Value>) {
+    let f = tc.get("function").filter(|f| f.is_object());
+    let name = ["name", "tool", "function"].iter().find_map(|k| tc.get(*k).and_then(Value::as_str)).or_else(|| f.and_then(|f| f.get("name")).and_then(Value::as_str)).unwrap_or("").trim().to_string();
+    let args = ARGUMENTS.iter().find_map(|k| tc.get(*k)).or_else(|| f.and_then(|f| ARGUMENTS.iter().find_map(|k| f.get(*k))));
+    (name, args)
+}
+
+/// A call without the wrapper: the name of a listed function, its arguments and
+/// nothing else.
+fn is_call(v: &Value, known: &HashMap<String, Value>) -> bool {
+    const PLAIN: [&str; 7] = ["name", "tool", "function", "id", "call_id", "type", "index"];
+    let (name, args) = call_parts(v);
+    let plain = |o: &Value| o.as_object().is_none_or(|o| o.keys().all(|k| PLAIN.contains(&k.as_str()) || ARGUMENTS.contains(&k.as_str())));
+    known.contains_key(&name) && args.is_some_and(|a| a.is_object() || a.is_string()) && plain(v) && v.get("function").is_none_or(plain)
+}
+
+/// Meant as a call but not written as one: with more in it than a call has, with
+/// the arguments beside the name, or the arguments alone. (With a description it
+/// is the function itself, which the user may have asked about.)
+fn resembles_call(v: &Value, known: &HashMap<String, Value>) -> bool {
+    let (name, args) = call_parts(v);
+    // `least`: where a schema that requires enough to tell it by has an entry.
+    let complete = |schema: &Value, least: &str| schema.pointer(least).is_some() && missing_required(schema, v, "").is_none();
+    match (known.get(&name), args) {
+        (Some(_), Some(a)) => (a.is_object() || a.is_string()) && v.get("function").unwrap_or(v).get("description").is_none(),
+        (Some(schema), None) => complete(schema, "/required/0"),
+        (None, _) => name.is_empty() && v.get("content").is_some() && known.values().any(|s| complete(s, "/required/1")),
     }
+}
+
+/// The same question for text that cannot be read as JSON.
+fn meant_as_call(text: &str, known: &HashMap<String, Value>) -> bool {
+    static WRAPPER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\b(?:tool_calls?|function_call)["']?\s*:"#).unwrap());
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\b(?:name|tool|function)["']?\s*:\s*["']([^"']+)["']"#).unwrap());
+    static ARGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\b(?:arguments|args|parameters|input)["']?\s*:"#).unwrap());
+    WRAPPER.is_match(text) || (ARGS.is_match(text) && NAME.captures_iter(text).any(|c| known.contains_key(c[1].trim())))
+}
+
+/// `text`, which begins with a brace, up to where it closes, with the closing
+/// brackets a model has left out, and how much of `text` that is. `None` when it
+/// broke off inside the arguments of a call: half a file would be written.
+fn close_brackets(text: &str) -> Option<(String, usize)> {
+    let text = text.trim_end().trim_end_matches('`').trim_end();
+    let mut out = String::with_capacity(text.len() + 4);
+    let (mut open, mut in_str, mut esc) = (Vec::new(), false, false);
+    for (i, ch) in text.char_indices() {
+        if in_str {
+            in_str = esc || ch != '"';
+            esc = ch == '\\' && !esc;
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => open.push('}'),
+            '[' => open.push(']'),
+            '}' | ']' => {
+                let at = open.iter().rposition(|c| *c == ch)?;
+                out.extend(open.drain(at + 1..).rev());
+                open.pop();
+            }
+            _ => {}
+        }
+        out.push(ch);
+        if open.is_empty() {
+            return Some((out, i + ch.len_utf8()));
+        }
+    }
+    // Only what stands around the arguments may still be open here.
+    let head = text[1..].trim_start();
+    let (most, ends) = if head.starts_with("\"tool_calls\"") {
+        (3, "}]")
+    } else if head.starts_with("\"content\"") {
+        (1, "}]\"")
+    } else {
+        (1, "}]")
+    };
+    if in_str || open.len() > most || !text.ends_with(|c: char| ends.contains(c)) {
+        return None;
+    }
+    out.extend(open.iter().rev());
+    Some((out, text.len()))
+}
+
+/// What a value of the reply is. Nothing is looked for deeper inside: a
+/// `content` there is the text of a file, or part of JSON the user asked for.
+fn read_message(v: Value, known: &HashMap<String, Value>) -> Found {
+    if is_call(&v, known) {
+        return Found::Message(json!({ "tool_calls": [v] }));
+    }
+    let list = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    if !list.is_empty() && list.iter().all(|c| is_call(c, known)) {
+        return Found::Message(json!({ "tool_calls": v }));
+    }
+    // {"response": {"tool_calls": …}}, {"tool_call": {…}}
+    let inner = match &v {
+        Value::Object(o) if o.len() == 1 => o.iter().next().map(|(k, i)| (k.as_str(), i)),
+        Value::Array(a) if a.len() == 1 => Some(("", &a[0])),
+        _ => None,
+    };
+    if let Some((key, i)) = inner {
+        if i.get("tool_calls").is_some() || (matches!(key, "tool_call" | "tool_calls" | "function_call") && is_call(i, known)) {
+            return read_message(i.clone(), known);
+        }
+    }
+    let calls = v.get("tool_calls");
+    let some = calls.and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let odd = calls.is_some_and(|c| !c.is_null() && !c.is_array());
+    let says = v.get("content").is_some_and(|c| !c.is_null() && c.as_str() != Some(""));
+    let meant = resembles_call(&v, known) || list.iter().any(|c| resembles_call(c, known)) || inner.is_some_and(|(_, i)| is_call(i, known));
+    if !some && (odd || meant || (calls.is_some() && !says)) {
+        return Found::Unclear;
+    }
+    if some || says {
+        Found::Message(v)
+    } else {
+        Found::Words
+    }
+}
+
+/// The agent's message in a reply, also with words around it.
+fn find_message(text: &str, known: &HashMap<String, Value>) -> Found {
+    if let Some(v) = parse_lenient(text) {
+        return read_message(v, known);
+    }
+    // Calls without the wrapper, one behind the other.
+    let mut calls: Vec<Value> = Vec::new();
     let mut from = 0;
     while let Some(off) = text[from..].find('{') {
         let start = from + off;
-        if let Some(obj) = first_json_object(&text[start..]) {
-            if let Some(v) = parse_lenient(obj).filter(|v| ok(v)) {
-                return Some(v);
-            }
+        let rest = &text[start..];
+        if rest[1..].trim_start().starts_with('{') {
+            // {{"content": …}}
+            from = start + 1;
+            continue;
         }
-        from = start + 1;
+        let whole = first_json_object(rest);
+        let read = whole.and_then(|o| Some((parse_lenient(o)?, o.len()))).or_else(|| close_brackets(rest).and_then(|(o, n)| Some((parse_lenient(&o)?, n))));
+        let Some((v, n)) = read else {
+            if meant_as_call(whole.unwrap_or(rest), known) {
+                return Found::Unclear;
+            }
+            match whole {
+                // Code, or a word in braces.
+                Some(o) => from = start + o.len(),
+                None if rest[1..].trim_start().starts_with('"') => break,
+                // A single brace among the words.
+                None => from = start + 1,
+            }
+            continue;
+        };
+        from = start + n;
+        if is_call(&v, known) {
+            calls.push(v);
+            continue;
+        }
+        match read_message(v, known) {
+            Found::Words => {}
+            // An answer behind a call tells what the call will have done.
+            Found::Message(m) if !calls.is_empty() && m.get("tool_calls").is_none() => {}
+            found => return found,
+        }
     }
-    None
+    if calls.is_empty() {
+        Found::Words
+    } else if text[from..].chars().all(|c| c.is_whitespace() || "`],}".contains(c)) {
+        Found::Message(json!({ "tool_calls": calls }))
+    } else {
+        // It goes on with words: the call may be an example.
+        Found::Unclear
+    }
 }
 
 fn normalize_arguments(raw: Option<&Value>) -> Result<String, String> {
@@ -1624,12 +1828,6 @@ pub fn parse_bridge(text: &str, tools: &[Value]) -> Result<(Vec<ToolCall>, Strin
     if cleaned.is_empty() {
         return Ok((Vec::new(), String::new()));
     }
-    let Some(payload) = bridge_payload(&cleaned) else {
-        if Regex::new(r#""tool_calls"\s*:"#).unwrap().is_match(&cleaned) {
-            return Err("the tool call is not valid JSON; inside JSON strings write a double quote as \\\" and a backslash as \\\\".into());
-        }
-        return Ok((Vec::new(), text.trim().to_string()));
-    };
     let schemas: HashMap<String, Value> = tools
         .iter()
         .filter_map(|t| {
@@ -1638,16 +1836,19 @@ pub fn parse_bridge(text: &str, tools: &[Value]) -> Result<(Vec<ToolCall>, Strin
             Some((name, f.get("parameters").cloned().unwrap_or(Value::Null)))
         })
         .collect();
+    let payload = match find_message(&cleaned, &schemas) {
+        Found::Message(v) => v,
+        Found::Words if !Regex::new(r#""tool_calls"\s*:"#).unwrap().is_match(&cleaned) => return Ok((Vec::new(), text.trim().to_string())),
+        _ => return Err("the tool call is not valid JSON of the shape asked for; inside JSON strings write a double quote as \\\" and a backslash as \\\\".into()),
+    };
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let raw_calls = payload.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut calls = Vec::new();
     for (i, tc) in raw_calls.iter().enumerate() {
-        let f = tc.get("function").filter(|f| f.is_object());
-        let name = tc.get("name").and_then(Value::as_str).or_else(|| f.and_then(|f| f.get("name")).and_then(Value::as_str)).unwrap_or("").trim().to_string();
+        let (name, raw) = call_parts(tc);
         if name.is_empty() || (!schemas.is_empty() && !schemas.contains_key(&name)) {
             continue;
         }
-        let raw = ["arguments", "args", "parameters", "input"].iter().find_map(|k| tc.get(*k)).or_else(|| f.and_then(|f| ["arguments", "args", "parameters", "input"].iter().find_map(|k| f.get(*k))));
         let args = normalize_arguments(raw).map_err(|e| format!("tool \"{name}\": {e}"))?;
         if let Some(schema) = schemas.get(&name) {
             if let Some(missing) = missing_required(schema, &serde_json::from_str(&args).unwrap_or(Value::Null), "") {
@@ -2331,7 +2532,7 @@ pub async fn stream(
 
     // A "-music" model makes a song and links the saved file.
     if is_music_model(&runtime.model) {
-        let latest = messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("user")).map(|m| content_text(m.get("content").unwrap_or(&Value::Null))).unwrap_or_default();
+        let latest = latest_words(messages);
         let _ = chunk_tx.send(StreamChunk::Notice(say!("Gemini Web: making music (this can take a few minutes)", "Gemini Web: đang làm nhạc (có thể mất vài phút)")));
         let r = tokio::select! {
             r = client.generate_music(&latest, &runtime.model, MusicConfig::default(), Duration::from_secs(300)) => r,
@@ -2387,6 +2588,8 @@ pub async fn stream(
             }
             Err(why) if bridge_tries + 1 < MAX_BRIDGE_ATTEMPTS => {
                 bridge_tries += 1;
+                // Words beside such a call are on the screen already.
+                let _ = chunk_tx.send(StreamChunk::Reset);
                 let _ = chunk_tx.send(StreamChunk::Notice(say!("Gemini Web: unusable tool call ({why}); asking again", "Gemini Web: lệnh gọi công cụ không dùng được ({why}); đang hỏi lại")));
                 prompt = format!("{base_prompt}\n\n{}", repair_note(&why));
             }
@@ -2487,6 +2690,10 @@ mod tests {
         assert_eq!(r.reasoning, "Planning the answer");
         let bard = r#"[["wrb.fr",null,null,null,null,[13,null,[["type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",[1152]]]]]]"#;
         assert!(matches!(parse_reply(bard), Err(ReplyError::Bard(m)) if m.contains("1152")));
+        // An answer about such an error is one, also in front of a real one.
+        let about = "BardErrorInfo 1037 means that you asked too often.";
+        assert_eq!(parse_reply(&answer_frame(about)).unwrap().text, about);
+        assert!(matches!(parse_reply(&format!("{}\n{bard}", answer_frame(about))), Err(ReplyError::Bard(m)) if m.contains("1152") && !m.contains("1037")));
         assert_eq!(parse_reply(r#"[["wrb.fr",null,null,null,null,[3]]]"#), Err(ReplyError::Rejected(3)));
         assert_eq!(split_thinking("<ctrl94>thought plan<ctrl95>answer"), ("plan".into(), "answer".into()));
         assert_eq!(strip_auto_links("see [https://a.b/c](https://a.b/c) and [docs](https://a.b)"), "see https://a.b/c and [docs](https://a.b)");
@@ -2548,6 +2755,28 @@ mod tests {
         assert_eq!(cookie_value(&h, "NID").as_deref(), Some("n"));
     }
 
+    #[test]
+    fn a_variable_that_is_not_set_is_no_cookie() {
+        let account = |cookie: &str, base: &str| {
+            let mut c = crate::config::Config::default();
+            c.providers.insert("gemini_web".into(), crate::config::ProviderConfig { api_key: Some(cookie.into()), api_base: Some(base.into()), ..Default::default() });
+            Account::from_runtime(&crate::config::gemini_web_runtime(&c))
+        };
+        for (cookie, base) in [
+            ("${PUNI_NO_COOKIE}", ""),
+            ("Cookie: ${PUNI_NO_COOKIE}", ""),
+            ("__Secure-1PSID=g.a000; __Secure-1PSIDTS=${PUNI_NO_COOKIE}", ""),
+            ("g.a000", "https://${PUNI_NO_COOKIE}/"),
+        ] {
+            let e = account(cookie, base).err().expect(cookie);
+            assert!(e.kind == ErrorKind::NoApiKey && e.message.contains("PUNI_NO_COOKIE") && e.message.contains("Gemini Web"), "{cookie}: {}", e.message);
+        }
+        for (cookie, sent) in [("g.a000", "__Secure-1PSID=g.a000"), ("a=x${ab}9; __Secure-1PSID=g.a000", "a=x${ab}9; __Secure-1PSID=g.a000")] {
+            assert_eq!(account(cookie, "").ok().map(|a| a.configured).as_deref(), Some(sent));
+        }
+        assert!(account("", "").err().is_some_and(|e| e.message.contains("cookies")), "none at all: as ever");
+    }
+
     fn tools() -> Vec<Value> {
         vec![json!({"type": "function", "function": {"name": "read_file", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}})]
     }
@@ -2566,6 +2795,120 @@ mod tests {
         assert!(parse_bridge(r#"{"tool_calls":[{"name":"read_file","arguments":{}}]}"#, &tools()).unwrap_err().contains("path"));
         assert!(parse_bridge(r#"{"tool_calls":[{"name":"nope","arguments":{}}]}"#, &tools()).is_err());
         assert_eq!(parse_bridge("Just text.", &tools()).unwrap().1, "Just text.");
+    }
+
+    /// Tools whose arguments have a `content` of their own.
+    fn writers() -> Vec<Value> {
+        let tool = |name: &str, description: &str, properties: Value, required: Value| json!({ "type": "function", "function": { "name": name, "description": description, "parameters": { "type": "object", "properties": properties, "required": required } } });
+        vec![
+            tool("write_file", "Write a file", json!({ "path": { "type": "string" }, "content": { "type": "string" } }), json!(["path", "content"])),
+            tool("todo_write", "Keep the task list", json!({ "todos": { "type": "array" } }), json!(["todos"])),
+        ]
+    }
+
+    /// (The file's text used to be shown as the answer, and no file was written.)
+    #[test]
+    fn a_slip_in_a_call_is_mended() {
+        let call = r#"{"name":"write_file","arguments":{"path":"a.txt","content":"hello"}}"#;
+        let whole = format!(r#"{{"tool_calls":[{call}]}}"#);
+        let nested = json!({ "type": "function", "function": { "name": "write_file", "arguments": r#"{"path":"a.txt","content":"hello"}"# } }).to_string();
+        let slips = [
+            whole.clone(),
+            whole[..whole.len() - 1].to_string(),
+            whole[..whole.len() - 2].to_string(),
+            whole[..whole.len() - 3].to_string(),
+            whole.replace("}}]}", "}]}"),
+            whole.replace("}}]}", "}}}"),
+            format!("```json\n{}\n```", &whole[..whole.len() - 1]),
+            format!("Mình ghi tệp đây:\n```json\n{}\n```", &whole[..whole.len() - 1]),
+            whole[1..].to_string(),
+            format!("{{{whole}}}"),
+            call.to_string(),
+            call[..call.len() - 1].to_string(),
+            format!("[{call}]"),
+            format!("Mình ghi tệp đây:\n```json\n{call}\n```"),
+            format!("{call}\n{{\"content\":\"Đã ghi xong.\"}}"),
+            format!(r#"{{"tool_call":{call}}}"#),
+            format!(r#"{{"tool_calls":{call}}}"#),
+            format!(r#"{{"response":{whole}}}"#),
+            nested,
+        ];
+        for slip in slips {
+            let (calls, content) = parse_bridge(&slip, &writers()).unwrap_or_else(|e| panic!("{slip}: {e}"));
+            assert!(calls.len() == 1 && calls[0].name == "write_file" && content.is_empty(), "{slip}: {content}");
+            assert_eq!(serde_json::from_str::<Value>(&calls[0].arguments).unwrap(), json!({ "path": "a.txt", "content": "hello" }), "{slip}");
+        }
+        let two = format!("{call}\n{}", call.replace("a.txt", "b.txt"));
+        assert_eq!(parse_bridge(&two, &writers()).unwrap().0.len(), 2);
+    }
+
+    #[test]
+    fn an_unclear_call_is_asked_for_again() {
+        for reply in [
+            // Broken off: neither half a file nor half a list.
+            r#"{"tool_calls":[{"name":"write_file","arguments":{"path":"a.txt","content":"hel"#,
+            r#"{"tool_calls":[{"name":"write_file","arguments":{"path":"a.txt","content":"hello""#,
+            r#"{"tool_calls":[{"name":"todo_write","arguments":{"todos":[{"content":"one","status":"pending"}"#,
+            r#"{"name":"todo_write","arguments":{"todos":[{"content":"one","status":"pending"}"#,
+            // Quotes that end the text too early, a comma too many, no JSON.
+            r#"{"tool_calls":[{"name":"write_file","arguments":{"path":"a.txt","content":"say "hi" now"}}]}"#,
+            r#"{"tool_calls":[{"name":"write_file","arguments":{"path":"a.txt","content":"hello"}},]}"#,
+            r#"{name: "write_file", arguments: {"path":"a.txt","content":"hello"}}"#,
+            // Which of it is meant?
+            r#"{"name":"write_file","path":"a.txt","content":"hello"}"#,
+            r#"{"path":"a.txt","content":"hello"}"#,
+            r#"{"action":{"name":"write_file","arguments":{"path":"a.txt","content":"hello"}}}"#,
+            r#"{"name":"write_file","arguments":{"path":"a.txt","content":"hello"},"content":"Đã ghi xong."}"#,
+            r#"{"name":"write_file","arguments":{"path":"a.txt","content":"hello"}} would write it."#,
+            r#"{"tool_calls":[]}"#,
+        ] {
+            let e = parse_bridge(reply, &writers()).map(|(c, t)| (c.len(), t)).expect_err(reply);
+            assert!(e.contains("not valid JSON"), "{reply}: {e}");
+        }
+    }
+
+    #[test]
+    fn json_the_user_asked_for_stays_the_answer() {
+        let functions = Value::Array(writers().iter().map(|t| t["function"].clone()).collect()).to_string();
+        for reply in [
+            r#"{"article":{"title":"T","content":"text"}}"#,
+            r#"[{"title":"a","content":"x"},{"title":"b","content":"y"}]"#,
+            "```json\n{\"posts\":[{\"content\":\"x\"}]}\n```",
+            r#"{"name":"Nam","arguments":{"content":"x"}}"#,
+            r#"{"a":{"content":"x"}"#,
+            r#"Gửi thế này: {"model":"m","messages":[{"role":"user","content":"hi"}]} là được."#,
+            r#"Viết thế này: fn f() { return {"content": "x"}; }"#,
+            functions.as_str(),
+        ] {
+            let (calls, content) = parse_bridge(reply, &writers()).unwrap_or_else(|e| panic!("{reply}: {e}"));
+            assert!(calls.is_empty() && content == reply, "{reply}: {content}");
+        }
+        // The answer of the bridge, also with a slip or words around it.
+        for reply in [r#"{"content":"hello"}"#, r#"{"content":"hello""#, r#"{{"content":"hello"}}"#, r#"A { opens it. {"content":"hello"}"#, r#"{"tool_calls":null,"content":"hello"}"#] {
+            assert_eq!(parse_bridge(reply, &writers()).unwrap().1, "hello", "{reply}");
+        }
+    }
+
+    #[test]
+    fn pictures_are_sent_whatever_notes_stand_behind_them() {
+        let shot = |text: &str, data: &str| json!({ "role": "user", "content": [{ "type": "text", "text": text }, { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{data}") } }] });
+        let says = |role: &str, text: &str| json!({ "role": role, "content": text });
+        let step = [json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }), json!({ "role": "tool", "tool_call_id": "c1", "content": "data" })];
+        let note = crate::prompt::note("Plan mode is on.");
+        let sent = |parts: &[&[Value]]| latest_images(&parts.concat()).into_iter().map(|(_, data)| data).collect::<Vec<_>>();
+        let (first, other) = (vec![vec![0u8, 0, 0]], vec![vec![0u8, 0, 1]]);
+        let asked = [shot("<sent>Monday</sent>\nplan how to fix this screen", "AAAA"), note.clone()];
+        assert_eq!(sent(&[&asked]), first);
+        // Later rounds, words the user adds meanwhile, an answer the app sends back.
+        let more = says("user", "<sent>Monday</sent>\nand make it blue");
+        assert_eq!(sent(&[&asked, &step, &[more.clone(), note.clone()]]), first);
+        assert_eq!(sent(&[&asked, &step, &[says("assistant", "Done."), crate::prompt::note("The check failed.")], &step]), first);
+        // What a tool shows is newer.
+        assert_eq!(sent(&[&asked, &step, &[shot("[Images returned by read_file]", "AAAB"), note.clone()]]), other);
+        // An old picture does not come along with every new question.
+        assert!(sent(&[&asked, &[says("assistant", "Like this."), more.clone(), note.clone()]]).is_empty());
+        // A song is made of the user's words, not of the note.
+        assert!(latest_words(&[more, note]).ends_with("and make it blue"));
     }
 
     #[test]

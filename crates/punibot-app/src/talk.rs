@@ -20,7 +20,8 @@
 //! block or table. When the turn used tools (code, files …) only the opening
 //! of the final answer is said. The moods the model puts between its words
 //! ([`Talk::on_mood`]) come out when those words are heard. Starting to record
-//! stops any speech, so PUNI never hears itself; "Hey PUNI" interrupts it.
+//! stops any speech, and speaking ends the listening (`Talk::stop_listening`),
+//! so PUNI never hears itself; "Hey PUNI" interrupts it.
 //! When the work waits for the user on the screen (a permission, a question, a
 //! plan), one line says so ([`Talk::on_need`]): who talks may not be looking.
 
@@ -90,6 +91,25 @@ fn need_line(need: Need) -> &'static str {
         (Need::Answer, false) => "I have a question for you on the screen.",
         (Need::PlanDecision, true) => "Kế hoạch xong rồi, bạn xem trên màn hình rồi quyết định nhé.",
         (Need::PlanDecision, false) => "The plan is ready. Have a look at the screen and decide.",
+    }
+}
+
+/// What PUNI says when the microphone goes away while it listens.
+fn mic_lost() -> &'static str {
+    if punibot_core::island::ui_vi() {
+        "Mình mất tín hiệu micro lúc đang nghe. Bạn xem micro hay tai nghe còn cắm và còn bật không, rồi thử lại nhé."
+    } else {
+        "The microphone went away while I was listening. Check that it or the headset is plugged in and switched on, then try again."
+    }
+}
+
+/// Why a long dictation stopped by itself (the app says behind it where the words are).
+fn recorded_enough() -> String {
+    let min = crate::voice::MAX_DURATION.as_secs() / 60;
+    if punibot_core::island::ui_vi() {
+        format!("Mỗi lần ghi âm dài nhất {min} phút nên mình đã dừng ở đây.")
+    } else {
+        format!("One recording is {min} minutes at most, so I stopped here.")
     }
 }
 
@@ -217,9 +237,18 @@ struct Piece {
     voiced: Duration,
 }
 
+/// The sound of a message.
+enum Sound {
+    /// It is being recorded.
+    Open(Recorder),
+    /// The recording is over: what was heard from the last known words until
+    /// then (and where that ends), and all the speech that was counted.
+    Ended { rest: Result<(Vec<i16>, u64), String>, voiced: Duration },
+}
+
 /// Somebody is speaking to PUNI.
 struct Listening {
-    recorder: Recorder,
+    sound: Sound,
     /// What was said between the pauses.
     parts: Vec<String>,
     /// Transcribed up to here.
@@ -235,8 +264,12 @@ struct Listening {
     blanks: u8,
     /// The newest piece could not be transcribed and is tried once more.
     failed: bool,
-    /// Send it now (the button, or the recording is full).
-    now: bool,
+    /// PUNI had to speak ([`Talk::stop_listening`]): the words are not sent.
+    aside: bool,
+    /// The microphone went away while it was listened to.
+    gone: bool,
+    /// It was ended because no recording may be longer.
+    full: bool,
 }
 
 /// What the microphone is used for at the moment.
@@ -272,7 +305,7 @@ impl Listening {
     fn new(recorder: Recorder, called: bool, before: Duration) -> Self {
         let done = recorder.from();
         Self {
-            recorder,
+            sound: Sound::Open(recorder),
             parts: Vec::new(),
             done,
             voiced_done: Duration::ZERO,
@@ -282,7 +315,29 @@ impl Listening {
             last_quiet: Duration::ZERO,
             blanks: 0,
             failed: false,
-            now: false,
+            aside: false,
+            gone: false,
+            full: false,
+        }
+    }
+
+    /// The recording ends here (the button, the mascot, or it is full): what is
+    /// said from now on is not part of the message, and the microphone is let go.
+    fn end(&mut self) {
+        if let Sound::Open(r) = &self.sound {
+            self.sound = Sound::Ended { rest: r.take(self.done), voiced: r.voiced() + self.before };
+        }
+    }
+
+    fn ended(&self) -> bool {
+        matches!(self.sound, Sound::Ended { .. })
+    }
+
+    /// Somebody has begun to speak.
+    fn begun(&self) -> bool {
+        match &self.sound {
+            Sound::Open(r) => self.piece.is_some() || !self.parts.is_empty() || (r.voiced() + self.before).saturating_sub(self.voiced_done) >= MIN_PIECE,
+            Sound::Ended { .. } => true,
         }
     }
 
@@ -298,17 +353,36 @@ impl Listening {
         }
     }
 
+    /// Its words say whether it was a call at all.
+    fn to_puni(&self) -> bool {
+        !self.called || talk_end::after_call(&talk_end::join(&self.parts)).is_some()
+    }
+
     /// The words so far when the rest could not be understood. Talk that was no
     /// call to PUNI is none of its business.
     fn unsent(&self) -> Option<String> {
-        let to_puni = !self.called || talk_end::after_call(&talk_end::join(&self.parts)).is_some();
-        Some(self.text()).filter(|t| to_puni && t.chars().any(char::is_alphanumeric))
+        Some(self.text()).filter(|t| self.to_puni() && t.chars().any(char::is_alphanumeric))
     }
 
     /// One look at how it goes; `auto`: a pause may end it.
     fn step(&mut self, auto: bool, idle: Duration, habit: &mut Duration, transcribe: impl FnOnce(Vec<i16>) -> mpsc::Receiver<Result<String, String>>) -> Option<Said> {
-        let quiet = self.recorder.quiet();
-        let voiced = self.recorder.voiced() + self.before;
+        if let Sound::Open(r) = &self.sound {
+            let error = r.error();
+            #[cfg(debug_assertions)]
+            if let Some(e) = &error {
+                eprintln!("talk: the microphone is gone: {e}");
+            }
+            self.gone = error.is_some();
+            self.full = !self.gone && r.is_full();
+            if self.gone || self.full {
+                self.end();
+            }
+        }
+        let ended = self.ended();
+        let (quiet, voiced, elapsed) = match &self.sound {
+            Sound::Open(r) => (r.quiet(), r.voiced() + self.before, r.elapsed()),
+            Sound::Ended { voiced, .. } => (self.last_quiet, *voiced, Duration::ZERO),
+        };
         // They went on after a pause: that is how long their pauses are.
         if quiet < self.last_quiet && self.last_quiet >= LOOK_AFTER && self.last_quiet < AFTER_OPEN && !self.parts.is_empty() {
             // One long thought does not make a slow speaker.
@@ -319,7 +393,9 @@ impl Listening {
             match p.rx.try_recv() {
                 Ok(Ok(text)) => {
                     (self.done, self.voiced_done) = (p.upto, p.voiced);
-                    self.recorder.understood(self.done);
+                    if let Sound::Open(r) = &self.sound {
+                        r.understood(self.done);
+                    }
                     self.piece = None;
                     self.failed = false;
                     if text.trim().is_empty() {
@@ -343,11 +419,19 @@ impl Listening {
         if self.piece.is_some() {
             return None;
         }
-        self.now |= self.recorder.is_full();
         let fresh = voiced.saturating_sub(self.voiced_done);
         let more = fresh >= MIN_PIECE && voiced >= MIN_SPEECH;
-        if more && (self.now || auto && quiet >= LOOK_AFTER) {
-            return match self.recorder.take(self.done) {
+        if more && (ended || auto && quiet >= LOOK_AFTER) {
+            let sound = match &self.sound {
+                Sound::Open(r) => r.take(self.done),
+                // (The piece that was on its way when it ended is known by now.)
+                Sound::Ended { rest: Ok((all, end)), .. } => {
+                    let known = self.done.saturating_sub(*end - all.len() as u64) as usize;
+                    Ok((all[known.min(all.len())..].to_vec(), *end))
+                }
+                Sound::Ended { rest: Err(e), .. } => Err(e.clone()),
+            };
+            return match sound {
                 Ok((samples, upto)) => {
                     self.piece = Some(Piece { rx: transcribe(samples), upto, voiced });
                     None
@@ -356,8 +440,16 @@ impl Listening {
             };
         }
         let said = !self.parts.is_empty();
-        if self.now {
-            return Some(if said { Said::Words(self.text()) } else { Said::Nothing });
+        if ended {
+            let words = self.text();
+            // How it goes on nobody knows when the microphone goes away in the
+            // middle (a recognizer puts a full stop behind everything): only a
+            // whole sentence with a pause behind it is sent, and never when no
+            // pause ends a message: who says himself when it ends had not yet.
+            if self.gone && (!auto || quiet < LOOK_AFTER || talk_end::ending(&words) != Ending::Done) {
+                return Some(Said::Failed(mic_lost().into()));
+            }
+            return Some(if said { Said::Words(words) } else { Said::Nothing });
         }
         if more || !auto {
             return None;
@@ -373,7 +465,7 @@ impl Listening {
             return (quiet >= needed).then(|| Said::Words(self.text()));
         }
         // Only noise three times, or nothing for long.
-        (self.blanks >= 3 || self.recorder.elapsed() >= idle && quiet >= idle.min(Duration::from_secs(3))).then_some(Said::Nothing)
+        (self.blanks >= 3 || elapsed >= idle && quiet >= idle.min(Duration::from_secs(3))).then_some(Said::Nothing)
     }
 }
 
@@ -419,6 +511,9 @@ pub struct Talk {
     /// The chat whose answer the conversation waits for.
     conversation_chat: Option<String>,
     waiting_answer: bool,
+    /// The chat a spoken message went to last, until its answer is complete:
+    /// only there may "[wait]" open the microphone ([`Talk::on_wait`]).
+    spoken_to: Option<String>,
     /// Listen again once the answer has been said.
     relisten: bool,
     /// Rounds in a row that heard nothing usable.
@@ -481,6 +576,7 @@ impl Talk {
             by_call: false,
             conversation_chat: None,
             waiting_answer: false,
+            spoken_to: None,
             relisten: false,
             misses: 0,
             habit: Duration::from_millis(700),
@@ -519,14 +615,18 @@ impl Talk {
     }
 
     pub fn recording(&self) -> bool {
-        matches!(self.round, Round::Listening(_) | Round::Called { .. })
+        match &self.round {
+            Round::Called { .. } => true,
+            Round::Listening(l) => !l.ended(),
+            _ => false,
+        }
     }
 
     /// Something is awaited: the microphone, or the words of what was said.
     pub fn transcribing(&self) -> bool {
         match &self.round {
             Round::Opening => true,
-            Round::Listening(l) => l.now && l.piece.is_some(),
+            Round::Listening(l) => l.ended(),
             _ => false,
         }
     }
@@ -550,7 +650,7 @@ impl Talk {
 
     fn recorder(&self) -> Option<&Recorder> {
         match &self.round {
-            Round::Listening(l) => Some(&l.recorder),
+            Round::Listening(Listening { sound: Sound::Open(r), .. }) => Some(r),
             Round::Called { recorder, .. } => Some(recorder),
             _ => None,
         }
@@ -605,10 +705,18 @@ impl Talk {
         self.wake.as_ref()
     }
 
+    /// The Voice page is not in front (any more): nobody teaches PUNI now.
+    pub fn end_lesson(&self) {
+        if let Some(w) = &self.wake {
+            w.cancel_lesson();
+        }
+    }
+
     /// Opens the microphone on a thread of its own: an antivirus may hold the
     /// call back until the user answers it, and the window must not freeze.
     fn open_mic(&mut self) {
-        if self.opening.is_some() {
+        // (Tests bring their own.)
+        if self.opening.is_some() || cfg!(test) {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -734,11 +842,12 @@ impl Talk {
     pub fn start(&mut self) -> bool {
         self.error = None;
         self.hush();
+        crate::audio_file::stop();
         if !cfg!(feature = "voice") {
             self.error = Some("This build has no voice input.".into());
             return false;
         }
-        if self.recording() {
+        if matches!(self.round, Round::Listening(_) | Round::Called { .. }) {
             return true;
         }
         if self.mic.as_ref().is_some_and(|m| m.error().is_some()) {
@@ -768,6 +877,7 @@ impl Talk {
         self.by_call = false;
         self.conversation_chat = None;
         self.waiting_answer = false;
+        self.spoken_to = None;
         self.relisten = false;
         self.misses = 0;
         self.ended_quietly = false;
@@ -780,18 +890,49 @@ impl Talk {
         self.conversation = false;
         self.conversation_chat = None;
         self.waiting_answer = false;
+        self.spoken_to = None;
         self.relisten = false;
         self.closing = false;
         self.round = Round::Idle;
         self.stop_speaking();
     }
 
-    /// Stops recording; what was said is sent once it is transcribed.
+    /// Stops recording; what was said until now is sent once it is transcribed
+    /// ([`Talk::cancel`] takes it back until then).
     pub fn finish(&mut self) {
         match &mut self.round {
-            Round::Listening(l) => l.now = true,
+            Round::Listening(l) => l.end(),
             Round::Called { .. } | Round::Opening => self.round = Round::Idle,
             _ => {}
+        }
+    }
+
+    /// PUNI is about to speak while it listens: it would hear itself, and its
+    /// words would be sent as the user's. What was said until now is no whole
+    /// message, so it goes into the composer ([`Talk::take_unsent`]); in a
+    /// conversation the microphone opens again once PUNI has spoken.
+    fn stop_listening(&mut self) {
+        match &mut self.round {
+            Round::Idle => return,
+            // Nothing is recorded any more, and what was said is on its way.
+            Round::Listening(l) if l.ended() => return,
+            Round::Listening(l) => {
+                l.end();
+                l.aside = true;
+            }
+            _ => self.round = Round::Idle,
+        }
+        self.relisten = self.conversation;
+    }
+
+    /// A sound file from the chat plays (the owner has pressed its button): it
+    /// must not be heard as his words. Whoever calls "Hey PUNI" goes before it.
+    fn file_plays(&mut self) {
+        self.last_sound = Instant::now();
+        match self.round {
+            Round::Listening(_) => self.stop_listening(),
+            Round::Idle => {}
+            _ => crate::audio_file::stop(),
         }
     }
 
@@ -800,6 +941,7 @@ impl Talk {
         if self.conversation {
             self.end_conversation();
         }
+        self.spoken_to = None;
         self.round = Round::Idle;
     }
 
@@ -824,6 +966,10 @@ impl Talk {
         if self.speaker.is_busy() {
             self.last_sound = Instant::now();
         }
+        let file = crate::audio_file::plays();
+        if file {
+            self.file_plays();
+        }
         if let Some(w) = &self.wake {
             w.set_deaf(!matches!(self.round, Round::Idle));
             if let (Some(call), Round::Idle, Some(mic)) = (w.take_call(), &self.round, self.mic.clone()) {
@@ -832,6 +978,7 @@ impl Talk {
                 self.hush();
                 self.error = None;
                 self.begin_conversation();
+                crate::audio_file::stop();
                 self.by_call = true;
                 self.called = true;
                 self.voice_db = Some(call.db);
@@ -895,11 +1042,30 @@ impl Talk {
                 });
                 match said {
                     None => self.round = Round::Listening(l),
+                    Some(said) if l.aside => {
+                        if let Said::Failed(e) = said {
+                            self.error = Some(e);
+                        }
+                        self.unsent = l.unsent();
+                        // Nobody had called: there is no conversation to go on with.
+                        self.conversation &= l.to_puni();
+                    }
+                    // Who dictates for so long may be in the middle of a sentence:
+                    // he sends it himself. (A conversation goes on.)
+                    Some(Said::Words(_)) if l.full && !self.conversation => {
+                        self.error = Some(recorded_enough());
+                        self.unsent = l.unsent();
+                    }
                     Some(Said::Failed(e)) => {
+                        let lost = e == mic_lost();
                         self.error = Some(e);
                         self.unsent = l.unsent();
                         if self.conversation {
                             self.end_conversation();
+                            // Who talks may not be looking at the screen.
+                            if lost && self.can_speak() {
+                                self.speaker.say_line(mic_lost());
+                            }
                         }
                     }
                     Some(Said::Nothing) => {
@@ -912,7 +1078,7 @@ impl Talk {
                             self.ended_quietly &= !l.called;
                         } else {
                             // The app says that nothing was heard (not when it just ran out).
-                            out = l.now.then(String::new);
+                            out = l.ended().then(String::new);
                         }
                     }
                     Some(Said::Words(text)) => {
@@ -942,6 +1108,11 @@ impl Talk {
                             self.misses = 0;
                             out = Some(text);
                         }
+                        if l.gone && out.is_some() {
+                            // It is still answered, but nothing more can be heard.
+                            self.error = Some(mic_lost().into());
+                            self.closing = self.conversation;
+                        }
                     }
                 }
             }
@@ -951,7 +1122,7 @@ impl Talk {
 
         // In a conversation, listen again once the answer has been said, or
         // after a goodbye end it then.
-        let free = matches!(self.round, Round::Idle) && !self.speaker.is_busy() && self.reading.is_empty() && out.is_none();
+        let free = !file && matches!(self.round, Round::Idle) && !self.speaker.is_busy() && self.reading.is_empty() && out.is_none();
         if self.conversation && self.closing && !self.waiting_answer && free {
             if self.last_sound.elapsed() >= AFTER_SPEECH {
                 #[cfg(debug_assertions)]
@@ -971,8 +1142,14 @@ impl Talk {
                 ctx.request_repaint_after(AFTER_SPEECH);
             }
         }
-        // Without "Hey PUNI" the microphone is closed between recordings.
-        if self.wake.is_none() && self.opening.is_none() && matches!(self.round, Round::Idle) {
+        // Without "Hey PUNI" the microphone is closed between recordings, and
+        // while the last words of one are awaited.
+        let unused = match &self.round {
+            Round::Idle => true,
+            Round::Listening(l) => l.ended(),
+            _ => false,
+        };
+        if self.wake.is_none() && self.opening.is_none() && unused {
             self.mic = None;
         }
         out
@@ -1095,8 +1272,13 @@ impl Talk {
         }
     }
 
-    /// The model found the message cut off: go on listening for the rest.
+    /// The model found the message cut off: go on listening for the rest. Only
+    /// for who is speaking to PUNI just now: what was typed here or on the phone,
+    /// or came from a channel, never opens the microphone.
     pub fn on_wait(&mut self, chat_id: &str) {
+        if self.spoken_to.as_deref() != Some(chat_id) {
+            return;
+        }
         if !self.conversation {
             self.begin_conversation();
         }
@@ -1125,14 +1307,37 @@ impl Talk {
         }
     }
 
+    /// A message goes out in this chat, or what stands for one (the yes to a
+    /// plan): whether its answer is read aloud, and what the conversation waits
+    /// for. `external`: the chat belongs to a channel.
+    pub fn await_answer(&mut self, chat_id: &str, voice: bool, external: bool) {
+        let speak = self.cfg.speak_replies.as_str();
+        if !external && ((voice && speak != "off") || speak == "all") {
+            self.begin_reply(chat_id);
+        }
+        if voice {
+            self.sent(chat_id);
+        } else {
+            self.typed(chat_id);
+        }
+    }
+
     /// A spoken message was sent in this chat: a conversation waits for its answer.
     pub fn sent(&mut self, chat_id: &str) {
         // Heard and sent: the user knows that it is PUNI's turn now.
         self.speaker.blip();
         self.sent_at = Some(Instant::now());
+        self.spoken_to = Some(chat_id.to_string());
         if self.conversation {
             self.conversation_chat = Some(chat_id.to_string());
             self.waiting_answer = true;
+        }
+    }
+
+    /// A message was typed in this chat: what comes now answers that one.
+    pub fn typed(&mut self, chat_id: &str) {
+        if self.spoken_to.as_deref() == Some(chat_id) {
+            self.spoken_to = None;
         }
     }
 
@@ -1141,13 +1346,20 @@ impl Talk {
         if !self.can_speak() {
             return;
         }
+        self.stop_listening();
         self.hush();
         self.reading.insert(chat_id.to_string(), Reading::new(&self.cfg));
     }
 
-    /// This reply is to be heard (the model says so in its first words).
+    /// This reply is to be heard (the model says so in its first words), unless
+    /// somebody speaks to PUNI just now: nobody is cut off for it.
     pub fn speak_reply(&mut self, chat_id: &str) {
-        if !self.reading.contains_key(chat_id) && !self.recording() {
+        let spoken_to = match &self.round {
+            Round::Idle => false,
+            Round::Listening(l) => l.begun(),
+            _ => true,
+        };
+        if !self.reading.contains_key(chat_id) && !spoken_to {
             self.begin_reply(chat_id);
         }
     }
@@ -1257,6 +1469,9 @@ impl Talk {
             self.settle(chat_id);
         }
         self.reading.remove(chat_id);
+        if self.spoken_to.as_deref() == Some(chat_id) {
+            self.spoken_to = None;
+        }
         if self.conversation && self.conversation_chat.as_deref() == Some(chat_id) {
             if outcome == "cancelled" {
                 self.end_conversation();
@@ -1273,6 +1488,7 @@ impl Talk {
             self.error = Some("Spoken replies need ElevenLabs: Settings, Voice.".into());
             return;
         }
+        self.stop_listening();
         self.hush();
         let keep_tags = tts::supports_tags(&tts::model_id(&self.cfg));
         let mut sp = tts::Splitter::new(self.cfg.max_chars.max(40) as usize * 4, keep_tags);
@@ -1281,6 +1497,12 @@ impl Talk {
         for c in chunks {
             self.speaker.say(&c, Some(c.clone()));
         }
+    }
+
+    /// Says a line with the settings in the form (Settings, Voice: "Test the voice").
+    pub fn try_voice(&mut self, text: &str, cfg: TtsConfig) {
+        self.stop_listening();
+        self.speaker.say_with(text, cfg);
     }
 
     /// One of the mascot's own lines, when it may speak and nothing else is said.
@@ -1364,6 +1586,8 @@ mod tests {
     struct Ear {
         mic: Arc<Mic>,
         l: Listening,
+        /// A pause may end the message.
+        auto: bool,
         habit: Duration,
         answers: Vec<&'static str>,
         pieces: Vec<usize>,
@@ -1374,14 +1598,14 @@ mod tests {
             let mic = Mic::pretend();
             mic.hear(1000, 0, 0);
             let l = Listening::new(Recorder::start(mic.clone(), None, None), called, Duration::ZERO);
-            Self { mic, l, habit: Duration::from_millis(700), answers: answers.iter().rev().copied().collect(), pieces: Vec::new() }
+            Self { mic, l, auto: true, habit: Duration::from_millis(700), answers: answers.iter().rev().copied().collect(), pieces: Vec::new() }
         }
 
         /// Time goes on: this much speech so far, this long a pause now.
         fn at(&mut self, ms: u32, voiced: u32, quiet: u32) -> Option<String> {
             self.mic.hear(ms, voiced, quiet);
             let (answers, pieces) = (&mut self.answers, &mut self.pieces);
-            let said = self.l.step(true, CONVERSATION_IDLE, &mut self.habit, |samples| {
+            let said = self.l.step(self.auto, CONVERSATION_IDLE, &mut self.habit, |samples| {
                 let (tx, rx) = mpsc::channel();
                 pieces.push(samples.len() / 16);
                 let answer = answers.pop().expect("one transcript too many");
@@ -1466,9 +1690,365 @@ mod tests {
         // The button sends what there is without waiting for a pause.
         let mut e = Ear::new(false, &["Mình muốn"]);
         assert_eq!(e.at(900, 800, 0), None);
-        e.l.now = true;
+        e.l.end();
         assert_eq!(e.at(20, 800, 20), None);
         assert_eq!(e.at(20, 800, 40).as_deref(), Some("Mình muốn"));
+    }
+
+    /// "Send now" was clicked: what somebody says while the words are on their
+    /// way was recorded, transcribed and sent as well, as long as they talked.
+    #[test]
+    fn what_is_said_after_the_button_is_not_sent() {
+        let mut e = Ear::new(false, &["Mấy giờ rồi?"]);
+        assert_eq!(e.at(900, 800, 0), None);
+        e.l.end();
+        assert_eq!(e.at(900, 1600, 0), None);
+        assert_eq!(e.at(900, 2400, 0).as_deref(), Some("Mấy giờ rồi?"));
+        assert_eq!(e.pieces, [900]);
+        // A pause was looked at already: what came between it and the click
+        // belongs to the message.
+        let mut e = Ear::new(false, &["Mai mình muốn.", "Đi Đà Lạt chơi nhé."]);
+        assert_eq!(e.at(1200, 1000, 650), None);
+        e.mic.hear(800, 1700, 0);
+        e.l.end();
+        assert_eq!(e.at(700, 2400, 0), None);
+        assert_eq!(e.at(700, 3000, 0).as_deref(), Some("Mai mình muốn đi Đà Lạt chơi nhé."));
+        assert_eq!(e.pieces, [1200, 800]);
+        // The connection drops for a moment: the same sound once more.
+        let mut e = Ear::new(false, &["Err: timeout", "Mấy giờ rồi?"]);
+        assert_eq!(e.at(900, 800, 0), None);
+        e.l.end();
+        assert_eq!(e.at(900, 1600, 0), None);
+        assert_eq!(e.at(50, 1700, 0), None);
+        assert_eq!(e.at(50, 1700, 0).as_deref(), Some("Mấy giờ rồi?"));
+        assert_eq!(e.pieces, [900, 900]);
+        // Five minutes are over: the same. (Who gets the words: the next test.)
+        let mut e = Ear::new(false, &["Chuyện dài lắm."]);
+        assert_eq!(e.at(900, 800, 0), None);
+        if let Sound::Open(r) = &mut e.l.sound {
+            r.fill();
+        }
+        assert_eq!(e.at(100, 900, 0), None);
+        assert_eq!(e.at(900, 1700, 0).as_deref(), Some("Chuyện dài lắm."));
+        assert_eq!(e.pieces, [1000]);
+    }
+
+    /// A long dictation was sent in the middle of a sentence once five minutes
+    /// were over.
+    #[test]
+    fn the_longest_dictation_waits_in_the_composer() {
+        let p = Place::new();
+        let (mut t, _heard) = talk();
+        let speaks = |t: &mut Talk, hands_free: bool, full: bool| {
+            t.mic = Some(Mic::pretend());
+            if hands_free {
+                t.start_conversation();
+            } else {
+                assert!(t.start());
+            }
+            let Round::Listening(l) = &mut t.round else { panic!("it does not listen") };
+            l.parts.push("Rồi sau đó mình".into());
+            if !full {
+                l.end();
+            } else if let Sound::Open(r) = &mut l.sound {
+                r.fill();
+            }
+            p.poll(t)
+        };
+        let words = Some("Rồi sau đó mình");
+        for auto_stop in [false, true] {
+            t.cfg.auto_stop = auto_stop;
+            assert_eq!(speaks(&mut t, false, true), None);
+            assert_eq!((t.take_unsent().as_deref(), t.error.clone()), (words, Some(recorded_enough())));
+            assert!(!t.recording() && !t.transcribing());
+            // Ended with the button, however long it was, it is sent.
+            assert_eq!(speaks(&mut t, false, false).as_deref(), words);
+            assert!(t.take_unsent().is_none() && t.error.is_none());
+        }
+        // In a conversation it is answered as before.
+        assert_eq!(speaks(&mut t, true, true).as_deref(), words);
+        assert!(t.take_unsent().is_none() && t.error.is_none() && t.in_conversation());
+    }
+
+    /// What runs [`Talk::poll`], without a key for anything.
+    struct Place {
+        rt: Runtime,
+        ctx: egui::Context,
+    }
+
+    impl Place {
+        fn new() -> Self {
+            let db = punibot_core::db::DbStore::open(std::path::Path::new(":memory:")).unwrap();
+            let state = AppState::new(Default::default(), db);
+            Self { rt: Runtime::of(state), ctx: egui::Context::default() }
+        }
+
+        fn poll(&self, t: &mut Talk) -> Option<String> {
+            t.poll(&self.rt, &self.rt.state, &self.ctx)
+        }
+
+        /// Some time later, with a microphone at hand: is it listened to?
+        fn listens(&self, t: &mut Talk) -> bool {
+            t.mic = Some(Mic::pretend());
+            t.last_sound = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+            assert_eq!(self.poll(t), None);
+            t.recording()
+        }
+    }
+
+    #[test]
+    fn the_last_words_are_awaited_without_the_microphone() {
+        let p = Place::new();
+        let (mut t, _heard) = talk();
+        let mic = Mic::pretend();
+        // The words are on their way when the button is clicked.
+        let click = |t: &mut Talk| {
+            t.mic = Some(mic.clone());
+            assert!(t.start());
+            mic.hear(900, 800, 0);
+            assert!(t.recording() && !t.transcribing());
+            let (tx, rx) = mpsc::channel();
+            let Round::Listening(l) = &mut t.round else { panic!("it does not listen") };
+            l.piece = Some(Piece { rx, upto: mic.now(), voiced: Duration::from_millis(800) });
+            t.finish();
+            assert!(!t.recording() && t.transcribing());
+            assert_eq!(p.poll(t), None);
+            assert!(t.mic.is_none() && Arc::strong_count(&mic) == 1, "the microphone is still held");
+            tx
+        };
+        click(&mut t).send(Ok("Mấy giờ rồi?".into())).unwrap();
+        assert_eq!(p.poll(&mut t).as_deref(), Some("Mấy giờ rồi?"));
+        // Until they are there they can be taken back.
+        let tx = click(&mut t);
+        t.cancel();
+        let _ = tx.send(Ok("Thôi khỏi.".into()));
+        assert_eq!(p.poll(&mut t), None);
+        assert!(!t.transcribing() && !t.recording());
+    }
+
+    /// The only headset is switched off while PUNI listens: it went on for five
+    /// minutes at a microphone that was gone, and then the last words were lost.
+    #[test]
+    fn a_microphone_that_goes_away_ends_the_round() {
+        // Nobody had said anything.
+        let mut e = Ear::new(false, &[]);
+        assert_eq!(e.at(500, 0, 500), None);
+        e.mic.unplug();
+        assert_eq!(e.at(0, 0, 500).as_deref(), Some(mic_lost()));
+        assert!(e.l.unsent().is_none());
+        // In the middle of a sentence: what was heard is understood, and waits.
+        let mut e = Ear::new(true, &["Hey Puni, nhắc mình mua."]);
+        assert_eq!(e.at(1200, 1000, 0), None);
+        e.mic.unplug();
+        assert_eq!(e.at(0, 1000, 0), None);
+        assert_eq!(e.at(0, 1000, 0).as_deref(), Some(mic_lost()));
+        assert_eq!((e.l.unsent().as_deref(), &e.pieces[..]), (Some("Nhắc mình mua."), &[1200][..]));
+        // In the pause behind a whole one.
+        let mut e = Ear::new(false, &["Mấy giờ rồi?"]);
+        assert_eq!(e.at(1200, 1000, 600), None);
+        e.mic.unplug();
+        assert_eq!(e.at(0, 1000, 600).as_deref(), Some("Mấy giờ rồi?"));
+        // Where only the button ends a message a pause says nothing. Once it was
+        // clicked the message is whole, whatever the microphone does then.
+        for clicked in [false, true] {
+            let mut e = Ear::new(false, &["Soạn giúp mình thư cho khách hàng."]);
+            e.auto = false;
+            assert_eq!(e.at(2000, 1800, 600), None);
+            if clicked {
+                e.l.end();
+            }
+            e.mic.unplug();
+            assert_eq!(e.at(0, 1800, 600), None);
+            let words = "Soạn giúp mình thư cho khách hàng.";
+            assert_eq!(e.at(0, 1800, 600).as_deref(), Some(if clicked { words } else { mic_lost() }));
+            assert_eq!(e.l.unsent().as_deref(), Some(words));
+        }
+
+        let p = Place::new();
+        let (mut t, mut heard) = talk();
+        let said = |t: &mut Talk, words: &str| {
+            let mic = Mic::pretend();
+            t.mic = Some(mic.clone());
+            t.start_conversation();
+            let Round::Listening(l) = &mut t.round else { panic!("it does not listen") };
+            l.parts.push(words.into());
+            mic.hear(600, 0, 600);
+            assert_eq!(p.poll(t), None);
+            mic.unplug();
+            p.poll(t)
+        };
+        // That one is sent and answered, and then the conversation is over.
+        assert_eq!(said(&mut t, "Mấy giờ rồi?").as_deref(), Some("Mấy giờ rồi?"));
+        assert!(t.error.as_deref() == Some(mic_lost()) && t.in_conversation() && !t.recording());
+        t.await_answer("a", true, false);
+        t.on_delta("a", "s1", "Ba giờ. ");
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take(), ["Ba giờ."]);
+        assert!(!p.listens(&mut t) && !t.in_conversation());
+        // Half a sentence goes into the composer, and PUNI says why.
+        assert_eq!(said(&mut t, "Nhắc mình mua"), None);
+        assert_eq!((t.take_unsent().as_deref(), t.error.as_deref()), (Some("Nhắc mình mua"), Some(mic_lost())));
+        assert_eq!(heard.take(), [mic_lost()]);
+        assert!(!t.in_conversation() && !p.listens(&mut t));
+        // Dictated, with "stop when I pause" off in Settings: into the composer.
+        t.cfg.auto_stop = false;
+        let mic = Mic::pretend();
+        t.mic = Some(mic.clone());
+        assert!(t.start());
+        let Round::Listening(l) = &mut t.round else { panic!("it does not listen") };
+        l.parts.push("Soạn thư cho khách hàng.".into());
+        mic.hear(600, 0, 600);
+        assert_eq!(p.poll(&mut t), None);
+        mic.unplug();
+        assert_eq!(p.poll(&mut t), None);
+        assert_eq!((t.take_unsent().as_deref(), t.error.as_deref()), (Some("Soạn thư cho khách hàng."), Some(mic_lost())));
+    }
+
+    /// "Làm đi" to a plan that still stood began the work, but nothing was read
+    /// aloud, and the conversation neither listened again nor ended.
+    #[test]
+    fn whatever_was_said_is_answered_aloud() {
+        let p = Place::new();
+        let (mut t, mut heard) = talk();
+        let answers = |t: &mut Talk| {
+            t.on_delta("a", "s1", "Xong rồi. ");
+            t.on_turn_end("a", "completed");
+        };
+        t.begin_conversation();
+        t.await_answer("a", true, false);
+        answers(&mut t);
+        assert_eq!(heard.take(), ["Xong rồi."]);
+        assert!(p.listens(&mut t) && t.in_conversation());
+        t.cancel();
+        // A click on the card, or a typed "ok": as Settings has it for what is typed.
+        for (all, external, said) in [(false, false, vec![]), (true, false, vec!["Xong rồi."]), (true, true, vec![])] {
+            t.cfg.speak_replies = if all { "all" } else { "voice" }.into();
+            t.await_answer("a", false, external);
+            answers(&mut t);
+            assert_eq!(heard.take(), said, "all: {all}, a channel's: {external}");
+            assert!(!p.listens(&mut t) && !t.in_conversation());
+        }
+    }
+
+    /// "[wait]" in the answer to a typed message, one from the phone or from a
+    /// channel opened the microphone, and what was said in the room was sent.
+    #[test]
+    fn the_microphone_opens_again_only_for_who_is_speaking() {
+        let p = Place::new();
+        let (mut t, _heard) = talk();
+        // What the app does with an answer that is "[wait]".
+        let wait = |t: &mut Talk, chat: &str| {
+            t.on_wait(chat);
+            t.on_turn_end(chat, "completed");
+            p.listens(t)
+        };
+        // Nobody has spoken to PUNI.
+        assert!(!wait(&mut t, "telegram:4711") && !wait(&mut t, "a") && !t.in_conversation());
+        // Spoken and cut off: it listens for the rest, in a conversation or not.
+        t.sent("a");
+        assert!(wait(&mut t, "a") && t.in_conversation());
+        t.cancel();
+        t.begin_conversation();
+        t.sent("a");
+        assert!(wait(&mut t, "a"));
+        // Once more: the rest was cut off as well.
+        t.round = Round::Idle;
+        t.sent("a");
+        assert!(wait(&mut t, "a"));
+        t.cancel();
+        // That was answered, and now something is typed there or on the phone.
+        t.sent("a");
+        t.on_turn_end("a", "completed");
+        assert!(!wait(&mut t, "a"));
+        // The rest is typed while the model still looks at what was said.
+        t.sent("a");
+        t.typed("b");
+        t.typed("a");
+        assert!(!wait(&mut t, "a"));
+        // Another chat at work means nothing for this one.
+        t.sent("a");
+        assert!(!wait(&mut t, "b"));
+        assert!(wait(&mut t, "a"));
+        t.cancel();
+        // The user ended the conversation before the answer came.
+        t.begin_conversation();
+        t.sent("a");
+        t.end_conversation();
+        assert!(!wait(&mut t, "a") && !t.in_conversation());
+    }
+
+    /// "Read aloud" while PUNI listened, or a typed message whose answer is read:
+    /// it heard its own voice and sent those words as the user's.
+    #[test]
+    fn puni_does_not_listen_while_it_speaks() {
+        let p = Place::new();
+        let (mut t, mut heard) = talk();
+        let say = |t: &mut Talk| {
+            let Round::Listening(l) = &mut t.round else { panic!("it does not listen") };
+            l.parts.push("Nhắc mình mua sữa".into());
+        };
+        let mic = Mic::pretend();
+        t.mic = Some(mic.clone());
+        t.start_conversation();
+        t.read_aloud("Hôm nay trời đẹp.");
+        assert!(t.speaking() && !t.recording());
+        mic.hear(900, 900, 600);
+        assert!(!p.listens(&mut t) && t.in_conversation(), "it still speaks");
+        assert_eq!(heard.take().join(" "), "Hôm nay trời đẹp.");
+        assert!(p.listens(&mut t), "it has spoken: on it goes");
+        assert!(t.take_unsent().is_none(), "nobody said anything");
+        // Words said before that are not sent by themselves, and not lost.
+        say(&mut t);
+        t.begin_reply("a");
+        t.on_delta("a", "s1", "Chào anh. ");
+        assert!(!p.listens(&mut t));
+        assert_eq!(t.take_unsent().as_deref(), Some("Nhắc mình mua sữa"));
+        t.on_turn_end("a", "completed");
+        assert_eq!(heard.take().join(" "), "Chào anh.");
+        assert!(p.listens(&mut t));
+        // The voice is tried in Settings.
+        t.try_voice("Thử giọng.", t.cfg.clone());
+        assert!(!p.listens(&mut t));
+        assert_eq!(heard.take(), ["Thử giọng."]);
+        assert!(p.listens(&mut t));
+        // A sound file is played while it listens.
+        t.file_plays();
+        assert!(!t.recording() && t.in_conversation());
+        assert!(p.listens(&mut t), "the file has ended");
+        // An answer that wants to be heard cuts nobody off, and is heard when
+        // nobody speaks.
+        t.mic.as_ref().unwrap().hear(400, 300, 0);
+        t.speak_reply("a");
+        assert!(t.recording() && t.reading.is_empty());
+        t.mic.as_ref().unwrap().hear(400, 0, 400);
+        t.speak_reply("a");
+        assert!(!t.recording() && t.reading.contains_key("a"));
+        t.on_turn_end("a", "completed");
+        assert!(p.listens(&mut t));
+        t.cancel();
+        // Dictating: what was said is kept, and that was all.
+        t.mic = Some(Mic::pretend());
+        assert!(t.start());
+        say(&mut t);
+        t.read_aloud("Hôm nay trời đẹp.");
+        heard.take();
+        assert!(!p.listens(&mut t) && !t.in_conversation());
+        assert_eq!(t.take_unsent().as_deref(), Some("Nhắc mình mua sữa"));
+        // It was no call after all: nothing is kept, and it does not listen again.
+        t.begin_conversation();
+        let mut l = Listening::new(Recorder::start(Mic::pretend(), None, None), true, MIN_SPEECH);
+        (l.parts, l.voiced_done) = (vec!["Tối nay ăn gì".into()], MIN_SPEECH);
+        t.round = Round::Listening(l);
+        t.read_aloud("Hôm nay trời đẹp.");
+        heard.take();
+        assert!(!p.listens(&mut t) && !t.in_conversation() && t.take_unsent().is_none());
+        // "Send now" had been clicked: that message goes out all the same.
+        t.mic = Some(Mic::pretend());
+        assert!(t.start());
+        say(&mut t);
+        t.finish();
+        t.read_aloud("Hôm nay trời đẹp.");
+        assert_eq!(p.poll(&mut t).as_deref(), Some("Nhắc mình mua sữa"));
     }
 
     /// A voice that is set up, without a sound.

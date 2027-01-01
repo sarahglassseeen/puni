@@ -7,7 +7,8 @@
 //!   devices) or with `accessToken` + `deviceId`.
 //! - `/sync` long-poll loop; the `since` token is kept in the same file.
 //!   The first sync of a new account only reads room state; after a
-//!   restart, events older than the start are skipped (as nanobot does).
+//!   restart, events older than the start are skipped (as nanobot does), but
+//!   not those that were still on their way to PUNI (`waiting` in that file).
 //! - Invites are joined when the inviter is allowed (or the invite is a
 //!   direct chat, so a stranger can get a pairing code).
 //! - Rooms with at most two members are DMs. Other rooms follow
@@ -27,8 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use punibot_core::channels::text::split_message;
-use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, Outbound, SendError, Stop, Target};
+use punibot_core::channels::text::{is_bare_command, split_message, with_quote};
+use punibot_core::channels::{async_trait, too_large, Channel, ChannelContext, ChannelFactory, Inbound, Outbound, SendError, Stop, Target};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +49,8 @@ const CHUNK_CHARS: usize = 8000;
 const LISTEN_MAX_MESSAGES: usize = 30;
 const LISTEN_MAX_CHARS: usize = 6000;
 const LISTEN_LINE_MAX_CHARS: usize = 500;
+/// A message that did not get to PUNI before it was closed is good for a week.
+const WAITS_MS: i64 = 7 * 24 * 3600 * 1000;
 
 pub struct Factory;
 
@@ -317,7 +320,7 @@ fn now_ms() -> i64 {
 // ---------------------------------------------------------------------------
 // Saved session (`<data>/matrix/<user>.json`)
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Saved {
     #[serde(default)]
     user_id: String,
@@ -329,6 +332,9 @@ struct Saved {
     device_id: String,
     #[serde(default)]
     next_batch: String,
+    /// What came before `next_batch` and has not gone on to PUNI yet: room and event.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    waiting: Vec<(String, Value)>,
 }
 
 fn saved_path(user_id: &str) -> PathBuf {
@@ -346,15 +352,25 @@ impl Saved {
             Saved { user_id: cfg.user_id.clone(), homeserver: cfg.homeserver.clone(), ..Default::default() }
         }
     }
+    /// The file is replaced in one go: half of it would be a lost sign-in.
     fn update(cfg: &Cfg, f: impl FnOnce(&mut Saved)) {
-        let mut s = Saved::load(cfg);
+        // (Messages of several rooms are done at the same time, and Settings may check
+        // the sign-in just then.)
+        static TURN: Mutex<()> = Mutex::new(());
+        let _turn = TURN.lock().unwrap();
+        let before = Saved::load(cfg);
+        let mut s = before.clone();
         f(&mut s);
+        if s == before {
+            return;
+        }
         let path = saved_path(&cfg.user_id);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(raw) = serde_json::to_string_pretty(&s) {
-            if let Err(e) = std::fs::write(&path, raw) {
+            let tmp = path.with_extension("json.tmp");
+            if let Err(e) = std::fs::write(&tmp, raw).and_then(|_| std::fs::rename(&tmp, &path)) {
                 eprintln!("matrix: cannot save {}: {e}", path.display());
             }
         }
@@ -380,9 +396,9 @@ impl ApiError {
     fn is_auth(&self) -> bool {
         self.status == 401 || matches!(self.errcode.as_str(), "M_UNKNOWN_TOKEN" | "M_MISSING_TOKEN" | "M_UNAUTHORIZED")
     }
-    /// Client errors other than rate limits will not go away by retrying.
+    /// Client errors other than rate limits and timeouts will not go away by retrying.
     fn is_fatal(&self) -> bool {
-        (400..500).contains(&self.status) && self.status != 429
+        (400..500).contains(&self.status) && !matches!(self.status, 408 | 429)
     }
     fn to_send(&self) -> SendError {
         let mut e = if self.status == 0 { SendError::retry(self.to_string()) } else { SendError::from_status(self.status, self.to_string()) };
@@ -456,6 +472,8 @@ pub struct Matrix {
     listen: Mutex<HashMap<String, (VecDeque<String>, usize)>>,
     e2ee_noticed: Mutex<HashSet<String>>,
     chains: Mutex<HashMap<String, JoinHandle<()>>>,
+    /// Messages in `chains` that have not gone on to PUNI yet: (room, event)
+    waiting: Mutex<Vec<(String, Value)>>,
     media_slots: tokio::sync::Semaphore,
     upload_limit: tokio::sync::OnceCell<Option<u64>>,
     alive: Arc<AtomicBool>,
@@ -484,6 +502,7 @@ impl Matrix {
             listen: Default::default(),
             e2ee_noticed: Default::default(),
             chains: Default::default(),
+            waiting: Default::default(),
             media_slots: tokio::sync::Semaphore::new(slots),
             upload_limit: tokio::sync::OnceCell::new(),
             alive: Arc::new(AtomicBool::new(true)),
@@ -577,6 +596,12 @@ impl Matrix {
         Ok(())
     }
 
+    /// Whether there is no use in signing in again. Once that has worked the address
+    /// is right: a 404 then comes from a proxy whose server is away, and passes.
+    fn refused(&self, e: &ApiError) -> bool {
+        e.is_fatal() && (e.status != 404 || Saved::load(&self.cfg).device_id.is_empty())
+    }
+
     fn detail(&self) -> String {
         let device = self.auth.lock().unwrap().1.clone();
         let mut d = format!("user {}", self.cfg.user_id);
@@ -622,24 +647,58 @@ impl Matrix {
         }
     }
 
-    /// Run `fut` after the previous inbound task of the same room.
-    fn enqueue<F>(&self, room: &str, fut: F)
+    /// Run `fut` after the previous inbound task of the same room, as long as the
+    /// channel runs: what is not done then is for the driver that comes after this one.
+    fn enqueue<F>(&self, room: &str, stop: &Stop, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut chains = self.chains.lock().unwrap();
         chains.retain(|_, h| !h.is_finished());
         let prev = chains.remove(room);
+        let mut stop = stop.clone();
         let h = tokio::spawn(async move {
-            if let Some(p) = prev {
-                let _ = p.await;
+            let work = async move {
+                if let Some(p) = prev {
+                    let _ = p.await;
+                }
+                fut.await
+            };
+            // (The one before has ended as well then: this one must not begin for it.)
+            tokio::select! {
+                biased;
+                _ = stop.wait() => {}
+                _ = work => {}
             }
-            fut.await
         });
         chains.insert(room.to_string(), h);
     }
 
-    async fn handle_sync(self: &Arc<Self>, v: &Value, initial: bool, skip_before: Option<i64>) {
+    /// A message goes on to PUNI in a task of its own, since its files take their
+    /// time. Until then it is kept, or it would be lost when PUNI is closed meanwhile.
+    fn take_in(self: &Arc<Self>, room_id: &str, ev: &Value, stop: &Stop) {
+        let (me, room, ev) = (self.clone(), room_id.to_string(), ev.clone());
+        match ev["type"].as_str().unwrap_or("") {
+            "m.room.message" => {
+                self.waiting.lock().unwrap().push((room.clone(), ev.clone()));
+                self.enqueue(room_id, stop, async move {
+                    let id = ev["event_id"].clone();
+                    me.clone().on_message(room, ev).await;
+                    let mut waiting = me.waiting.lock().unwrap();
+                    waiting.retain(|(_, ev)| ev["event_id"] != id);
+                    Saved::update(&me.cfg, |s| s.waiting = waiting.clone());
+                });
+            }
+            "m.room.encrypted" => {
+                let sender = ev["sender"].as_str().unwrap_or("").to_string();
+                self.enqueue(room_id, stop, me.on_encrypted(room, sender));
+            }
+            _ => {}
+        }
+    }
+
+    /// `earlier`: what the run before this one had taken in and not handed on.
+    async fn handle_sync(self: &Arc<Self>, v: &Value, initial: bool, skip_before: Option<i64>, earlier: &[(String, Value)], stop: &Stop) {
         let rooms = &v["rooms"];
         for (room_id, inv) in rooms["invite"].as_object().into_iter().flatten() {
             let events = inv["invite_state"]["events"].as_array().cloned().unwrap_or_default();
@@ -668,6 +727,9 @@ impl Matrix {
                     room.invited = Some(summary["m.invited_member_count"].as_u64().unwrap_or(0));
                 }
             }
+            for (_, ev) in earlier.iter().filter(|(room, _)| room == room_id) {
+                self.take_in(room_id, ev, stop);
+            }
             for ev in r["timeline"]["events"].as_array().into_iter().flatten() {
                 if ev.get("state_key").is_some() {
                     if let Some(room) = self.rooms.lock().unwrap().get_mut(room_id) {
@@ -682,11 +744,7 @@ impl Matrix {
                 if skip_before.is_some_and(|t| ev["origin_server_ts"].as_i64().unwrap_or(0) < t) {
                     continue;
                 }
-                match ev["type"].as_str().unwrap_or("") {
-                    "m.room.message" => self.enqueue(room_id, self.clone().on_message(room_id.clone(), ev.clone())),
-                    "m.room.encrypted" => self.enqueue(room_id, self.clone().on_encrypted(room_id.clone(), sender.to_string())),
-                    _ => {}
-                }
+                self.take_in(room_id, ev, stop);
             }
         }
     }
@@ -700,7 +758,7 @@ impl Matrix {
             "msgtype": "m.notice",
             "body": "I can't read encrypted messages: punibot does not support end-to-end encryption on Matrix. Please talk to me in a room without encryption.",
         });
-        let _ = self.send_event(&room_id, &content).await;
+        let _ = self.send_event(&room_id, &content, true).await;
     }
 
     async fn on_message(self: Arc<Self>, room_id: String, ev: Value) {
@@ -759,9 +817,10 @@ impl Matrix {
                     Err(note) => text = format!("{text}\n{note}").trim().to_string(),
                 }
             }
-            if let Some(reply_id) = reply_target(content) {
+            // (`/stop` needs no quote, and does not wait for one.)
+            if let Some(reply_id) = reply_target(content).filter(|_| !is_bare_command(&text)) {
                 if let Some(q) = self.quote(&room_id, &reply_id).await {
-                    text = format!("{q}\n{text}");
+                    text = with_quote(&q, &text);
                 }
             }
             if listen {
@@ -897,11 +956,21 @@ impl Matrix {
         Err(failed)
     }
 
-    async fn send_event(&self, room_id: &str, content: &Value) -> Result<String, ApiError> {
+    /// Posts one event. What must arrive (`surely`) is tried again after an error
+    /// that passes, under the same number: by that the server knows an event it
+    /// has taken already, when only its answer was lost.
+    async fn send_event(&self, room_id: &str, content: &Value, surely: bool) -> Result<String, ApiError> {
         let txn = uuid::Uuid::new_v4().simple().to_string();
         let path = format!("/rooms/{}/send/m.room.message/{txn}", urlencoding::encode(room_id));
-        let v = self.api(Method::PUT, &path, Some(content)).await?;
-        Ok(v["event_id"].as_str().unwrap_or("").to_string())
+        let mut pauses = [1, 3].into_iter().filter(|_| surely);
+        loop {
+            let e = match self.api(Method::PUT, &path, Some(content)).await {
+                Ok(v) => return Ok(v["event_id"].as_str().unwrap_or("").to_string()),
+                Err(e) => e,
+            };
+            let Some(pause) = pauses.next().filter(|_| !e.is_fatal()) else { return Err(e) };
+            tokio::time::sleep(e.retry_after.unwrap_or(Duration::from_secs(pause)).min(Duration::from_secs(60))).await;
+        }
     }
 
     async fn redact(&self, room_id: &str, event_id: &str) {
@@ -912,15 +981,17 @@ impl Matrix {
         }
     }
 
-    /// Upload a file and post it; `Err` is a note appended to the text.
-    async fn send_file(&self, room_id: &str, path: &Path, limit: u64, relates: Option<&Value>) -> Result<(), String> {
+    /// Upload a file and post it.
+    async fn send_file(&self, room_id: &str, path: &Path, limit: u64, relates: Option<&Value>) -> Result<(), SendError> {
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "attachment".into());
-        let failed = format!("[attachment: {name} - upload failed]");
-        let size = std::fs::metadata(path).map(|m| m.len()).map_err(|_| failed.clone())?;
-        if limit == 0 || size > limit {
-            return Err(format!("[attachment: {name} - too large]"));
+        let unread = |e: std::io::Error| SendError::fatal(format!("cannot be read: {e}"));
+        let size = std::fs::metadata(path).map(|m| m.len()).map_err(unread)?;
+        if limit == 0 {
+            return Err(SendError::fatal("the setting maxMediaBytes of this channel is 0: no files"));
+        } else if size > limit {
+            return Err(SendError::fatal(too_large(limit, "this Matrix server, or the setting maxMediaBytes,")));
         }
-        let data = tokio::fs::read(path).await.map_err(|_| failed.clone())?;
+        let data = tokio::fs::read(path).await.map_err(unread)?;
         let mime = util::mime_for(path);
         let url = format!("{}/_matrix/media/v3/upload?filename={}", self.cfg.homeserver, urlencoding::encode(&name));
         let resp = self
@@ -930,18 +1001,13 @@ impl Matrix {
             .bearer_auth(self.token())
             .header(reqwest::header::CONTENT_TYPE, mime)
             .body(data)
-            .timeout(Duration::from_secs(300))
+            .timeout(util::time_for(size).max(Duration::from_secs(300)))
             .send()
-            .await
-            .map_err(|e| {
-                eprintln!("matrix: upload of {name} failed: {e}");
-                failed.clone()
-            })?;
-        let ok = resp.status().is_success();
+            .await?;
+        let status = resp.status();
         let v: Value = resp.json().await.unwrap_or(Value::Null);
-        let Some(uri) = v["content_uri"].as_str().filter(|u| ok && u.starts_with("mxc://")) else {
-            eprintln!("matrix: upload of {name} failed: {v}");
-            return Err(failed);
+        let Some(uri) = v["content_uri"].as_str().filter(|u| status.is_success() && u.starts_with("mxc://")) else {
+            return Err(SendError::from_status(status.as_u16(), format!("upload: HTTP {} {}", status.as_u16(), v["error"].as_str().unwrap_or(""))));
         };
         let mut content = json!({
             "msgtype": msgtype_for_mime(mime),
@@ -954,10 +1020,8 @@ impl Matrix {
         if let Some(r) = relates {
             content["m.relates_to"] = r.clone();
         }
-        self.send_event(room_id, &content).await.map(|_| ()).map_err(|e| {
-            eprintln!("matrix: sending {name} failed: {e}");
-            failed
-        })
+        // (That has been tried several times by now: not uploaded once more for it.)
+        self.send_event(room_id, &content, true).await.map(|_| ()).map_err(|e| SendError::fatal(e.to_string()))
     }
 
     async fn set_typing(&self, room_id: &str, on: bool) {
@@ -983,7 +1047,7 @@ impl Channel for Matrix {
         loop {
             match self.login(false).await {
                 Ok(()) => break,
-                Err(e) if e.is_fatal() => return Err(format!("Matrix login failed: {e}")),
+                Err(e) if self.refused(&e) => return Err(format!("Matrix login failed: {e}")),
                 Err(e) => {
                     self.ctx.set_reconnecting(&e.to_string());
                     if !stop.sleep(e.retry_after.unwrap_or(util::backoff(attempt))).await {
@@ -996,8 +1060,11 @@ impl Channel for Matrix {
         self.fetch_display_name().await;
         let saved = Saved::load(&self.cfg);
         let mut since = Some(saved.next_batch).filter(|s| !s.is_empty());
-        // After a restart, skip what arrived while we were away (nanobot #3553).
+        // After a restart, skip what arrived while we were away (nanobot #3553), but
+        // not what was here already and had not gone on to PUNI.
         let mut skip_before = since.as_ref().map(|_| now_ms());
+        let mut earlier = saved.waiting;
+        earlier.retain(|(_, ev)| now_ms() - ev["origin_server_ts"].as_i64().unwrap_or(0) < WAITS_MS);
         let mut full_state = true;
         let mut relogged = false;
         attempt = 0;
@@ -1014,29 +1081,35 @@ impl Channel for Matrix {
                     }
                     attempt = 0;
                     relogged = false;
-                    self.handle_sync(&v, since.is_none(), skip_before).await;
+                    self.handle_sync(&v, since.is_none(), skip_before, &std::mem::take(&mut earlier), &stop).await;
                     if let Some(nb) = v["next_batch"].as_str().filter(|s| !s.is_empty()) {
                         if since.as_deref() != Some(nb) {
-                            Saved::update(&self.cfg, |s| s.next_batch = nb.to_string());
+                            let waiting = self.waiting.lock().unwrap();
+                            Saved::update(&self.cfg, |s| {
+                                s.next_batch = nb.to_string();
+                                s.waiting = waiting.clone();
+                            });
                         }
                         since = Some(nb.to_string());
                     }
                     full_state = false;
                     skip_before = None;
                 }
-                Err(e) if e.is_auth() && !self.cfg.password.is_empty() && !relogged => {
-                    relogged = true;
-                    if let Err(e) = self.login(true).await {
-                        if e.is_fatal() {
-                            return Err(format!("Matrix login failed: {e}"));
-                        }
+                Err(e) if e.is_auth() && !self.cfg.password.is_empty() && !relogged => match self.login(true).await {
+                    // (A token that is refused although it is new ends the channel.)
+                    Ok(()) => relogged = true,
+                    Err(e) if self.refused(&e) => return Err(format!("Matrix login failed: {e}")),
+                    // That passes. Until then there is no token: the next sync is
+                    // refused as well, and leads here again.
+                    Err(e) => {
+                        eprintln!("matrix: signing in again failed: {e}");
                         self.ctx.set_reconnecting(&e.to_string());
-                        if !stop.sleep(util::backoff(attempt)).await {
+                        if !stop.sleep(e.retry_after.unwrap_or(util::backoff(attempt))).await {
                             return Ok(());
                         }
                         attempt += 1;
                     }
-                }
+                },
                 Err(e) if e.is_auth() || e.errcode == "M_FORBIDDEN" => return Err(format!("Matrix rejected the access token: {e}")),
                 Err(e) => {
                     if stop.is_set() {
@@ -1056,27 +1129,23 @@ impl Channel for Matrix {
     async fn send(&self, msg: &Outbound) -> Result<(), SendError> {
         let room = &msg.target.chat_id;
         let relates = relates_to(&msg.target.meta, self.cfg.reply_to_message);
-        let mut failures = Vec::new();
+        let mut parts = util::Parts::new();
         if !msg.media.is_empty() {
             let limit = self.media_limit().await;
             for p in &msg.media {
-                if let Err(note) = self.send_file(room, p, limit, relates.as_ref()).await {
-                    failures.push(note);
-                }
+                while parts.file(p, self.send_file(room, p, limit, relates.as_ref()).await).await {}
             }
         }
-        let mut text = buttons_as_text(&msg.text, &msg.buttons);
-        if !failures.is_empty() {
-            text = if text.trim().is_empty() { failures.join("\n") } else { format!("{}\n{}", text.trim_end(), failures.join("\n")) };
-        }
+        let text = buttons_as_text(&msg.text, &msg.buttons);
         if text.trim().is_empty() {
-            return Ok(());
+            return parts.end();
         }
         for (i, chunk) in split_message(&text, CHUNK_CHARS, false).iter().enumerate() {
             let rel = if i == 0 || is_thread(relates.as_ref()) { relates.as_ref() } else { None };
-            self.send_event(room, &text_content(chunk, None, rel)).await.map_err(|e| e.to_send())?;
+            self.send_event(room, &text_content(chunk, None, rel), true).await.map_err(|e| parts.cut_off(e.to_send()))?;
+            parts.said(chunk);
         }
-        Ok(())
+        parts.end()
     }
 
     fn streaming(&self) -> bool {
@@ -1091,22 +1160,24 @@ impl Channel for Matrix {
         let key = stream_key(target, stream_id);
         let relates = relates_to(&target.meta, self.cfg.reply_to_message);
         let chunks = split_message(text, CHUNK_CHARS, false);
+        let mut parts = util::Parts::new();
         for (i, chunk) in chunks.iter().enumerate() {
             let shown = self.streams.lock().unwrap().get(&key).and_then(|s| s.get(i).cloned());
             match shown {
                 Some((_, old)) if &old == chunk => {}
                 Some((id, _)) => {
-                    self.send_event(&target.chat_id, &text_content(chunk, Some(&id), None)).await.map_err(|e| e.to_send())?;
+                    self.send_event(&target.chat_id, &text_content(chunk, Some(&id), None), done).await.map_err(|e| parts.cut_off(e.to_send()))?;
                     if let Some(s) = self.streams.lock().unwrap().get_mut(&key).and_then(|s| s.get_mut(i)) {
                         s.1 = chunk.clone();
                     }
                 }
                 None => {
                     let rel = if i == 0 || is_thread(relates.as_ref()) { relates.as_ref() } else { None };
-                    let id = self.send_event(&target.chat_id, &text_content(chunk, None, rel)).await.map_err(|e| e.to_send())?;
+                    let id = self.send_event(&target.chat_id, &text_content(chunk, None, rel), done).await.map_err(|e| parts.cut_off(e.to_send()))?;
                     self.streams.lock().unwrap().entry(key.clone()).or_default().push((id, chunk.clone()));
                 }
             }
+            parts.said(chunk);
         }
         if done {
             let extra: Vec<(String, String)> = self.streams.lock().unwrap().remove(&key).unwrap_or_default().into_iter().skip(chunks.len()).collect();
@@ -1211,6 +1282,12 @@ mod tests {
         assert_eq!(r["rel_type"], "m.thread");
         assert_eq!(r["event_id"], "$r");
         assert_eq!(r["m.in_reply_to"]["event_id"], "$e");
+    }
+
+    #[test]
+    fn what_passes_is_no_refusal() {
+        let fatal = |status| ApiError { status, errcode: String::new(), message: String::new(), retry_after: None }.is_fatal();
+        assert_eq!([0, 400, 403, 404, 408, 429, 500, 502].map(fatal), [false, true, true, true, false, false, false, false]);
     }
 
     #[test]

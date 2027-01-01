@@ -2878,7 +2878,7 @@
     "server": {
       "type": "streamableHttp",
       "auth": "oauth",
-      "url": "https://mcp.coros.com/mcp",
+      "url": "https://mcpus.coros.com/mcp",
       "tool_timeout": 60
     },
     "requires": "COROS account"

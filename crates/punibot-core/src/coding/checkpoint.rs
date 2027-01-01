@@ -25,6 +25,10 @@ pub struct Entry {
     pub existed: bool,
     /// File name of the saved content inside the checkpoint folder.
     pub blob: String,
+    /// Where it leads, when it is a link: `apply_patch` deletes those, too. (With
+    /// `existed` false there was no file at its end.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -70,14 +74,16 @@ fn sweep_in(base: &Path, chats: &[String], grace: std::time::Duration) {
 
 /// The files a tool call is about to change.
 pub fn paths_for(tool: &str, args: &Value, scope: &WorkspaceScope) -> Vec<PathBuf> {
+    // Through a link that leads nowhere the file at its end comes to be, and the link stays.
+    let written = |p: PathBuf| if p.is_symlink() && !p.exists() { crate::workspaces::canonical(&p) } else { p };
     let raw: Vec<String> = match tool {
         "write_file" | "edit_file" => args.get("path").or_else(|| args.get("file_path")).and_then(Value::as_str).map(|p| vec![p.to_string()]).unwrap_or_default(),
-        "apply_patch" => return crate::tools::patch::touched(args, scope),
+        "apply_patch" => return crate::tools::patch::touched(args, scope).into_iter().map(written).collect(),
         _ => Vec::new(),
     };
     let mut out: Vec<PathBuf> = Vec::new();
     for p in raw {
-        if let Ok(abs) = crate::workspaces::resolve_file(p.trim(), scope) {
+        if let Ok(abs) = crate::workspaces::resolve_file(p.trim(), scope).map(written) {
             if !out.contains(&abs) {
                 out.push(abs);
             }
@@ -94,7 +100,13 @@ fn turn_dir_in(base: &Path, turn_id: &str) -> Option<PathBuf> {
 /// yet is `C:\ws\a.txt` in a call, and `\\?\C:\ws\a.txt` once it is. Taken for two,
 /// a file would be put back as it was, and then again as the agent first wrote it.
 fn key(path: &Path) -> String {
-    let one = crate::workspaces::clean_win_path(&crate::workspaces::canonical(path));
+    // (A link is another one than the file it leads to, whether that is there or not.)
+    let folder = path.parent().filter(|_| path.is_symlink());
+    let real = match folder.zip(path.file_name()) {
+        Some((folder, name)) => crate::workspaces::canonical(folder).join(name),
+        None => crate::workspaces::canonical(path),
+    };
+    let one = crate::workspaces::clean_win_path(&real);
     if cfg!(windows) { one.to_lowercase() } else { one }
 }
 
@@ -158,7 +170,8 @@ pub fn save_in(base: &Path, turn_id: &str, prompt: &str, files: &[PathBuf]) -> s
             }
         };
         saved.push(name);
-        m.files.push(Entry { path: f.to_string_lossy().to_string(), existed, blob });
+        let link = fs::read_link(f).ok().map(|to| to.to_string_lossy().into_owned());
+        m.files.push(Entry { path: f.to_string_lossy().to_string(), existed, blob, link });
     }
     if m.files.is_empty() {
         let _ = fs::remove_dir(&dir);
@@ -204,28 +217,51 @@ pub fn list(session_key: &str) -> Vec<Checkpoint> {
     list_in(&root(session_key))
 }
 
-/// Puts one file back as the checkpoint in `dir` holds it.
+/// Puts one file back as the checkpoint in `dir` holds it. When that fails, what stood
+/// there stands there still.
 fn put_back(e: &Entry, dir: &Path) -> std::io::Result<()> {
     let target = PathBuf::from(&e.path);
-    let there = target.is_file();
-    if !e.existed {
-        return if there { text_file::remove(&target) } else { Ok(()) };
+    let is_link = target.is_symlink();
+    // A link that is still there needs nothing: the file it leads to has an entry of
+    // its own when it was changed.
+    if is_link && e.link.is_some() {
+        return Ok(());
     }
     let blob = dir.join(&e.blob);
-    if there {
-        let was = fs::read(blob)?;
-        // One that is as it was needs nothing, whoever holds it.
-        if text_file::read(&target).is_ok_and(|now| now == was) {
-            return Ok(());
-        }
-        // (A copy onto it would empty it first, and may fail then.)
-        return text_file::write(&target, &was);
-    }
-    if let Some(parent) = target.parent() {
+    let was = if e.existed { fs::read(&blob)? } else { Vec::new() };
+    if let Some(parent) = target.parent().filter(|_| e.existed) {
         let _ = fs::create_dir_all(parent);
     }
-    let _open = crate::rules::let_go(&target);
-    fs::copy(blob, &target).map(|_| ())
+    // A link where a file has come in its stead, or a file where a link has (that rewind
+    // is taken back; written through the link, the text would be in the file it leads to):
+    // made beside it, so that the one there goes only when the other can take its place.
+    let beside = target.with_file_name(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let made = match &e.link {
+        // (Where Windows makes no links, a file with the text comes in its place.)
+        #[cfg(windows)]
+        Some(to) => std::os::windows::fs::symlink_file(to, &beside).ok().map(Ok),
+        None if e.existed && (is_link || !target.is_file()) => Some(fs::copy(&blob, &beside).map(|_| ())),
+        _ => None,
+    };
+    if let Some(made) = made {
+        let _open = crate::rules::let_go(&target);
+        let done = made.and_then(|()| fs::rename(&beside, &target));
+        if done.is_err() {
+            let _ = fs::remove_file(&beside);
+        }
+        return done;
+    }
+    if !e.existed {
+        // (Also a link whose file has gone before it.)
+        let there = target.is_file() || is_link && !target.is_dir();
+        return if there { text_file::remove(&target) } else { Ok(()) };
+    }
+    // One that is as it was needs nothing, whoever holds it.
+    if text_file::read(&target).is_ok_and(|now| now == was) {
+        return Ok(());
+    }
+    // (A copy onto it would empty it first, and may fail then.)
+    text_file::write(&target, &was)
 }
 
 /// Ends a rewind that cannot be finished: the files it put back already are
@@ -235,7 +271,9 @@ fn put_back(e: &Entry, dir: &Path) -> std::io::Result<()> {
 fn stopped(base: &Path, id: &str, done: &[(Entry, PathBuf)], path: &str, why: &std::io::Error) -> String {
     let dir = turn_dir_in(base, id);
     let was = dir.as_deref().and_then(read_manifest).map(|m| m.files).unwrap_or_default();
-    let undone = done.iter().all(|(e, _)| was.iter().find(|w| w.path == e.path).zip(dir.as_deref()).is_some_and(|(w, d)| put_back(w, d).is_ok()));
+    // (Where Windows makes no links, the only trace of one that went is this checkpoint.)
+    let again = |w: &Entry, d: &Path| put_back(w, d).is_ok() && (w.link.is_none() || Path::new(&w.path).is_symlink());
+    let undone = done.iter().all(|(e, _)| was.iter().find(|w| w.path == e.path).zip(dir.as_deref()).is_some_and(|(w, d)| again(w, d)));
     if let Some(d) = dir.filter(|_| undone) {
         let _ = fs::remove_dir_all(d);
     }
@@ -383,7 +421,7 @@ mod tests {
         let dir = base.join("000000001-t1");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("1.bin"), "draft").unwrap();
-        let entry = |path: &Path, existed: bool, blob: &str| Entry { path: path.to_string_lossy().to_string(), existed, blob: blob.into() };
+        let entry = |path: &Path, existed: bool, blob: &str| Entry { path: path.to_string_lossy().to_string(), existed, blob: blob.into(), link: None };
         let files = vec![entry(&new, false, "0.bin"), entry(&fs::canonicalize(&new).unwrap(), true, "1.bin")];
         fs::write(dir.join("manifest.json"), serde_json::to_string(&Manifest { turn_id: "t1".into(), files, ..Default::default() }).unwrap()).unwrap();
         assert_eq!(rewind_in(&base, 0).unwrap().len(), 1);
@@ -472,6 +510,121 @@ mod tests {
         assert_eq!(fs::read_to_string(&js).unwrap(), "first");
         let _ = fs::remove_dir_all(root(&chat));
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    /// A link the agent has put a file of its own in the stead of: `/rewind` brings it
+    /// back, and that can be taken back, too. The file it leads to is no part of it.
+    #[test]
+    fn a_link_comes_back_where_a_file_stands_now() {
+        let tmp = std::env::temp_dir().join(format!("punibot-cplink-{}", uuid::Uuid::new_v4().simple()));
+        let (base, link, to) = (tmp.join("cp"), tmp.join("CLAUDE.md"), tmp.join("AGENTS.md"));
+        let dir = base.join("000000001-t1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("0.bin"), "rules").unwrap();
+        let entry = Entry { path: link.to_string_lossy().to_string(), existed: true, blob: "0.bin".into(), link: Some("AGENTS.md".into()) };
+        fs::write(dir.join("manifest.json"), serde_json::to_string(&Manifest { turn_id: "t1".into(), files: vec![entry], ..Default::default() }).unwrap()).unwrap();
+        fs::write(&to, "rules").unwrap();
+        fs::write(&link, "own").unwrap();
+        // (Links need Windows' developer mode or an administrator: else a file with the text.)
+        #[cfg(windows)]
+        let links = std::os::windows::fs::symlink_file("AGENTS.md", tmp.join("probe")).is_ok();
+        #[cfg(not(windows))]
+        let links = false;
+        for (text, is_link) in [("rules", links), ("own", false), ("rules", links)] {
+            // (Each rewind makes a checkpoint that is named after the millisecond.)
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert_eq!(rewind_in(&base, 0).unwrap().len(), 1);
+            let read = |p: &Path| fs::read_to_string(p).unwrap();
+            assert_eq!((read(&link).as_str(), link.is_symlink(), read(&to).as_str()), (text, is_link, "rules"));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A copy that cannot be read, or a file somebody holds, stops a rewind: the file in
+    /// the stead of a link, or the link in the stead of a file, stands there still.
+    #[cfg(windows)]
+    #[test]
+    fn a_rewind_that_stops_loses_neither_file_nor_link() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = std::env::temp_dir().join(format!("punibot-cpstop-{}", uuid::Uuid::new_v4().simple()));
+        let (base, a, link) = (tmp.join("cp"), tmp.join("a.txt"), tmp.join("CLAUDE.md"));
+        let checkpoint = |name: &str, link_to: Option<&str>| {
+            let dir = base.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("0.bin"), "a1").unwrap();
+            let entry = |path: &Path, blob: &str, link: Option<&str>| Entry { path: path.to_string_lossy().to_string(), existed: true, blob: blob.into(), link: link.map(str::to_string) };
+            let files = vec![entry(&a, "0.bin", None), entry(&link, "1.bin", link_to)];
+            fs::write(dir.join("manifest.json"), serde_json::to_string(&Manifest { files, ..Default::default() }).unwrap()).unwrap();
+            dir.join("1.bin")
+        };
+        let blob = checkpoint("000000001-t1", Some("AGENTS.md"));
+        for (path, text) in [(&a, "a2"), (&link, "own"), (&tmp.join("AGENTS.md"), "rules")] {
+            fs::write(path, text).unwrap();
+        }
+        let read = |p: &Path| fs::read_to_string(p).unwrap();
+        let stops = |text: &str, is_link: bool| {
+            let count = list_in(&base).len();
+            let why = rewind_in(&base, 0).unwrap_err();
+            assert!(why.contains("CLAUDE.md: ") && !why.contains("/rewind 1"), "{why}");
+            assert_eq!((read(&a).as_str(), read(&link).as_str(), link.is_symlink(), read(&tmp.join("AGENTS.md")).as_str()), ("a2", text, is_link, "rules"));
+            assert_eq!((list_in(&base).len(), fs::read_dir(&tmp).unwrap().count()), (count, 4), "nothing is left behind");
+        };
+        stops("own", false);
+        fs::write(&blob, "rules").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&link).unwrap();
+        stops("own", false);
+        drop(held);
+        rewind_in(&base, 0).unwrap();
+        assert_eq!((read(&a).as_str(), read(&link).as_str()), ("a1", "rules"));
+        // The other way round. (Links need Windows' developer mode or an administrator.)
+        if link.is_symlink() {
+            fs::write(&a, "a2").unwrap();
+            let blob = checkpoint("000000009-t2", None);
+            stops("rules", true);
+            fs::write(&blob, "own").unwrap();
+            rewind_in(&base, 0).unwrap();
+            assert_eq!((read(&link).as_str(), link.is_symlink(), read(&tmp.join("AGENTS.md")).as_str()), ("own", false, "rules"));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The agent deletes the file a link leads to, and writes it again through the link:
+    /// going back changes that file only. And a link that goes by a rewind comes back.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_that_leads_nowhere_stays() {
+        let tmp = std::env::temp_dir().join(format!("punibot-cpdead-{}", uuid::Uuid::new_v4().simple()));
+        let (base, ws) = (tmp.join("cp"), tmp.join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        let (link, to) = (ws.join("CLAUDE.md"), ws.join("AGENTS.md"));
+        if std::os::windows::fs::symlink_file("AGENTS.md", &link).is_err() {
+            return; // (See above.)
+        }
+        let scope = WorkspaceScope::new(&ws.to_string_lossy(), true);
+        fs::write(&to, "rules").unwrap();
+        let save = |turn: &str, tool: &str, args: Value| save_in(&base, turn, "x", &paths_for(tool, &args, &scope)).unwrap();
+        save("t1", "apply_patch", serde_json::json!({ "edits": [{ "path": "AGENTS.md", "action": "delete" }] }));
+        fs::remove_file(&to).unwrap();
+        save("t2", "write_file", serde_json::json!({ "path": "CLAUDE.md" }));
+        text_file::write(&link, b"new").unwrap();
+        // Before the second turn, that taken back, and before both.
+        for (index, want) in [(0, None), (0, Some("new")), (3, Some("rules"))] {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert_eq!(rewind_in(&base, index).unwrap().len(), 1);
+            assert_eq!((fs::read_to_string(&to).ok().as_deref(), link.is_symlink()), (want, true));
+        }
+        // A link has come where nothing was, and the file it leads to has gone since.
+        let base = tmp.join("cp2");
+        fs::remove_file(&link).unwrap();
+        save_in(&base, "t1", "x", std::slice::from_ref(&link)).unwrap();
+        std::os::windows::fs::symlink_file("AGENTS.md", &link).unwrap();
+        fs::remove_file(&to).unwrap();
+        for is_link in [false, true, false] {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            rewind_in(&base, 0).unwrap();
+            assert_eq!((link.is_symlink(), to.exists()), (is_link, false));
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

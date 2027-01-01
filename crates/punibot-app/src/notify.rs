@@ -35,13 +35,22 @@ pub fn notify(title: &str, body: &str) {
 
 /// Like [`notify`]; a click passes `chat_id` to the [`init`] handler.
 pub fn notify_chat(title: &str, body: &str, chat_id: Option<&str>) {
+    show(title, body, chat_id, true);
+}
+
+/// Like [`notify`], with Windows' sound or without it.
+pub fn notify_with(title: &str, body: &str, sound: bool) {
+    show(title, body, None, sound);
+}
+
+fn show(title: &str, body: &str, chat_id: Option<&str>, sound: bool) {
     if let Ok(mut last) = LAST_CHAT.lock() {
         *last = chat_id.map(String::from);
     }
     #[cfg(windows)]
-    win::show(title, body);
+    win::show(title, body, sound);
     #[cfg(not(windows))]
-    let _ = (title, body);
+    let _ = (title, body, sound);
 }
 
 fn clicked() {
@@ -107,8 +116,8 @@ mod win {
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
-        NIIF_LARGE_ICON, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONHIDE,
-        NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+        NIIF_LARGE_ICON, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FlashWindowEx, GetClassNameW,
@@ -152,7 +161,7 @@ mod win {
         }
     }
 
-    fn balloon(hwnd: HWND, id: u32, title: &str, body: &str) -> NOTIFYICONDATAW {
+    pub(super) fn balloon(hwnd: HWND, id: u32, title: &str, body: &str, sound: bool) -> NOTIFYICONDATAW {
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -164,6 +173,9 @@ mod win {
         let icon = app_icon();
         nid.hBalloonIcon = icon;
         nid.dwInfoFlags = NIIF_RESPECT_QUIET_TIME | if icon.is_null() { NIIF_INFO } else { NIIF_USER | NIIF_LARGE_ICON };
+        if !sound {
+            nid.dwInfoFlags |= NIIF_NOSOUND;
+        }
         nid
     }
 
@@ -221,11 +233,11 @@ mod win {
         }
     }
 
-    fn show_on_app_tray(title: &str, body: &str) -> bool {
+    fn show_on_app_tray(title: &str, body: &str, sound: bool) -> bool {
         let cached = TRAY.lock().ok().and_then(|g| *g);
         if let Some((hwnd, id)) = cached {
             let hwnd = hwnd as HWND;
-            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &balloon(hwnd, id, title, body)) } != 0 {
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &balloon(hwnd, id, title, body, sound)) } != 0 {
                 ensure_subclass(hwnd);
                 return true;
             }
@@ -233,7 +245,7 @@ mod win {
         for hwnd in own_windows().into_iter().filter(|&h| class_of(h) == TRAY_CLASS) {
             // tray-icon numbers its icons from a small process-wide counter.
             for id in 1..=32u32 {
-                if unsafe { Shell_NotifyIconW(NIM_MODIFY, &balloon(hwnd, id, title, body)) } != 0 {
+                if unsafe { Shell_NotifyIconW(NIM_MODIFY, &balloon(hwnd, id, title, body, sound)) } != 0 {
                     if let Ok(mut g) = TRAY.lock() {
                         *g = Some((hwnd as usize, id));
                     }
@@ -263,7 +275,7 @@ mod win {
 
     /// Fallback: a temporary icon of our own on its own thread, removed once the
     /// balloon is clicked, closed or timed out.
-    fn show_on_own_icon(title: String, body: String) {
+    fn show_on_own_icon(title: String, body: String, sound: bool) {
         let _ = std::thread::Builder::new().name("punibot-notify".into()).spawn(move || unsafe {
             let module = GetModuleHandleW(std::ptr::null());
             let class = wide(OWN_CLASS);
@@ -291,7 +303,7 @@ mod win {
             if hwnd.is_null() {
                 return;
             }
-            let mut nid = balloon(hwnd, 1, &title, &body);
+            let mut nid = balloon(hwnd, 1, &title, &body, sound);
             nid.uFlags |= NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = OWN_CALLBACK;
             nid.hIcon = app_icon();
@@ -311,9 +323,9 @@ mod win {
         });
     }
 
-    pub fn show(title: &str, body: &str) {
-        if !show_on_app_tray(title, body) {
-            show_on_own_icon(title.to_string(), body.to_string());
+    pub fn show(title: &str, body: &str, sound: bool) {
+        if !show_on_app_tray(title, body, sound) {
+            show_on_own_icon(title.to_string(), body.to_string(), sound);
         }
     }
 
@@ -364,6 +376,17 @@ mod tests {
         let cut = fit_utf16(&emoji, 64);
         assert!(String::from_utf16(&cut).is_ok());
         assert!(cut.len() < 64);
+    }
+
+    /// What the island sends is silent unless its owner chose a sound; PUNI's own always has one.
+    #[cfg(windows)]
+    #[test]
+    fn a_notification_is_silent_only_when_asked() {
+        use windows_sys::Win32::UI::Shell::NIIF_NOSOUND;
+        let flags = |sound| win::balloon(std::ptr::null_mut(), 1, "Việc đến hạn", "Gọi mẹ", sound).dwInfoFlags;
+        assert_eq!(flags(false) & NIIF_NOSOUND, NIIF_NOSOUND);
+        assert_eq!(flags(true) & NIIF_NOSOUND, 0);
+        assert_eq!(flags(true) | NIIF_NOSOUND, flags(false));
     }
 
     /// Manual check: `cargo test -p punibot --bin punibot show_notification -- --ignored --nocapture`.

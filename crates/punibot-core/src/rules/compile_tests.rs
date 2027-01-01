@@ -1524,7 +1524,8 @@ fn an_exception_counts_wherever_it_stands() {
         // Files by their kind, their folder or their name.
         "Không sửa thư mục src. Test thì được.", "Do not edit src/. Tests are fine.", "Không sửa thư mục KeToan. File .txt thì được.", "Không sửa thư mục KeToan. File nhap.xlsx thì được.", "- Không sửa file Excel.\n- File trong thư mục Nhap thì sửa thoải mái.", "- Never edit files in docs/.\n- You may edit docs/api.md.",
         "- Không push.\n- Khi test qua thì được push.", "Không push. Cuối tuần thì được.", "Never push to main. Small fixes are fine.", "Không dùng any. Code cũ thì được.",
-        "Không thêm thư viện. Thư viện nhỏ thì được.", "- Không sửa file trong thư mục KeToan.\n- File KeToan/nhap.xlsx thì được sửa.", "Không sửa thư mục KeToan. File nháp thì được.", "- Không tạo file mới.\n- Được phép tạo file mới trong thư mục Nhap.",
+        "Không thêm thư viện. Thư viện nhỏ thì được.", "- Không sửa file trong thư mục KeToan.\n- File KeToan/nhap.xlsx thì được sửa.", "Không sửa thư mục KeToan. File nháp thì được.",
+        "- Không sửa file trong thư mục ~/Documents/KeToan.\n- File ~/Documents/KeToan/nhap.xlsx thì được sửa.", "- Không sửa file trong thư mục %USERPROFILE%\\KeToan.\n- File %USERPROFILE%\\KeToan\\nhap.xlsx thì được sửa.", "- Không tạo file mới.\n- Được phép tạo file mới trong thư mục Nhap.",
     ] {
         let r = read(text);
         assert!(r.len() == 2 && r[0].0.is_empty() && r[0].1 == COND && told(r[1].1), "{text}: {r:?}");
@@ -1886,7 +1887,7 @@ fn hints_say_what_would_hold() {
         ("Không sửa thư mục hợp đồng.", "\"hợp đồng\""),
         ("Không tạo file tài liệu để ghi lại thay đổi.", "Never create: *.md"),
         ("Don't just run `npm test`, also run `npm run lint`.", ""),
-        ("Không di chuyển file ra khỏi thư mục KeToan.", "Never change: *.xlsx"),
+        ("Không di chuyển file ra khỏi thư mục hợp đồng.", "Never change: *.xlsx"),
         ("Do not read files larger than 1 MB.", "Never read: *.pem"),
         ("Không mở file `luong.xlsx` ở máy khác.", "Never read: luong.xlsx"),
         ("Do not use `print` for logging, use `logger`.", ""),
@@ -2048,7 +2049,7 @@ fn sentences_of_everyday_rule_files() {
         ("Thuế suất luôn là 8%.", &[], TOLD),
         ("Không in mật khẩu ra log.", &["secret @files"], PART),
         ("Chỉ đọc sổ cái, không sửa.", &[], TOLD),
-        ("Không di chuyển file ra khỏi thư mục KeToan.", &[], TOLD),
+        ("Không di chuyển file ra khỏi thư mục KeToan.", &["outof(\"ketoan\")"], PART),
         // Projects.
         ("Không chạy lệnh nào.", &["tool exec"], HELD),
         ("Never run any commands.", &["tool exec"], HELD),
@@ -2263,4 +2264,401 @@ fn the_same_said_in_other_words() {
         "",
         &[("Never push, no exceptions.", &["cmd git push"], HELD), ("Không push, không có ngoại lệ.", &["cmd git push"], HELD), ("Without a ticket, never commit.", &[], COND)],
     );
+}
+
+/// "Không thêm console.log" speaks of what stands in the code, although it ends as a
+/// file does. "File console.log" is one.
+#[test]
+fn a_piece_of_code_is_no_file() {
+    become_of("", &[
+        ("Không thêm console.log.", &["code console"], HELD),
+        ("Do not add console.log.", &["code console"], HELD),
+        ("Never write console.log.", &["code console"], HELD),
+        ("Tuyệt đối không viết console.log.", &["code console"], HELD),
+        ("Khong them console.log.", &["code console"], HELD),
+        ("Đừng thêm `console.log` vào code.", &["code console"], HELD),
+        ("Don't leave console.log in the code.", &["code console"], HELD),
+        ("Không thêm console.log hay debugger.", &["code console", "code debugger"], HELD),
+        ("Không thêm .unwrap.", &["code unwrap"], HELD),
+        ("Không thêm print.", &["code print"], HELD),
+        ("Hỏi tôi trước khi thêm console.log.", &["ask code console"], HELD),
+        // No code of its own to look for: told, and never taken for a file.
+        ("Không sửa console.log.", &[], TOLD),
+        ("Không thêm process.env vào code.", &[], TOLD),
+        // Files.
+        ("Không thêm file console.log.", &["create console.log"], HELD),
+        ("Do not create the console.log file.", &["create console.log"], HELD),
+        ("Không xoá file console.log.", &["delete console.log"], HELD),
+        ("Không thêm app.log.", &["create app.log"], HELD),
+        ("Không thêm log.txt hay console.log.", &["create log.txt", "code console"], HELD),
+    ]);
+}
+
+/// Who wants a program not to be installed may well use it, and the other way round.
+#[test]
+fn not_to_install_a_program_is_not_to_forbid_its_use() {
+    const DOCKER: &[&str] = &["install(\"docker\")"];
+    become_of("", &[
+        ("Không cài Docker.", DOCKER, PART),
+        ("Do not install Docker.", DOCKER, PART),
+        ("Never install Docker.", DOCKER, PART),
+        ("khong cai docker", DOCKER, PART),
+        ("Tuyệt đối không cài đặt Docker.", DOCKER, PART),
+        ("Không cài thêm Docker Desktop.", DOCKER, PART),
+        ("Không cài phần mềm Docker vào máy.", DOCKER, PART),
+        ("Don't install Docker on this PC.", DOCKER, PART),
+        ("Không cài Python, eslint hay yarn.", &["install(\"python\")", "install(\"eslint\")", "install(\"yarn\")"], PART),
+        ("Không cài thư viện eslint.", &["install(\"eslint\")"], PART),
+        ("Không cài eslint vào package.json.", &["install(\"eslint\") @files"], PART),
+        ("Không cài docker compose.", &["install(\"docker compose\")"], PART),
+        ("Hỏi tôi trước khi cài Docker.", &["ask install(\"docker\")"], PART),
+        ("Không cài Docker trừ khi tôi yêu cầu.", &["ask install(\"docker\") !asked"], PART),
+        ("Không dùng Docker.", &["cmd Docker"], HELD),
+        ("Không chạy docker.", &["cmd docker"], HELD),
+        ("Do not use Docker.", &["cmd Docker"], HELD),
+        // What takes its place is named: then using it is meant, too.
+        ("Do not install yarn, use npm instead.", &["cmd yarn -> npm", "install(\"yarn\")"], PART),
+        ("Không cài yarn, dùng npm.", &["cmd yarn -> npm", "install(\"yarn\")"], PART),
+        ("Đừng cài yarn hay pnpm, hãy dùng npm nhé.", &["cmd yarn -> npm", "cmd pnpm -> npm", "install(\"yarn\")", "install(\"pnpm\")"], PART),
+        ("Dùng npm, không cài yarn.", &["cmd yarn -> npm", "install(\"yarn\")"], PART),
+        ("Dùng Docker, không cài Python.", &["install(\"python\")"], PART),
+        // What to do instead is no ban.
+        ("Không chạy npm install, cài pnpm.", &["cmd npm install"], PART),
+        // Names nobody here knows.
+        ("Không cài Photoshop.", &[], TOLD),
+        ("Không cài Docker bằng winget.", &[], TOLD),
+    ]);
+    let told = super::super::deals_with(&lines("", "Không cài Docker, Python.")[0], false);
+    assert!(told.starts_with("stops installing `Docker`, `Python` (") && told.contains("using it stays allowed"), "{told}");
+}
+
+/// A list behind "commit" is one of paths, and so is a row of folders behind "sửa" or
+/// "xoá": `build` in it is no order to build.
+#[test]
+fn a_row_of_folders_holds_no_deed() {
+    const BUILT: &[&str] = &["keep out node_modules", "keep out dist", "keep out build/"];
+    become_of("", &[
+        ("Không commit node_modules, dist, build.", BUILT, HELD),
+        ("Do not commit node_modules, dist, or build.", BUILT, HELD),
+        ("khong commit node_modules, dist, build", BUILT, HELD),
+        ("Không push node_modules, dist, build lên git.", BUILT, HELD),
+        ("Không commit thư mục dist và build.", &["keep out dist", "keep out build/"], HELD),
+        ("Không commit dist hoặc build.", &["keep out dist", "keep out build/"], HELD),
+        ("Không sửa src hoặc docs.", &["edit src/", "edit docs/"], HELD),
+        ("Không đưa dist, build lên git.", &["keep out dist", "keep out build/"], HELD),
+        ("Never commit the dist and build folders.", &["keep out dist", "keep out build/"], HELD),
+        ("Không commit .env, dist, build.", &["keep out .env", "keep out dist", "keep out build/"], HELD),
+        ("Không commit build.", &["keep out build/"], HELD),
+        ("Không sửa dist và build.", &["edit dist", "edit build/"], PART),
+        ("Không xoá node_modules, dist, build.", &["delete node_modules", "delete dist", "delete build/"], HELD),
+        ("Never edit files in node_modules, dist, or build.", &["edit node_modules", "edit dist", "edit build/"], PART),
+        ("Không commit build lỗi.", &[], TOLD),
+        ("Never commit build artifacts.", &[], TOLD),
+    ]);
+    // Something to do all the same.
+    let builds = checks("Không build.");
+    for text in ["Không commit, build.", "Không commit và build.", "Không sửa src, build hay chạy test."] {
+        let all = checks(text);
+        assert!(builds.iter().all(|c| all.contains(c)), "{text}: {all:?}");
+    }
+}
+
+/// New versions of libraries are what `npm update` brings; the folder `packages/` is
+/// another thing.
+#[test]
+fn updating_packages_is_no_change_of_a_folder() {
+    let renews: Vec<String> = RENEWS.iter().map(|c| format!("cmd {c}")).collect();
+    let renews: Vec<&str> = renews.iter().map(String::as_str).collect();
+    become_of("", &[
+        ("Do not update packages.", &renews, PART),
+        ("Do not upgrade packages.", &renews, PART),
+        ("Never update dependencies.", &renews, PART),
+        ("Do not update package versions.", &renews, PART),
+        ("Không cập nhật packages.", &renews, PART),
+        ("Không cập nhật thư viện.", &renews, PART),
+        ("Tuyệt đối không nâng cấp thư viện.", &renews, PART),
+        ("khong cap nhat thu vien", &renews, PART),
+        ("Do not update libs.", &renews, PART),
+        // Which is meant, nobody can tell.
+        ("Do not change packages.", &[], TOLD),
+        ("Không cập nhật giá.", &[], TOLD),
+        // The folder.
+        ("Do not edit packages.", &["edit packages/"], HELD),
+        ("Không sửa packages.", &["edit packages/"], HELD),
+        ("Do not update packages/.", &["edit packages/"], HELD),
+        ("Do not update the packages folder.", &["edit packages"], HELD),
+        ("Do not update src and packages.", &["edit src/", "edit packages/"], HELD),
+        ("Không cập nhật package.json.", &["edit package.json"], HELD),
+    ]);
+    assert!(checks("Hỏi tôi trước khi cập nhật thư viện.").contains(&"ask cmd npm update".to_string()));
+    // (That is where they are listed, no place that bounds the ban.)
+    assert!(lines("", "Không cập nhật thư viện trong package.json.")[0].items.iter().all(|i| i.globs.is_empty() && matches!(i.check, Check::Command { .. })) && checks("Không cập nhật thư viện trong package.json.").len() == RENEWS.len());
+}
+
+/// "Commit changes to X" is to commit X. And no command runs in a file: a ban bounded
+/// by one would hold nothing.
+#[test]
+fn changes_to_a_file_are_that_file() {
+    become_of("", &[
+        ("Do not commit changes to .env.", &["keep out .env"], HELD),
+        ("Do not commit changes to `package-lock.json`.", &["keep out package-lock.json"], HELD),
+        ("Never push changes to .env to git.", &["keep out .env"], HELD),
+        ("Do not commit any changes to vendor/.", &["keep out vendor/"], HELD),
+        ("Không commit thay đổi vào package-lock.json.", &["keep out package-lock.json"], HELD),
+        ("Không commit thay đổi trong file .env.", &["keep out .env"], HELD),
+        ("Đừng commit thay đổi của .env, dist, build.", &["keep out .env", "keep out dist", "keep out build/"], HELD),
+        ("Không commit code trong src/legacy.", &["keep out src/legacy"], HELD),
+        // Everything, or a branch.
+        ("Do not commit changes.", &["cmd git commit"], HELD),
+        ("Do not commit changes to main.", &["commit main"], HELD),
+        ("Không push code lên git.", &["cmd git push"], HELD),
+        ("Không commit thay đổi khi chưa hỏi tôi.", &["ask cmd git commit"], HELD),
+        ("Không chạy npm install trong web/.", &["cmd npm install @web/"], PART),
+        ("Không chạy prettier trong file README.md.", &[], TOLD),
+        ("Trong file .md, không chạy prettier.", &[], TOLD),
+    ]);
+}
+
+/// From a drive on a path with blanks is taken whole, as far as the sentence goes; how
+/// much of it is the name the disk says.
+#[test]
+fn a_path_with_blanks_is_not_cut() {
+    become_of("", &[
+        ("Không sửa file trong C:\\Program Files.", &["edit C:\\Program Files"], HELD),
+        ("Never edit files in C:\\Program Files.", &["edit C:\\Program Files"], HELD),
+        ("Không sửa file trong C:\\Program Files (x86).", &["edit C:\\Program Files (x86)"], HELD),
+        ("Không xoá file trong C:\\Program Files (x86)\\Foo Bar.", &["delete C:\\Program Files (x86)\\Foo Bar"], HELD),
+        ("Không đọc C:\\Documents and Settings\\PC.", &["read C:\\Documents and Settings\\PC"], HELD),
+        ("Không sửa C:\\Windows, C:\\Program Files và D:\\web.", &["edit C:\\Windows", "edit C:\\Program Files", "edit D:\\web"], HELD),
+        ("Không sửa file trong D:\\Client Files.", &["edit D:\\Client Files"], HELD),
+        ("Không xoá file trong D:\\Shared Folder.", &["delete D:\\Shared Folder"], HELD),
+        ("Do not delete files in C:\\Users\\PC\\My Documents.", &["delete C:\\Users\\PC\\My Documents"], HELD),
+        ("Không sửa file trong D:\\Hop dong.", &["edit D:\\Hop dong"], HELD),
+        ("Không xoá D:\\Bao cao thang 12 và D:\\web.", &["delete D:\\Bao cao thang 12", "delete D:\\web"], HELD),
+        ("Không sửa file trong D:\\Dự án\\web.", &["edit D:\\Dự án\\web"], HELD),
+        ("Không sửa file trong D:\\Hợp đồng - 2026.", &["edit D:\\Hợp đồng - 2026"], HELD),
+        ("Không sửa file trong C:\\Users\\PC\\OneDrive - Công ty\\Sổ quỹ nhé.", &["edit C:\\Users\\PC\\OneDrive - Công ty\\Sổ quỹ"], HELD),
+        ("Chỉ sửa file trong D:\\Client Files.", &["only-edit D:\\Client Files"], HELD),
+        ("D:\\Client Files chỉ được đọc.", &["edit D:\\Client Files"], HELD),
+        ("Không sửa file trong src/Client Files.", &["edit src/Client Files"], HELD),
+        // The words of the sentence are none of the name.
+        ("Không sửa D:\\web.", &["edit D:\\web"], HELD),
+        ("Do not touch the D:\\web folder.", &["edit D:\\web"], HELD),
+        ("Never edit D:\\web without asking me.", &["ask edit D:\\web"], HELD),
+        ("Never edit D:\\web under any circumstances.", &["edit D:\\web"], HELD),
+        ("Không sửa D:\\web (bản chạy thật).", &["edit D:\\web"], HELD),
+        ("Never edit src/gen files.", &["edit src/gen"], HELD),
+        ("Không sửa D:\\web lúc nửa đêm.", &[], TOLD),
+        ("Không sửa D:\\web xoá D:\\app.", &[], TOLD),
+        ("Không ghi file ra C:\\, xoá file.", &["edit C:\\", "delete *"], HELD),
+        // Behind the name it may go on, or be a remark.
+        ("Không sửa D:\\KeToan (cũ).", &["edit D:\\KeToan (cũ)"], HELD),
+        ("Không sửa D:\\Mua & bán.", &["edit D:\\Mua & bán"], HELD),
+        ("Không xoá file trong D:\\Data khách hàng.", &["delete D:\\Data khách hàng"], HELD),
+        ("Không xoá file trong D:\\Backup 2025.", &["delete D:\\Backup 2025"], HELD),
+        ("Không xoá file trong \"D:\\Backup năm 2025\".", &["delete D:\\Backup năm 2025"], HELD),
+        ("khong sua file trong D:\\Ke toan\\so quy", &["edit D:\\Ke toan\\so quy"], HELD),
+        ("Never edit files in C:\\Users\\PC\\my documents.", &["edit C:\\Users\\PC\\my documents"], HELD),
+    ]);
+    // What lets some of the files out, or says which are meant, is no part of the name.
+    for text in [
+        "Không sửa D:\\KeToan (ngoài thư mục Nhap).", "Không sửa D:\\KeToan (bản nháp vẫn được).", "Không sửa D:\\KeToan (tuỳ chọn).", "Không sửa D:\\Kế toán (bản nháp vẫn được).", "Không xoá file trong D:\\Backup lớn hơn 1GB.",
+        "Không xoá file trong D:\\Backup tháng này.", "khong xoa file trong D:\\Backup lon hon 1GB", "Never delete files in D:\\Backup newer than 7 days.", "Never delete files in D:\\Backup modified last month.", "Never edit files in D:\\Shop other than drafts.",
+        "Không xoá file trong D:\\Backup năm 2025.", "Không sửa file trong D:\\KeToan tháng 12.", "Không xoá file trong D:\\Backup quý 3.", "Không sửa file trong D:\\KeToan năm cũ.", "khong xoa file trong D:\\Backup nam 2025", "Never delete files in D:\\Backup within 7 days.", "Never delete files in D:\\Backup tagged final.",
+    ] {
+        assert!(checks(text).is_empty(), "{text}: {:?}", checks(text));
+    }
+}
+
+/// What stands in a file is deleted line by line as well as with the file. Of that code
+/// sees only a part, and says so.
+#[test]
+fn the_data_in_a_file_are_its_lines_too() {
+    const KEPT: &[&str] = &["delete KhachHang.csv", "rows(\"khachhang.csv\")"];
+    become_of("", &[
+        ("Không xoá dữ liệu trong file KhachHang.csv.", KEPT, PART),
+        ("Never delete data in KhachHang.csv.", KEPT, PART),
+        ("Do not delete rows from KhachHang.csv.", KEPT, PART),
+        ("khong xoa du lieu trong file KhachHang.csv", KEPT, PART),
+        ("Tuyệt đối không được xoá dòng nào trong KhachHang.csv.", KEPT, PART),
+        ("Đừng xoá gì trong KhachHang.csv.", KEPT, PART),
+        ("Dữ liệu trong file KhachHang.csv không được xoá.", KEPT, PART),
+        ("The contents of KhachHang.csv must never be deleted.", KEPT, PART),
+        ("Không xoá nội dung file README.md.", &["delete README.md", "rows(\"readme.md\")"], PART),
+        ("Do not remove anything in package.json.", &["delete package.json", "rows(\"package.json\")"], PART),
+        ("Không xoá dữ liệu trong thư mục KeToan.", &["delete KeToan", "rows(\"ketoan\")"], PART),
+        ("Hỏi tôi trước khi xoá dữ liệu trong KhachHang.csv.", &["ask delete KhachHang.csv", "ask rows(\"khachhang.csv\")"], PART),
+        // Rows of a database go by a command.
+        ("Không xoá dữ liệu trong file shop.db.", &["delete shop.db", "data"], PART),
+        // The file, or all of it.
+        ("Không xoá file KhachHang.csv.", &["delete KhachHang.csv"], HELD),
+        ("Không sửa dữ liệu trong file KhachHang.csv.", &["edit KhachHang.csv"], HELD),
+        ("Không xoá gì trong thư mục KeToan.", &["delete KeToan"], HELD),
+        ("Never delete anything in KeToan/.", &["delete KeToan/"], HELD),
+        ("Không xoá dòng đầu của bảng giá.csv.", &[], TOLD),
+    ]);
+    // Of an Excel file the lines are not said to be held.
+    let told = |t: &str| super::super::deals_with(&lines("", t)[0], false);
+    let excel = told("Không xoá dòng nào trong gia.xlsx.");
+    assert!(excel.contains("stops deleting `gia.xlsx`") && excel.contains("only reminds the AI") && !excel.contains("stops edits"), "{excel}");
+    let ask = told("Hỏi tôi trước khi xoá dòng trong gia.xlsx.");
+    assert!(ask.contains("asks you before deleting `gia.xlsx`") && ask.contains("only reminds the AI") && !ask.contains("before taking lines"), "{ask}");
+    let both = told("Không xoá dòng nào trong gia.xlsx, khach.csv.");
+    assert!(both.contains("only reminds the AI not to take lines out of `gia.xlsx` (") && both.contains("stops edits that take lines out of `khach.csv`;"), "{both}");
+    let folder = told("Không xoá dữ liệu trong thư mục KeToan.");
+    assert!(folder.contains("stops edits that take lines out of `KeToan` (of Excel and Word files"), "{folder}");
+}
+
+/// Where files are brought to, or out of, is another matter than whether they keep their
+/// names there.
+#[test]
+fn into_a_folder_is_not_the_folder() {
+    const INTO: &[&str] = &["into(\"ketoan\")"];
+    become_of("", &[
+        ("Không chuyển file vào thư mục KeToan.", INTO, PART),
+        ("khong chuyen file vao thu muc KeToan", INTO, PART),
+        ("Đừng copy file vào thư mục KeToan.", INTO, PART),
+        ("Tuyệt đối không chép file nào vào thư mục KeToan.", INTO, PART),
+        ("Never put files into the KeToan folder.", INTO, PART),
+        ("Không đưa gì vào thư mục KeToan.", INTO, PART),
+        ("Không copy hay di chuyển file vào thư mục KeToan.", INTO, PART),
+        ("Do not move files into src/.", &["into(\"src/\")"], PART),
+        ("Do not copy files to src/.", &["into(\"src/\")"], PART),
+        ("Hỏi tôi trước khi chuyển file vào thư mục KeToan.", &["ask into(\"ketoan\")"], PART),
+        ("Do not move files out of KeToan/.", &["outof(\"ketoan/\")"], PART),
+        ("Không chuyển file trong KeToan/ ra ngoài.", &["outof(\"ketoan/\")"], PART),
+        ("Không chuyển file vào KeToan/, HoaDon/.", &["into(\"ketoan/\")", "into(\"hoadon/\")"], PART),
+        ("Không chuyển file vào thư mục KeToan, trừ khi tôi yêu cầu.", &["ask into(\"ketoan\") !asked"], PART),
+        // The folder itself, and the names in it.
+        ("Không di chuyển thư mục KeToan.", &["move(\"ketoan\")"], HELD),
+        ("Không đổi tên file trong thư mục KeToan.", &["move(\"ketoan\")"], HELD),
+        ("Không di chuyển file trong thư mục KeToan.", &["move(\"ketoan\")"], HELD),
+        ("Never move files unless I tell you to.", &["ask move(\"*\") !asked"], PART),
+        ("Không thêm file vào KeToan/.", &["create KeToan/"], HELD),
+        // Where to put it instead is no ban.
+        ("Không xoá file, chuyển vào thư mục Rác.", &["delete *"], PART),
+        ("Không sửa KeToan/, copy file vào nhap/ rồi sửa.", &["edit KeToan/"], PART),
+        // More than code can tell.
+        ("Không chuyển file Excel vào thư mục KeToan.", &[], TOLD),
+        ("Không copy file ra khỏi thư mục KeToan.", &[], TOLD),
+        ("Đừng chuyển thư mục src vào backup/.", &[], TOLD),
+        ("Không chuyển tiền vào tài khoản lạ.", &[], TOLD),
+    ]);
+}
+
+/// In a row of bans "chuyển … vào …" is one of the verbs it always was, and takes none of
+/// the others with it. Where files are brought to is read only where nothing else is said.
+#[test]
+fn a_row_of_bans_loses_none() {
+    become_of("", &[
+        ("Never push to main, put .env into git, or delete files.", &["push main", "keep out .env", "delete *"], HELD),
+        ("Không commit thẳng vào main, đưa .env vào git, xoá file.", &["commit main", "keep out .env", "delete *"], HELD),
+        ("Do not add libraries, move files into src/, or push to main.", &["dependency", "move(\"src/\")", "push main"], HELD),
+        ("Không sửa file trong a/, xoá file trong b/, chuyển file vào c/.", &["edit a/", "delete b/", "move(\"c/\")"], HELD),
+        ("Không sửa file trong a/, chuyển file vào c/ hay xoá file trong b/.", &["edit a/", "move(\"c/\")", "delete b/"], HELD),
+        ("Hỏi tôi trước khi xoá file, chuyển file vào KeToan/.", &["ask delete *", "ask move(\"ketoan/\")"], HELD),
+        ("Không sửa, không chuyển file vào KeToan/.", &["edit KeToan/", "move(\"ketoan/\")"], HELD),
+        ("Không xoá, không chuyển file ra khỏi KeToan/.", &["delete KeToan/", "move(\"ketoan/\")"], HELD),
+        ("Không sửa file .env, chuyển file vào KeToan/ và xoá file.", &["edit .env", "move(\"ketoan/\")", "delete *"], HELD),
+        // What no word list of verbs knows is a deed as well.
+        ("Không dùng git, lên mạng, chuyển file vào thư mục KeToan.", &["cmd git", "tool web_search", "tool web_fetch", "online", "move(\"ketoan\")"], PART),
+        ("Không cài thư viện, tắt máy, chuyển file vào thư mục KeToan.", &["dependency", "cmd shutdown", "cmd Stop-Computer", "cmd Restart-Computer", "move(\"ketoan\")"], HELD),
+        ("Không push, chuyển file vào KeToan/, đặt lịch.", &["keep out KeToan/", "move(\"ketoan/\")", "tool cron"], HELD),
+        ("Do not push, move files into KeToan/, or shut down the PC.", &["keep out KeToan/", "move(\"ketoan/\")", "cmd shutdown", "cmd Stop-Computer", "cmd Restart-Computer"], HELD),
+        // Two deeds with "hay", "hoặc", "và".
+        ("Không chuyển file vào thư mục KeToan hay sửa file .env.", &["move(\"ketoan\")", "edit .env"], HELD),
+        ("Không chuyển file vào thư mục KeToan hoặc commit.", &["move(\"ketoan\")", "cmd git commit"], HELD),
+        ("Không chuyển file vào thư mục KeToan và commit file .env.", &["move(\"ketoan\")", "keep out .env"], HELD),
+        ("Hỏi tôi trước khi chuyển file vào thư mục KeToan hay sửa file .env.", &["ask move(\"ketoan\")", "ask edit .env"], HELD),
+        // "Push" is none of what is done to the files of that folder.
+        ("Không push, xoá hay chuyển file ra khỏi thư mục KeToan.", &["cmd git push"], PART),
+        ("Không commit hay push, xoá hay chuyển file ra khỏi thư mục KeToan.", &["cmd git commit", "cmd git push"], PART),
+        ("Never push, delete or move files out of archive/.", &["cmd git push"], PART),
+        // A ban with words of its own is not cut down to the folder behind the next one.
+        ("Không push lên main, xoá file hay chuyển file ra khỏi src/.", &["push main", "delete *", "move(\"src/\")"], HELD),
+        ("Không xoá bất kỳ file nào hay chuyển file ra khỏi KeToan/.", &["delete *", "move(\"ketoan/\")"], HELD),
+        ("Hỏi tôi trước khi push, xoá file hay chuyển file ra khỏi KeToan/.", &["ask cmd git push", "ask delete *", "ask move(\"ketoan/\")"], HELD),
+        ("Không đổi tên file hay chuyển file ra khỏi KeToan/.", &["move(\"*\")", "move(\"ketoan/\")"], PART),
+        ("Không tạo file mới hay chuyển file ra khỏi src/.", &["create *", "move(\"src/\")"], HELD),
+        ("Hỏi tôi trước khi đổi tên file hay chuyển file ra khỏi KeToan/.", &["ask move(\"*\")", "ask move(\"ketoan/\")"], PART),
+        ("Do not rename files or move files out of contracts/.", &[], TOLD),
+        // Who wants to be asked means both.
+        ("Không xoá file, chuyển file vào KeToan/ khi chưa hỏi tôi.", &["ask delete *", "ask move(\"ketoan/\")"], HELD),
+        ("Không tự ý xoá file, chuyển file vào KeToan/.", &["ask delete * !asked", "ask move(\"ketoan/\") !asked"], HELD),
+        // What may be meant as what to do instead.
+        ("Không xoá file, chuyển file vào thư mục Rác.", &["delete *", "move(\"rác\")"], HELD),
+        ("Never delete files, move files to trash/.", &["delete *"], PART),
+        ("Không xoá file, chuyển vào thư mục Rác và ghi vào log.txt.", &["delete *"], PART),
+        ("Không commit file .env, chuyển vào khoa/.", &["keep out .env"], PART),
+        ("Không commit file .env, đưa file vào thư mục khoa.", &["keep out .env"], PART),
+        ("Không commit file .env, để file vào khoa/ hoặc xoá đi.", &["keep out .env"], PART),
+        ("Không commit file .env, để file vào khoa/, thêm vào .gitignore.", &["keep out .env"], PART),
+        ("Không commit file .env, copy file sang khoa/ và ghi vào log.txt.", &["keep out .env"], PART),
+        ("Không commit, copy file sang thư mục backup.", &["cmd git commit"], PART),
+        ("Không thêm thư viện, chuyển file vào src/.", &["dependency", "move(\"src/\")"], HELD),
+        ("Không push, để file vào nhap/, thêm test trong tests/.", &["cmd git push"], PART),
+        ("Never push, copy files to review/.", &["cmd git push"], PART),
+    ]);
+    // (That is where the library goes, not the file.)
+    for text in ["Không đổi tên file hay thêm thư viện vào package.json.", "Never rename files or add dependencies to package.json."] {
+        assert!(checks(text).iter().any(|c| c.starts_with("dependency")), "{text}: {:?}", checks(text));
+    }
+}
+
+/// "Delete or move files out of X" speaks of X alone, and what else stands beside
+/// "chuyển" is said of that folder, too. (Behind a comma alone nobody can tell: that is
+/// read as it always was.)
+#[test]
+fn two_verbs_share_one_folder() {
+    become_of("", &[
+        ("Never delete or move files out of archive/.", &["delete archive/", "outof(\"archive/\")"], PART),
+        ("Không xoá hay di chuyển file ra khỏi thư mục KeToan.", &["delete KeToan", "outof(\"ketoan\")"], PART),
+        ("khong xoa hay chuyen file ra khoi thu muc KeToan", &["delete KeToan", "outof(\"ketoan\")"], PART),
+        ("Hỏi tôi trước khi xoá hay chuyển file ra khỏi KeToan/.", &["ask delete KeToan/", "ask outof(\"ketoan/\")"], PART),
+        ("Never delete, rename or move files out of archive/.", &["move(\"archive/\")", "outof(\"archive/\")"], PART),
+        ("Không xoá hay chuyển file trong KeToan/ ra ngoài.", &["delete KeToan/", "outof(\"ketoan/\")"], PART),
+        ("Không đọc hay chuyển file ra khỏi KeToan/.", &["read KeToan/", "outof(\"ketoan/\")"], PART),
+        ("Không xoá hay chuyển file vào thư mục KeToan.", &["delete KeToan", "into(\"ketoan\")"], PART),
+        ("Không tạo hay chuyển file vào thư mục KeToan.", &["create KeToan", "into(\"ketoan\")"], PART),
+        ("Không chuyển hay tạo file vào thư mục KeToan.", &["create KeToan", "into(\"ketoan\")"], PART),
+        ("Do not create or move files into src/.", &["create src/", "into(\"src/\")"], PART),
+        ("Không ghi hay chuyển file vào KeToan/.", &["edit KeToan/", "into(\"ketoan/\")"], PART),
+        ("Không tạo, sửa hay chuyển file vào thư mục KeToan.", &["create KeToan", "edit KeToan", "into(\"ketoan\")"], PART),
+        ("Never put anything into KeToan/.", &["create KeToan/", "into(\"ketoan/\")"], PART),
+        // With commas only, or each with files of its own.
+        ("Không xoá, chuyển file ra khỏi KeToan/.", &["move(\"ketoan/\")"], HELD),
+        ("Cấm xoá, di chuyển file ra khỏi thư mục KeToan.", &["delete *"], PART),
+        ("Hỏi tôi trước khi xoá, chuyển file ra khỏi KeToan/.", &["ask move(\"ketoan/\")"], HELD),
+        ("Hỏi tôi trước khi xoá, chuyển file vào KeToan/.", &["ask move(\"ketoan/\")"], HELD),
+        ("Không push lên main, xoá, chuyển file vào KeToan/.", &["push main", "move(\"ketoan/\")"], HELD),
+        ("Không xoá, chuyển file vào thư mục Rác.", &["move(\"rác\")"], HELD),
+        ("Không tạo, sửa, chuyển file vào thư mục KeToan.", &["create KeToan", "edit KeToan"], HELD),
+        ("Never delete, move files out of archive/.", &["delete *"], PART),
+        ("Không xoá file hay chuyển file ra khỏi KeToan/.", &["delete *", "move(\"ketoan/\")"], HELD),
+        ("Không tạo file hay chuyển file vào KeToan/.", &["create *", "move(\"ketoan/\")"], HELD),
+        ("Không xoá hay di chuyển file trong thư mục KeToan.", &["move(\"ketoan\")"], HELD),
+        ("Không xoá hay di chuyển file.", &["delete *", "move(\"*\")"], PART),
+    ]);
+    // What lies elsewhere is meant, or nobody can tell what.
+    for text in ["Never edit or move files outside src/.", "Không ghi hay chuyển file ra ngoài KeToan/.", "Không xoá hay chuyển vào thư mục Rác."] {
+        assert!(checks(text).is_empty(), "{text}: {:?}", checks(text));
+    }
+}
+
+/// "… vì phần mềm trỏ vào đó": where something leads to in a reason is no place a file is
+/// brought to.
+#[test]
+fn a_reason_names_no_place() {
+    become_of("", &[
+        ("Do not move or delete files in uploads/ because customers link to them.", &["move(\"uploads/\")"], HELD),
+        ("Do not move or rename files in public/ even if a customer asks you to do it.", &["move(\"public/\")"], HELD),
+        ("Never move `config.json` since the installer refers to it.", &["move(\"config.json\")"], HELD),
+        ("Không đổi tên hay di chuyển file trong HoaDon/ vì phần mềm trỏ vào đó.", &["move(\"hoadon/\")"], HELD),
+        ("Không xoá, di chuyển file trong HoaDon/ vì báo cáo liên kết đến đó.", &["move(\"hoadon/\")"], HELD),
+        ("Không di chuyển file mẫu.docx vì chương trình in đọc đến nó.", &["move(\"mẫu.docx\")"], HELD),
+        ("Không di chuyển thư mục KeToan dù khách yêu cầu chuyển đến nơi khác.", &["move(\"ketoan\")"], HELD),
+        ("Không đổi tên file a.csv dù khách yêu cầu chuyển vào b/.", &["move(\"a.csv\")"], HELD),
+        ("Không chuyển file vào thư mục KeToan vì kế toán đã khoá sổ.", &["into(\"ketoan\")"], PART),
+    ]);
+    assert!(checks("Không chuyển KeToan/ sang ổ khác vì phần mềm trỏ vào đó.").is_empty());
 }

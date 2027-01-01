@@ -174,6 +174,16 @@ pub fn model_label(rt: &ResolvedModelRuntime) -> String {
     }
 }
 
+/// Whether the user hears again what a model goes without ([`say_what_is_left_out`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Begins {
+    /// It is the turn's first request.
+    Turn,
+    /// He has sent a file in the middle of the turn: if it is a picture, only that.
+    File,
+    Nothing,
+}
+
 /// What every attempt needs.
 struct Call<'a> {
     http: &'a reqwest::Client,
@@ -186,6 +196,9 @@ struct Call<'a> {
     tools: &'a [Value],
     /// Tools the turn holds back: a call that came as text may name them.
     held: &'a [Value],
+    /// `[wait]` or `[bye]` alone is a reply ([`call_for_turn`]).
+    signs: bool,
+    begins: Begins,
     chunk_tx: &'a mpsc::UnboundedSender<StreamChunk>,
 }
 
@@ -229,16 +242,18 @@ fn left_out(rt: &ResolvedModelRuntime, field: &str) -> String {
 }
 
 /// What was refused in another turn is said again at the start of a new one:
-/// "it only talks" looks like a fault otherwise.
+/// "it only talks" looks like a fault otherwise. That of a picture is said when it
+/// comes, in the middle of one as well. (The messages do not tell where a turn
+/// begins: the one before may have ended with the result of a tool.)
 fn say_what_is_left_out(call: &Call, rt: &ResolvedModelRuntime, messages: &[Value]) {
-    let Some(last) = messages.last().filter(|m| m["role"] == "user" && !rt.background) else { return };
-    let begins_turn = !messages.iter().rev().take_while(|m| m["role"] != "assistant").any(|m| m["role"] == "tool") && !just_read(std::slice::from_ref(last)).starts_with("[PUNI]");
-    if !begins_turn {
+    if call.begins == Begins::Nothing || rt.background {
         return;
     }
     let refused = model_limits::refused(rt);
-    let picture = last["content"].as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "image_url"));
-    for (field, sent) in [("tools", !call.tools.is_empty()), ("images", picture)] {
+    // What has come since the last reply: notes may stand behind the picture.
+    let new = messages.iter().rev().take_while(|m| m["role"] == "user");
+    let picture = new.filter_map(|m| m["content"].as_array()).flatten().any(|b| b["type"] == "image_url");
+    for (field, sent) in [("tools", call.begins == Begins::Turn && !call.tools.is_empty()), ("images", picture)] {
         if sent && refused.contains(field) {
             call.notice(left_out(rt, field));
         }
@@ -451,7 +466,7 @@ async fn call_one(call: &Call<'_>, rt: &mut ResolvedModelRuntime, messages: &[Va
     // Less output than was asked for at first, and why it is thought to help.
     let mut less: Option<(u32, Guess)> = None;
     let read = || has_read(call);
-    let by_interface = model_limits::surely_takes_tools(&rt.model);
+    let by_interface = model_limits::surely_takes_tools(&crate::bedrock::known_as(rt));
     loop {
         let (tx, rx) = mpsc::unbounded_channel::<StreamChunk>();
         let stuck = Arc::new(Notify::new());
@@ -518,7 +533,7 @@ async fn call_one(call: &Call<'_>, rt: &mut ResolvedModelRuntime, messages: &[Va
         // A relay asks several servers for the same model, and one of them is set
         // up without tools. Only when it goes on like that, and no other model
         // is there, the model has to do without them.
-        if err.kind == ErrorKind::BadRequest && err.refused_field() == Some("tools") && model_limits::surely_takes_tools(&rt.model) && (call.others || tool_refusals < TOOL_REFUSALS) {
+        if err.kind == ErrorKind::BadRequest && err.refused_field() == Some("tools") && model_limits::surely_takes_tools(&crate::bedrock::known_as(rt)) && (call.others || tool_refusals < TOOL_REFUSALS) {
             tool_refusals += 1;
             err.kind = ErrorKind::Server;
         }
@@ -818,8 +833,8 @@ async fn reply_worth_having(call: &Call<'_>, rt: &ResolvedModelRuntime, spent: &
             }
             break r;
         }
-        // (A mood alone is a face without words.)
-        if crate::mood::says_something(&r.content) {
+        // (A mood alone is a face without words, and a sign nobody asked for is none.)
+        if crate::mood::says_something(&r.content, call.signs) {
             break r;
         }
         if rt.may_be_silent && !limit && !r.cut {
@@ -866,8 +881,9 @@ async fn reply_worth_having(call: &Call<'_>, rt: &ResolvedModelRuntime, spent: &
             nudge = Some(if has_thought { ANSWER_AFTER_THINKING } else { ANSWER_NOW });
             thought = thinking_of(&rt, &r);
         }
-        // (Half a mood may stand there as well.)
-        if has_thought || (r.cut && !r.content.is_empty()) {
+        // (A tag may stand there as well, or half of one: the next words would go
+        // on behind it.)
+        if has_thought || !r.content.trim().is_empty() || (r.cut && !r.content.is_empty()) {
             call.reset();
         }
         call.notice(if r.cut { say!("The reply broke off before its first word — asking again", "Câu trả lời bị ngắt khi chưa có chữ nào — đang hỏi lại") } else { say!("The model returned an empty reply — asking again", "Model trả lời rỗng — đang hỏi lại") });
@@ -999,6 +1015,27 @@ pub async fn call_with_recovery(
     tools: &[Value],
     held: &[Value],
     chunk_tx: mpsc::UnboundedSender<StreamChunk>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<(LlmResponse, usize), ProviderError> {
+    call_for_turn(http, health, chain, retry_mode, system_prompt, messages, tools, held, false, Begins::Nothing, chunk_tx, cancel_rx).await
+}
+
+/// [`call_with_recovery`] for a turn. `signs`: the user has spoken, and `[wait]` or
+/// `[bye]` alone is a whole reply to that. Else it is an empty one, and the model
+/// is asked again as after any other. `begins`: see [`Begins`].
+#[allow(clippy::too_many_arguments)]
+pub async fn call_for_turn(
+    http: &reqwest::Client,
+    health: &ModelHealth,
+    chain: &[ResolvedModelRuntime],
+    retry_mode: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    held: &[Value],
+    signs: bool,
+    begins: Begins,
+    chunk_tx: mpsc::UnboundedSender<StreamChunk>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(LlmResponse, usize), ProviderError> {
     let mut last_err: Option<ProviderError> = None;
@@ -1014,7 +1051,7 @@ pub async fn call_with_recovery(
             let _ = chunk_tx.send(StreamChunk::Reset);
             let _ = chunk_tx.send(StreamChunk::Notice(say!("{} — switching to {}", "{} — chuyển sang {}", short_error(prev), model_label(rt))));
         }
-        let call = Call { http, persistent: retry_mode == "persistent", others: idx + 1 < n, system_prompt, messages, tools, held, chunk_tx: &chunk_tx };
+        let call = Call { http, persistent: retry_mode == "persistent", others: idx + 1 < n, system_prompt, messages, tools, held, signs, begins, chunk_tx: &chunk_tx };
         match call_model(&call, rt, &mut cancel_rx).await {
             Ok(mut resp) => {
                 health.record_success(rt);
@@ -1164,7 +1201,7 @@ mod tests {
         let held = rt.clone();
         let http = reqwest::Client::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let call = Call { http: &http, persistent: false, others: false, system_prompt: "", messages: &[], tools: &[], held: &[], chunk_tx: &tx };
+        let call = Call { http: &http, persistent: false, others: false, system_prompt: "", messages: &[], tools: &[], held: &[], signs: false, begins: Begins::Nothing, chunk_tx: &tx };
         let body = json!({"error": {"message": "Unsupported value: 'reasoning_effort' does not support 'xhigh' with this model. Supported values are: 'low', 'medium', and 'high'.", "type": "invalid_request_error", "param": "reasoning_effort", "code": "unsupported_value"}}).to_string();
         let err = ProviderError { body: body.clone(), ..ProviderError::new(ErrorKind::BadRequest, "Unsupported value") };
         let sent = Sent::of(&rt);
@@ -1749,7 +1786,7 @@ mod tests {
         let (tools, held) = ([tool("mcp_mail_check", json!({})), tool("list_dir", json!({"path": {}}))], [tool("mcp_mail_count", json!({}))]);
         let http = reqwest::Client::new();
         let (tx, _rx) = mpsc::unbounded_channel();
-        let call = Call { http: &http, persistent: false, others: false, system_prompt: "", messages: &[], tools: &tools, held: &held, chunk_tx: &tx };
+        let call = Call { http: &http, persistent: false, others: false, system_prompt: "", messages: &[], tools: &tools, held: &held, signs: false, begins: Begins::Nothing, chunk_tx: &tx };
         for (name, arguments, whole) in [("mcp_mail_check", "", true), ("mcp_mail_count", " ", true), ("list_dir", "", false), ("list_dir", "{}", true), ("list_dir", "{\"pa", false), ("nobody_knows", "", false)] {
             let c = crate::providers::ToolCall { id: "a".into(), name: name.into(), arguments: arguments.into(), extra: None };
             assert_eq!(calls_complete(&call, &LlmResponse { tool_calls: vec![c], ..Default::default() }), whole, "{name} {arguments}");
@@ -1785,6 +1822,23 @@ mod tests {
         let mut rt = runtime(&base, "m");
         rt.may_be_silent = true;
         assert!(run(&[rt]).await.is_ok() && log.lock().unwrap().len() == 1);
+    }
+
+    /// `[wait]` alone is a whole reply to somebody who speaks. For anybody else
+    /// nothing was said: the model is asked again, and its words do not stand
+    /// behind the sign.
+    #[tokio::test]
+    async fn a_sign_nobody_asked_for_is_no_reply() {
+        let script = |i: usize, _: &Value| says(if i == 0 { "[wait]" } else { "mình nghe đây" }, "stop");
+        let (base, log) = server(script).await;
+        let (r, shown, told) = watched(&[runtime(&base, "m")], &[]).await;
+        assert_eq!((r.unwrap().0.content.as_str(), shown.as_str(), told.len(), log.lock().unwrap().len()), ("mình nghe đây", "mình nghe đây", 1, 2));
+        let (base, log) = server(script).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_keep, cancel) = watch::channel(false);
+        let spoken = [json!({"role": "user", "content": "mình muốn"})];
+        let r = call_for_turn(&reqwest::Client::new(), &ModelHealth::default(), &[runtime(&base, "m")], "auto", "s", &spoken, &[], &[], true, Begins::Nothing, tx, cancel).await;
+        assert_eq!((r.unwrap().0.content.as_str(), log.lock().unwrap().len()), ("[wait]", 1));
     }
 
     #[tokio::test]
@@ -2202,13 +2256,54 @@ mod tests {
         // The next turn says so again.
         let (tx, mut rx) = mpsc::unbounded_channel();
         let http = reqwest::Client::new();
-        let call = Call { http: &http, persistent: false, others: false, system_prompt: "", messages: &[], tools: &[json!({})], held: &[], chunk_tx: &tx };
+        let mut call = Call { http: &http, persistent: false, others: false, system_prompt: "", messages: &[], tools: &[json!({})], held: &[], signs: false, begins: Begins::Turn, chunk_tx: &tx };
         say_what_is_left_out(&call, &rt, &[json!({"role": "user", "content": "hi"})]);
         assert!(matches!(rx.try_recv(), Ok(StreamChunk::Notice(_))));
-        for later in [json!({"role": "tool", "content": "r"}), json!({"role": "user", "content": "[PUNI] note"})] {
-            say_what_is_left_out(&call, &rt, &[json!({"role": "user", "content": "hi"}), later]);
+        // Once in a turn is enough, also when a file comes in the middle of it.
+        for begins in [Begins::Nothing, Begins::File] {
+            call.begins = begins;
+            for later in [json!({"role": "tool", "content": "r"}), json!({"role": "user", "content": "[PUNI] note"}), json!({"role": "user", "content": "còn cái này"})] {
+                say_what_is_left_out(&call, &rt, &[json!({"role": "user", "content": "hi"}), later]);
+            }
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    /// The turn before may have ended with a note it kept, not with words: that a
+    /// new picture is left out is said all the same.
+    #[tokio::test]
+    async fn a_picture_left_out_is_told_however_the_last_turn_ended() {
+        let (base, log) = server(|_, _| says("Mình không thấy ảnh.", "stop")).await;
+        let rt = runtime(&base, "no-pictures");
+        model_limits::learn_refused(&rt, "images");
+        let picture = json!({ "role": "user", "content": [{ "type": "text", "text": "xem ảnh này" }, { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }] });
+        let before = json!({ "role": "user", "content": "nhớ là tôi thích cà phê đen" });
+        let kept = json!({ "role": "assistant", "content": "Đã nhớ.", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "memory", "arguments": "{}" } }] });
+        let result = json!({ "role": "tool", "tool_call_id": "c1", "name": "memory", "content": "saved" });
+        let note = json!({ "role": "user", "content": "[PUNI] Plan mode is on." });
+        let words = json!({ "role": "user", "content": "chào" });
+        for (messages, begins, told) in [
+            (vec![before.clone(), kept.clone(), result.clone(), picture.clone()], Begins::Turn, 1),
+            (vec![before.clone(), json!({ "role": "assistant", "content": "Đã nhớ." }), picture.clone(), note.clone()], Begins::Turn, 1),
+            // One of an earlier turn is no news, and in the middle of a turn nothing begins.
+            (vec![picture.clone(), json!({ "role": "assistant", "content": "Mình không thấy ảnh." }), words.clone()], Begins::Turn, 0),
+            (vec![before.clone(), kept.clone(), result.clone(), picture.clone()], Begins::Nothing, 0),
+            // But for one that has come right then, behind an answer or a step; not
+            // for a file that is no picture.
+            (vec![before.clone(), json!({ "role": "assistant", "content": "Đã nhớ." }), picture.clone()], Begins::File, 1),
+            (vec![before.clone(), kept.clone(), result.clone(), picture.clone()], Begins::File, 1),
+            (vec![picture.clone(), json!({ "role": "assistant", "content": "Mình không thấy ảnh." }), words.clone()], Begins::File, 0),
+        ] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_keep, cancel) = watch::channel(false);
+            call_for_turn(&reqwest::Client::new(), &ModelHealth::default(), std::slice::from_ref(&rt), "auto", "s", &messages, &[], &[], false, begins, tx, cancel).await.unwrap();
+            let mut notices = 0;
+            while let Some(c) = rx.recv().await {
+                notices += matches!(c, StreamChunk::Notice(_)) as usize;
+            }
+            assert_eq!(notices, told, "{messages:?}");
+            assert!(!log.lock().unwrap().last().unwrap().to_string().contains("image_url"));
+        }
     }
 
     #[tokio::test]

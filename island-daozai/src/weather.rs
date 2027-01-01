@@ -98,6 +98,7 @@ impl Day {
     pub fn display_label(&self) -> &str {
         match self.label.as_str() {
             "今天" => crate::tr!("今天", "Today", "Hôm nay"),
+            "明天" => crate::tr!("明天", "Tomorrow", "Ngày mai"),
             "周一" => crate::tr!("周一", "Mon", "T2"),
             "周二" => crate::tr!("周二", "Tue", "T3"),
             "周三" => crate::tr!("周三", "Wed", "T4"),
@@ -213,10 +214,15 @@ impl Position {
         !self.label.trim().is_empty() && self.lat.is_finite() && self.lon.is_finite()
             && (-90.0..=90.0).contains(&self.lat) && (-180.0..=180.0).contains(&self.lon)
     }
+
+    /// The same spot, whatever it is called there. (The forecast is asked for with four digits.)
+    pub fn same_place(&self, other: &Self) -> bool {
+        (self.lat-other.lat).abs()<1e-4 && (self.lon-other.lon).abs()<1e-4
+    }
 }
 
 fn json(response: ureq::Response) -> Result<Value, String> {
-    serde_json::from_reader(response.into_reader().take(1024 * 1024)).map_err(|_| "响应格式无效".to_string())
+    serde_json::from_reader(response.into_reader().take(1024 * 1024)).map_err(|_| crate::tr!("响应格式无效", "its answer could not be read", "không đọc được dữ liệu trả về").to_string())
 }
 
 fn get(agent: &ureq::Agent, url: &url::Url, service: &str) -> Result<Value, String> {
@@ -229,9 +235,9 @@ fn get_with_proxy(agent: &ureq::Agent, url: &url::Url, service: &str, proxy: Opt
         Err((error,retryable))=>{
             if retryable {if let Some(proxy)=proxy {
                 return request(&http_agent_for(Some(proxy)),url,service,"proxy")
-                    .map_err(|(last,_)|format!("{service}：直连{error}；代理{last}"));
+                    .map_err(|(last,_)|crate::tr!("{service}：直连{error}；代理{last}", "{service}: {error} (through the proxy: {last})", "{service}: {error} (qua proxy: {last})";));
             }}
-            Err(format!("{service}：{error}"))
+            Err(crate::tr!("{service}：{error}", "{service}: {error}", "{service}: {error}";))
         }
     }
 }
@@ -241,16 +247,16 @@ fn request(agent: &ureq::Agent, url: &url::Url, service: &str, route: &str) -> R
     let mut detail="ok".to_string();
     let result=agent.get(url.as_str()).set("Accept", "application/json").set("User-Agent",concat!("Daozai/",env!("CARGO_PKG_VERSION"))).call()
         .map_err(|error| match error {
-            ureq::Error::Status(code, _) => {detail=format!("http_{code}");(format!("服务返回 {code}"),code>=500 || code==403 || code==408)},
+            ureq::Error::Status(code, _) => {detail=format!("http_{code}");(crate::tr!("服务返回 {code}", "the service answered with error {code}", "dịch vụ báo lỗi {code}";),code>=500 || code==403 || code==408)},
             ureq::Error::Transport(error) => {
                 let io_kind=std::error::Error::source(&error).and_then(|cause|cause.downcast_ref::<std::io::Error>()).map(|error|error.kind());
                 detail=format!("{:?}/{io_kind:?}",error.kind());
                 let message=match error.kind() {
-                    ureq::ErrorKind::Dns => "域名解析失败",
-                    ureq::ErrorKind::ProxyConnect => "代理连接失败",
-                    ureq::ErrorKind::ProxyUnauthorized => "代理认证失败",
-                    _ if io_kind==Some(std::io::ErrorKind::TimedOut) || io_kind==Some(std::io::ErrorKind::WouldBlock) => "请求超时",
-                    _ => "网络连接失败，请检查网络或代理",
+                    ureq::ErrorKind::Dns => crate::tr!("域名解析失败", "the server was not found, check your network", "không tìm thấy máy chủ, hãy kiểm tra mạng"),
+                    ureq::ErrorKind::ProxyConnect => crate::tr!("代理连接失败", "the proxy cannot be reached", "không kết nối được với proxy"),
+                    ureq::ErrorKind::ProxyUnauthorized => crate::tr!("代理认证失败", "the proxy refused the sign-in", "proxy từ chối đăng nhập"),
+                    _ if io_kind==Some(std::io::ErrorKind::TimedOut) || io_kind==Some(std::io::ErrorKind::WouldBlock) => crate::tr!("请求超时", "no answer in time", "quá lâu không có phản hồi"),
+                    _ => crate::tr!("网络连接失败，请检查网络或代理", "no connection, check your network or proxy", "không kết nối được, hãy kiểm tra mạng hoặc proxy"),
                 };
                 (message.to_string(),true)
             }
@@ -279,12 +285,28 @@ fn http_agent() -> ureq::Agent {http_agent_for(None)}
 
 /// 按网络出口定位；国内常见出口能拿到中文城市名。
 pub fn locate(agent: &ureq::Agent) -> Result<Position, String> {
-    locate_with_sources(agent,&[("https://ipwho.is/?lang=zh-CN",false),("https://free.freeipapi.com/api/v1/json",true)],network_proxy().as_deref())
+    locate_with_sources(agent,&location_sources(),network_proxy().as_deref())
+}
+
+/// The services that know where this network is, asked for names the reader can read:
+/// Chinese ones only in the Chinese interface. (ipwho.is has no Vietnamese ones.)
+fn location_sources() -> [(&'static str,bool);2] {
+    let first=if crate::locale::is_english() {"https://ipwho.is/?lang=en"} else {"https://ipwho.is/?lang=zh-CN"};
+    [(first,false),("https://free.freeipapi.com/api/v1/json",true)]
+}
+
+fn has_chinese(text: &str) -> bool { text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) }
+
+/// Earlier versions asked for Chinese names whatever the interface: a place the automatic
+/// search had found then is looked for anew. One the user has picked keeps its name until he
+/// adds it again (`State::rename_city`).
+fn found_in_chinese(snapshot: &Snapshot) -> bool {
+    snapshot.auto && crate::locale::is_english() && has_chinese(&snapshot.place)
 }
 
 fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,bool)], proxy: Option<&str>) -> Result<Position,String> {
     let mut retry=vec![true;sources.len()];
-    let mut last_error="自动定位暂不可用，请手动选择城市".to_string();
+    let mut last_error=crate::tr!("自动定位暂不可用，请手动选择城市", "Your location cannot be found right now. Choose a city.", "Hiện chưa tự định vị được, hãy chọn thành phố.").to_string();
     // 先尝试两个直连服务，再回退到已配置的代理，避免主服务故障时过早采用代理出口的位置。
     for through_proxy in [false,true] {
         if through_proxy && (proxy.is_none() || !retry.iter().any(|retry|*retry)) {break;}
@@ -292,13 +314,13 @@ fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,bool)], proxy: Opti
         let client=if through_proxy {configured=http_agent_for(proxy);&configured}else{agent};
         for (index,&(address,backup)) in sources.iter().enumerate() {
             if !retry[index] {continue;}
-            let url=url::Url::parse(address).map_err(|_|"定位服务地址无效")?;
+            let url=url::Url::parse(address).map_err(|_|crate::tr!("定位服务地址无效", "The address of the location service is not valid", "Địa chỉ của dịch vụ định vị không hợp lệ"))?;
             match request(client,&url,"自动定位",if through_proxy{"proxy"}else{"direct"}) {
                 Ok(value)=>{
                     retry[index]=false;
                     match parse_location(&value,backup) {Ok(position)=>return Ok(position),Err(error)=>last_error=error}
                 }
-                Err((error,retryable))=>{retry[index]=retryable;last_error=format!("自动定位：{error}");}
+                Err((error,retryable))=>{retry[index]=retryable;last_error=crate::tr!("自动定位：{error}", "Finding your location: {error}", "Tự định vị: {error}";);}
             }
         }
     }
@@ -306,16 +328,16 @@ fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,bool)], proxy: Opti
 }
 
 fn parse_location(value: &Value, backup: bool) -> Result<Position,String> {
-    if !backup && !value["success"].as_bool().unwrap_or(false) { return Err("自动定位失败，请在设置里填写城市".into()); }
-    let lat = value["latitude"].as_f64().ok_or("定位结果缺少坐标")?;
-    let lon = value["longitude"].as_f64().ok_or("定位结果缺少坐标")?;
+    if !backup && !value["success"].as_bool().unwrap_or(false) { return Err(crate::tr!("自动定位失败，请在设置里填写城市", "Your location was not found. Choose a city in the settings.", "Không tự định vị được, hãy chọn thành phố trong cài đặt.").into()); }
+    let lat = value["latitude"].as_f64().ok_or(crate::tr!("定位结果缺少坐标", "The location service gave no coordinates", "Dịch vụ định vị không trả về toạ độ"))?;
+    let lon = value["longitude"].as_f64().ok_or(crate::tr!("定位结果缺少坐标", "The location service gave no coordinates", "Dịch vụ định vị không trả về toạ độ"))?;
     let fields=if backup {["cityName","regionName","countryName"]}else{["city","region","country"]};
     let label = fields.iter().find_map(|key|value[*key].as_str().filter(|s| !s.trim().is_empty()));
-    if backup && label.is_none() {return Err("定位结果缺少地区".into());}
-    let label=label.unwrap_or("当地").trim().to_string();
+    if backup && label.is_none() {return Err(crate::tr!("定位结果缺少地区", "The location service gave no place name", "Dịch vụ định vị không trả về tên nơi").into());}
+    let label=label.unwrap_or(crate::tr!("当地", "Your area", "Nơi bạn ở")).trim().to_string();
     let region=value[fields[1]].as_str().unwrap_or_default().to_string();
     let position=Position { lat, lon, label, region };
-    if !position.valid() {return Err("定位结果坐标无效".into());}
+    if !position.valid() {return Err(crate::tr!("定位结果坐标无效", "The location service gave coordinates that are not valid", "Dịch vụ định vị trả về toạ độ không hợp lệ").into());}
     Ok(position)
 }
 
@@ -402,15 +424,23 @@ fn rank_cities(name: &str, mut found: Vec<(Position, u64)>) -> Vec<Position> {
     ranked
 }
 
+/// Names come in the language of the interface; where Open-Meteo has none in it, it gives
+/// the English or the local one. It also compares only with names of that language, so what
+/// is written in Chinese is asked for in Chinese everywhere, or nothing would be found.
+fn search_url(query: &str) -> Result<url::Url, String> {
+    let language=if has_chinese(query) {"zh"} else {crate::tr!("zh", "en", "vi")};
+    let mut url=url::Url::parse("https://geocoding-api.open-meteo.com/v1/search").map_err(|_|crate::tr!("定位服务地址无效", "The address of the location service is not valid", "Địa chỉ của dịch vụ định vị không hợp lệ"))?;
+    url.query_pairs_mut().append_pair("name",query).append_pair("count","10").append_pair("language",language).append_pair("format","json");
+    Ok(url)
+}
+
 /// 搜索多个同名地点，保留行政区供用户确认。
 pub fn search_cities(agent: &ureq::Agent, name: &str) -> Result<Vec<Position>, String> {
     let name=name.trim();
     let mut found=Vec::new();
     let mut error=None;
     for query in city_queries(name) {
-        let mut url=url::Url::parse("https://geocoding-api.open-meteo.com/v1/search").map_err(|_|"定位服务地址无效")?;
-        url.query_pairs_mut().append_pair("name",&query).append_pair("count","10").append_pair("language","zh").append_pair("format","json");
-        match get(agent,&url,"城市搜索") {
+        match get(agent,&search_url(&query)?,crate::tr!("城市搜索", "City search", "Tìm thành phố")) {
             Ok(value)=>found.extend(city_candidates(&value)),
             Err(message)=>error=Some(message),
         }
@@ -421,9 +451,9 @@ pub fn search_cities(agent: &ureq::Agent, name: &str) -> Result<Vec<Position>, S
 
 fn unique_city(mut candidates: Vec<Position>, name: &str) -> Result<Position, String> {
     match candidates.len() {
-        0=>Err(format!("没找到「{name}」，请试试完整市名或英文名")),
+        0=>Err(crate::tr!("没找到「{name}」，请试试完整市名或英文名", "“{name}” was not found. Try its full name or the English one.", "Không tìm thấy “{name}”. Hãy thử tên đầy đủ hoặc tên tiếng Anh.";)),
         1=>Ok(candidates.remove(0)),
-        _=>Err(format!("「{name}」有多个同名地点，请在设置的下拉列表中选择具体地区")),
+        _=>Err(crate::tr!("「{name}」有多个同名地点，请在设置的下拉列表中选择具体地区", "There are several places called “{name}”. Choose one from the list in the settings.", "Có nhiều nơi tên “{name}”. Hãy chọn đúng nơi từ danh sách trong cài đặt.";)),
     }
 }
 
@@ -446,7 +476,7 @@ fn fetch_at(agent: &ureq::Agent, city: &str, selected: Option<&Position>) -> Res
 
 /// 已知坐标时只请求一次预报接口。
 fn fetch_forecast(agent: &ureq::Agent, position: Position) -> Result<Snapshot, String> {
-    let mut url = url::Url::parse("https://api.open-meteo.com/v1/forecast").map_err(|_| "天气服务地址无效")?;
+    let mut url = url::Url::parse("https://api.open-meteo.com/v1/forecast").map_err(|_| crate::tr!("天气服务地址无效", "The address of the weather service is not valid", "Địa chỉ của dịch vụ thời tiết không hợp lệ"))?;
     {
         let mut query = url.query_pairs_mut();
         query.append_pair("latitude", &format!("{:.4}", position.lat));
@@ -458,7 +488,7 @@ fn fetch_forecast(agent: &ureq::Agent, position: Position) -> Result<Snapshot, S
         query.append_pair("timezone", "auto");
         query.append_pair("forecast_days", &FORECAST_DAYS.to_string());
     }
-    let mut snapshot=parse(&position.label, &get(agent, &url, "天气预报")?)?;
+    let mut snapshot=parse(&position.label, &get(agent, &url, crate::tr!("天气预报", "Weather", "Thời tiết"))?)?;
     snapshot.position=Some(position);
     Ok(snapshot)
 }
@@ -498,7 +528,7 @@ fn parse_hourly(value: &Value) -> Vec<Hour> {
 
 pub fn parse(place: &str, value: &Value) -> Result<Snapshot, String> {
     let current = &value["current"];
-    let temp = current["temperature_2m"].as_f64().ok_or("天气数据缺少温度")? as f32;
+    let temp = current["temperature_2m"].as_f64().ok_or(crate::tr!("天气数据缺少温度", "The weather data has no temperature", "Dữ liệu thời tiết không có nhiệt độ"))? as f32;
     let daily = &value["daily"];
     let dates: Vec<&Value> = daily["time"].as_array().map(|items| items.iter().collect()).unwrap_or_default();
     let codes = daily["weather_code"].as_array();
@@ -518,7 +548,7 @@ pub fn parse(place: &str, value: &Value) -> Result<Snapshot, String> {
             rain: rains.and_then(|items| items.get(index)).and_then(Value::as_u64).unwrap_or(0) as u32,
         });
     }
-    if days.is_empty() { return Err("天气数据不完整".into()); }
+    if days.is_empty() { return Err(crate::tr!("天气数据不完整", "The weather data is incomplete", "Dữ liệu thời tiết không đầy đủ").into()); }
     // timezone=auto 时 daily.sunrise/sunset 就是当地时间，直接截 HH:MM。
     let hhmm = |list: Option<&Vec<Value>>| list.and_then(|items| items.get(0)).and_then(Value::as_str)
         .and_then(|s| s.get(11..16)).map(str::to_string);
@@ -582,7 +612,7 @@ impl CitySearch {
                     self.rx=None;
                     if query==self.query {self.requested=Some(query);match result {Ok(results)=>{self.results=results;self.error=None;},Err(error)=>self.error=Some(error)}}
                 }
-                Err(TryRecvError::Disconnected)=>{self.rx=None;if self.requested.as_deref()==Some(self.query.as_str()){self.error=Some("城市搜索没有响应，请重试".into());}}
+                Err(TryRecvError::Disconnected)=>{self.rx=None;if self.requested.as_deref()==Some(self.query.as_str()){self.error=Some(crate::tr!("城市搜索没有响应，请重试", "The city search did not answer. Try again.", "Không tìm được thành phố vì dịch vụ không phản hồi, hãy thử lại.").into());}}
                 Err(TryRecvError::Empty)=>{}
             }
         }
@@ -642,6 +672,7 @@ impl State {
             std::fs::read(dir.join("weather.json")).ok().and_then(|raw|serde_json::from_slice::<Snapshot>(&raw).ok())
                 .map(|mut snapshot|{snapshot.auto=snapshot.auto||city.trim().is_empty();vec![snapshot]}).unwrap_or_default()
         });
+        state.cached.retain(|snapshot|!found_in_chinese(snapshot));
         state.cached.truncate(CACHE_LIMIT);
         state.snapshot=state.cached_for(city,state.active_position.as_ref()).cloned();
         // 快照保留用于展示；其中没有定位时刻和代理信息，启动后重新确认网络出口。
@@ -674,6 +705,14 @@ impl State {
     /// 删除城市时一并清掉它的缓存。
     pub fn forget_city(&mut self, position: &Position) {
         self.cached.retain(|s|s.auto || s.position.as_ref()!=Some(position));
+        self.persist();
+    }
+
+    /// A saved city has got another name: what is known of its weather goes along.
+    pub fn rename_city(&mut self, old: &Position, new: &Position) {
+        for snapshot in self.cached.iter_mut().filter(|s|!s.auto && s.position.as_ref()==Some(old)) {
+            snapshot.place=new.label.clone();snapshot.position=Some(new.clone());
+        }
         self.persist();
     }
 
@@ -797,7 +836,7 @@ impl State {
             Err(TryRecvError::Disconnected) => {
                 self.rx = None;
                 self.loading = false;
-                if enabled && !self.city_changed(city) {self.error=Some("天气服务没有响应".into());self.failures=self.failures.saturating_add(1);}
+                if enabled && !self.city_changed(city) {self.error=Some(crate::tr!("天气服务没有响应", "The weather service did not answer", "Dịch vụ thời tiết không phản hồi").into());self.failures=self.failures.saturating_add(1);}
                 true
             }
         }
@@ -1208,6 +1247,115 @@ mod tests {
         assert_eq!(s.days[3].rain, 25);
         assert_eq!(s.sunrise.as_deref(), Some("06:52"), "应截取日出时间的 HH:MM");
         assert_eq!(s.sunset.as_deref(), Some("17:21"));
+    }
+
+    #[test]
+    fn the_days_of_the_forecast_are_named_in_the_language_of_the_interface() {
+        use crate::locale::{set,Language};
+        let days=parse("Hà Nội",&sample()).unwrap().days;
+        for (language,names) in [
+            (Language::Vietnamese,["Hôm nay","Ngày mai","T4","T5"]),
+            (Language::English,["Today","Tomorrow","Wed","Thu"]),
+            (Language::Chinese,["今天","明天","周三","周四"]),
+        ] {
+            set(language);
+            assert_eq!(days.iter().map(Day::display_label).collect::<Vec<_>>(),names);
+        }
+    }
+
+    #[test]
+    fn places_are_asked_for_in_the_language_of_the_interface() {
+        use crate::locale::{set,Language};
+        let auto=|place:&str|Snapshot{place:place.into(),auto:true,..Default::default()};
+        let nowhere=json!({"success":true,"latitude":10.82,"longitude":106.63});
+        for (language,search,network,unnamed) in [
+            (Language::Vietnamese,"vi","https://ipwho.is/?lang=en","Nơi bạn ở"),
+            (Language::English,"en","https://ipwho.is/?lang=en","Your area"),
+            (Language::Chinese,"zh","https://ipwho.is/?lang=zh-CN","当地"),
+        ] {
+            set(language);
+            let url=search_url("Đà Nẵng").unwrap();
+            let asked:Vec<_>=url.query_pairs().filter(|(key,_)|key=="name"||key=="language").map(|(_,value)|value.into_owned()).collect();
+            assert_eq!(asked,["Đà Nẵng",search]);
+            // A Chinese name is known only in Chinese, whatever the interface; also one that an
+            // old setting holds without its place.
+            for name in ["上海","河內市","Hà Nội 河内"] {
+                assert!(search_url(name).unwrap().query_pairs().any(|(key,value)|key=="language"&&value=="zh"),"{name}");
+            }
+            assert_eq!(location_sources()[0],(network,false));
+            assert_eq!(parse_location(&nowhere,false).unwrap().label,unnamed);
+            // What an earlier version had found is found anew, what the user picked stays.
+            assert_eq!(found_in_chinese(&auto("胡志明")),language!=Language::Chinese);
+            assert!(!found_in_chinese(&auto("Thành phố Hồ Chí Minh")));
+            assert!(!found_in_chinese(&Snapshot{auto:false,..auto("河內市")}));
+        }
+    }
+
+    /// They are shown as they are made, on the page and in the settings.
+    #[test]
+    fn errors_are_told_in_the_language_of_the_interface() {
+        use crate::locale::{set,Language};
+        let agent=http_agent_for(None);
+        let place=Position{lat:21.0,lon:105.8,label:"Hà Nội".into(),region:String::new()};
+        for (language,both_failed) in [
+            (Language::Vietnamese,"Thời tiết: dịch vụ báo lỗi 503 (qua proxy: dịch vụ báo lỗi 503)"),
+            (Language::English,"Weather: the service answered with error 503 (through the proxy: the service answered with error 503)"),
+            (Language::Chinese,"天气预报：直连服务返回 503；代理服务返回 503"),
+        ] {
+            set(language);
+            let service=crate::tr!("天气预报", "Weather", "Thời tiết");
+            let ((url,direct),(proxy,fallback))=(local_weather_server(503,"{}"),local_weather_server(503,"{}"));
+            assert_eq!(get_with_proxy(&agent,&url,service,Some(proxy.as_str())).unwrap_err(),both_failed);
+            assert!(direct()&&fallback());
+
+            let (url,garbled)=local_weather_server(200,"<html>");
+            let mut errors=vec![get_with_proxy(&agent,&url,service,None).unwrap_err()];
+            assert!(garbled());
+            for (status,body) in [(503,"{}"),(200,r#"{"success":false}"#)] {
+                let (url,server)=local_weather_server(status,body);
+                errors.push(locate_with_sources(&agent,&[(url.as_str(),false)],None).unwrap_err());
+                assert!(server());
+            }
+            errors.push(locate_with_sources(&agent,&[],None).unwrap_err());
+            for found in [json!({}),json!({"latitude":21.0,"longitude":105.8}),json!({"latitude":999,"longitude":105.8,"cityName":"Hà Nội"})] {
+                errors.push(parse_location(&found,true).unwrap_err());
+            }
+            for candidates in [vec![],vec![place.clone(),place.clone()]] {
+                errors.push(unique_city(candidates,"Hà Nội").unwrap_err());
+            }
+            for weather in [json!({}),json!({"current":{"temperature_2m":3.0}})] {
+                errors.push(parse("Hà Nội",&weather).unwrap_err());
+            }
+            // What was to fetch it is gone.
+            let (tx,rx)=mpsc::channel();drop(tx);
+            let mut search=CitySearch{query:"Huế".into(),requested:Some("Huế".into()),rx:Some(rx),..Default::default()};
+            search.update("Huế",1.0);
+            errors.extend(search.error);
+            let (tx,rx)=mpsc::channel();drop(tx);
+            let mut state=State{last_city:Some("Huế".into()),loading:true,rx:Some((rx,false)),..Default::default()};
+            assert!(state.poll("Huế",true));
+            errors.extend(state.error);
+            assert_eq!(errors.len(),13);
+            for error in errors {
+                assert_eq!(has_chinese(&error),language==Language::Chinese,"{error}");
+                assert!(language==Language::Chinese||!error.contains(['：','，','；','「']),"{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_renamed_city_keeps_its_weather() {
+        let at=|label:&str,lat:f64|Position{lat,lon:105.84117,label:label.into(),region:String::new()};
+        let (old,new,far)=(at("河內市",21.0245),at("Hà Nội",21.02451),at("Hà Nội",20.3));
+        assert!(old.same_place(&new)&&!new.same_place(&far));
+        let known=|position:&Position,auto|Snapshot{place:position.label.clone(),position:Some(position.clone()),auto,temp:21.0,at:1000,..Default::default()};
+        let mut state=State{cached:vec![known(&old,true),known(&far,false),known(&old,false)],last_city:Some(old.label.clone()),last_position:Some(old.clone()),..Default::default()};
+        state.rename_city(&old,&new);
+        state.switch(&new.label,Some(new.clone()),1000+INTERVAL-1);
+        assert_eq!(state.snapshot,Some(known(&new,false)));
+        assert!(!state.city_changed(&new.label),"nothing is asked for while it is fresh");
+        assert_eq!(state.cached[..2],[known(&old,true),known(&far,false)]);
+        assert!(state.cached_for(&old.label,Some(&old)).is_none());
     }
 
     #[test]

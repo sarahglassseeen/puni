@@ -1,6 +1,6 @@
 //! What the channel remembers of the mailbox it reads, in
-//! `<data>/email/mailbox.json`: how far it has been read, and which strangers
-//! got the pairing text.
+//! `<data>/email/mailbox.json`: how far it has been read, what is still to be done
+//! with mails that were dealt with, and which strangers got the pairing text.
 //!
 //! The mailbox is often the owner's normal one. What lay in it when the channel
 //! was switched on is his alone, so reading begins at the UID the next mail was
@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 const STRANGERS_PER_HOUR: usize = 5;
 /// So many mails are kept for a second look, the latest ones.
 const AGAIN_MAX: usize = 100;
+/// So many can wait for their turn: none of them is ever pushed out.
+const WAITING_MAX: usize = 50;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,6 +33,17 @@ pub struct Book {
     uidnext: u32,
     /// Below that one, but to be looked at again.
     again: BTreeSet<u32>,
+    /// Those that wait for their turn: their sender is to have his answer to another
+    /// mail first. They are PUNI's to answer, also when the owner has read them.
+    waiting: BTreeSet<u32>,
+    /// How often the download of one of these has failed.
+    failures: BTreeMap<u32, u8>,
+    /// Dealt with, but still to be marked as read.
+    unmarked: BTreeSet<u32>,
+    /// Dealt with, but still to be moved or deleted.
+    leaving: BTreeSet<u32>,
+    /// Those of them that were skipped: PUNI never got them to read.
+    skipped: BTreeSet<u32>,
     /// Strangers who got the pairing text, and when (unix seconds).
     told: BTreeMap<String, i64>,
     /// When strangers were written to lately, also where that failed.
@@ -63,6 +76,10 @@ impl Book {
             book = Book { mailbox: mailbox.to_string(), told: book.told, changed: true, ..Default::default() };
         }
         book.written = book.told.values().copied().collect();
+        // (A server that lets nobody mark anything would have it grow for ever.)
+        while book.unmarked.len() > AGAIN_MAX {
+            book.unmarked.pop_first();
+        }
         book.path = path;
         book
     }
@@ -99,6 +116,11 @@ impl Book {
         self.uidvalidity = uidvalidity;
         self.uidnext = next;
         self.again.clear();
+        self.waiting.clear();
+        self.failures.clear();
+        self.unmarked.clear();
+        self.leaving.clear();
+        self.skipped.clear();
         self.changed = true;
         true
     }
@@ -108,28 +130,117 @@ impl Book {
         self.again.first().map_or(self.uidnext, |u| self.uidnext.min(*u))
     }
 
-    /// Which of the `unread` mails are to be looked at, in the order of their UIDs.
+    /// Which mails are to be looked at, in the order of their UIDs: of the `unread`
+    /// ones, and those that wait for their turn.
     pub fn new_among(&mut self, unread: &BTreeSet<u32>) -> Vec<u32> {
         // (What the owner has read or deleted meanwhile needs no second look.)
         self.again.retain(|u| unread.contains(u));
-        unread.iter().copied().filter(|u| *u >= self.uidnext || self.again.contains(u)).collect()
+        self.failures.retain(|u, _| self.again.contains(u) || self.waiting.contains(u));
+        let new: BTreeSet<u32> = unread.iter().copied().filter(|u| *u >= self.uidnext || self.again.contains(u)).chain(self.waiting.iter().copied()).collect();
+        new.into_iter().collect()
     }
 
     /// This mail is dealt with, whatever came of it, and is not looked at again.
     /// To be called in the order of the UIDs.
     pub fn settle(&mut self, uid: u32) {
         self.again.remove(&uid);
+        self.waiting.remove(&uid);
+        self.failures.remove(&uid);
+        // (What an earlier look has noted for it counts no more.)
+        self.left(uid);
         self.read_up_to(uid.saturating_add(1));
         self.changed = true;
     }
 
     /// This mail was looked at, but is not dealt with: `new_among` names it again.
     pub fn look_again(&mut self, uid: u32) {
+        if self.waiting.contains(&uid) {
+            return self.wait(uid);
+        }
         self.settle(uid);
         self.again.insert(uid);
         if self.again.len() > AGAIN_MAX {
             self.again.pop_first();
         }
+    }
+
+    /// This mail waits for its turn: `new_among` names it until it is dealt with.
+    pub fn wait(&mut self, uid: u32) {
+        self.settle(uid);
+        self.waiting.insert(uid);
+    }
+
+    /// Whether this mail can wait for its turn, as it may do already.
+    pub fn has_room(&self, uid: u32) -> bool {
+        self.waiting.contains(&uid) || self.waiting.len() < WAITING_MAX
+    }
+
+    /// The mails that wait, as a mailbox is asked for them; "" for none.
+    pub fn waiting(&self) -> String {
+        self.waiting.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    }
+
+    /// Of the mails that wait only these still lie in the mailbox.
+    pub fn still_there(&mut self, uids: &BTreeSet<u32>) {
+        let before = self.waiting.len();
+        self.waiting.retain(|u| uids.contains(u));
+        self.changed |= self.waiting.len() < before;
+    }
+
+    /// The download of this mail has failed: it is to be looked at again, but
+    /// not in the same way for ever, so each time counts, also over a restart.
+    pub fn failed(&mut self, uid: u32) {
+        let times = self.failures(uid).saturating_add(1);
+        self.look_again(uid);
+        self.failures.insert(uid, times);
+    }
+
+    pub fn failures(&self, uid: u32) -> u8 {
+        self.failures.get(&uid).copied().unwrap_or(0)
+    }
+
+    /// What is still to be done with a mail that is dealt with: to mark it as read,
+    /// to move or delete it. It is written down with `settle`, for the poll can end
+    /// at any moment, and nobody looks at that mail again.
+    pub fn owe(&mut self, uid: u32, mark: bool, leave: bool) {
+        if mark {
+            self.unmarked.insert(uid);
+        }
+        if leave {
+            self.leaving.insert(uid);
+        }
+        self.changed |= mark || leave;
+    }
+
+    /// The same for a mail that was skipped. The settings may be others by the time
+    /// it can go, and they say for themselves what becomes of those.
+    pub fn owe_skipped(&mut self, uid: u32, mark: bool, leave: bool) {
+        self.owe(uid, mark, leave);
+        if leave {
+            self.skipped.insert(uid);
+        }
+    }
+
+    pub fn was_skipped(&self, uid: u32) -> bool {
+        self.skipped.contains(&uid)
+    }
+
+    pub fn unmarked(&self) -> Vec<u32> {
+        self.unmarked.iter().copied().collect()
+    }
+
+    pub fn marked(&mut self, uid: u32) {
+        self.changed |= self.unmarked.remove(&uid);
+    }
+
+    /// Which mails can go: never one that is not marked yet.
+    pub fn leaving(&self) -> Vec<u32> {
+        self.leaving.difference(&self.unmarked).copied().collect()
+    }
+
+    pub fn left(&mut self, uid: u32) {
+        self.changed |= self.leaving.remove(&uid);
+        self.skipped.remove(&uid);
     }
 
     /// Everything below `next` has been looked at.
@@ -173,6 +284,58 @@ mod tests {
     /// Which of the mails from 1 to `newest`, all of them unread, are to be looked at.
     fn new(b: &mut Book, newest: u32) -> Vec<u32> {
         b.new_among(&(1..=newest).collect())
+    }
+
+    /// Mails that wait for the answer to another one: none is pushed out.
+    #[test]
+    fn very_many_mails_do_not_all_wait() {
+        let mut b = Book::load(scratch(), "a");
+        b.open(7, 1);
+        let handed_on: Vec<u32> = (1..=300).filter(|uid| !b.has_room(*uid) || { b.wait(*uid); false }).collect();
+        b.read_up_to(301);
+        assert_eq!((handed_on[0], handed_on.len() + new(&mut b, 300).len()), (51, 300));
+        // Nor by those that have to be looked at again for another reason.
+        (301..500).for_each(|uid| b.look_again(uid));
+        assert_eq!((new(&mut b, 500).len(), b.mark()), (50 + AGAIN_MAX + 1, 400));
+        assert!(b.has_room(1) && !b.has_room(500), "whoever waits goes on waiting");
+    }
+
+    /// The owner opens such a mail in his own program: PUNI answers it all the same.
+    /// It is forgotten once it is gone.
+    #[test]
+    fn a_mail_waits_for_its_turn_until_it_is_gone() {
+        let path = scratch();
+        let mut b = Book::load(path.clone(), "a");
+        b.open(7, 10);
+        b.settle(10);
+        b.wait(11);
+        b.wait(12);
+        b.look_again(13);
+        b.save();
+        let mut b = Book::load(path.clone(), "a");
+        assert_eq!((b.waiting().as_str(), b.mark()), ("11,12", 13));
+        // 11 and 13 were read meanwhile, 14 has come.
+        assert_eq!(b.new_among(&BTreeSet::from([12, 14])), [11, 12, 14]);
+        // Its download fails: it goes on waiting, and that is counted.
+        b.failed(11);
+        assert_eq!((b.new_among(&BTreeSet::new()), b.failures(11)), (vec![11, 12], 1));
+        b.settle(11);
+        assert_eq!((b.new_among(&BTreeSet::new()), b.failures(11)), (vec![12], 0));
+        b.save();
+        // The owner has deleted it.
+        let mut b = Book::load(path.clone(), "a");
+        b.still_there(&BTreeSet::from([12]));
+        assert_eq!((b.waiting().as_str(), b.changed), ("12", false));
+        b.still_there(&BTreeSet::new());
+        assert!(b.new_among(&BTreeSet::new()).is_empty() && b.waiting().is_empty() && b.changed);
+        // A mailbox that was set up anew has other mails.
+        b.wait(20);
+        assert!(b.open(8, 30) && b.waiting().is_empty());
+        // (What PUNI wrote before it knew of this.)
+        std::fs::write(&path, "{\"mailbox\": \"a\", \"uidvalidity\": 7, \"uidnext\": 9, \"again\": [5]}").unwrap();
+        let mut b = Book::load(path.clone(), "a");
+        assert!(!b.open(7, 9) && b.waiting().is_empty() && b.new_among(&BTreeSet::from([5])) == [5]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -249,6 +412,66 @@ mod tests {
         // However many there are, it does not drag all of them along.
         (14..1_000).for_each(|u| b.look_again(u));
         assert_eq!((b.mark(), b.again.len()), (1_000 - AGAIN_MAX as u32, AGAIN_MAX));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn failed_downloads_are_counted_over_a_restart() {
+        let path = scratch();
+        let mut b = Book::load(path.clone(), "a");
+        b.open(7, 10);
+        b.failed(10);
+        b.save();
+        let mut b = Book::load(path.clone(), "a");
+        assert_eq!((new(&mut b, 11), b.failures(10), b.failures(11)), (vec![10, 11], 1, 0));
+        // The one behind it goes first, and does not take it along.
+        b.settle(11);
+        b.failed(10);
+        assert_eq!((new(&mut b, 11), b.failures(10)), (vec![10], 2));
+        // Dealt with, or read by the owner himself: nothing is left of it.
+        b.settle(10);
+        assert_eq!((new(&mut b, 11), b.failures(10)), (vec![], 0));
+        b.failed(12);
+        assert!(b.new_among(&BTreeSet::new()).is_empty() && b.failures.is_empty());
+        b.failed(13);
+        assert!(b.open(8, 20) && b.failures.is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn what_is_owed_to_a_mail_outlives_a_restart() {
+        let path = scratch();
+        let mut b = Book::load(path.clone(), "a");
+        b.open(7, 10);
+        for (uid, leave) in [(10, true), (11, false), (12, true)] {
+            b.settle(uid);
+            b.owe(uid, uid != 12, leave);
+        }
+        b.save();
+        let mut b = Book::load(path.clone(), "a");
+        assert_eq!((b.unmarked(), b.leaving()), (vec![10, 11], vec![12]), "10 has to be marked first");
+        b.marked(10);
+        b.left(12);
+        b.save();
+        let mut b = Book::load(path.clone(), "a");
+        assert_eq!((b.unmarked(), b.leaving()), (vec![11], vec![10]));
+        // Which of them nobody has read is known as well, until one is read after all.
+        b.look_again(13);
+        b.owe_skipped(13, false, true);
+        b.owe_skipped(14, false, false);
+        b.save();
+        let mut b = Book::load(path.clone(), "a");
+        assert_eq!((b.leaving(), [10, 13, 14].map(|uid| b.was_skipped(uid))), (vec![10, 13], [false, true, false]));
+        b.settle(13);
+        assert_eq!((b.leaving(), b.was_skipped(13)), (vec![10], false));
+        b.owe(13, false, true);
+        assert_eq!((b.leaving(), b.was_skipped(13)), (vec![10, 13], false));
+        // Under other UIDs these would be other mails.
+        assert!(b.open(8, 40) && b.unmarked().is_empty() && b.leaving().is_empty());
+        // A server that lets nothing be marked does not get more and more to do.
+        (40..400).for_each(|uid| b.owe(uid, true, false));
+        b.save();
+        assert_eq!(Book::load(path.clone(), "a").unmarked(), (300..400).collect::<Vec<u32>>());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

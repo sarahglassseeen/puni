@@ -2,17 +2,20 @@
 //! from HEARTBEAT.md, delivered only when worth it) and local triggers
 //! (`punibot.exe trigger <id> "message"` from scripts or other programs).
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
-use crate::agent::{admit_and_wait, deliver_background, InputOrigin, TurnInput, TurnRequest};
+use crate::agent::{admit, admit_and_wait, Admission, InputOrigin, TurnInput, TurnRequest};
+use crate::channels::{company, Company};
 use crate::config::{Config, ResolvedModelRuntime};
 use crate::events::{chat_id_from_key, LOCAL_SESSION_PREFIX};
 use crate::state::{AppState, WorkspaceScope};
@@ -154,6 +157,25 @@ pub async fn evaluate_notification(state: &AppState, chain: &[ResolvedModelRunti
 
 /// Adds an assistant message to a chat outside any turn (heartbeat reports, automations that failed).
 pub async fn post_assistant_message(state: &Arc<AppState>, session_key: &str, text: &str, origin: &str) {
+    post(state, session_key, text, origin, Utc::now().timestamp_millis()).await;
+}
+
+/// `active_ms`: the time from which the chat counts as active for it, 0 when
+/// what is posted has nothing to do with the chat it comes into.
+async fn post(state: &Arc<AppState>, session_key: &str, text: &str, origin: &str, active_ms: i64) {
+    // In the chat of a channel it was said only when it has gone out.
+    if let (false, Some((channel, id))) = (session_key.starts_with(LOCAL_SESSION_PREFIX), session_key.split_once(':')) {
+        match crate::channels::send_outbound(state, channel, id, text, &[], &[]).await {
+            Ok(_) => crate::channels::keep_said(state, session_key, text).await,
+            Err(why) => {
+                if crate::channels::SendError::fatal(why.as_str()).may_be_there() {
+                    crate::channels::keep_said(state, session_key, text).await;
+                }
+                crate::channels::not_delivered(state, session_key, text, &why).await
+            }
+        }
+        return;
+    }
     let now = Utc::now().timestamp_millis();
     let _ = state.db.lock().unwrap().append_message(
         session_key,
@@ -177,20 +199,40 @@ pub async fn post_assistant_message(state: &Arc<AppState>, session_key: &str, te
             let db = state.db.lock().unwrap();
             let _ = db.append_thread_event(session_key, Some(&turn_id), 1, &ev, now);
             let preview: String = text.chars().take(120).collect();
-            let _ = db.set_title_and_preview(session_key, None, Some(&preview), now);
+            let _ = db.set_title_and_preview(session_key, None, Some(&preview), active_ms);
         }
         state.send_to_chat(&chat_id, &ev).await;
         state.broadcast_all(&json!({ "event": "notification", "session_key": session_key, "text": text })).await;
         state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
-    } else if let Some((channel, id)) = session_key.split_once(':') {
-        let cfg = state.config.read().await.clone();
-        if crate::channels::send_outbound_message(state, &cfg, channel, id, text).await.is_err() {
-            crate::channels::undelivered(state, session_key, text).await;
-        }
     }
 }
 
-/// The chat heartbeat reports go to: the most recently active chat that is not archived.
+/// Tells the owner something in a chat of the app, the one he was in last: there
+/// it stays. A notification alone is seen by nobody while PUNI's window is in front.
+/// He was not in that chat for it: else heartbeat reports, which go where he was
+/// last, would leave the chat on his phone for this one.
+pub(crate) async fn tell_owner(state: &Arc<AppState>, text: &str, origin: &str) {
+    let key = match latest_local_chat(state) {
+        Some(key) => key,
+        // He writes from chat channels only: then it gets a chat of its own.
+        None => {
+            let key = format!("{LOCAL_SESSION_PREFIX}puni-news");
+            let scope = WorkspaceScope::of_home(&*state.config.read().await);
+            let db = state.db.lock().unwrap();
+            let _ = db.ensure_session(&key, Some(&scope), None);
+            let _ = db.rename_session(&key, &say!("News from PUNI", "Tin từ PUNI"));
+            // (He may have put away the one of the last time.)
+            let _ = db.set_archived(&[key.clone()], false);
+            key
+        }
+    };
+    let _chat = crate::cron_run::alone_in(&key).await;
+    post(state, &key, text, origin, 0).await;
+}
+
+/// The chat heartbeat reports go to: the most recently active one that is surely
+/// the owner's and not archived. Never a group, nor the chat of somebody else he
+/// has let in: a report is about his mails and his money.
 fn heartbeat_target(state: &AppState, cfg: &Config) -> Option<String> {
     let rows = state.db.lock().unwrap().list_sessions(Some(false)).ok()?;
     let enabled: Vec<String> = cfg
@@ -203,7 +245,7 @@ fn heartbeat_target(state: &AppState, cfg: &Config) -> Option<String> {
     rows.sort_by_key(|r| std::cmp::Reverse(r.conversation_activity_ms.unwrap_or(0)));
     rows.into_iter().map(|r| r.key).find(|k| {
         let Some((ch, _)) = k.split_once(':') else { return false };
-        k.starts_with(LOCAL_SESSION_PREFIX) && !k.contains(":cron-") || enabled.iter().any(|e| e == ch)
+        k.starts_with(LOCAL_SESSION_PREFIX) && !k.contains(":cron-") || enabled.iter().any(|e| e == ch) && company(state, cfg, k) == Company::Owner
     })
 }
 
@@ -241,8 +283,12 @@ pub async fn heartbeat_tick(state: &Arc<AppState>) -> String {
     };
     let Some(result) = admit_and_wait(state, req).await else { return say!("already running", "đang chạy rồi") };
     if result.outcome != "completed" {
-        return result.failure.unwrap_or_else(|| say!("stopped", "đã dừng"));
+        // (A run that was stopped says nothing about the model.)
+        let Some(why) = result.failure else { return say!("stopped", "đã dừng") };
+        note_failure(state, Some(&why)).await;
+        return why;
     }
+    note_failure(state, None).await;
     let nothing = || say!("nothing worth telling", "không có gì đáng báo");
     let Some(text) = report(&result.text) else {
         // The next run need not read that there was nothing this time.
@@ -260,19 +306,40 @@ pub async fn heartbeat_tick(state: &Arc<AppState>) -> String {
     // A report written in PUNI's own session follows the app's rules; into a
     // chat channel it goes as the channels' rules want it, or into a chat of
     // the app when they do not let it pass.
-    let (target, text) = match crate::rules::in_app(&target) {
-        true => (target, text.to_string()),
-        false => match for_channel(&cfg, &ws, text) {
-            Some(t) => (target, t),
-            None => (latest_local_chat(state).unwrap_or_default(), text.to_string()),
-        },
-    };
-    if target.is_empty() {
-        return nothing();
+    let passes = if crate::rules::in_app(&target) { Some(text.to_string()) } else { for_channel(&cfg, &ws, text) };
+    match passes {
+        Some(text) => {
+            let _chat = crate::cron_run::alone_in(&target).await;
+            post_assistant_message(state, &target, &text, "heartbeat").await;
+        }
+        None => tell_owner(state, text, "heartbeat").await,
     }
-    let _chat = crate::cron_run::alone_in(&target).await;
-    post_assistant_message(state, &target, &text, "heartbeat").await;
     say!("reported", "đã báo vào chat")
+}
+
+/// Notes whether the model could not be asked in the last run (`why`). The user
+/// hears of the first such run, and of no other until one has worked again: a
+/// night without the network is one piece of news, not one every half hour. So
+/// that one has to be where he finds it.
+async fn note_failure(state: &Arc<AppState>, why: Option<&str>) {
+    const FAILING: &str = "failing";
+    let failing = {
+        let db = state.db.lock().unwrap();
+        let failing = db.get_metadata(HEARTBEAT_SESSION_KEY)[FAILING] == true;
+        if failing != why.is_some() {
+            let _ = db.update_metadata(HEARTBEAT_SESSION_KEY, |m| {
+                m.insert(FAILING.into(), json!(why.is_some()));
+            });
+        }
+        failing
+    };
+    if let Some(why) = why.filter(|_| !failing) {
+        let text = say!(
+            "The heartbeat could not run: {why}\n\nPUNI goes on trying, and says no more about it until it has worked again.",
+            "Heartbeat chưa chạy được: {why}\n\nPUNI vẫn thử lại theo lịch, và không báo thêm cho tới khi chạy được."
+        );
+        tell_owner(state, &text, "heartbeat").await;
+    }
 }
 
 /// `text` as it may go into a chat channel under the owner's rules there: put
@@ -354,22 +421,56 @@ fn queue_dir(workspace: &Path) -> PathBuf {
     triggers_dir(workspace).join("queue")
 }
 
+/// One change of the list at a time.
+static TRIGGERS: Mutex<()> = Mutex::new(());
+
+/// Reads the list. `Err`: it is there, but cannot be read. That is not "there
+/// are no triggers": whoever went on with that would save it.
+fn read_triggers(workspace: &Path) -> io::Result<Vec<LocalTrigger>> {
+    let path = triggers_file(workspace);
+    let mut tries = 0;
+    let text = loop {
+        match fs::read_to_string(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            // An antivirus or a backup holds the file for a moment.
+            Err(e) if e.kind() != ErrorKind::InvalidData && tries < 3 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            read => break read?,
+        }
+    };
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+}
+
+/// The triggers, to show them.
 pub fn list_triggers(workspace: &Path) -> Vec<LocalTrigger> {
-    fs::read_to_string(triggers_file(workspace))
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+    read_triggers(workspace).unwrap_or_default()
 }
 
-fn save_triggers(workspace: &Path, list: &[LocalTrigger]) {
-    let _ = fs::create_dir_all(triggers_dir(workspace));
-    if let Ok(s) = serde_json::to_string_pretty(list) {
-        let _ = fs::write(triggers_file(workspace), s);
-    }
+/// Reads, changes and saves the list as one step: messages that come together
+/// would else write over each other's change. When `f` gives `None` there is
+/// nothing to save. A damaged list is left alone, or put aside to begin `anew`.
+fn change_triggers<R>(workspace: &Path, anew: bool, f: impl FnOnce(&mut Vec<LocalTrigger>) -> Option<R>) -> Result<Option<R>, String> {
+    let _one = TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = triggers_file(workspace);
+    let failed = |e: io::Error| say!("the list of triggers cannot be read or saved ({}): {e}", "không đọc hoặc không lưu được danh sách trigger ({}): {e}", path.display());
+    let mut list = match read_triggers(workspace) {
+        Err(e) if anew && e.kind() == ErrorKind::InvalidData => {
+            let aside = path.with_file_name(format!("triggers.broken-{}.json", Local::now().format("%Y%m%d-%H%M%S")));
+            fs::rename(&path, aside).map_err(failed)?;
+            Vec::new()
+        }
+        read => read.map_err(failed)?,
+    };
+    let Some(r) = f(&mut list) else { return Ok(None) };
+    let body = serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?;
+    crate::remote::tls::atomic_write(&path, &body).map_err(failed)?;
+    Ok(Some(r))
 }
 
-pub fn create_trigger(workspace: &Path, name: &str, session_key: &str) -> LocalTrigger {
-    let mut list = list_triggers(workspace);
+/// `Err`: it could not be saved, and the text says why.
+pub fn create_trigger(workspace: &Path, name: &str, session_key: &str) -> Result<LocalTrigger, String> {
     let t = LocalTrigger {
         id: format!("t{}", &uuid::Uuid::new_v4().simple().to_string()[..7]),
         name: name.trim().chars().take(80).collect(),
@@ -380,26 +481,30 @@ pub fn create_trigger(workspace: &Path, name: &str, session_key: &str) -> LocalT
         last_status: None,
         last_error: None,
     };
-    list.push(t.clone());
-    save_triggers(workspace, &list);
-    t
+    change_triggers(workspace, true, |list| {
+        list.push(t.clone());
+        Some(())
+    })?;
+    Ok(t)
 }
 
+/// Returns false when it does not exist, or could not be deleted.
 pub fn delete_trigger(workspace: &Path, id: &str) -> bool {
-    let mut list = list_triggers(workspace);
-    let before = list.len();
-    list.retain(|t| t.id != id);
-    save_triggers(workspace, &list);
-    list.len() != before
+    let done = change_triggers(workspace, false, |list| {
+        let i = list.iter().position(|t| t.id == id)?;
+        Some(list.remove(i))
+    });
+    matches!(done, Ok(Some(_)))
 }
 
-/// Turns a trigger on or off. Returns false when it does not exist.
+/// Turns a trigger on or off. Returns false when it does not exist, or the
+/// change could not be saved.
 pub fn set_trigger_enabled(workspace: &Path, id: &str, enabled: bool) -> bool {
-    let mut list = list_triggers(workspace);
-    let Some(t) = list.iter_mut().find(|t| t.id == id) else { return false };
-    t.enabled = enabled;
-    save_triggers(workspace, &list);
-    true
+    let done = change_triggers(workspace, false, |list| {
+        list.iter_mut().find(|t| t.id == id)?.enabled = enabled;
+        Some(())
+    });
+    matches!(done, Ok(Some(())))
 }
 
 /// Path of the heartbeat task file. It is created from the bundled template
@@ -416,7 +521,7 @@ pub fn heartbeat_file(workspace: &Path) -> PathBuf {
 /// Queues a message for a trigger. Called by `punibot.exe trigger <id> <message>`,
 /// possibly while another process is the running app.
 pub fn enqueue_trigger(workspace: &Path, id: &str, content: &str) -> Result<(), String> {
-    let list = list_triggers(workspace);
+    let list = read_triggers(workspace).map_err(|e| format!("The list of triggers cannot be read ({}): {e}", triggers_file(workspace).display()))?;
     let t = list.iter().find(|t| t.id == id).ok_or_else(|| format!("Unknown trigger '{id}'."))?;
     if !t.enabled {
         return Err(format!("Trigger '{id}' is disabled."));
@@ -433,44 +538,80 @@ pub fn enqueue_trigger(workspace: &Path, id: &str, content: &str) -> Result<(), 
     fs::rename(&tmp, dir.join(name)).map_err(|e| e.to_string())
 }
 
-async fn run_delivery(state: &Arc<AppState>, workspace: &Path, d: Delivery) {
-    let Some(t) = list_triggers(workspace).into_iter().find(|t| t.id == d.trigger_id && t.enabled) else { return };
+/// Notes how the last message of a trigger fared.
+fn note_run(workspace: &Path, d: &Delivery, status: &str, error: Option<String>) {
+    let _ = change_triggers(workspace, false, |list| {
+        let t = list.iter_mut().find(|t| t.id == d.trigger_id)?;
+        (t.last_run_at_ms, t.last_status, t.last_error) = (Some(d.created_at_ms), Some(status.into()), error);
+        Some(())
+    });
+}
+
+/// Gives a message to the chat of its trigger: to the turn that runs there, or
+/// to a new one. When this returns, the chat has it.
+async fn hand_over(state: &Arc<AppState>, workspace: &Path, t: &LocalTrigger, d: Delivery) {
     let shown = format!("⚡ Trigger: {}\n\n{}", t.name, d.content);
     let model = format!("[Local trigger '{}' fired. This message came from a script or program on this computer, not typed by the user.]\n\n{}", t.name, d.content);
-    let result = deliver_background(state, &t.session_key, TurnInput::background(InputOrigin::Trigger, shown, model)).await;
-    let (status, error) = match result {
-        Some(r) if r.outcome == "completed" => ("ok", None),
-        Some(r) => ("error", r.failure),
-        None => ("queued", None),
-    };
-    let mut list = list_triggers(workspace);
-    if let Some(x) = list.iter_mut().find(|x| x.id == t.id) {
-        x.last_run_at_ms = Some(d.created_at_ms);
-        x.last_status = Some(status.into());
-        x.last_error = error;
+    let (ended, mut end) = mpsc::unbounded_channel();
+    let input = TurnInput { ended: Some(ended), ..TurnInput::background(InputOrigin::Trigger, shown, model) };
+    // (As `agent::deliver_background` does it, which returns only when the turn is over.)
+    let chat_id = chat_id_from_key(&t.session_key);
+    let scope = state.resolve_session_scope(&t.session_key, chat_id).await;
+    let temporary = state.temporary_chats.read().await.contains_key(chat_id);
+    let mut req = TurnRequest::local(chat_id, &t.session_key, input, scope, temporary);
+    if !t.session_key.starts_with(LOCAL_SESSION_PREFIX) {
+        // The relay sends the turn's output to the stored target.
+        crate::channels::relay::ensure_relay_for_session(state, &t.session_key).await;
+        (req.chat_id, req.temporary, req.record_events) = (t.session_key.clone(), false, false);
     }
-    save_triggers(workspace, &list);
+    match admit(state, req).await {
+        Admission::Queued => note_run(workspace, &d, "queued", None),
+        Admission::Started(_) => {
+            let workspace = workspace.to_path_buf();
+            tokio::spawn(async move {
+                match end.recv().await {
+                    Some(r) if r.outcome == "completed" => note_run(&workspace, &d, "ok", None),
+                    r => note_run(&workspace, &d, "error", r.and_then(|r| r.failure)),
+                }
+            });
+        }
+    }
+}
+
+/// Hands over what waits in the queue, the oldest first. The file of a message
+/// goes only when its chat has it; `handed` are those that could not be deleted then.
+async fn empty_queue(state: &Arc<AppState>, workspace: &Path, handed: &mut HashSet<PathBuf>) {
+    let Ok(rd) = fs::read_dir(queue_dir(workspace)) else { return };
+    let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json") && !handed.contains(p)).collect();
+    handed.retain(|f| fs::remove_file(f).is_err() && f.exists());
+    if files.is_empty() {
+        return;
+    }
+    files.sort();
+    // They wait as long as nobody can say whose they are.
+    let Ok(triggers) = read_triggers(workspace) else { return };
+    for f in files {
+        let Ok(bytes) = fs::read(&f) else { continue };
+        if let Ok(d) = serde_json::from_slice::<Delivery>(&bytes) {
+            // (Deleted or switched off since: nobody wants it any more.)
+            if let Some(t) = triggers.iter().find(|t| t.id == d.trigger_id && t.enabled) {
+                hand_over(state, workspace, t, d).await;
+            }
+        }
+        if fs::remove_file(&f).is_err() {
+            handed.insert(f);
+        }
+    }
 }
 
 /// Picks up queued trigger messages every few seconds.
 pub fn spawn_trigger_queue(state: Arc<AppState>) {
     tokio::spawn(async move {
+        let mut handed = HashSet::new();
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let ws = PathBuf::from(&state.config.read().await.agents.defaults.workspace);
-            let Ok(rd) = fs::read_dir(queue_dir(&ws)) else { continue };
-            let mut files: Vec<PathBuf> =
-                rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
-            files.sort();
-            for f in files {
-                let parsed = fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str::<Delivery>(&s).ok());
-                let _ = fs::remove_file(&f);
-                if let Some(d) = parsed {
-                    let st = state.clone();
-                    let ws2 = ws.clone();
-                    tokio::spawn(async move { run_delivery(&st, &ws2, d).await });
-                }
-            }
+            empty_queue(&state, &ws, &mut handed).await;
         }
     });
 }
@@ -562,10 +703,112 @@ mod tests {
     #[test]
     fn trigger_queue_roundtrip() {
         let dir = std::env::temp_dir().join(format!("pb-trig-{}", uuid::Uuid::new_v4().simple()));
-        let t = create_trigger(&dir, "build done", "websocket:abc");
+        let t = create_trigger(&dir, "build done", "websocket:abc").unwrap();
         assert!(enqueue_trigger(&dir, &t.id, "hello").is_ok());
         assert!(enqueue_trigger(&dir, "nope", "x").is_err());
         assert_eq!(fs::read_dir(queue_dir(&dir)).unwrap().count(), 1);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A chat that works on something, and a workspace beside it.
+    async fn busy_chat() -> (Arc<AppState>, PathBuf, watch::Receiver<bool>) {
+        let root = std::env::temp_dir().join(format!("pb-trig-{}", uuid::Uuid::new_v4().simple()));
+        let state = AppState::new(Config::default(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let (cancel, stop) = watch::channel(false);
+        state.active_turns.write().await.insert("busy".into(), crate::state::ActiveTurn { turn_id: "t".into(), started_at: 0.0, cancel });
+        (state, root, stop)
+    }
+
+    fn told(state: &AppState) -> Vec<String> {
+        state.pending.lock().unwrap().get("busy").map(|all| all.iter().map(|i| i.text.replace("⚡ Trigger: build\n\n", "")).collect()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn messages_that_come_together_all_arrive() {
+        let (state, root, _stop) = busy_chat().await;
+        let ws = root.join("ws");
+        let t = create_trigger(&ws, "build", "websocket:busy").unwrap();
+        let off = create_trigger(&ws, "cũ", "websocket:busy").unwrap();
+        for (id, text) in [(&t.id, "một"), (&off.id, "không ai cần"), (&t.id, "hai")] {
+            enqueue_trigger(&ws, id, text).unwrap();
+            // (The names begin with the time.)
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(set_trigger_enabled(&ws, &off.id, false) && !set_trigger_enabled(&ws, "nope", true));
+        let (file, waiting) = (triggers_file(&ws), || fs::read_dir(queue_dir(&ws)).unwrap().count());
+        let good = fs::read(&file).unwrap();
+        let mut handed = HashSet::new();
+
+        // A list that cannot be read is not an empty one: nothing is dropped, nothing written.
+        fs::write(&file, [0u8; 64]).unwrap();
+        empty_queue(&state, &ws, &mut handed).await;
+        assert_eq!((waiting(), told(&state).len()), (3, 0));
+        assert!(enqueue_trigger(&ws, &t.id, "x").unwrap_err().contains("cannot be read"));
+        assert!(!set_trigger_enabled(&ws, &t.id, false) && !delete_trigger(&ws, &t.id));
+        note_run(&ws, &Delivery { trigger_id: t.id.clone(), content: String::new(), created_at_ms: 1 }, "ok", None);
+        assert_eq!(fs::read(&file).unwrap(), [0u8; 64]);
+
+        fs::write(&file, good).unwrap();
+        empty_queue(&state, &ws, &mut handed).await;
+        assert_eq!((waiting(), told(&state)), (0, vec!["một".to_string(), "hai".to_string()]));
+        let list = list_triggers(&ws);
+        assert_eq!(list.iter().map(|t| (t.enabled, t.last_status.as_deref())).collect::<Vec<_>>(), [(true, Some("queued")), (false, None)]);
+        assert!(delete_trigger(&ws, &off.id) && !delete_trigger(&ws, &off.id));
+        drop(state);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An antivirus holds the file of a message just when it should go.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_message_that_cannot_be_deleted_comes_once() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (state, root, _stop) = busy_chat().await;
+        let t = create_trigger(&root, "build", "websocket:busy").unwrap();
+        enqueue_trigger(&root, &t.id, "một").unwrap();
+        let file = fs::read_dir(queue_dir(&root)).unwrap().flatten().next().unwrap().path();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        let mut handed = HashSet::new();
+        for _ in 0..2 {
+            empty_queue(&state, &root, &mut handed).await;
+        }
+        assert!(file.exists());
+        drop(held);
+        empty_queue(&state, &root, &mut handed).await;
+        assert_eq!((file.exists(), handed.len(), told(&state)), (false, 0, vec!["một".to_string()]));
+        drop(state);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn changes_of_the_triggers_do_not_undo_each_other() {
+        let ws = std::env::temp_dir().join(format!("pb-trig-{}", uuid::Uuid::new_v4().simple()));
+        let first = create_trigger(&ws, "build", "websocket:a").unwrap();
+        std::thread::scope(|s| {
+            for n in 1..=4 {
+                let (ws, first) = (&ws, &first);
+                s.spawn(move || {
+                    for _ in 0..4 {
+                        create_trigger(ws, "thêm", "websocket:a").unwrap();
+                        note_run(ws, &Delivery { trigger_id: first.id.clone(), content: String::new(), created_at_ms: n }, "ok", None);
+                    }
+                });
+            }
+        });
+        let list = list_triggers(&ws);
+        assert_eq!((list.len(), list[0].last_status.as_deref()), (17, Some("ok")));
+        assert_eq!(fs::read_dir(triggers_dir(&ws)).unwrap().count(), 1, "nothing is left lying about");
+
+        // Damaged: a new one can be made, and what was there is kept beside it.
+        fs::write(triggers_file(&ws), "[{\"id\": \"t1").unwrap();
+        create_trigger(&ws, "mới", "websocket:a").unwrap();
+        assert_eq!(list_triggers(&ws).len(), 1);
+        let aside = fs::read_dir(triggers_dir(&ws)).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("triggers.broken-")).unwrap();
+        assert_eq!(fs::read_to_string(aside.path()).unwrap(), "[{\"id\": \"t1");
+        // It is there, but cannot be opened: no trigger is promised.
+        fs::remove_file(triggers_file(&ws)).unwrap();
+        fs::create_dir(triggers_file(&ws)).unwrap();
+        assert!(create_trigger(&ws, "mới", "websocket:a").unwrap_err().contains("triggers.json"));
+        let _ = fs::remove_dir_all(ws);
     }
 }

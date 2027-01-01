@@ -3,14 +3,15 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 use crate::agent::{admit, Admission, TurnInput, TurnRequest};
 use crate::config::{reload_config, save_config};
 use crate::events::local_session_key;
-use crate::state::AppState;
-use crate::tools::run_shell_command;
+use crate::exec_sessions::{format_poll, MAX_OUTPUT_CHARS};
+use crate::state::{AppState, WorkspaceScope};
 use crate::workspaces::clean_win_path_str;
 
 /// Commands shown in the composer's `/` menu: (command, description).
@@ -92,12 +93,12 @@ pub const COMMANDS_VI: &[(&str, &str)] = &[
 const HELP_GUIDE: &str = "**How commands work.** A command starts with `/` and does something in the app instead of being sent to the model. \
 Type `/` in the message box to see the list; keep typing to narrow it, press Tab or click a row to pick one, then Enter to run it. \
 Words in `<angle brackets>` are what you fill in (`/goal write a backup script`); words in `[square brackets]` are optional. \
-A line that starts with `!` runs a command in the working folder.";
+A line that starts with `!` runs a command in the working folder; `/stop` ends it.";
 
 const HELP_GUIDE_VI: &str = "**Cách dùng lệnh.** Lệnh bắt đầu bằng dấu `/` và làm một việc ngay trong app, không gửi cho model. \
 Gõ `/` vào ô soạn tin để xem danh sách; gõ tiếp để lọc, bấm Tab hoặc nhấp vào một dòng để chọn, rồi Enter để chạy. \
 Chữ trong `<ngoặc nhọn>` là phần bạn tự điền (ví dụ `/goal viết script sao lưu ảnh`); chữ trong `[ngoặc vuông]` có thể bỏ qua. \
-Dòng bắt đầu bằng `!` sẽ chạy một lệnh trong thư mục làm việc.";
+Dòng bắt đầu bằng `!` sẽ chạy một lệnh trong thư mục làm việc; gõ `/stop` để dừng lệnh đó.";
 
 /// The built-in commands with their descriptions in the app's language.
 pub fn command_list() -> &'static [(&'static str, &'static str)] {
@@ -127,23 +128,41 @@ pub enum Submitted {
     Answered,
 }
 
-async fn side_reply(state: &AppState, chat_id: &str, text: &str) {
-    state
-        .send_to_chat(
-            chat_id,
-            &json!({
-                "event": "message",
-                "chat_id": chat_id,
-                "turn_id": format!("cmd-{}", uuid::Uuid::new_v4().simple()),
-                "text": text,
-                "side_channel": true,
-                "created_at_ms": chrono::Utc::now().timestamp_millis(),
-            }),
-        )
-        .await;
+/// What a command says, as an event of its chat.
+fn reply_event(chat_id: &str, text: &str) -> Value {
+    json!({
+        "event": "message",
+        "chat_id": chat_id,
+        "turn_id": format!("cmd-{}", uuid::Uuid::new_v4().simple()),
+        "text": text,
+        "side_channel": true,
+        "created_at_ms": chrono::Utc::now().timestamp_millis(),
+    })
 }
 
+async fn side_reply(state: &AppState, chat_id: &str, text: &str) {
+    state.send_to_chat(chat_id, &reply_event(chat_id, text)).await;
+}
+
+/// How a sign-in has ended, maybe minutes after `/login`. This chat shows it only
+/// while it is open (asked on the island, it seldom is), and it is stored nowhere:
+/// so it is told as the end of a long command is, wherever the owner is by then.
+async fn sign_in_ended(state: &AppState, chat_id: &str, told: Result<String, String>) {
+    let ended = if told.is_ok() { "done" } else { "failed" };
+    let (Ok(text) | Err(text)) = told;
+    side_reply(state, chat_id, &text).await;
+    // (A notice is short and shows the marks of Markdown as they are.)
+    let first = crate::island::plain(text.lines().next().unwrap_or_default());
+    state.broadcast_all(&json!({ "event": "notification", "session_key": local_session_key(chat_id), "text": first, "ended": ended })).await;
+}
+
+/// Stop: ends the answer of a chat. Where none is being given, it is the command
+/// the user runs there himself (so with both at work the second stop ends that).
 pub async fn stop_turn(state: &AppState, chat_id: &str) -> bool {
+    end_turn(state, chat_id).await || stop_own(chat_id)
+}
+
+async fn end_turn(state: &AppState, chat_id: &str) -> bool {
     // What the user wrote meanwhile is not lost: it starts the next turn. Nor
     // are the reports of what has ended: they come with his next message.
     let dropped: Vec<TurnInput> = match state.pending.lock().unwrap().get_mut(chat_id) {
@@ -161,7 +180,8 @@ pub async fn stop_turn(state: &AppState, chat_id: &str) -> bool {
         let _ = active.cancel.send(true);
         return true;
     }
-    false
+    // A command that asks for permission has no turn yet, and would start one.
+    crate::coding::commands::drop_in(&session_key)
 }
 
 /// Continues a chat whose last turn was interrupted (for example by closing the app).
@@ -187,6 +207,168 @@ macro_rules! l {
     ($en:expr, $vi:expr) => {
         if vi() { $vi } else { $en }
     };
+}
+
+/// What the user runs with `!` just now: the chat, and how to end it.
+static OWN: Mutex<Vec<(String, watch::Sender<bool>)>> = Mutex::new(Vec::new());
+
+/// The step that shows such a command has an id that begins like this. No turn
+/// has begun it, and none ends it.
+pub const OWN_STEP: &str = "own-";
+
+/// The `kind` of the stored event that holds such a command as it was typed.
+pub const OWN_COMMAND: &str = "own_command";
+
+/// Whether a command the user has typed behind `!` still runs in this chat.
+pub fn own_runs(chat_id: &str) -> bool {
+    OWN.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(chat, stop)| chat == chat_id && stop.receiver_count() > 0)
+}
+
+/// Ends these commands. Whether there was one.
+fn stop_own(chat_id: &str) -> bool {
+    let mut any = false;
+    OWN.lock().unwrap_or_else(|p| p.into_inner()).retain(|(chat, stop)| {
+        let goes = chat == chat_id;
+        any |= goes && stop.send(true).is_ok();
+        !goes
+    });
+    any
+}
+
+/// How long such a command may take before the chat shows that it still runs.
+const STILL_RUNS: Duration = Duration::from_secs(3);
+
+/// Runs what the user has typed behind `!`, and returns what it printed. It has the
+/// time of the settings and ends when he says stop. The chat goes on meanwhile: a
+/// step in it shows the last line of the command. Nobody stays in one chat that
+/// long: what takes time is stored with its reply (which is sent here then, and
+/// nothing is returned), and its end is told.
+async fn own_command(state: &AppState, chat_id: &str, scope: &WorkspaceScope, cmd: &str) -> String {
+    let cfg = state.config.read().await.clone();
+    let key = local_session_key(chat_id);
+    let temporary = state.temporary_chats.read().await.contains_key(chat_id);
+    // (Under no turn: a scheduled run that takes itself back leaves it alone. Of a
+    // chat that was deleted meanwhile the database takes nothing.)
+    let keep = |event: &Value| {
+        if !temporary {
+            let at = event["created_at_ms"].as_i64().unwrap_or_default();
+            let _ = state.db.lock().unwrap().append_thread_event(&key, None, 0, event, at);
+        }
+    };
+    let mgr = &state.exec_sessions;
+    let (stop, mut stopped) = watch::channel(false);
+    {
+        let mut own = OWN.lock().unwrap_or_else(|p| p.into_inner());
+        // (Those that have ended.)
+        own.retain(|(_, stop)| stop.receiver_count() > 0);
+        own.push((chat_id.to_string(), stop));
+    }
+    let began = chrono::Utc::now().timestamp_millis();
+    let id = match crate::tools::shell::start_own(mgr, &cfg, &scope.project_path, cmd).await {
+        Ok(id) => id,
+        Err(e) => return printed(&e),
+    };
+    let Some(watch) = mgr.watch(&id).await else { return String::new() };
+    // (The id of the event tells one that is on its way from the same one in the history.)
+    let step = |status: &str, text: &str, at: i64| {
+        json!({
+            "event": "message", "id": format!("{OWN_STEP}{id}"), "chat_id": chat_id, "turn_phase": "activity", "kind": "tool_hint", "text": text, "created_at_ms": at,
+            "tool_events": [{ "id": format!("{OWN_STEP}{id}"), "name": "exec", "status": status, "started_ms": began }],
+        })
+    };
+    let first = cmd.lines().next().unwrap_or("");
+    let name: String = if first.chars().count() > 60 { first.chars().take(59).chain(['…']).collect() } else { first.to_string() };
+    let mut shown: Option<(String, Instant)> = None;
+    let ended = loop {
+        tokio::select! {
+            _ = watch.done() => break mgr.collect(&id).await,
+            _ = stopped.changed() => break mgr.terminate(&id).await,
+            _ = tokio::time::sleep(if shown.is_some() { Duration::from_secs(2) } else { STILL_RUNS }) => {}
+        }
+        if shown.is_none() && !temporary {
+            let (typed, at) = (format!("!{cmd}"), chrono::Utc::now().timestamp_millis());
+            // In a chat nothing was said in yet: it has to stand in the list, or
+            // there is no way back to it.
+            let new = {
+                let db = state.db.lock().unwrap();
+                let new = !db.session_exists(&key);
+                if new {
+                    let _ = db.ensure_session(&key, Some(scope), None);
+                    let _ = db.set_title_and_preview(&key, None, Some(&crate::sessions::short_name(&typed, crate::titles::SNIPPET)), at);
+                }
+                new
+            };
+            keep(&json!({ "event": "message", "kind": OWN_COMMAND, "role": "user", "chat_id": chat_id, "text": typed, "created_at_ms": at }));
+            if new {
+                state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
+            }
+        }
+        let line = watch.last_line();
+        let text = format!("{name} · {}", if line.is_empty() { l!("still running, /stop ends it", "vẫn đang chạy, gõ /stop để dừng") } else { line.as_str() });
+        // (Also when nothing is new: the chat may have been opened anew since.)
+        if shown.as_ref().is_none_or(|(t, at)| *t != text || at.elapsed() >= Duration::from_secs(10)) {
+            state.send_to_chat(chat_id, &step("running", &text, began)).await;
+            shown = Some((text, Instant::now()));
+        }
+    };
+    let said = match &ended {
+        Ok(p) => own_reply(&cfg, &id, p),
+        Err(e) => printed(e),
+    };
+    if shown.is_none() {
+        return said;
+    }
+    // (From here on it runs no more, see `own_runs`.)
+    drop(stopped);
+    let by_him = ended.as_ref().is_ok_and(|p| p.reason == "terminated");
+    let well = by_him || ended.is_ok_and(|p| p.exit_code.is_some_and(|code| code == 0 || no_failure(cmd, code, &p.output)));
+    let hint = crate::tools::format_tool_hint("exec", &json!({ "command": cmd }).to_string(), cfg.agents.defaults.tool_hint_max_length as usize);
+    let mut reply = reply_event(chat_id, &said);
+    reply["id"] = reply["turn_id"].clone();
+    for event in [step(if well { "done" } else { "error" }, &hint, chrono::Utc::now().timestamp_millis()), reply] {
+        keep(&event);
+        state.send_to_chat(chat_id, &event).await;
+    }
+    // (That he has stopped it himself is no news.)
+    if !by_him {
+        let text = if well { l!(format!("“{name}” has ended."), format!("“{name}” đã chạy xong.")) } else { l!(format!("“{name}” did not end well."), format!("“{name}” chạy không thành công.")) };
+        state.broadcast_all(&json!({ "event": "notification", "session_key": key, "text": text, "ended": if well { "done" } else { "failed" } })).await;
+    }
+    String::new()
+}
+
+/// Whether this exit code is an answer of the command and no failure: robocopy
+/// ends with 1 when it has copied something, grep when it has found nothing.
+fn no_failure(cmd: &str, code: i32, output: &str) -> bool {
+    use crate::tools::shell_pick::{cut_off, exit_meaning, pick};
+    let Ok(picked) = pick(cmd, None) else { return false };
+    let dialect = picked.dialect();
+    cut_off(cmd, code, dialect, output).is_some() || exit_meaning(cmd, code, dialect, output).is_some()
+}
+
+/// What a program has printed, as it is. A README has fences of its own, which would
+/// end this one in the middle: it is longer than they are.
+fn printed(text: &str) -> String {
+    let inside = text.lines().map(|l| l.trim_start().bytes().take_while(|b| *b == b'`').count()).max().unwrap_or(0);
+    let fence = "`".repeat((inside + 1).max(3));
+    format!("{fence}\n{text}\n{fence}")
+}
+
+/// What the chat says when such a command has ended.
+fn own_reply(cfg: &crate::config::Config, id: &str, p: &crate::exec_sessions::Poll) -> String {
+    let said = printed(&format_poll(id, p, MAX_OUTPUT_CHARS));
+    match p.reason.as_str() {
+        "terminated" => format!("{said}\n\n{}", l!("Stopped. What the command had done by then is still there; it may be half done.", "Đã dừng lệnh này. Những gì nó đã làm vẫn còn, có thể mới xong một nửa.")),
+        "max_runtime" => {
+            let secs = cfg.tools.exec.max_runtime;
+            let time = if secs >= 120 { l!(format!("{} minutes", secs / 60), format!("{} phút", secs / 60)) } else { l!(format!("{secs} seconds"), format!("{secs} giây")) };
+            format!("{said}\n\n{}", l!(
+                format!("PUNI ended this command after {time}, the longest time the settings give a command. What it had done by then is still there; it may be half done. To give commands more time, change `tools.exec.maxRuntime` in config.json (in seconds, 0 for no limit), then type `/restart`."),
+                format!("PUNI đã dừng lệnh này sau {time}, vì cài đặt chỉ cho một lệnh chạy lâu đến thế. Những gì nó đã làm vẫn còn, có thể mới xong một nửa. Muốn cho lệnh chạy lâu hơn, hãy sửa `tools.exec.maxRuntime` trong config.json (tính bằng giây, 0 là không giới hạn) rồi gõ `/restart`.")
+            ))
+        }
+        _ => said,
+    }
 }
 
 /// A goal's status ("active" | "blocked" | "complete") in Vietnamese.
@@ -242,10 +424,15 @@ fn label_suffix(name: &str) -> String {
     }
 }
 
-/// Opens a URL in the default browser.
+/// Opens a web address in the default browser, and nothing else: it may come
+/// from a server, and Windows would start a program by it just as well.
 pub fn open_url(url: &str) {
+    let Some(url) = crate::mcp_oauth::web_address(url) else {
+        eprintln!("not opened, no web address: {:?}", url.chars().take(200).collect::<String>());
+        return;
+    };
     let mut cmd = std::process::Command::new("rundll32");
-    cmd.args(["url.dll,FileProtocolHandler", url]);
+    cmd.args(["url.dll,FileProtocolHandler", url.as_str()]);
     let _ = crate::proc::hide_std(&mut cmd).spawn();
 }
 
@@ -285,10 +472,16 @@ const WIND_DOWN: Duration = Duration::from_secs(2);
 /// Where nothing is kept that is of no interest, and the GUI does not wait.
 pub(crate) async fn end_conversation(state: &AppState, chat_id: &str, session_key: &str, wait: Duration) {
     // First the queue: a stopped turn starts the next one with it.
-    state.pending.lock().unwrap().remove(chat_id);
+    crate::agent::drop_queue(state, chat_id);
+    crate::coding::commands::drop_in(session_key);
     crate::context::stop_summing(state, session_key);
     let turn = state.active_turns.read().await.get(chat_id).map(|a| a.turn_id.clone());
-    stop_turn(state, chat_id).await;
+    end_turn(state, chat_id).await;
+    // What the user runs himself goes on behind `/new`, where he still sees it and can
+    // stop it; not in a chat that is gone.
+    if wait.is_zero() {
+        stop_own(chat_id);
+    }
     if let Some(id) = turn {
         let until = tokio::time::Instant::now() + wait;
         while tokio::time::Instant::now() < until && state.active_turns.read().await.get(chat_id).is_some_and(|a| a.turn_id == id) {
@@ -301,9 +494,7 @@ pub(crate) async fn end_conversation(state: &AppState, chat_id: &str, session_ke
     state.left_checks.lock().unwrap().remove(session_key);
     crate::tools::file_state::forget(session_key);
     // "Ask before each change" belonged to a plan that is gone now.
-    if crate::plan_mode::modes(state, session_key).asking {
-        crate::plan_mode::set_asking(state, session_key, false);
-    }
+    crate::plan_mode::end_asking(state, session_key);
 }
 
 /// The user takes a message back that he sent at `at_ms`, to send another one in
@@ -318,8 +509,9 @@ pub(crate) async fn forget_work_since(state: &AppState, session_key: &str, at_ms
 }
 
 /// `/new`: stop the reply, keep what was said in the memory journal, then
-/// clear the session. `chat_id` as in [`end_conversation`].
-pub async fn reset_session(state: &Arc<AppState>, chat_id: &str, session_key: &str, is_temp: bool) {
+/// clear the session. `chat_id` as in [`end_conversation`]. `Err`: it could not be
+/// cleared, and goes on with all that was said; and why, for the owner.
+pub async fn reset_session(state: &Arc<AppState>, chat_id: &str, session_key: &str, is_temp: bool) -> Result<(), String> {
     let session_key = session_key.to_string();
     end_conversation(state, chat_id, &session_key, WIND_DOWN).await;
     if is_temp {
@@ -330,14 +522,8 @@ pub async fn reset_session(state: &Arc<AppState>, chat_id: &str, session_key: &s
         }
         crate::coding::approval::forget(state, &session_key);
     } else {
-        // Keep what was said: a record for the journal, and what is worth remembering.
-        if let Some(chat) = crate::memory::leaving(state, &session_key) {
-            tokio::spawn(crate::memory::keep(state.clone(), chat));
-        }
-        let db = state.db.lock().unwrap();
-        crate::titles::outlived(&db, &session_key);
-        let _ = db.clear_messages_and_events(&session_key);
-        let _ = db.update_metadata(&session_key, |m| {
+        let left = crate::memory::leaving(state, &session_key);
+        let cleared = state.db.lock().unwrap().start_over(&session_key, |m| {
             // A new conversation starts without the plan, the permissions and
             // the sessions of other agents of the old one, and no more is added
             // to it of the conversation in another CLI it once came from.
@@ -346,10 +532,16 @@ pub async fn reset_session(state: &Arc<AppState>, chat_id: &str, session_key: &s
             }
             m.retain(|k, _| !k.starts_with("cli_session_"));
         });
+        cleared.map_err(|e| crate::sessions::not_saved(&say!("The conversation could not be cleared, so it goes on as it was", "Chưa xoá được cuộc trò chuyện cũ nên nó vẫn còn nguyên"), e))?;
+        // Keep what was said: a record for the journal, and what is worth remembering.
+        if let Some(chat) = left {
+            tokio::spawn(crate::memory::keep(state.clone(), chat));
+        }
     }
     crate::goals::publish(state, chat_id, None).await;
     state.send_to_chat(chat_id, &json!({ "event": "history_invalidated", "chat_id": chat_id })).await;
     state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
+    Ok(())
 }
 
 /// `/memory [undo|search|history|stats]`: what is remembered, vault queries, and taking back the last change.
@@ -746,8 +938,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     }
 
     if trimmed == "/new" {
-        reset_session(state, chat_id, &session_key, is_temp).await;
-        return Some(String::new());
+        return Some(reset_session(state, chat_id, &session_key, is_temp).await.err().unwrap_or_default());
     }
 
     if let Some(arg) = arg_of(trimmed, "/memory") {
@@ -823,7 +1014,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
 
     if let Some(focus) = arg_of(trimmed, "/compact") {
         let cfg = state.config.read().await.clone();
-        let preset = state.db.lock().unwrap().get_metadata(&session_key).get("model_preset").and_then(Value::as_str).map(String::from);
+        let preset = input.model_preset.clone().or_else(|| crate::chat_model::of_chat(state, &session_key));
         let rt = crate::config::resolve_for_chat(&cfg, preset.as_deref(), crate::effort::of_chat(state, &session_key).as_deref());
         // Asked for: keep only the end of the conversation, or nothing of a short one.
         let keep = crate::context::Keep::Tail((crate::context::input_budget(&rt) / 12).clamp(1_000, 8_000));
@@ -851,7 +1042,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         let had = crate::goals::read_goal(state, &session_key).is_some();
         crate::goals::write_goal(state, &session_key, None);
         crate::goals::publish(state, chat_id, None).await;
-        stop_turn(state, chat_id).await;
+        end_turn(state, chat_id).await;
         return Some(if had { l!("Goal cancelled.", "Đã huỷ việc đang giao.") } else { l!("This chat has no goal.", "Chat này chưa có việc nào đang giao.") }.into());
     }
 
@@ -911,11 +1102,11 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
                     let code = dc.user_code.clone();
                     let uri = dc.verification_uri.clone();
                     tokio::spawn(async move {
-                        let msg = match crate::oauth::copilot_device_finish(&st.http, &dc).await {
-                            Ok(()) => l!("GitHub Copilot is signed in. Choose a model like `github-copilot/gpt-4.1` (provider `github_copilot`).", "Đã đăng nhập GitHub Copilot. Chọn model dạng `github-copilot/gpt-4.1` (nhà cung cấp `github_copilot`).").to_string(),
-                            Err(e) => l!(format!("GitHub Copilot sign-in failed: {e}"), format!("Đăng nhập GitHub Copilot không được: {e}")),
+                        let told = match crate::oauth::copilot_device_finish(&st.http, &dc).await {
+                            Ok(()) => Ok(l!("GitHub Copilot is signed in. Choose a model like `github-copilot/gpt-4.1` (provider `github_copilot`).", "Đã đăng nhập GitHub Copilot. Chọn model dạng `github-copilot/gpt-4.1` (nhà cung cấp `github_copilot`).").to_string()),
+                            Err(e) => Err(l!(format!("GitHub Copilot sign-in failed: {e}"), format!("Đăng nhập GitHub Copilot không được: {e}"))),
                         };
-                        side_reply(&st, &chat, &msg).await;
+                        sign_in_ended(&st, &chat, told).await;
                     });
                     l!(format!("Open {uri} and enter the code **{code}**. I'll tell you when it's done."), format!("Mở {uri} và nhập mã **{code}**. Xong tôi sẽ báo."))
                 }
@@ -926,11 +1117,11 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
                     open_url(&dc.verification_uri);
                     let (code, uri) = (dc.user_code.clone(), dc.verification_uri.clone());
                     tokio::spawn(async move {
-                        let msg = match crate::oauth::codex_device_finish(&st.http, &dc).await {
-                            Ok(()) => l!(format!("ChatGPT (OpenAI Codex) is signed in{}. Choose a model like `openai-codex/gpt-5.5`.", label_suffix("openai_codex")), format!("Đã đăng nhập ChatGPT (OpenAI Codex){}. Chọn model dạng `openai-codex/gpt-5.5`.", label_suffix("openai_codex"))),
-                            Err(e) => l!(format!("ChatGPT sign-in failed: {e}"), format!("Đăng nhập ChatGPT không được: {e}")),
+                        let told = match crate::oauth::codex_device_finish(&st.http, &dc).await {
+                            Ok(()) => Ok(l!(format!("ChatGPT (OpenAI Codex) is signed in{}. Choose a model like `openai-codex/gpt-5.5`.", label_suffix("openai_codex")), format!("Đã đăng nhập ChatGPT (OpenAI Codex){}. Chọn model dạng `openai-codex/gpt-5.5`.", label_suffix("openai_codex")))),
+                            Err(e) => Err(l!(format!("ChatGPT sign-in failed: {e}"), format!("Đăng nhập ChatGPT không được: {e}"))),
                         };
-                        side_reply(&st, &chat, &msg).await;
+                        sign_in_ended(&st, &chat, told).await;
                     });
                     l!(format!("Open {uri} and enter the code **{code}** (it works from any device). I'll tell you when it's done."), format!("Mở {uri} và nhập mã **{code}** (dùng được trên mọi thiết bị). Xong tôi sẽ báo."))
                 }
@@ -938,21 +1129,21 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
             },
             "openai_codex" => {
                 tokio::spawn(async move {
-                    let msg = match crate::oauth::codex_login(&st.http, open_url).await {
-                        Ok(()) => l!(format!("ChatGPT (OpenAI Codex) is signed in{}. Choose a model like `openai-codex/gpt-5.5` (provider `openai_codex`).", label_suffix("openai_codex")), format!("Đã đăng nhập ChatGPT (OpenAI Codex){}. Chọn model dạng `openai-codex/gpt-5.5` (nhà cung cấp `openai_codex`).", label_suffix("openai_codex"))),
-                        Err(e) => l!(format!("ChatGPT sign-in failed: {e}"), format!("Đăng nhập ChatGPT không được: {e}")),
+                    let told = match crate::oauth::codex_login(&st.http, open_url).await {
+                        Ok(()) => Ok(l!(format!("ChatGPT (OpenAI Codex) is signed in{}. Choose a model like `openai-codex/gpt-5.5` (provider `openai_codex`).", label_suffix("openai_codex")), format!("Đã đăng nhập ChatGPT (OpenAI Codex){}. Chọn model dạng `openai-codex/gpt-5.5` (nhà cung cấp `openai_codex`).", label_suffix("openai_codex")))),
+                        Err(e) => Err(l!(format!("ChatGPT sign-in failed: {e}"), format!("Đăng nhập ChatGPT không được: {e}"))),
                     };
-                    side_reply(&st, &chat, &msg).await;
+                    sign_in_ended(&st, &chat, told).await;
                 });
                 l!("A browser window opens for the ChatGPT sign-in. I'll tell you when it's done.", "Một cửa sổ trình duyệt sẽ mở để đăng nhập ChatGPT. Xong tôi sẽ báo.").into()
             }
             "chatgpt" => {
                 tokio::spawn(async move {
-                    let msg = match crate::oauth_chatgpt::login(&st.http, open_url).await {
-                        Ok(summary) => l!(format!("{summary}  \nPick provider `chatgpt` in Settings → Providers (or a model like `chatgpt/<model>`)."), format!("{summary}  \nChọn nhà cung cấp `chatgpt` ở Cài đặt → Nhà cung cấp (hoặc model dạng `chatgpt/<model>`).")),
-                        Err(e) => l!(format!("Sign in with ChatGPT failed: {e}"), format!("Đăng nhập bằng ChatGPT không được: {e}")),
+                    let told = match crate::oauth_chatgpt::login(&st.http, open_url).await {
+                        Ok(summary) => Ok(l!(format!("{summary}  \nPick provider `chatgpt` in Settings → Providers (or a model like `chatgpt/<model>`)."), format!("{summary}  \nChọn nhà cung cấp `chatgpt` ở Cài đặt → Nhà cung cấp (hoặc model dạng `chatgpt/<model>`)."))),
+                        Err(e) => Err(l!(format!("Sign in with ChatGPT failed: {e}"), format!("Đăng nhập bằng ChatGPT không được: {e}"))),
                     };
-                    side_reply(&st, &chat, &msg).await;
+                    sign_in_ended(&st, &chat, told).await;
                 });
                 l!("A browser window opens: Continue with ChatGPT. I'll tell you when it's done.", "Một cửa sổ trình duyệt sẽ mở: bấm Continue with ChatGPT. Xong tôi sẽ báo.").into()
             }
@@ -961,11 +1152,11 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
                     open_url(&p.link);
                     let (code, uri) = (p.user_code.clone(), p.verification_uri.clone());
                     tokio::spawn(async move {
-                        let msg = match crate::oauth_aizen::finish(&st.http, &p).await {
-                            Ok(summary) => l!(format!("{summary} Choose provider `aizen` in Settings → Providers."), format!("{summary} Chọn nhà cung cấp `aizen` ở Cài đặt → Nhà cung cấp.")),
-                            Err(e) => l!(format!("Aizen pairing failed: {e}"), format!("Ghép đôi Aizen không được: {e}")),
+                        let told = match crate::oauth_aizen::finish(&st.http, &p).await {
+                            Ok(summary) => Ok(l!(format!("{summary} Choose provider `aizen` in Settings → Providers."), format!("{summary} Chọn nhà cung cấp `aizen` ở Cài đặt → Nhà cung cấp."))),
+                            Err(e) => Err(l!(format!("Aizen pairing failed: {e}"), format!("Ghép đôi Aizen không được: {e}"))),
                         };
-                        side_reply(&st, &chat, &msg).await;
+                        sign_in_ended(&st, &chat, told).await;
                     });
                     l!(format!("Approve the code **{code}** at {uri} (only if you started this pairing). I'll tell you when it's done."), format!("Duyệt mã **{code}** tại {uri} (chỉ khi chính bạn vừa bắt đầu ghép đôi). Xong tôi sẽ báo."))
                 }
@@ -976,7 +1167,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     }
 
     if trimmed == "/help" {
-        let shell = if crate::island::ui_vi() { "`!<lệnh>`: chạy một lệnh trong thư mục làm việc" } else { "`!<cmd>`: run a command in the working folder" };
+        let shell = if crate::island::ui_vi() { "`!<lệnh>`: chạy một lệnh trong thư mục làm việc (`/stop` để dừng lệnh đó)" } else { "`!<cmd>`: run a command in the working folder (`/stop` ends it)" };
         let guide = l!(HELP_GUIDE, HELP_GUIDE_VI);
         let lines: Vec<String> = command_list()
             .iter()
@@ -993,7 +1184,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
             let db = state.db.lock().unwrap();
             (db.get_messages(&session_key).unwrap_or_default(), db.get_metadata(&session_key))
         };
-        let preset = input.model_preset.clone().or_else(|| meta.get("model_preset").and_then(Value::as_str).map(String::from));
+        let preset = input.model_preset.clone().or_else(|| crate::chat_model::of_chat(state, &session_key));
         let chat_effort = crate::effort::of_chat(state, &session_key);
         let rt = crate::config::resolve_for_chat(&cfg, preset.as_deref(), chat_effort.as_deref());
         let archive = crate::context::load_archive(&meta, msgs.len()).sent_to(&rt);
@@ -1133,7 +1324,10 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
             let scope = state.resolve_session_scope(&session_key, chat_id).await;
             let _ = state.db.lock().unwrap().ensure_session(&session_key, Some(&scope), None);
         }
-        let t = crate::automation::create_trigger(&ws, arg, &session_key);
+        let t = match crate::automation::create_trigger(&ws, arg, &session_key) {
+            Ok(t) => t,
+            Err(e) => return Some(l!(format!("No trigger was made: {e}"), format!("Chưa tạo được trigger: {e}"))),
+        };
         let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "punibot.exe".into());
         let (name, id) = (&t.name, &t.id);
         return Some(l!(
@@ -1143,6 +1337,19 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     }
 
     if trimmed == "/restart" {
+        // A command has changed the rules, approvals or hooks in the file, and another program
+        // keeps PUNI from putting them back: that is over within seconds, or he hears of it.
+        let mut waited = 0;
+        while crate::rules::net::settings_wait() {
+            if waited == 12 {
+                return Some(l!(
+                    "Nothing was reloaded: while a command ran, settings in config.json that only you change (the rules, when PUNI asks, hooks) were changed, and PUNI cannot put them back yet because another program has the file open. PUNI goes on with the settings it is running with. Close that program, wait until PUNI says that they are put back, then type `/restart` again.",
+                    "Chưa tải lại gì cả: trong lúc chạy lệnh, những cài đặt chỉ bạn được đổi trong config.json (quy tắc, khi nào PUNI hỏi, hooks) đã bị sửa, và PUNI chưa trả lại được vì một chương trình khác đang mở tệp này. PUNI vẫn chạy với cài đặt đang dùng. Hãy đóng chương trình đó, đợi PUNI báo đã trả lại xong rồi gõ lại `/restart`."
+                ).into());
+            }
+            waited += 1;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         // A file with an error in it is no reason to lose the keys PUNI runs with.
         let (cfg, left_out) = match tokio::task::spawn_blocking(reload_config).await.unwrap_or_else(|e| Err(e.to_string())) {
             Ok(read) => read,
@@ -1151,9 +1358,8 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
                 format!("Chưa tải lại gì cả: không đọc được config.json, {why}. PUNI vẫn chạy với cài đặt đang dùng. Hãy sửa chỗ sai trong tệp rồi gõ lại `/restart`.")
             )),
         };
-        *state.config.write().await = cfg.clone();
-        state.mcp.sync_from_config(&state.http, &cfg).await;
-        state.channels.sync_all(state, &cfg).await;
+        *state.config.write().await = cfg;
+        crate::runtime::sync_channels_and_mcp(state).await;
         crate::runtime::sync_servers(state);
         state.broadcast_all(&json!({ "event": "config_changed" })).await;
         state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
@@ -1173,9 +1379,7 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         } else if cmd.is_empty() {
             l!("Usage: `!<command>`", "Cách dùng: `!<lệnh>`").into()
         } else {
-            let cfg = state.config.read().await.clone();
-            let (_ok, output) = run_shell_command(state, &cfg, &scope.project_path, &cmd, 60).await;
-            format!("```\n{output}\n```")
+            own_command(state, chat_id, &scope, &cmd).await
         });
     }
     None
@@ -1226,8 +1430,11 @@ pub async fn channel_command(state: &Arc<AppState>, session_key: &str, text: &st
             ChannelCommand::Reply(if stopped { l!("Stopped.", "Đã dừng.") } else { l!("Nothing is running.", "Không có gì đang chạy.") }.into())
         }
         "/new" | "/reset" => {
-            reset_session(state, session_key, session_key, false).await;
-            ChannelCommand::Reply(l!("New conversation started.", "Đã bắt đầu cuộc trò chuyện mới.").into())
+            // (Whoever writes there may be a customer: the drive of this PC is no business of theirs.)
+            ChannelCommand::Reply(match reset_session(state, session_key, session_key, false).await {
+                Ok(()) => l!("New conversation started.", "Đã bắt đầu cuộc trò chuyện mới.").into(),
+                Err(_) => l!("A new conversation cannot be started right now, so this one goes on. Please try again later.", "Hiện chưa bắt đầu cuộc trò chuyện mới được nên cuộc này vẫn tiếp tục. Bạn thử lại sau nhé.").into(),
+            })
         }
         "/start" => ChannelCommand::Reply(l!("Hi! Send me a message to start. /help lists commands.", "Chào bạn! Gửi tin nhắn để bắt đầu. Gõ /help để xem các lệnh.").into()),
         "/help" => {
@@ -1318,7 +1525,9 @@ pub async fn submit(state: &Arc<AppState>, input: UserInput) -> Submitted {
             let scope = state.resolve_session_scope(&session_key, &chat_id).await;
             if let Some(cmd) = crate::coding::commands::find(Path::new(&scope.project_path), name) {
                 let cfg = state.config.read().await.clone();
-                prompt = Some(crate::coding::commands::expand(state, &cfg, &scope, &cmd, args).await);
+                // (Its lines may have waited for the user, and he said stop or began anew.)
+                let Some(filled) = crate::coding::commands::expand(state, &cfg, &chat_id, &session_key, &scope, &cmd, args).await else { return Submitted::Command };
+                prompt = Some(filled);
             } else {
                 let cfg = state.config.read().await.clone();
                 let (name, args) = (name.to_string(), args.to_string());
@@ -1447,5 +1656,197 @@ mod lang_tests {
             assert_eq!(en, vi);
         }
         assert_eq!(super::CHANNEL_COMMANDS.len(), super::CHANNEL_COMMANDS_VI.len());
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    /// Asked on the island, with another chat open in PUNI: he was told that he would hear
+    /// of it, and heard nothing.
+    #[tokio::test]
+    async fn the_end_of_a_sign_in_is_told_wherever_he_is() {
+        let (state, chat, root) = crate::ask_user::tests::state_with_chat();
+        let mut bus = state.events.subscribe();
+        for (told, ended, notice) in [
+            (Ok("Đã đăng nhập Copilot. Chọn model dạng `github-copilot/gpt-4.1`.  \nThêm **nữa**.".to_string()), "done", "Đã đăng nhập Copilot. Chọn model dạng github-copilot/gpt-4.1."),
+            (Err("Đăng nhập ChatGPT không được: mã đã hết hạn".to_string()), "failed", "Đăng nhập ChatGPT không được: mã đã hết hạn"),
+        ] {
+            let (Ok(text) | Err(text)) = told.clone();
+            sign_in_ended(&state, &chat, told).await;
+            // In the chat, for who has it open, and for the app as a whole.
+            let reply = bus.try_recv().unwrap();
+            assert!(reply.chat_id.as_deref() == Some(chat.as_str()) && reply.payload["side_channel"] == true && reply.payload["text"] == text.as_str(), "{}", reply.payload);
+            let news = bus.try_recv().unwrap();
+            assert_eq!((news.chat_id, news.payload), (None, json!({ "event": "notification", "session_key": local_session_key(&chat), "text": notice, "ended": ended })));
+            assert!(bus.try_recv().is_err(), "it is told once");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_print_with_fences_stays_in_one_block() {
+        for (text, fence) in [("a.txt\n`x` ``", "```"), ("", "```"), ("# A\n```python\nx = 2**3\n```\nHết.", "````"), ("- một:\n  `````\n  y\n  `````", "``````")] {
+            assert_eq!(printed(text), format!("{fence}\n{text}\n{fence}"));
+            // The island's page shows it as it was printed, too.
+            assert_eq!(crate::island::plain(&format!("{}\n\n**Xong**", printed(text))).trim_start(), format!("{text}\n\nXong").trim_start());
+        }
+    }
+}
+
+/// What the user runs himself, behind `!`.
+#[cfg(all(test, windows))]
+mod own_tests {
+    use super::*;
+    use crate::ask_user::tests::state_with_chat;
+
+    fn said(chat: &str, text: &str) -> UserInput {
+        UserInput { chat_id: chat.into(), text: text.into(), attachments: Vec::new(), model_preset: None, voice: false }
+    }
+
+    /// The texts of the replies and the states of the steps the bus has by now.
+    fn heard(bus: &mut tokio::sync::broadcast::Receiver<crate::events::BusEvent>) -> (Vec<String>, Vec<Value>) {
+        let (mut replies, mut steps) = (Vec::new(), Vec::new());
+        while let Ok(e) = bus.try_recv() {
+            match e.payload["side_channel"].as_bool() {
+                Some(true) => replies.push(e.payload["text"].as_str().unwrap_or("").to_string()),
+                _ if e.payload["kind"] == "tool_hint" => steps.push(e.payload["tool_events"][0]["status"].clone()),
+                _ => {}
+            }
+        }
+        (replies, steps)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn it_shows_that_it_runs_and_ends_with_stop() {
+        let (state, chat, root) = state_with_chat();
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        let mut bus = state.events.subscribe();
+        let (st, input) = (state.clone(), said(&chat, "!ping -n 90 127.0.0.1"));
+        let runs = tokio::spawn(async move { submit(&st, input).await });
+        let step = async {
+            loop {
+                let e = bus.recv().await.unwrap();
+                // (On a busy PC it has printed nothing yet when the step first shows.)
+                if e.payload["kind"] == "tool_hint" && e.payload["text"].as_str().unwrap().matches("127.0.0.1").count() > 1 {
+                    break e.payload;
+                }
+            }
+        };
+        let step = tokio::time::timeout(Duration::from_secs(40), step).await.unwrap();
+        assert!(step["tool_events"][0]["status"] == "running" && step["text"].as_str().unwrap().starts_with("ping -n 90 127.0.0.1 · "), "{step}");
+        // The chat takes other messages meanwhile.
+        assert_eq!(submit(&state, said(&chat, "/todos")).await, Submitted::Command);
+        assert!(own_runs(&chat) && !own_runs("another") && !stop_turn(&state, "another").await && !runs.is_finished());
+        assert_eq!(submit(&state, said(&chat, "/stop")).await, Submitted::Command);
+        let ended = tokio::time::timeout(Duration::from_secs(20), runs).await.unwrap().unwrap();
+        assert!(ended == Submitted::Command && !own_runs(&chat) && !stop_turn(&state, &chat).await);
+        let (replies, steps) = heard(&mut bus);
+        let last = replies.iter().find(|r| r.starts_with("```")).unwrap();
+        assert!(last.contains("127.0.0.1") && last.contains("Reason: terminated") && !last.ends_with("```"), "{last}");
+        assert_eq!(steps.last().unwrap(), "done");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn it_has_the_time_of_the_settings() {
+        let (state, chat, root) = state_with_chat();
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        // As they come: far more than a minute.
+        let cfg = state.config.read().await.clone();
+        let id = crate::tools::shell::start_own(&state.exec_sessions, &cfg, &root.to_string_lossy(), "ping -n 30 127.0.0.1").await.unwrap();
+        let p = state.exec_sessions.terminate(&id).await.unwrap();
+        assert!(p.remaining_s.is_some_and(|s| s > 3_000.0), "{:?}", p.remaining_s);
+        // A quick one says only what it has printed.
+        let mut bus = state.events.subscribe();
+        submit(&state, said(&chat, "!echo xong")).await;
+        let (replies, steps) = heard(&mut bus);
+        assert!(replies.len() == 1 && replies[0].starts_with("```\nxong") && replies[0].ends_with("\n```"), "{replies:?}");
+        assert!(steps.iter().all(|s| s == "running" || s == "done"));
+        // (Nor is it stored, unless this PC is so slow that it was shown as a step.)
+        let kept = crate::sessions::thread_events(&state, &local_session_key(&chat), 9).await;
+        assert_eq!(kept.is_empty(), steps.is_empty(), "{kept:?}");
+        // Its time is over: that is said, and where it can be changed.
+        state.config.write().await.tools.exec.max_runtime = 2;
+        submit(&state, said(&chat, "!ping -n 30 127.0.0.1")).await;
+        let (replies, _) = heard(&mut bus);
+        assert!(replies[0].contains("Reason: max_runtime") && replies[0].contains("`tools.exec.maxRuntime`"), "{replies:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_answer_is_no_failure() {
+        for (cmd, code, output, fine) in [
+            (r"robocopy D:\Data E:\Backup /E", 1, "   ROBOCOPY     ::     Robust File Copy for Windows", true),
+            (r"robocopy D:\Data E:\Backup /E", 9, "ERROR 5 (0x00000005) Copying File", false),
+            ("grep -rn TODO src", 1, "", true),
+            ("npm run build", 1, "npm error code 1", false),
+            ("npm run build && robocopy dist out /E", 1, "npm error code 1", false),
+        ] {
+            assert_eq!(no_failure(cmd, code, output), fine, "{cmd} {code}");
+        }
+    }
+
+    /// Nobody stays in one chat for as long as a build takes: it is all there when
+    /// he comes back, also to a chat where nothing else was said, and its end is
+    /// told once. A temporary chat keeps nothing, and a deleted one stays deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_takes_long_is_kept_with_its_reply() {
+        let (state, chat, root) = state_with_chat();
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        std::fs::write(root.join("workspace").join("a.txt"), "x").unwrap();
+        let (fresh, gone) = (crate::sessions::new_chat(&state, None).await, crate::sessions::new_chat(&state, None).await);
+        let passing = crate::sessions::new_temporary_chat(&state).await;
+        let mut bus = state.events.subscribe();
+        let run = |chat: &str, cmd: &str| {
+            let (st, input) = (state.clone(), said(chat, cmd));
+            async move { submit(&st, input).await }
+        };
+        let delete = async {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            crate::sessions::delete(&state, &local_session_key(&gone)).await.unwrap();
+        };
+        tokio::join!(run(&chat, "!ping -n 6 127.0.0.1; exit 3"), run(&fresh, "!ping -n 6 127.0.0.1"), run(&passing, "!ping -n 6 127.0.0.1; robocopy . copy a.txt"), run(&gone, "!ping -n 60 127.0.0.1"), delete);
+        let (mut told, mut copied) = (Vec::new(), false);
+        while let Ok(e) = bus.try_recv() {
+            // (robocopy says with 1 that it has copied something.)
+            copied |= e.payload["chat_id"] == passing && e.payload["text"].as_str().is_some_and(|t| t.contains("Exit code: 1\n"));
+            if e.payload["event"] == "notification" {
+                told.push((e.payload["session_key"].as_str().unwrap().to_string(), e.payload["ended"].as_str().unwrap().to_string()));
+            }
+        }
+        told.sort();
+        let mut want = [(&chat, "failed"), (&fresh, "done"), (&passing, "done")].map(|(c, how)| (local_session_key(c), how.to_string()));
+        want.sort();
+        assert_eq!(told, want);
+        assert!(copied);
+        for (c, typed, how, says) in [(&chat, "!ping -n 6 127.0.0.1; exit 3", "error", "Exit code: 3"), (&fresh, "!ping -n 6 127.0.0.1", "done", "Exit code: 0")] {
+            let kept = crate::sessions::thread_events(&state, &local_session_key(c), 9).await;
+            let [asked, step, reply] = &kept[..] else { panic!("{kept:?}") };
+            assert!(asked["kind"] == OWN_COMMAND && asked["text"] == typed, "{asked}");
+            assert!(step["tool_events"][0]["status"] == how && step["tool_events"][0]["started_ms"].is_i64(), "{step}");
+            assert!(reply["side_channel"] == true && reply["text"].as_str().unwrap().contains(says), "{reply}");
+            // Nothing the model or the memory takes for his words.
+            assert!(state.db.lock().unwrap().talk_since(&local_session_key(c), 0, 9).unwrap().is_empty());
+        }
+        let chats = crate::sessions::list(&state, false).await;
+        assert!(chats.iter().any(|s| s.chat_id == fresh && s.display_title() == "!ping -n 6 127.0.0.1"));
+        assert!(chats.len() == 2 && crate::sessions::thread_events(&state, &local_session_key(&passing), 9).await.is_empty(), "{}", chats.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn it_outlives_the_conversation_but_not_the_chat() {
+        let (state, chat, root) = state_with_chat();
+        let (stop, stopped) = watch::channel(false);
+        OWN.lock().unwrap().push((chat.clone(), stop));
+        let key = local_session_key(&chat);
+        submit(&state, said(&chat, "/cancel_goal")).await;
+        end_conversation(&state, &chat, &key, WIND_DOWN).await;
+        assert!(own_runs(&chat) && !*stopped.borrow());
+        end_conversation(&state, &chat, &key, Duration::ZERO).await;
+        assert!(!own_runs(&chat) && *stopped.borrow());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

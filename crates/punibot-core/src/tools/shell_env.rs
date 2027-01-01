@@ -20,6 +20,10 @@ pub fn is_secret_name(name: &str) -> bool {
     if up.starts_with("PUNIBOT_") || up.starts_with("NANOBOT_") {
         return true;
     }
+    // The name of a setting of Git (see [`with_git_settings`]).
+    if up.starts_with(GIT_KEY) {
+        return false;
+    }
     const PARTS: &[&str] = &["KEY", "KEYS", "APIKEY", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS", "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "COOKIE", "PAT", "JWT", "AUTH", "AUTHORIZATION"];
     up.split(['_', '-', '.']).any(|p| PARTS.contains(&p)) && up != "SSH_AUTH_SOCK" || ["APIKEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|s| up.ends_with(s))
 }
@@ -55,22 +59,61 @@ const DEFAULTS: &[(&str, &str)] = &[
 /// would open an editor and wait for it. `true` takes the message as it is.
 const ALWAYS: &[(&str, &str)] = &[("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")];
 
+/// Git's way of taking settings from the environment: how many there are, and
+/// for each its name and its value, numbered from 0.
+const GIT_COUNT: &str = "GIT_CONFIG_COUNT";
+const GIT_KEY: &str = "GIT_CONFIG_KEY_";
+const GIT_VALUE: &str = "GIT_CONFIG_VALUE_";
+
 /// Adds a setting for every Git command to `env`, beside those that are there.
 pub fn set_git(env: &mut Vec<(String, String)>, key: &str, value: &str) {
-    const COUNT: &str = "GIT_CONFIG_COUNT";
-    let n = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(COUNT)).and_then(|(_, v)| v.parse::<usize>().ok()).unwrap_or(0);
-    env.retain(|(k, _)| !k.eq_ignore_ascii_case(COUNT));
-    env.extend([(COUNT.to_string(), (n + 1).to_string()), (format!("GIT_CONFIG_KEY_{n}"), key.to_string()), (format!("GIT_CONFIG_VALUE_{n}"), value.to_string())]);
+    let n = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(GIT_COUNT)).and_then(|(_, v)| v.parse::<usize>().ok()).unwrap_or(0);
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(GIT_COUNT));
+    env.extend([(GIT_COUNT.to_string(), (n + 1).to_string()), (format!("{GIT_KEY}{n}"), key.to_string()), (format!("{GIT_VALUE}{n}"), value.to_string())]);
+}
+
+/// Whether a setting of Git holds, or gets, what signs in somewhere:
+/// `http.https://x/.extraheader`, `credential.helper`, `url.https://token@x/.insteadOf`.
+fn signs_in(setting: &str) -> bool {
+    let low = setting.to_lowercase();
+    let last = low.rsplit('.').next().unwrap_or("");
+    let with_name = ["http://", "https://"].iter().any(|s| low.split_once(s).is_some_and(|(_, r)| r.split('/').next().is_some_and(|host| host.contains('@'))));
+    low.starts_with("credential.") || last == "extraheader" || last.ends_with("pass") || is_secret_name(last) || with_name
+}
+
+/// The user's own settings of Git without those that sign in somewhere, numbered
+/// anew: with a gap in them Git ends every command.
+fn with_git_settings(env: Vec<(String, String)>, allowed: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+    let of_git = |k: &str| [GIT_COUNT, GIT_KEY, GIT_VALUE].iter().any(|g| k.to_ascii_uppercase().starts_with(g));
+    let (own, mut env): (Vec<_>, Vec<_>) = env.into_iter().partition(|(k, _)| of_git(k));
+    let get = |name: &str| own.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    let count = get(GIT_COUNT).and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0);
+    for n in 0..count.min(own.len()) {
+        let (key, value) = (format!("{GIT_KEY}{n}"), format!("{GIT_VALUE}{n}"));
+        if let (Some(k), Some(v)) = (get(&key), get(&value)) {
+            if !signs_in(k) || allowed(&key) || allowed(&value) {
+                set_git(&mut env, k, v);
+            }
+        }
+    }
+    env
+}
+
+/// What commands get of the variables `all`, but for the PATH.
+fn passed_on(all: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>, ex: &ExecToolConfig) -> Vec<(String, String)> {
+    let allowed = |k: &str| ex.allowed_env_keys.iter().any(|a| a.eq_ignore_ascii_case(k));
+    let env = all
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| !k.is_empty() && !k.starts_with('='))
+        .filter(|(k, _)| !is_secret_name(k) || allowed(k))
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("PATH"))
+        .collect();
+    with_git_settings(env, allowed)
 }
 
 /// The environment of a command.
 pub fn build_env(ex: &ExecToolConfig) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| !k.is_empty() && !k.starts_with('='))
-        .filter(|(k, _)| !is_secret_name(k) || ex.allowed_env_keys.iter().any(|a| a.eq_ignore_ascii_case(k)))
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("PATH"))
-        .collect();
+    let mut env = passed_on(std::env::vars_os(), ex);
     let has = |env: &[(String, String)], k: &str| env.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
     let get = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
     let sr = get("SYSTEMROOT", r"C:\Windows");
@@ -105,7 +148,8 @@ pub fn build_env(ex: &ExecToolConfig) -> Vec<(String, String)> {
         path = format!("{};{}", path.trim_end_matches(';'), ex.path_append.trim().trim_start_matches(';'));
     }
     env.push(("PATH".into(), path));
-    env.retain(|(_, v)| !v.is_empty());
+    // (`credential.helper` without a value is a setting, too.)
+    env.retain(|(k, v)| !v.is_empty() || k.starts_with(GIT_VALUE));
     // "tệp.txt", not "t\341\273\207p.txt": a name every tool takes back.
     set_git(&mut env, "core.quotepath", "false");
     env
@@ -391,8 +435,44 @@ mod tests {
         for n in ["OPENAI_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD", "MYAPIKEY", "NPM_AUTH", "PUNIBOT_HOME", "HF_TOKEN", "SESSION_COOKIE"] {
             assert!(is_secret_name(n), "{n}");
         }
-        for n in ["PATH", "JAVA_HOME", "KEYBOARD", "MONKEY", "HTTP_PROXY", "SSH_AUTH_SOCK", "AUTHOR", "PATHEXT", "PASSENGER_HOME", "GOPATH"] {
+        for n in ["PATH", "JAVA_HOME", "KEYBOARD", "MONKEY", "HTTP_PROXY", "SSH_AUTH_SOCK", "AUTHOR", "PATHEXT", "PASSENGER_HOME", "GOPATH", "GIT_CONFIG_KEY_0", "GIT_CONFIG_COUNT"] {
             assert!(!is_secret_name(n), "{n}");
+        }
+    }
+
+    /// Settings of Git come in pairs, with their number: what is left out goes
+    /// whole, and the others are counted anew.
+    #[test]
+    fn settings_of_git_stay_together() {
+        let given = |pairs: &[(&str, &str)], ex: &ExecToolConfig| {
+            let mut all: Vec<(String, String)> = vec![("GIT_CONFIG_COUNT".into(), pairs.len().to_string()), ("GITHUB_TOKEN".into(), "made-up".into()), ("LANG".into(), "vi".into())];
+            all.extend(pairs.iter().enumerate().flat_map(|(n, (k, v))| [(format!("GIT_CONFIG_KEY_{n}"), k.to_string()), (format!("Git_Config_Value_{n}"), v.to_string())]));
+            let mut env = passed_on(all.into_iter().map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))), ex);
+            assert!(env.iter().any(|(k, _)| k == "LANG") && !env.iter().any(|(k, _)| k == "GITHUB_TOKEN"));
+            set_git(&mut env, "core.quotepath", "false");
+            env
+        };
+        let settings = |env: &[(String, String)]| {
+            let get = |name: String| env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone());
+            let n: usize = get("GIT_CONFIG_COUNT".into()).unwrap().parse().unwrap();
+            assert_eq!(env.iter().filter(|(k, _)| k.to_uppercase().starts_with("GIT_CONFIG_")).count(), 2 * n + 1, "{env:?}");
+            (0..n).map(|i| format!("{}={}", get(format!("GIT_CONFIG_KEY_{i}")).unwrap(), get(format!("GIT_CONFIG_VALUE_{i}")).unwrap())).collect::<Vec<_>>()
+        };
+        let ex = ExecToolConfig::default();
+        assert_eq!(settings(&given(&[("safe.directory", "*")], &ex)), ["safe.directory=*", "core.quotepath=false"]);
+        assert_eq!(settings(&given(&[], &ex)), ["core.quotepath=false"]);
+        let env = given(&[("http.https://x.y/.extraheader", "Authorization: made-up"), ("user.name", "An"), ("credential.helper", ""), ("url.https://me:made-up@x.y/.insteadOf", "https://x.y/"), ("sendemail.smtpPass", "made-up"), ("url.ssh://git@x.y/.insteadOf", "https://x.y/"), ("branch.auth.remote", "")], &ex);
+        assert_eq!(settings(&env), ["user.name=An", "url.ssh://git@x.y/.insteadOf=https://x.y/", "branch.auth.remote=", "core.quotepath=false"]);
+        assert!(!format!("{env:?}").contains("made-up"));
+        // Whoever has allowed it by its name gets it.
+        let mut ex = ExecToolConfig::default();
+        ex.allowed_env_keys = vec!["GIT_CONFIG_KEY_0".into()];
+        assert_eq!(settings(&given(&[("credential.helper", "manager"), ("credential.x.helper", "y")], &ex)), ["credential.helper=manager", "core.quotepath=false"]);
+        // Git takes what comes out of it.
+        let mut git = std::process::Command::new("git");
+        git.args(["config", "--get", "user.name"]).envs(given(&[("http.extraheader", "x"), ("user.name", "An")], &ExecToolConfig::default()));
+        if let Ok(out) = crate::proc::hide_std(&mut git).output() {
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "An", "{}", String::from_utf8_lossy(&out.stderr));
         }
     }
 

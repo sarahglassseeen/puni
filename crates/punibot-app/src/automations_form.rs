@@ -181,6 +181,9 @@ pub struct JobForm {
     /// Chat the job reports to; `None` gives the job its own chat.
     pub target: Option<String>,
     pub error: Option<String>,
+    /// For a cron expression with both a day of the month and a weekday: only days
+    /// that fit both. A job made up to version 0.7.2 wants that without a word.
+    both_days: bool,
 }
 
 impl JobForm {
@@ -202,6 +205,7 @@ impl JobForm {
             tz: String::new(),
             target: None,
             error: None,
+            both_days: false,
         }
     }
 
@@ -226,6 +230,8 @@ impl JobForm {
 
     /// Sets the picker fields from a stored schedule.
     fn load_schedule(&mut self, s: &CronScheduleSpec) {
+        // An older job says so of one day, too: that was never meant for a second one.
+        self.both_days = s.both_days && cron_jobs::needs_both_days(s).is_some();
         match s.kind.as_str() {
             "at" => {
                 self.kind = Kind::Once;
@@ -264,6 +270,13 @@ impl JobForm {
                 }
             }
         }
+    }
+
+    /// Whether the cron field names both a day of the month and a weekday, and how
+    /// they go together is not settled by cron itself (as it is for `*/2`).
+    fn names_both_days(&self) -> bool {
+        let typed = CronScheduleSpec { kind: "cron".into(), expr: Some(self.expr.clone()), ..Default::default() };
+        cron_jobs::needs_both_days(&typed) == Some(false)
     }
 
     /// The schedule the fields describe, or a message saying what is wrong.
@@ -308,7 +321,7 @@ impl JobForm {
                 let (h, m) = parse_hm(&self.time).ok_or(t.err_time)?;
                 cron(format!("{m} {h} {} * *", self.day_of_month.clamp(1, 31)))
             }
-            Kind::Cron => cron(self.expr.trim().to_string()),
+            Kind::Cron => CronScheduleSpec { both_days: self.both_days, ..cron(self.expr.trim().to_string()) },
         };
         cron_jobs::validate_schedule(&spec)?;
         Ok(spec)
@@ -413,6 +426,9 @@ impl JobForm {
                     ui.vertical(|ui| {
                         ui.add(crate::style::line_edit(&mut self.expr).font(egui::TextStyle::Monospace).hint_text("30 8 * * 1-5").desired_width(field_w));
                         ui.label(RichText::new(t.cron_help).small().weak());
+                        if self.names_both_days() {
+                            crate::style::check(ui, &mut self.both_days, t.both_days);
+                        }
                     });
                     ui.end_row();
                 }
@@ -442,7 +458,7 @@ impl JobForm {
         match self.schedule(t) {
             Ok(s) => match cron_jobs::compute_next_run(&s, chrono::Utc::now().timestamp_millis()) {
                 Some(next) => {
-                    ui.label(RichText::new(format!("{} · {}", schedule_words(t, &s), t.preview_next.replace("{t}", &fmt_local(next)))).small().color(p.muted_fg));
+                    ui.label(RichText::new(format!("{}{} · {}", schedule_words(t, &s), super::days_words(t, &s), t.preview_next.replace("{t}", &fmt_local(next)))).small().color(p.muted_fg));
                 }
                 None => {
                     ui.label(RichText::new(t.never_runs).small().color(p.warn));
@@ -505,5 +521,71 @@ mod tests {
         }
         assert_eq!(schedule_words(t, &CronScheduleSpec { kind: "cron".into(), expr: Some("30 8 * * 1-5".into()), ..Default::default() }), "Weekdays at 08:30");
         assert_eq!(schedule_words(t, &CronScheduleSpec { kind: "every".into(), every_ms: Some(7_200_000), ..Default::default() }), "Every 2 hours");
+    }
+
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Vec(all) => all.iter().for_each(|s| texts(s, out)),
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos + t.galley.rect.center().to_vec2())),
+            _ => {}
+        }
+    }
+
+    /// An older job wants days that fit both, and the page had nothing to change it
+    /// with; nor could the first Monday of the month be made there any more.
+    #[test]
+    fn a_switch_says_how_two_days_go_together() {
+        let t = &AutoTr::EN;
+        let stored = |expr: &str, both_days: bool| {
+            let mut f = JobForm::new();
+            f.load_schedule(&CronScheduleSpec { kind: "cron".into(), expr: Some(expr.into()), both_days, ..Default::default() });
+            f
+        };
+        // What the job means stays, also with another time and other days …
+        for (old, both, typed) in [("0 9 1,15 * 1", true, "0 9 1,15 * 1"), ("0 9 1-7 * 1", true, "30 10 1-7 * TUE"), ("0 9 1,15 * 1", false, "0 9 1,20 * 1")] {
+            let mut f = stored(old, both);
+            f.expr = typed.into();
+            assert_eq!(f.schedule(t).unwrap().both_days, both, "{old} -> {typed}");
+        }
+        // … but one with a single day never said anything about two.
+        for mut f in [stored("0 9 * * 1", true), JobForm::new()] {
+            (f.kind, f.expr) = (Kind::Cron, "0 9 1,15 * 1".into());
+            assert!(!f.schedule(t).unwrap().both_days);
+        }
+
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        style::install(&ctx);
+        // Where the switch is drawn, if it is.
+        let frame = |f: &mut JobForm, events: Vec<egui::Event>| -> Option<egui::Pos2> {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 700.0));
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut drawn = ctx.run_ui(input, |ui| f.ui(ui, t, &[]));
+            drawn.textures_delta.clear();
+            let mut found = Vec::new();
+            drawn.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+            found.into_iter().find(|(text, _)| text == t.both_days).map(|(_, at)| at)
+        };
+        let mut f = stored("0 9 1,15 * 1", true);
+        for (typed, shown) in [
+            ("0 9 1 * *", false),
+            ("30 8 * * 1-5", false),
+            ("0 9 */2 * 1", false),
+            ("0 9 1,15 *", false),
+            ("0 0 9 1-7 * MON", true),
+            ("0 9 1,15 * 1", true),
+        ] {
+            f.expr = typed.into();
+            frame(&mut f, vec![]);
+            assert_eq!(frame(&mut f, vec![]).is_some(), shown, "{typed}");
+        }
+        for both in [false, true] {
+            let at = frame(&mut f, vec![]).unwrap();
+            let press = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for event in [egui::Event::PointerMoved(at), press(true), press(false)] {
+                frame(&mut f, vec![event]);
+            }
+            assert_eq!(f.schedule(t).unwrap().both_days, both);
+        }
     }
 }

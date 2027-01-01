@@ -169,6 +169,81 @@ const NO_FILES: &[&str] = &[
     "netstat", "getmac", "systeminfo", "tasklist", "driverquery", "nvm", "fnm", "pyenv", "rustup", "convertto-json", "convertto-csv", "convertto-html", "cygpath", "wslpath",
 ];
 
+/// The options of a program that copies to a store elsewhere whose next word is
+/// their value.
+fn valued_by_store(name: &str) -> &'static [&'static str] {
+    match name {
+        "rclone" => &[
+            "--config", "--transfers", "--checkers", "--bwlimit", "--log-file", "--log-level", "--stats", "--exclude", "--include", "--filter", "-f", "--filter-from", "--filters-file", "--exclude-from", "--include-from", "--files-from", "--max-age", "--min-age", "--max-size", "--min-size", "--max-delete", "--max-depth", "--max-transfer",
+            "--max-duration", "--backup-dir", "--suffix", "--compare-dest", "--copy-dest", "--retries", "--low-level-retries", "--timeout", "--contimeout", "--tpslimit", "--buffer-size", "--drive-chunk-size", "--conflict-resolve", "--workdir",
+            "--multi-thread-streams", "--multi-thread-cutoff", "--retries-sleep", "--max-backlog", "--max-buffer-memory", "--max-connections", "--max-delete-size", "--cutoff-mode", "--tpslimit-burst", "--order-by", "--modify-window", "--partial-suffix", "--exclude-if-present", "--files-from-raw", "--hash-filter", "--track-renames-strategy",
+            "--stats-log-level", "--stats-unit", "--log-format", "--user-agent", "--header", "--cache-dir", "--temp-dir", "--password-command", "--s3-chunk-size", "--s3-upload-concurrency", "--onedrive-chunk-size", "--drive-root-folder-id", "--drive-service-account-file", "--compare", "--max-lock", "--conflict-loser", "--conflict-suffix", "--resync-mode",
+        ],
+        _ => &[
+            "--profile", "--region", "--exclude", "--include", "--acl", "--cache-control", "--content-type", "--endpoint-url", "--storage-class", "--content-encoding", "--content-disposition", "--content-language", "--expires", "--metadata", "--metadata-directive", "--copy-props", "--sse", "--sse-kms-key-id", "--source-region", "--page-size",
+            "--request-payer", "--checksum-algorithm", "--output", "--query", "--color", "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout",
+        ],
+    }
+}
+
+/// How many places `rclone` and `aws s3` work on behind one of these.
+fn places_of(name: &str, sub: &str) -> Option<usize> {
+    match (name, sub) {
+        ("rclone", "sync" | "bisync" | "copy" | "copyto" | "move" | "moveto") | ("aws", "sync" | "cp" | "mv") => Some(2),
+        ("rclone", "purge" | "delete") | ("aws", "rm") => Some(1),
+        _ => None,
+    }
+}
+
+/// The words of a program that copies to a store elsewhere, without its options.
+/// `rclone` and `aws s3` take no more places than they need: what is too many is the
+/// value of an option nobody here knows, and counted as a place it would have the
+/// source of a backup be what gets deleted.
+fn store_words<'a>(name: &str, args: &'a [Word], slashes: bool) -> Vec<&'a Word> {
+    let mut words = plain(args, valued_by_store(name), slashes);
+    let Some((at, places)) = words.iter().enumerate().find_map(|(i, w)| Some((i, places_of(name, &w.text)?))) else { return words };
+    let behind_option = |w: &Word| {
+        let i = args.iter().position(|a| std::ptr::eq(a, w)).unwrap_or(0);
+        i > 0 && !args[i - 1].quoted && args[i - 1].text.starts_with("--") && !args[i - 1].text.contains('=')
+    };
+    // (A place may stand behind one, too: `--progress KeToan kho:KeToan --x 4`. So what
+    // does not look like a place goes first, and the last of those.)
+    let path = |w: &Word| w.text.starts_with('.') || w.text.contains(['/', '\\', ':', '~', '$', '%']);
+    while words.len() > at + 1 + places {
+        let Some(i) = (at + 1..words.len()).filter(|i| behind_option(words[*i])).max_by_key(|i| !path(words[*i])) else { break };
+        words.remove(i);
+    }
+    // rclone --x 4 sync KeToan kho:KeToan
+    if name == "rclone" && at > 0 && words.len() > at + places && behind_option(words[0]) {
+        words.drain(..at);
+    }
+    words
+}
+
+/// What goes away when `rclone` or `aws s3` runs, unless it is a trial run: the
+/// places of a copy that also deletes what its source does not have (`true`:
+/// `rclone sync`, `aws s3 sync --delete`), or those that are only cleared.
+pub(super) fn cleared_by<'a>(name: &str, args: &'a [Word]) -> Option<(bool, Vec<&'a Word>)> {
+    let says = |options: &[&str]| args.iter().any(|w| options.contains(&w.text.as_str()));
+    if !matches!(name, "rclone" | "aws") || says(&["--dry-run", "--dryrun"]) || name == "rclone" && bundled(args, 'n', "") {
+        return None;
+    }
+    let mut words = store_words(name, args, false);
+    if name == "aws" {
+        let at = words.iter().position(|w| w.text == "s3")?;
+        words.drain(..=at);
+    }
+    let sub = words.first()?.text.clone();
+    match (name, sub.as_str()) {
+        ("rclone", "sync") => Some((true, vec![*words.get(2)?])),
+        ("aws", "sync") if says(&["--delete"]) => Some((true, vec![*words.get(2)?])),
+        // Both ways: what was deleted on the one side goes on the other.
+        ("rclone", "bisync") => Some((true, words.split_off(1))),
+        ("rclone", "purge" | "delete") => Some((false, words.split_off(1))),
+        _ => None,
+    }
+}
+
 /// PowerShell's places that are no folders.
 const PROVIDERS: &[&str] = &["env", "variable", "function", "alias", "cert", "wsman", "hkcu", "hklm", "hkcr", "hku", "hkcc", "registry"];
 
@@ -933,6 +1008,12 @@ impl Table<'_> {
             }
             "curl" | "wget" | "invoke-webrequest" | "invoke-restmethod" | "start-bitstransfer" | "aria2c" => self.fetches(),
             "tar" | "bsdtar" | "unzip" | "7z" | "7za" | "7zz" | "unrar" | "rar" | "zip" | "expand-archive" | "compress-archive" | "gzip" | "gunzip" | "bzip2" | "bunzip2" | "xz" | "unxz" | "zstd" => self.archives(),
+            // python -m zipfile -e a.zip out
+            "zipfile" | "tarfile" if self.flag(&["-e", "--extract"]) => {
+                let files = self.plain(&[]);
+                self.all(Role::Reads, files.first());
+                self.unpacked(files.get(1).map_or(".", String::as_str));
+            }
             "patch" => self.patches(),
             "git" => self.git(),
             "perl" | "ruby" if self.edits_in_place() => {
@@ -955,9 +1036,17 @@ impl Table<'_> {
             // Between this PC and a store elsewhere: `aws s3 cp a.csv s3://x/`.
             "aws" | "gsutil" | "rclone" | "azcopy" | "s3cmd" => {
                 let away = |f: &String| f.contains("://") || name == "rclone" && f.find(':').is_some_and(|i| i > 1);
-                let mut files = self.plain(&["--profile", "--region", "--exclude", "--include", "--acl", "--cache-control", "--content-type", "--endpoint-url", "--storage-class"]);
-                if !files.iter().any(&away) {
+                let mut files: Vec<String> = store_words(&name, &r.args, self.slashes()).into_iter().flat_map(|w| if w.array.is_empty() { vec![w.text.clone()] } else { w.array.clone() }).filter(|t| !t.is_empty()).collect();
+                let cleared = cleared_by(&name, &r.args);
+                if !files.iter().any(&away) && cleared.is_none() {
                     return self.unknown();
+                }
+                if let Some((copies, places)) = cleared {
+                    let own: Vec<String> = places.into_iter().map(|w| w.text.clone()).filter(|f| !away(f)).collect();
+                    self.deletes(&own, true);
+                    if !copies {
+                        return;
+                    }
                 }
                 if let Some(to) = files.pop().filter(|f| !away(f)) {
                     self.all(Role::Writes, [to]);
@@ -1101,6 +1190,7 @@ impl Table<'_> {
             ("cargo", "add" | "remove" | "rm") if named => "Cargo.toml",
             ("uv" | "poetry" | "pdm" | "rye", "add" | "remove") if named => "pyproject.toml",
             ("uv" | "poetry" | "pdm" | "rye", "init") if !named => "pyproject.toml",
+            ("pipenv", "install" | "uninstall" | "upgrade") if named => "Pipfile",
             ("uv", "version") if named || self.r.args.iter().any(|a| a.text.starts_with("--bump")) => "pyproject.toml",
             ("poetry" | "hatch" | "rye", "version") if named => "pyproject.toml",
             ("pdm", "bump") if named => "pyproject.toml",
@@ -1356,6 +1446,7 @@ impl Table<'_> {
                     self.unpacked(&dir);
                 } else if mode('c', "--create") || letters.contains(['r', 'u', 'A']) {
                     self.all(Role::Writes, archive);
+                    let files = self.in_their_folders(&files);
                     self.packed(&files, self.flag(&["--remove-files"]));
                 } else {
                     self.all(Role::Reads, archive);
@@ -1375,8 +1466,11 @@ impl Table<'_> {
                 match words.first().map(String::as_str) {
                     Some("x" | "e") => {
                         self.all(Role::Reads, archive);
-                        let dir = r.args.iter().find_map(|w| w.text.strip_prefix("-o")).unwrap_or(".").to_string();
-                        self.unpacked(&dir);
+                        // (`-o+` of unrar writes over what is there; its folder stands
+                        // last, with a slash behind it.)
+                        let last = words.get(2..).and_then(|w| w.last()).filter(|d| d.ends_with(['/', '\\']));
+                        let dir = if name.ends_with("rar") { last.map(String::as_str) } else { r.args.iter().find_map(|w| w.text.strip_prefix("-o")) };
+                        self.unpacked(dir.unwrap_or("."));
                     }
                     Some("a" | "u" | "d" | "rn") => {
                         self.all(Role::Writes, archive);
@@ -1409,6 +1503,31 @@ impl Table<'_> {
                 self.all(if stays { Role::Reads } else { Role::Moves }, files);
             }
         }
+    }
+
+    /// The files tar is to pack, as they are seen from here: what stands behind
+    /// `-C dir` lies in that folder, and so does the folder of the next `-C`.
+    fn in_their_folders(&self, files: &[String]) -> Vec<String> {
+        // (What is written whole, or begins with a value nobody knows, stays.)
+        let seen = |dir: &Option<String>, name: &str| match dir {
+            Some(d) if !name.starts_with(['/', '\\', '~', '$', '%']) && name.as_bytes().get(1) != Some(&b':') => below(d, name),
+            _ => name.to_string(),
+        };
+        let (mut dir, mut out) = (None, Vec::new());
+        let mut left = files.iter().peekable();
+        let mut args = self.r.args.iter();
+        while let Some(w) = args.next() {
+            let t = w.text.as_str();
+            let to = if matches!(t, "-C" | "--directory") { args.next().map(|v| (v, v.text.as_str())) } else { t.strip_prefix("--directory=").or_else(|| t.strip_prefix("-C")).map(|d| (w, d)) };
+            if let Some((w, to)) = to {
+                // (Behind a folder nobody knows they are taken for files of this one.)
+                dir = Some(seen(&dir, to)).filter(|d| w.value().is_some() && file(d, self.r.dialect, self.base).is_some());
+            } else if left.next_if(|f| f.as_str() == t).is_some() {
+                out.push(seen(&dir, t));
+            }
+        }
+        out.extend(left.cloned());
+        out
     }
 
     /// Files that go into an archive; `gone`: they are deleted afterwards.
@@ -1856,10 +1975,16 @@ impl Table<'_> {
             }
             n if files && (n.starts_with("read") || n.starts_with("openread") || n.starts_with("opentext")) => self.all(Role::Reads, first),
             "open" if files => self.all(if only_reads { Role::Reads } else { Role::Maybe }, first),
+            // $zip.ExtractToDirectory('out'); the static one is given the archive first.
+            "extracttodirectory" => {
+                let archive = m.contains("]::");
+                self.all(Role::Reads, first.filter(|_| archive));
+                self.all(Role::Unpacks, args.get(usize::from(archive)));
+            }
             // New-Object IO.StreamWriter('a.txt'), [IO.StreamWriter]::new('a.txt')
             _ if m.contains("streamwriter") => self.all(Role::Writes, first),
             _ if m.contains("filestream") => self.all(if only_reads { Role::Reads } else { Role::Maybe }, first),
-            "save" | "saveas" | "saveas2" | "savetofile" | "moveto" | "copyto" | "savecopyas" | "exportasfixedformat" | "writetofile" | "downloadfile" | "extracttodirectory" => self.all(Role::Writes, args.iter().filter(|a| !a.contains("://")).take(if name == "exportasfixedformat" { 2 } else { 1 })),
+            "save" | "saveas" | "saveas2" | "savetofile" | "moveto" | "copyto" | "savecopyas" | "exportasfixedformat" | "writetofile" | "downloadfile" => self.all(Role::Writes, args.iter().filter(|a| !a.contains("://")).take(if name == "exportasfixedformat" { 2 } else { 1 })),
             _ => {}
         }
     }
@@ -2044,13 +2169,19 @@ mod tests {
                 ("perl -pi -e 's/a/b/' a.txt", "W a.txt"), ("perl -0777pi -e 's/a/b/' a.txt", "W a.txt"), ("perl -i -lpe 's/a/b/' a.txt", "W a.txt"), ("perl -i fix.pl a.txt", "W a.txt"), ("perl -ne 'print if /i/' a.txt", "? a.txt"), ("echo x | tee -a a.txt b.txt", "W a.txt, W b.txt"), ("truncate -s 0 a.txt", "W a.txt"), ("dd if=a.txt of=b.txt bs=1", "R a.txt, W b.txt"),
                 ("cp a.txt b.txt", "R a.txt, W b.txt"), ("cp -t out a.txt b.txt", "R a.txt, R b.txt, W out/a.txt, W out/b.txt"), ("cp -i a.txt b.txt", "R a.txt, W b.txt"), ("cp -l a.txt b.txt", "? a.txt, R a.txt, W b.txt"), ("ln a.txt b.txt", "? a.txt, W b.txt"), ("ln -sf a.txt b.txt", "W b.txt"), ("robocopy src out //MIR //NFL", "D out, R src, W out"), ("robocopy src out //E", "R src, W out"), ("rsync -t -P a.txt b.txt", "R a.txt, W b.txt"), ("rsync -avn a.txt b.txt", ""), ("scp -P 22 a.txt me@h:/x", "R a.txt"), ("install -m644 -oroot a.txt b.txt", "R a.txt, W b.txt"), ("cp -r src/ backup/", "R src, W backup/src"), ("mv a.txt b.txt", "M a.txt, W b.txt"), ("install -m 644 a.txt b.txt", "R a.txt, W b.txt"), ("ln -s a.txt b.txt", "W b.txt"),
                 ("rm -rf data x.txt", "D data, D x.txt"), ("rmdir data", "D data"), ("npx rimraf dist", "D dist"), ("touch a.txt", "W a.txt"), ("mkdir -p a/b", "W a/b"), ("curl -sSLo a.zip https://x.y/z", "W a.zip"), ("curl -O https://x.y/z.zip?a=1", "W z.zip"), ("curl https://x.y/z", ""), ("curl -#Lo a.zip https://x.y/z", "W a.zip"), ("curl -HContent-Type:application/json -uroot:x -XPOST https://x.y/z", ""), ("curl -c a.txt -D b.txt https://x.y/z", "W a.txt, W b.txt"), ("wget https://x.y/z.zip", "W z.zip"), ("wget -qO- https://x.y", ""),
-                ("curl -F file=@a.txt https://x.y", "R a.txt"), ("tar xzf a.tgz -C out", "R a.tgz, X out"), ("tar -czf a.tgz src", "R src, W a.tgz"), ("tar tf a.tgz", "R a.tgz"), ("tar czf a.tgz src --remove-files", "D src, W a.tgz"), ("tar $(cat a.txt)", "R a.txt"), ("zip -m a.zip b.txt", "D b.txt, W a.zip"), ("xlsx2csv a.xlsx", "R a.xlsx"), ("xlsx2csv a.xlsx b.csv", "R a.xlsx, W b.csv"), ("npx tsc --init", "W tsconfig.json"), ("npx tsc --noEmit", ""), ("rm --help", ""), ("unzip -o a.zip -d out", "R a.zip, X out"), ("unzip -l a.zip", "R a.zip"), ("zip -r a.zip src", "R src, W a.zip"), ("7z x a.7z -oout", "R a.7z, X out"), ("gzip a.txt", "M a.txt"), ("gzip -k a.txt", "R a.txt"),
+                ("curl -F file=@a.txt https://x.y", "R a.txt"), ("tar xzf a.tgz -C out", "R a.tgz, X out"), ("tar -czf a.tgz src", "R src, W a.tgz"), ("tar tf a.tgz", "R a.tgz"), ("tar czf a.tgz src --remove-files", "D src, W a.tgz"), ("tar czf a.tgz -C web .", "R web, W a.tgz"), ("tar -C web -czf a.tgz src b.txt", "R web/b.txt, R web/src, W a.tgz"), ("tar -czf a.tgz x.txt -C web src -C ../lib b.txt", "R lib/b.txt, R web/src, R x.txt, W a.tgz"), ("tar --directory=web -czf a.tgz ./src", "R web/src, W a.tgz"), ("tar czf a.tgz -C \"$(x)\" src", "R src, W a.tgz"), ("tar czf a.tgz -C $X src", "R src, W a.tgz"), ("tar $(cat a.txt)", "R a.txt"), ("zip -m a.zip b.txt", "D b.txt, W a.zip"), ("xlsx2csv a.xlsx", "R a.xlsx"), ("xlsx2csv a.xlsx b.csv", "R a.xlsx, W b.csv"), ("npx tsc --init", "W tsconfig.json"), ("npx tsc --noEmit", ""), ("rm --help", ""), ("unzip -o a.zip -d out", "R a.zip, X out"), ("unzip -l a.zip", "R a.zip"), ("zip -r a.zip src", "R src, W a.zip"), ("7z x a.7z -oout", "R a.7z, X out"), ("gzip a.txt", "M a.txt"),
+                ("tar -C out -xf a.tgz", "R a.tgz, X out"), ("tar --extract --file=a.tgz --directory=out", "R a.tgz, X out"), ("curl -s https://x.y/a.tgz | tar -xz -C out", "X out"), ("unzip a.zip", "R a.zip, X ."), ("7z e -y -oout a.zip", "R a.zip, X out"), ("7z x a.7z", "R a.7z, X ."), ("unrar x -o+ a.rar out/", "R a.rar, X out"), ("unrar x a.rar", "R a.rar, X ."), ("python -m zipfile -e a.zip out", "R a.zip, X out"), ("python3 -m tarfile -e a.tar", "R a.tar, X ."),
+                ("gzip -k a.txt", "R a.txt"),
                 ("git rm a.txt", "D a.txt"), ("git rm --cached a.txt", ""), ("git mv a.txt b.txt", "M a.txt, W b.txt"), ("git -C web rm a.txt", "D web/a.txt"), ("git add a.txt && git commit -m a.txt", ""), ("git checkout main", ""), ("git checkout HEAD~1 -- a.txt", "W a.txt"), ("git show HEAD:a.txt", "R a.txt"), ("git grep -n x a.txt", "R a.txt"), ("git grep -e x a.txt", "R a.txt"), ("git blame -e a.txt", "R a.txt"), ("git clone https://x.y/repo.git", "X repo"), ("git checkout-index -f a.txt", "W a.txt"), ("git checkout-index -f -a", "W ."), ("git read-tree -u -m HEAD~1", "W ."), ("git read-tree HEAD", ""), ("git cherry-pick -n HEAD~1", "W ."), ("git cherry-pick HEAD~1", ""), ("git revert -n HEAD", "W ."),
                 ("sort -o a.txt a.txt", "R a.txt, W a.txt"), ("uniq a.txt b.txt", "R a.txt, W b.txt"), ("uniq -c a.txt b.txt", "R a.txt, W b.txt"), ("pdftotext -enc UTF-8 a.pdf b.txt", "R a.pdf, W b.txt"), ("certutil -decode a.txt b.txt", "R a.txt, W b.txt"), ("certutil -hashfile a.txt SHA256", ""), ("pandoc a.md -o a.docx", "R a.md, W a.docx"), ("pandoc -s a.md -tdocx -o a.docx", "R a.md, W a.docx"), ("iconv -f utf-16 -t utf-8 a.txt > b.txt", "R a.txt, R utf-16, R utf-8, W b.txt"), ("ffmpeg -i a.mp4 -vf scale=1 b.mp4", "R a.mp4, W b.mp4"), ("soffice --headless --convert-to pdf a.docx", "R a.docx, W a.pdf"), ("soffice a.docx", ""), ("ssh-keygen -t rsa -f key", "W key"), ("openssl req -x509 -newkey rsa -keyout a.pem -out b.pem", "W a.pem, W b.pem"),
                 ("awk '{print > \"b.txt\"}' a.txt", "R a.txt, W b.txt"), ("yq '.a' a.yaml", "R a.yaml"), ("yq -i '.a = 1' a.yaml", "W a.yaml"), ("yq eval -i '.a = 1' a.yaml", "W a.yaml"), ("jq . a.json | sponge a.json", "R a.json, W a.json"), ("exiftool a.jpg", ""), ("exiftool -all= a.jpg", "W a.jpg"),
                 ("cat -n a.txt", "R a.txt"), ("head -n 5 a.txt", "R a.txt"), ("tail -f a.txt", "R a.txt"), ("grep '' a.txt", "R a.txt"), ("grep -n x a.txt", "R a.txt"), ("grep -ne x a.txt", "R a.txt, R x"), ("grep -c \"$X\" a.txt", "R a.txt"), ("grep $(x) a.txt", "R a.txt"), ("jq '' a.json", "R a.json"), ("od -c a.txt", "R a.txt"), ("diff -w a.txt b.txt", "R a.txt, R b.txt"), ("cut -d= -f2 -s a.txt", "R a.txt"), ("ls | tail -n 5 | cut -d ' ' -f 1 | grep -v x", ""),
-                ("aws s3 cp a.csv s3://b/x", "R a.csv, R cp, R s3"), ("aws s3 sync s3://b/x a", "R s3, R sync, W a"), ("aws lambda invoke --function-name f a.json", "? a.json, ? f, ? invoke, ? lambda"), ("rclone copy a kho:c", "R a, R copy"), ("gcc -Ifoo a.c -o a.exe", "W a.exe"), ("cc -c a.c", ""), ("gcc a.c", "W a.exe"), ("gcc --version", ""), ("rustc src/main.rs", "W main.exe"), ("rustc --explain E0502", ""), ("rustc --crate-type lib a.rs", ""), ("rustc -C opt-level=3 a.rs -o b.exe", "W b.exe"), ("golangci-lint run --fix", "W ."), ("npx vue-cli-service lint", "W ."), ("npx vue-cli-service lint --no-fix", "? lint"), ("npx nx format:write", "W ."), ("npx nx format:check", ""), ("go build -o a.exe ./cmd", "W a.exe"), ("go build ./...", ""), ("go test -o x ./...", ""), ("npx esbuild a.ts --bundle --outfile=b.js", "W b.js"), ("npx tsc -p a.json --outDir out", "W out"), ("npx vite build --outDir out", "W out"), ("next lint --fix", "W ."), ("npx nx run-many -t lint --fix", "W ."), ("npm run lint --fix", ""), ("parallel rm ::: a.txt", "D a.txt"), ("python -m json.tool a.json", "R a.json"), ("python -m json.tool a.json b.json", "R a.json, W b.json"), ("cat a.txt > b.txt 2> err.txt", "R a.txt, W b.txt, W err.txt"), ("grep x a.txt < b.txt", "R a.txt, R b.txt"), ("find data -name '*.log' -delete", "D data/**/*.log"), ("find data -name '*.log' | xargs rm", "D data/**/*.log"), ("rsync -a --delete src/ out/", "D out, R src, W out"), ("scp a.txt me@h:/x", "R a.txt"), ("scp me@h:/x/a.txt .", "W a.txt"),
-                ("chmod +x a.sh", "r a.sh"), ("icacls a.txt /grant Everyone:F", "? a.txt"), ("chown me a.txt", "? a.txt"), ("npm install lodash", "W package.json"), ("npm install", ""), ("npm --prefix web i lodash", "W web/package.json"), ("cargo add serde", "W Cargo.toml"), ("npx create-vite app", "X app"), ("npm create vite@latest app -- --template react", "X app"), ("mytool a.txt --out b.txt", "? a.txt, W b.txt"), ("python fix.py a.csv", "? a.csv"), ("./gen.sh a.csv", "? a.csv"), ("rm $X", "D ."), ("rm data/$X", "D data/*"),
+                ("aws s3 cp a.csv s3://b/x", "R a.csv, R cp, R s3"), ("aws s3 sync s3://b/x a", "R s3, R sync, W a"), ("aws lambda invoke --function-name f a.json", "? a.json, ? f, ? invoke, ? lambda"), ("rclone copy a kho:c", "R a, R copy"), ("aws s3 sync s3://b/x a --delete", "D a, R s3, R sync, W a"), ("aws s3 sync a s3://b/x --delete", "R a, R s3, R sync"), ("rclone sync --transfers 8 a kho:c", "R a, R sync"), ("rclone sync kho:c a -P", "D a, R sync, W a"), ("rclone sync a b", "D b, R a, R sync, W b"), ("rclone bisync a kho:c", "D a, R a, R bisync"), ("rclone purge a", "D a"), ("rclone delete kho:c", ""), ("rclone purge a --dry-run", "? a, ? purge"),
+                // The values of options, also of those that are in no list.
+                ("rclone sync --retries-sleep 10s a kho:c", "R a, R sync"), ("rclone bisync a kho:c --compare size,modtime", "D a, R a, R bisync"), ("rclone sync --x-y 8 a kho:c", "R a, R sync"), ("rclone sync --progress a kho:c --x-y 8", "R a, R sync"), ("rclone sync --x-y 8 kho:c a -P", "D a, R sync, W a"), ("rclone --x-y b.json sync a kho:c", "R a, R sync"), ("rclone copy kho:c a --x-y 8", "R copy, W a"),
+                ("rclone copy purge kho:c", "R copy, R purge"), ("aws s3 sync --content-encoding gzip a s3://b/x --delete", "R a, R s3, R sync"), ("aws s3 sync --delete a s3://b/x --x-y gzip", "R a, R s3, R sync"), ("gsutil -m cp --x-y a b c.csv gs://x", "R a, R b, R c.csv, R cp"),
+                ("gcc -Ifoo a.c -o a.exe", "W a.exe"), ("cc -c a.c", ""), ("gcc a.c", "W a.exe"), ("gcc --version", ""), ("rustc src/main.rs", "W main.exe"), ("rustc --explain E0502", ""), ("rustc --crate-type lib a.rs", ""), ("rustc -C opt-level=3 a.rs -o b.exe", "W b.exe"), ("golangci-lint run --fix", "W ."), ("npx vue-cli-service lint", "W ."), ("npx vue-cli-service lint --no-fix", "? lint"), ("npx nx format:write", "W ."), ("npx nx format:check", ""), ("go build -o a.exe ./cmd", "W a.exe"), ("go build ./...", ""), ("go test -o x ./...", ""), ("npx esbuild a.ts --bundle --outfile=b.js", "W b.js"), ("npx tsc -p a.json --outDir out", "W out"), ("npx vite build --outDir out", "W out"), ("next lint --fix", "W ."), ("npx nx run-many -t lint --fix", "W ."), ("npm run lint --fix", ""), ("parallel rm ::: a.txt", "D a.txt"), ("python -m json.tool a.json", "R a.json"), ("python -m json.tool a.json b.json", "R a.json, W b.json"), ("cat a.txt > b.txt 2> err.txt", "R a.txt, W b.txt, W err.txt"), ("grep x a.txt < b.txt", "R a.txt, R b.txt"), ("find data -name '*.log' -delete", "D data/**/*.log"), ("find data -name '*.log' | xargs rm", "D data/**/*.log"), ("rsync -a --delete src/ out/", "D out, R src, W out"), ("scp a.txt me@h:/x", "R a.txt"), ("scp me@h:/x/a.txt .", "W a.txt"),
+                ("chmod +x a.sh", "r a.sh"), ("icacls a.txt /grant Everyone:F", "? a.txt"), ("chown me a.txt", "? a.txt"), ("npm install lodash", "W package.json"), ("npm install", ""), ("npm --prefix web i lodash", "W web/package.json"), ("cargo add serde", "W Cargo.toml"), ("pipenv install --dev pytest", "W Pipfile"), ("pipenv install", ""), ("pipenv run pytest", ""), ("npx create-vite app", "X app"), ("npm create vite@latest app -- --template react", "X app"), ("mytool a.txt --out b.txt", "? a.txt, W b.txt"), ("python fix.py a.csv", "? a.csv"), ("./gen.sh a.csv", "? a.csv"), ("rm $X", "D ."), ("rm data/$X", "D data/*"),
             ],
         );
         is(
@@ -2058,7 +2189,7 @@ mod tests {
             &[
                 ("Set-Content -Path a.txt -Value 'b.txt'", "W a.txt"), ("'x' | Out-File -FilePath a.txt -Append", "W a.txt"), ("Get-Content a.txt | Set-Content b.txt", "R a.txt, W b.txt"), ("Copy-Item a.txt -Destination out\\b.txt -Force", "R a.txt, W out/b.txt"), ("Move-Item -Path a.txt -Destination b.txt", "M a.txt, W b.txt"), ("Rename-Item a.txt b.txt", "M a.txt, W b.txt"),
                 ("New-Item -ItemType File -Path a.txt -Force", "W a.txt"), ("New-Item -Path web -Name a.txt", "W web/a.txt"), ("Remove-Item a.txt, b.txt -Force -ErrorAction SilentlyContinue", "D a.txt, D b.txt"), ("Remove-Item data -Recurse -WhatIf", ""), ("Remove-Item Env:X", ""), ("Get-ChildItem data -Filter *.log | Remove-Item", "D data/*.log"), ("gci data -r | % { ri $_.FullName }", "D data/**"),
-                ("Invoke-WebRequest https://x.y/a -OutFile a.zip", "W a.zip"), ("curl https://x.y/a -OutFile a.zip", "W a.zip"), ("iwr -Uri https://x.y/a -o a.zip", "W a.zip"), ("curl.exe -sSLo a.zip https://x.y/z", "W a.zip"), ("Expand-Archive a.zip -DestinationPath out", "R a.zip, X out"), ("Compress-Archive src -DestinationPath a.zip", "R src, W a.zip"), ("[IO.File]::WriteAllText('a.txt', 'b.txt')", "W a.txt"), ("[System.IO.File]::Move('a.txt','b.txt')", "M a.txt, W b.txt"),
+                ("Invoke-WebRequest https://x.y/a -OutFile a.zip", "W a.zip"), ("curl https://x.y/a -OutFile a.zip", "W a.zip"), ("iwr -Uri https://x.y/a -o a.zip", "W a.zip"), ("curl.exe -sSLo a.zip https://x.y/z", "W a.zip"), ("Expand-Archive a.zip -DestinationPath out", "R a.zip, X out"), ("Expand-Archive -Path a.zip out -Force", "R a.zip, X out"), ("7z.exe x a.7z -oout -y", "R a.7z, X out"), ("[IO.Compression.ZipFile]::ExtractToDirectory('a.zip', 'out')", "R a.zip, X out"), ("$z.ExtractToDirectory('out')", "X out"), ("Compress-Archive src -DestinationPath a.zip", "R src, W a.zip"), ("[IO.File]::WriteAllText('a.txt', 'b.txt')", "W a.txt"), ("[System.IO.File]::Move('a.txt','b.txt')", "M a.txt, W b.txt"),
                 ("[IO.File]::Open('a.txt', 'Open', 'Read')", "R a.txt"), ("[IO.File]::Open('a.txt', 'Open')", "? a.txt"), ("[System.IO.File]::Open('a.txt', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)", "R a.txt"), ("[IO.File]::Open('a.txt', 'Open', 'ReadWrite')", "? a.txt"),
                 ("[IO.Compression.ZipFile]::CreateFromDirectory('src', 'b.zip')", "R src, W b.zip"), ("Import-Csv a.csv | Export-Csv b.csv -NoTypeInformation", "R a.csv, W b.csv"), ("Clear-Content a.txt", "W a.txt"),
                 ("Start-Process notepad a.txt", ""), ("Get-ChildItem | Where-Object { $_.Length -gt 1 }", ""), ("$x.Count; (Get-Item a.txt).Length", ""), ("Tee-Object -FilePath a.txt", "W a.txt"), ("gci *.txt | Rename-Item -NewName { $_.Name -replace 'a','b' }", "M *.txt"), ("$w = New-Object System.IO.StreamWriter('a.txt'); $w.WriteLine('x')", "W a.txt"), ("$w = [IO.StreamWriter]::new('a.txt')", "W a.txt"), ("$d.SaveAs([ref]'a.pdf', [ref]17)", "W a.pdf"), ("robocopy src out /MIR", "D out, R src, W out"),

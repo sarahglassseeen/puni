@@ -205,9 +205,10 @@ fn deferred_call(tools: &[Value], deferred: &[Value], c: &mut ToolCall, cut_by_l
     Some(p)
 }
 
-/// Stop is handled by these tools themselves: they have something to clean up.
+/// Stop is handled by these tools themselves: they have something to clean up, or
+/// something is there already (pictures that were painted) and has to be told.
 fn stops_itself(name: &str) -> bool {
-    matches!(name, "exec" | "exec_session" | "coding_agent" | "ask_user" | "present_plan" | "spawn")
+    matches!(name, "exec" | "exec_session" | "coding_agent" | "ask_user" | "present_plan" | "spawn" | "generate_image")
 }
 
 fn not_run(id: &str, p: &Prepared, output: String) -> Done {

@@ -170,11 +170,7 @@ impl UsageData {
 // ---------- number formatting (shared with the context window) ----------
 
 fn vi(lang: &Lang) -> bool {
-    match lang {
-        Lang::Vi => true,
-        Lang::En => false,
-        Lang::Custom(code) => crate::i18n::pack(code).base_vi(),
-    }
+    lang.is_vi()
 }
 
 /// `12,345` (English) or `12.345` (Vietnamese).

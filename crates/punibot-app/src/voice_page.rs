@@ -21,6 +21,12 @@ const MODELS: &[&str] = &["eleven_v4", "eleven_v3", "eleven_flash_v2_5", "eleven
 /// Token-only browser F12 Console helper script for obtaining an ElevenLabs refresh token.
 const ELEVENLABS_TOKEN_SCRIPT: &str = include_str!("../../../scripts/elevenlabs-get-token.js");
 
+/// An error of ElevenLabs for the owner: what an antivirus does to the connection
+/// has words of its own, everything else stands as it came.
+fn plain<'a>(t: &Tr, e: &'a str) -> &'a str {
+    if e.contains("puts its own certificate") { t.voice_intercepted } else { e }
+}
+
 #[derive(Default)]
 pub struct VoicePage {
     voices: Arc<Mutex<Option<Result<Vec<tts::Voice>, String>>>>,
@@ -54,6 +60,15 @@ pub enum WakeAction {
     Lesson,
     CancelLesson,
     Forget,
+}
+
+/// A lesson that ended before PUNI had heard all its calls.
+fn lesson_stopped() -> &'static str {
+    if punibot_core::island::ui_vi() {
+        "Buổi dạy đã dừng khi chưa đủ 4 lần gọi, nên PUNI không học gì từ đó; những gì đã thuộc vẫn giữ nguyên. Dạy lại thì bạn để trang này mở tới khi xong nhé."
+    } else {
+        "The lesson stopped before PUNI had heard 4 calls, so it learned nothing from it; what it knew before is unchanged. To teach it again, keep this page open until it is done."
+    }
 }
 
 impl VoicePage {
@@ -135,6 +150,7 @@ impl VoicePage {
             let note = match &self.lesson {
                 Some(Lesson::Learned) => Some((p.ok, t.wake_understood.to_string())),
                 Some(Lesson::Unclear) => Some((p.warn, t.wake_unclear.to_string())),
+                Some(Lesson::Stopped) => Some((p.warn, lesson_stopped().to_string())),
                 None => None,
             };
             if let Some((color, text)) = note {
@@ -223,7 +239,7 @@ impl VoicePage {
                                 if let Some((_, Ok(u))) = usage.iter().find(|(i, _)| i.id == s.id) {
                                     line = format!("{line} \u{b7} {}", t.voice_usage.replace("{used}", &u.used.to_string()).replace("{limit}", &u.limit.to_string()).replace("{tier}", &u.tier));
                                 } else if let Some((_, Err(e))) = usage.iter().find(|(i, _)| i.id == s.id) {
-                                    line = format!("{line} \u{b7} {e}");
+                                    line = format!("{line} \u{b7} {}", plain(t, e));
                                 }
                                 ui.add(egui::Label::new(RichText::new(line).size(12.0).color(p.muted_fg)).wrap());
                             });
@@ -320,7 +336,7 @@ impl VoicePage {
                             ui.label(RichText::new(line).size(12.5).color(p.muted_fg));
                         }
                         Some((_, Err(e))) => {
-                            ui.add(egui::Label::new(RichText::new(e).size(12.5).color(p.danger)).truncate());
+                            ui.add(egui::Label::new(RichText::new(plain(t, e)).size(12.5).color(p.danger)).truncate());
                         }
                         None => {}
                     }
@@ -347,7 +363,7 @@ impl VoicePage {
             |ui| {
                 let voices = self.voices.lock().unwrap().clone();
                 if let Some(Err(e)) = &voices {
-                    ui.add(egui::Label::new(RichText::new(e).size(12.5).color(p.danger)).wrap());
+                    ui.add(egui::Label::new(RichText::new(plain(t, e)).size(12.5).color(p.danger)).wrap());
                     ui.add_space(4.0);
                 }
                 egui::Grid::new("tts-voice-grid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {

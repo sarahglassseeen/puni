@@ -65,6 +65,7 @@ fn route(req: &Req, n: usize) -> (u16, &'static str, String) {
     let path = req.path.trim_start_matches("/api/v10");
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (req.method.as_str(), parts.as_slice()) {
+        ("GET", ["channels", id]) if id.starts_with("THREAD") => (200, "application/json", json!({ "id": id, "type": 11, "parent_id": "100" }).to_string()),
         ("GET", ["channels", id]) => (200, "application/json", json!({ "id": id, "type": 0 }).to_string()),
         ("GET", ["users", "@me"]) => (200, "application/json", json!({ "id": BOT_ID, "username": "punitest" }).to_string()),
         // Too many changes of a message: twice "not yet", then it goes through.
@@ -77,6 +78,18 @@ fn route(req: &Req, n: usize) -> (u16, &'static str, String) {
         }
         // Somebody has deleted it meanwhile.
         ("PATCH", ["channels", "C404", ..]) => (404, "application/json", json!({ "message": "Unknown Message" }).to_string()),
+        // The second post fails, for once or because it may not be there.
+        ("POST", ["channels", id, "messages"]) if id.starts_with("C502") || *id == "C403" => {
+            static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut asked = ASKED.lock().unwrap();
+            asked.push(id.to_string());
+            match asked.iter().filter(|a| a.as_str() == *id).count() {
+                2 if *id == "C403" => (403, "application/json", json!({ "message": "Missing Permissions" }).to_string()),
+                2 => (502, "text/html", "bad gateway".into()),
+                _ => (200, "application/json", json!({ "id": format!("m{n}") }).to_string()),
+            }
+        }
+        ("GET", ["slow.txt"]) => (200, "text/plain", "the report".into()),
         ("POST", ["channels", _, "messages"]) => (200, "application/json", json!({ "id": format!("m{n}") }).to_string()),
         _ => (204, "application/json", String::new()),
     }
@@ -131,6 +144,13 @@ async fn serve(mut sock: TcpStream, log: Log) {
         l.push(req.clone());
         l.len()
     };
+    if req.path == "/slow.txt" {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+    // Long work, until it is stopped.
+    if req.path.starts_with("/v1/") && req.json()["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m.to_string().contains("take your time")) {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
     let (status, ctype, body) = route(&req, n);
     let resp = format!("HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
     let _ = sock.write_all(resp.as_bytes()).await;
@@ -453,6 +473,164 @@ async fn attachments_are_uploaded_and_buttons_shown_as_text() {
     assert!(reqs[0].body.contains("payload_json") && reqs[0].body.contains("report body"), "{}", reqs[0].body);
     assert_eq!(reqs[1].json()["content"], "Here it is\n\n[Yes] [No]");
     state.channels.stop_all().await;
+}
+
+/// A file Discord does not take is told to whoever sent it, and the words are
+/// not sent again for its sake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_cannot_go_is_told() {
+    let (http, log) = http_server().await;
+    let (gw_url, mut conns) = gateway().await;
+    let state = start(&http, &gw_url, json!({})).await;
+    let mut ws = next_conn(&mut conns).await;
+    hello(&mut ws, 45_000, 2).await;
+    ready(&mut ws, &gw_url).await;
+    wait_state(&state, ChannelState::Running).await;
+    let dir = home().join(uuid::Uuid::new_v4().simple().to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let (big, small) = (dir.join("báo cáo.pdf"), dir.join("small.txt"));
+    std::fs::File::create(&big).unwrap().set_len(21 * 1024 * 1024).unwrap();
+    std::fs::write(&small, "x").unwrap();
+    let send = async |channel: &str, text: &str, files: &[PathBuf]| punibot_core::channels::send_outbound(&state, "discord", channel, text, files, &[]).await.unwrap_err();
+
+    let e = send("C78", "Here is the report", &[big.clone(), small]).await;
+    assert_eq!(e, "The message went out, but without báo cáo.pdf (larger than 20 MB, the most Discord takes)");
+    // (The one that went is a post without a text.)
+    assert_eq!(posts(&log, "C78"), ["", "Here is the report"]);
+    let e = send("C79", "", &[big]).await;
+    assert!(e.starts_with("Nothing was sent: báo cáo.pdf (") && posts(&log, "C79").is_empty(), "{e}");
+    state.channels.stop_all().await;
+}
+
+/// A thread has an id of its own; the session behind it says more than that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_reaches_its_thread() {
+    punibot_core::island::set_lang("en");
+    let (http, log) = http_server().await;
+    let (gw_url, mut conns) = gateway().await;
+    let state = start(&http, &gw_url, json!({})).await;
+    let mut ws = next_conn(&mut conns).await;
+    hello(&mut ws, 45_000, 2).await;
+    ready(&mut ws, &gw_url).await;
+    send(&mut ws, message(2, "620", "THREAD1", "42", "<@999> /stop", Some("guild"), &[BOT_ID])).await;
+    wait_for("the answer in the thread", || (!posts(&log, "THREAD1").is_empty()).then_some(())).await;
+
+    let file = home().join(format!("{}.txt", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&file, "report body").unwrap();
+    // (What the `message` tool takes for "this chat" is the key of the session.)
+    punibot_core::channels::send_outbound(&state, "discord", "100:thread:THREAD1", "Here it is", &[file], &[]).await.unwrap();
+    assert_eq!(posts(&log, "THREAD1")[1..], ["", "Here it is"]);
+    state.channels.stop_all().await;
+}
+
+/// One request that fails neither cuts a long answer off nor brings its beginning
+/// twice. What cannot go at all is told, and not sent again as a whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_answer_arrives_whole_and_once() {
+    punibot_core::island::set_lang("en");
+    let (http, log) = http_server().await;
+    let (gw_url, mut conns) = gateway().await;
+    let state = start(&http, &gw_url, json!({})).await;
+    let mut ws = next_conn(&mut conns).await;
+    hello(&mut ws, 45_000, 2).await;
+    ready(&mut ws, &gw_url).await;
+    wait_state(&state, ChannelState::Running).await;
+    let (discord, _) = state.channels.get("discord").await.unwrap();
+    let long = "word ".repeat(700);
+    let file = home().join(format!("{}.txt", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&file, "report body").unwrap();
+    let files = [file.clone(), file];
+    let streamed = async {
+        let target = punibot_core::channels::Target { chat_id: "C502A".into(), ..Default::default() };
+        discord.stream_update(&target, "s1", &long, false).await.unwrap();
+        discord.stream_update(&target, "s1", &long, true).await.unwrap();
+    };
+    let (_, whole, with_files) = tokio::join!(
+        streamed,
+        punibot_core::channels::send_outbound(&state, "discord", "C502B", &long, &[], &[]),
+        punibot_core::channels::send_outbound(&state, "discord", "C502C", "Both files.", &files, &[]),
+    );
+    assert!(whole.is_ok() && with_files.is_ok(), "{whole:?} {with_files:?}");
+    for channel in ["C502A", "C502B"] {
+        let said = posts(&log, channel);
+        assert_eq!(said.len(), 3, "{channel}");
+        assert_eq!((format!("{} {}", said[0], said[1]), &said[1]), (long.trim().to_string(), &said[2]), "{channel}");
+        // Discord can tell what it has had already.
+        let path = format!("/api/v10/channels/{channel}/messages");
+        let nonces: Vec<Value> = log.lock().unwrap().iter().filter(|r| r.path == path).map(|r| r.json()["nonce"].clone()).collect();
+        assert!(nonces[0].as_str().is_some_and(|n| n.len() <= 25) && nonces[0] != nonces[1] && nonces[1] == nonces[2], "{nonces:?}");
+    }
+    assert_eq!(posts(&log, "C502C"), ["", "", "", "Both files."]);
+
+    let e = punibot_core::channels::send_outbound(&state, "discord", "C403", &long, &[], &[]).await.unwrap_err();
+    assert!(e.starts_with("Only the beginning of this message has arrived") && e.contains("Missing Permissions"), "{e}");
+    assert_eq!(posts(&log, "C403").len(), 2);
+    state.channels.stop_all().await;
+}
+
+/// A question that comes right behind a file is about that file. `/stop` waits
+/// for none. Where nothing runs it is about them: neither goes on, and that is said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_does_not_overtake_its_file() {
+    punibot_core::island::set_lang("en");
+    let (http, log) = http_server().await;
+    let (gw_url, mut conns) = gateway().await;
+    let state = start(&http, &gw_url, json!({ "streaming": false })).await;
+    let mut ws = next_conn(&mut conns).await;
+    hello(&mut ws, 45_000, 2).await;
+    ready(&mut ws, &gw_url).await;
+
+    let file = |mut message: Value| {
+        message["d"]["attachments"] = json!([{ "id": "5", "filename": "report.txt", "size": 10, "url": format!("{http}/slow.txt") }]);
+        message
+    };
+    // In G7 a stranger wants to stop it: his word is not heard.
+    let guild = |seq: u64, id: &str, who: &str, words: &str| message(seq, id, "G7", who, &format!("<@999> {words}"), Some("guild"), &[BOT_ID]);
+    send(&mut ws, file(guild(2, "630", "42", "the figures of May"))).await;
+    send(&mut ws, guild(3, "631", "42", "sum them up")).await;
+    send(&mut ws, guild(4, "632", "7003", "/stop")).await;
+    let dm = |seq: u64, id: &str, words: &str| message(seq, id, "DM7", "42", words, None, &[]);
+    send(&mut ws, file(dm(5, "633", "the figures of June"))).await;
+    send(&mut ws, dm(6, "634", "/goal tidy up by them")).await;
+    send(&mut ws, dm(7, "635", "/cancel_goal")).await;
+    send(&mut ws, dm(8, "636", "how are you?")).await;
+    // In DM8 PUNI works: the stop ends that, and what came meanwhile is read next.
+    let work = |seq: u64, id: &str, words: &str| message(seq, id, "DM8", "42", words, None, &[]);
+    send(&mut ws, work(9, "640", "the accounts, take your time")).await;
+    wait_for("the work", || model_calls(&log).iter().any(|c| c.to_string().contains("the accounts")).then_some(())).await;
+    send(&mut ws, file(work(10, "641", "the figures of July"))).await;
+    send(&mut ws, work(11, "642", "compare them")).await;
+    send(&mut ws, work(12, "643", "/stop")).await;
+
+    for (file, question) in [("the figures of May", "sum them up"), ("the figures of July", "compare them")] {
+        let asked = wait_for("the question", || model_calls(&log).into_iter().map(|c| c.to_string()).find(|c| c.contains(question))).await;
+        let at = |words: &str| asked.find(words).unwrap_or_else(|| panic!("no {words}: {asked}"));
+        assert!(at(file) < at(question) && at("report.txt") < at(question), "{asked}");
+    }
+    // (Answered before the file was there.)
+    let first = posts(&log, "DM7")[0].clone();
+    assert!(first.starts_with("Stopped. Messages sent earlier"), "{first}");
+    assert_eq!(posts(&log, "DM8")[0], "Stopped.");
+    wait_for("the next question", || model_calls(&log).iter().any(|c| c.to_string().contains("how are you?")).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(model_calls(&log).iter().map(|c| c.to_string()).all(|c| !c.contains("tidy up by them") && !c.contains("the figures of June")));
+    assert!(posts(&log, "G7").iter().all(|p| p == "pong"));
+    // Nothing waits: `/stop` says what it always said.
+    wait_for("the end", || (posts(&log, "DM7").last()? == "pong").then_some(())).await;
+    has_ended(&state, "discord:DM7").await;
+    send(&mut ws, dm(13, "637", "/stop")).await;
+    wait_for("the answer to /stop", || (posts(&log, "DM7").last()? == "Nothing is running.").then_some(())).await;
+    state.channels.stop_all().await;
+}
+
+async fn has_ended(state: &Arc<AppState>, key: &str) {
+    for _ in 0..500 {
+        if !punibot_core::sessions::is_running(state, key).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{key} goes on");
 }
 
 /// The last change of a streamed answer is the one that counts: refused for now

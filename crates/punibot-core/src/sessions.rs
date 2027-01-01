@@ -143,34 +143,69 @@ pub async fn scope_for(state: &AppState, chat_id: &str) -> WorkspaceScope {
 }
 
 pub async fn set_scope(state: &AppState, chat_id: &str, scope: WorkspaceScope) {
-    if let Some(tc) = state.temporary_chats.write().await.get_mut(chat_id) {
-        // Temporary chats may change folder but never leave restricted mode.
-        tc.scope = WorkspaceScope::new(&scope.project_path, true);
-        return;
-    }
-    state.draft_scopes.write().await.insert(chat_id.to_string(), scope.clone());
-    let key = local_session_key(chat_id);
-    let db = state.db.lock().unwrap();
-    if db.session_exists(&key) {
-        let _ = db.update_metadata(&key, |m| {
-            m.insert("workspace_scope".to_string(), scope.to_payload());
-        });
-    }
+    put_scope(state, &local_session_key(chat_id), scope).await;
 }
 
-pub async fn rename(state: &AppState, key: &str, title: &str) {
-    {
+/// Gives a chat another folder, another permission, or both. What is not named
+/// stays as the chat has it now: whoever asks may still show something older (the
+/// other was changed on the phone meanwhile), and must not write that back.
+/// Returns what the chat has then.
+pub async fn change_scope(state: &AppState, key: &str, folder: Option<&str>, restrict: Option<bool>) -> WorkspaceScope {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let now = state.resolve_session_scope(key, chat_id_of(key)).await;
+    put_scope(state, key, WorkspaceScope::new(folder.unwrap_or(&now.project_path), restrict.unwrap_or(now.restrict_to_workspace))).await;
+    state.resolve_session_scope(key, chat_id_of(key)).await
+}
+
+async fn put_scope(state: &AppState, key: &str, scope: WorkspaceScope) {
+    let chat_id = chat_id_of(key);
+    // Temporary chats may change folder but never leave restricted mode.
+    let temporary = state.temporary_chats.write().await.get_mut(chat_id).map(|tc| tc.scope = WorkspaceScope::new(&scope.project_path, true)).is_some();
+    if !temporary {
+        state.draft_scopes.write().await.insert(chat_id.to_string(), scope.clone());
         let db = state.db.lock().unwrap();
-        let _ = db.rename_session(key, title.trim());
-        // `titles` leaves it alone from now on.
-        let _ = db.update_metadata(key, |m| crate::titles::named_by_user(m, title));
+        if db.session_exists(key) {
+            let _ = db.update_metadata(key, |m| {
+                m.insert("workspace_scope".to_string(), scope.to_payload());
+            });
+        }
     }
+    // The window and the phones show the folder and the permission of a chat.
     state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
 }
 
-pub async fn set_archived(state: &AppState, key: &str, archived: bool) {
-    let _ = state.db.lock().unwrap().set_archived(&[key.to_string()], archived);
+/// What did not come about, in words for the owner. `e`: what the database said.
+pub(crate) fn not_saved(what: &str, e: impl std::fmt::Display) -> String {
+    let folder = crate::config::data_dir();
+    let drive = folder.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+    say!(
+        "{what} ({e}). Mostly the drive is full: free some space on {drive} and try again.",
+        "{what} ({e}). Thường là do ổ đĩa đầy: hãy dọn bớt chỗ trên ổ {drive} rồi thử lại."
+    )
+}
+
+/// `Err`: the chat keeps its name, and why, for the owner.
+pub async fn rename(state: &AppState, key: &str, title: &str) -> Result<(), String> {
+    let done = {
+        let db = state.db.lock().unwrap();
+        // `titles` leaves it alone from now on.
+        db.rename_session(key, title.trim()).and_then(|()| db.update_metadata(key, |m| crate::titles::named_by_user(m, title)))
+    };
+    done.map_err(|e| not_saved(&say!("The chat could not be renamed", "Chưa đổi được tên cuộc trò chuyện"), e))?;
     state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
+    Ok(())
+}
+
+/// `Err`: the chat stays where it is, and why, for the owner.
+pub async fn set_archived(state: &AppState, key: &str, archived: bool) -> Result<(), String> {
+    let done = state.db.lock().unwrap().set_archived(&[key.to_string()], archived);
+    done.map_err(|e| {
+        let what = if archived { say!("The chat could not be archived", "Chưa lưu trữ được cuộc trò chuyện") } else { say!("The chat could not be taken out of the archive", "Chưa bỏ lưu trữ được cuộc trò chuyện") };
+        not_saved(&what, e)
+    })?;
+    state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
+    Ok(())
 }
 
 pub async fn set_pinned(state: &AppState, key: &str, pinned: bool) {
@@ -180,12 +215,16 @@ pub async fn set_pinned(state: &AppState, key: &str, pinned: bool) {
     state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
 }
 
-pub async fn delete(state: &AppState, key: &str) {
+/// `Err`: the chat is still there with all that was said in it, only what ran in it
+/// has ended; and why, for the owner.
+pub async fn delete(state: &AppState, key: &str) -> Result<(), String> {
     let chat_id = chat_id_of(key);
     crate::commands::end_conversation(state, chat_id, key, Duration::ZERO).await;
+    let done = state.db.lock().unwrap().delete_session(key);
+    done.map_err(|e| not_saved(&say!("The chat could not be deleted, so it is still there", "Chưa xoá được cuộc trò chuyện nên nó vẫn còn đó"), e))?;
     state.draft_scopes.write().await.remove(chat_id);
-    let _ = state.db.lock().unwrap().delete_session(key);
     state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
+    Ok(())
 }
 
 /// Chats whose title or messages have the words of `query`: hits in the title
@@ -432,7 +471,7 @@ mod tests {
     async fn a_chat_that_works_is_known_without_a_row() {
         let (state, archived, root) = state_with_chat();
         state.db.lock().unwrap().ensure_session("telegram:77", None, None).unwrap();
-        set_archived(&state, &local_session_key(&archived), true).await;
+        set_archived(&state, &local_session_key(&archived), true).await.unwrap();
         let temporary = new_temporary_chat(&state).await;
         let fresh = new_chat(&state, None).await;
         for id in [&archived, &temporary, &fresh, &"telegram:77".to_string()] {
@@ -557,6 +596,53 @@ mod tests {
         assert!(has_message(&state, &key, 10, "một"));
         assert_eq!(truncate_from(&state, &key, 10, "một").await, Truncated::Failed);
         assert_eq!(messages(&state, &key).await.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The same with the list of chats and with `/new`: whoever asked for it hears why,
+    /// and the chat is as it was.
+    #[tokio::test]
+    async fn what_was_not_saved_is_told() {
+        let (state, chat, root) = state_with_chat();
+        let key = local_session_key(&chat);
+        // (Nothing of the user's: the journal would ask a model about it.)
+        write(&state.db.lock().unwrap(), &key, "assistant", "Đã xong.", 10);
+        state.db.lock().unwrap().append_thread_event(&key, Some("t"), 1, &json!({ "event": "stream_end", "text": "Đã xong." }), 10).unwrap();
+        rename(&state, &key, " Việc nhà ").await.unwrap();
+        set(&state, &key, json!({ "todos": [1], "goal": { "objective": "g" } }));
+        let now = async || {
+            let listed = list(&state, false).await.into_iter().map(|s| (s.title, s.preview)).collect::<Vec<_>>();
+            (listed, messages(&state, &key).await.len(), thread_events(&state, &key, 9).await.len(), metadata(&state, &key).to_string())
+        };
+        state.db.lock().unwrap().set_title_and_preview(&key, None, Some("Đã xong."), 10).unwrap();
+        let before = now().await;
+        let sql = |s: &str| state.db.lock().unwrap().conn.execute_batch(s).unwrap();
+        // Whichever step of it the drive has no room for.
+        for step in ["UPDATE ON rs_sessions", "DELETE ON rs_messages", "DELETE ON rs_thread_events"] {
+            sql(&format!("CREATE TRIGGER no BEFORE {step} BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"));
+            let why = crate::commands::reset_session(&state, &chat, &key, false).await.unwrap_err();
+            assert!(why.contains("(database or disk is full)") && !why.contains('{'), "{why}");
+            assert_eq!(now().await, before, "{step}");
+            sql("DROP TRIGGER no");
+        }
+        for table in ["UPDATE", "DELETE"].map(|what| format!("{what} ON rs_sessions")) {
+            sql(&format!("CREATE TRIGGER no_{} BEFORE {table} BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END", &table[..6]));
+        }
+        for done in [rename(&state, &key, "Việc khác").await, set_archived(&state, &key, true).await, delete(&state, &key).await] {
+            assert!(done.unwrap_err().contains("(database or disk is full)"));
+        }
+        assert_eq!(now().await, before);
+        sql("DROP TRIGGER no_UPDATE; DROP TRIGGER no_DELETE");
+
+        // With room again each of them does what it did.
+        crate::commands::reset_session(&state, &chat, &key, false).await.unwrap();
+        let (listed, said, events, meta) = now().await;
+        assert_eq!((listed, said, events), (vec![("Việc nhà".to_string(), String::new())], 0, 0));
+        assert!(!meta.contains("todos") && !meta.contains("goal"), "{meta}");
+        set_archived(&state, &key, true).await.unwrap();
+        assert!(list(&state, false).await.is_empty() && list(&state, true).await.len() == 1);
+        delete(&state, &key).await.unwrap();
+        assert!(list(&state, true).await.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 

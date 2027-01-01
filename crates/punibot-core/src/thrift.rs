@@ -101,7 +101,7 @@ pub fn asked_for(text: &str) -> Vec<&'static str> {
         out.push("cron");
     }
     if has(&[
-        "vẽ ảnh", "vẽ hình", "vẽ tranh", "vẽ logo", "vẽ cho", "vẽ một", "vẽ giúp", "tạo ảnh", "tạo hình ảnh", "tạo logo", "thiết kế logo", "sửa ảnh", "ghép ảnh", "draw me", "draw a", "draw an", "generate an image", "make a picture", "create an image", "edit this image", "edit this photo",
+        "vẽ ảnh", "vẽ hình", "vẽ tranh", "vẽ logo", "vẽ cho", "vẽ một", "vẽ giúp", "tạo ảnh", "tạo hình ảnh", "tạo logo", "thiết kế logo", "draw me", "draw a", "draw an", "generate an image", "make a picture", "create an image",
     ]) && !has(&["biểu đồ", "sơ đồ", "chart", "diagram", "plot"])
     {
         out.push("generate_image");

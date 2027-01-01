@@ -321,6 +321,20 @@ async fn whatsapp_agent_end_to_end() {
     let form = upload[0]["body"].as_str().unwrap();
     assert!(form.contains("name=\"file\"") && form.contains("application/pdf") && form.contains("%PDF-1.4 fake"), "{form}");
 
+    // Files WhatsApp does not take stay behind. The words and the other file
+    // go, and whoever sent them hears which did not, and why.
+    let [photo, sticker, small] = ["photo.jpg", "sticker.webp", "small.txt"].map(|n| root.join(n));
+    for (file, size) in [(&photo, 6 << 20), (&sticker, 800 << 10), (&small, 1)] {
+        std::fs::File::create(file).unwrap().set_len(size).unwrap();
+    }
+    let e = channels::send_outbound(&state, "whatsapp_agent", "creator", "the photos", &[photo.clone(), sticker, small], &[]).await.unwrap_err();
+    assert!(e.starts_with("The message went out, but without photo.jpg (larger than 5 MB") && e.contains("sticker.webp (larger than 500 KB") && !e.contains("small.txt"), "{e}");
+    let out = sends(&api.log.lock().unwrap());
+    assert_eq!(out.len(), n + 2);
+    assert_eq!((&out[n]["text"]["body"], &out[n + 1]["document"]["filename"]), (&json!("the photos"), &json!("small.txt")));
+    let e = channels::send_outbound(&state, "whatsapp_agent", "creator", "", &[photo], &[]).await.unwrap_err();
+    assert!(e.starts_with("Nothing was sent: photo.jpg (") && sends(&api.log.lock().unwrap()).len() == n + 2, "{e}");
+
     // The cursor is on disk without the token.
     state.channels.stop_all().await;
     tokio::time::sleep(Duration::from_millis(200)).await;

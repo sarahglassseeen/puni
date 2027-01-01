@@ -4,6 +4,7 @@
 //! -exec`, a heredoc fed to `bash`), and with the values the line gives its own
 //! variables.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -11,7 +12,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::command_files::{self, Lists};
-use super::command_risk::{behind_assignment, behind_keyword, canonical, folder, inner_command, is_slash, placed_of, prints, Dialect, Segment, Word};
+use super::command_risk::{behind_assignment, behind_keyword, canonical, folder, inner_command, is_slash, placed_of, prints, Dialect, Segment, Word, STDIN};
 use super::launchers::{self, Place};
 use crate::tools::shell_pick::{as_run, joined};
 
@@ -134,7 +135,8 @@ impl Reading {
             // Not read any further: it may be anything.
             return self.out.push(Run { dynamic: true, by: from.by, away: from.away, dialect: from.dialect, ..Default::default() });
         }
-        let segs = placed_of(cmd, from.dialect, from.cwd).0;
+        let cmd = if from.dialect == Dialect::Cmd { with_marks(cmd) } else { Cow::Borrowed(cmd) };
+        let segs = placed_of(&cmd, from.dialect, from.cwd).0;
         // The run each segment ends with: what it prints goes into the pipe.
         let mut ends: Vec<Option<usize>> = Vec::with_capacity(segs.len());
         for (i, (seg, here)) in segs.iter().enumerate() {
@@ -235,7 +237,7 @@ impl Reading {
                 return self.line(&text, next);
             }
             // source <(echo 'git push')
-            "source" | "." if args.first().is_some_and(|w| w.text.is_empty()) => return self.line(given.stdin.as_deref().unwrap_or(""), next),
+            "source" | "." if args.first().is_some_and(|w| w.text.is_empty() || STDIN.contains(&w.text.as_str())) => return self.line(given.stdin.as_deref().unwrap_or(""), next),
             // Start-Process git -ArgumentList 'push', 'origin'; start "" git push
             "start-process" => {
                 let words = if dialect == Dialect::PowerShell { started(args) } else { behind_start(args) };
@@ -349,6 +351,19 @@ fn put_in(words: &[Word], mark: &str, paths: &[String]) -> Vec<Word> {
         .collect()
 }
 
+/// A line for cmd.exe with quotation marks around the folder that its `cd` takes
+/// without any: `cd /d C:\Dự án\web`.
+fn with_marks(line: &str) -> Cow<'_, str> {
+    static GOES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)((?:^|[&|(\n])\s*@?(?:cd|chdir|pushd)[ \t]+(?:/d[ \t]+)?)([^"&|<>()^\r\n]+)"#).expect("goes"));
+    GOES.replace_all(line, |c: &regex::Captures| {
+        let (to, end) = c.get(2).map_or(("", 0), |m| (m.as_str(), m.end()));
+        // (`cd /d C:\x 2>nul`: that digit belongs to what is redirected.)
+        let own = to.strip_suffix(|d: char| d.is_ascii_digit()).filter(|t| t.ends_with([' ', '\t']) && line[end..].starts_with(['<', '>']));
+        let dir = own.unwrap_or(to).trim_end();
+        if dir.contains(char::is_whitespace) { format!("{}\"{dir}\"{}", &c[1], &to[dir.len()..]) } else { c[0].to_string() }
+    })
+}
+
 /// The words of the command `Start-Process` starts.
 fn started(args: &[Word]) -> Vec<Word> {
     let mut file: Option<Word> = None;
@@ -387,11 +402,82 @@ fn started(args: &[Word]) -> Vec<Word> {
             taken(&mut i);
         }
     }
+    // A shell gets what it is to run as one text, however that was put into words.
+    if let Some(words) = file.as_ref().and_then(|f| told_to_run(&canonical(&f.text, Dialect::PowerShell), &list)) {
+        return file.into_iter().chain(words).collect();
+    }
     let split = |w: &Word| -> Vec<Word> {
-        let parts = w.text.split([',', ' ']).filter(|t| !t.is_empty());
-        parts.map(|t| Word { text: t.trim_matches(['\'', '"']).to_string(), dynamic: w.dynamic, ..Default::default() }).collect()
+        // `'a.py "C:\Dự án\b.csv"'`: what stands in quotation marks is one word.
+        let mut quoted = false;
+        let parts = w.text.split(|c: char| {
+            quoted ^= c == '"';
+            !quoted && matches!(c, ',' | ' ')
+        });
+        let parts: Vec<&str> = if is_one_path(&w.text) { vec![w.text.as_str()] } else { parts.filter(|t| !t.is_empty()).collect() };
+        let bare = |t: &str| if t.contains('"') { t.replace('"', "") } else { t.trim_matches('\'').to_string() };
+        parts.into_iter().map(|t| Word { text: bare(t), dynamic: w.dynamic, ..Default::default() }).collect()
     };
     file.into_iter().chain(list.into_iter().flat_map(split)).collect()
+}
+
+/// The words of the shell `name` that is started with `list`: its options, and in
+/// one piece, with its quotation marks, what it is to run (`-Command cd 'C:\ws';
+/// npm run dev`). `None` when it is given a script, or nothing.
+fn told_to_run(name: &str, list: &[&Word]) -> Option<Vec<Word>> {
+    let posix = shell(name)? == Dialect::Posix;
+    // (What an inner command prints and nobody knows stays to be seen.)
+    let texts = list.iter().map(|w| {
+        let mut t = w.text.clone();
+        w.fills.iter().rev().filter(|(at, _)| w.text.is_char_boundary(*at)).for_each(|(at, _)| t.insert_str(*at, "$()"));
+        t
+    });
+    let line = texts.collect::<Vec<_>>().join(" ");
+    let mut rest = line.trim();
+    let mut words: Vec<Word> = Vec::new();
+    // (Its options are few, but a script may be given any number of words.)
+    while words.len() < 20 {
+        words.push(Word::new(rest));
+        let all = inner_command(name, &words).is_some_and(|(text, _)| text == rest);
+        // (Without `-Command` it may be a script and what that is given.)
+        if all && script_of_shell(name, &words).is_none_or(|w| w.text.contains(';')) {
+            words.pop();
+            words.push(Word { quoted: true, dynamic: list.iter().any(|w| w.dynamic), ..Word::new(&unmarked(rest, posix)) });
+            return Some(words);
+        }
+        words.pop();
+        let mut quoted = false;
+        let end = rest.find(|c: char| {
+            quoted ^= c == '"';
+            c == ' ' && !quoted
+        })?;
+        words.push(Word::new(rest[..end].trim_matches('"')));
+        rest = rest[end..].trim_start();
+    }
+    None
+}
+
+/// What a shell is to run without the quotation marks around all of it or around
+/// its first command, which only hold it together on the way there. (A program
+/// with blanks in its path keeps its own.)
+fn unmarked(text: &str, posix: bool) -> String {
+    let mark = if posix && text.starts_with('\'') { '\'' } else { '"' };
+    let bare = text.strip_prefix(mark).and_then(|r| {
+        let next = r.match_indices(mark).map(|(i, _)| i).find(|i| !r[..*i].ends_with('\\'))?;
+        // One behind a blank opens another text: `"cd /d "C:\Dự án\web" && npm run dev"`.
+        let end = if next == 0 || r[..next].ends_with([' ', '=', '(']) { r.rfind(mark)? } else { next };
+        (!is_one_path(&r[..end])).then(|| format!("{}{}", &r[..end], &r[end + 1..]))
+    });
+    bare.unwrap_or_else(|| text.to_string()).replace("\\\"", "\"")
+}
+
+/// Whether all of an argument is one path with blanks in it (`C:\Dự án\a.html`),
+/// not a file and what it is given (`C:\x\a.py b.csv --fast`).
+fn is_one_path(arg: &str) -> bool {
+    let t = arg.trim_matches(['\'', '"']);
+    let drive = t.starts_with(|c: char| c.is_ascii_alphabetic()) && t.get(1..3).is_some_and(|r| matches!(r, ":\\" | ":/"));
+    let mut words = t.split(' ');
+    let first = words.next().and_then(|w| w.rsplit(['/', '\\']).next()).unwrap_or("");
+    drive && !t[3..].contains([':', '"', '\'']) && !first.contains('.') && !words.any(|w| w.len() > 1 && w.starts_with(['-', '/']))
 }
 
 /// The words of the command cmd.exe's `start` starts: behind the title and its
@@ -476,7 +562,7 @@ pub(super) fn powershell_takes_value(name: &str) -> bool {
 
 /// Whether a shell runs what it reads from its input.
 fn reads_input(name: &str, args: &[Word]) -> bool {
-    script_of_shell(name, args).is_none()
+    script_of_shell(name, args).is_none_or(|w| STDIN.contains(&w.text.as_str()))
 }
 
 /// A script of that name in the package.json at or above `dir`.
@@ -979,5 +1065,52 @@ mod tests {
         assert!(r[0].program.is_empty() && r[0].writes == ["a.txt"]);
         assert!(r[1].writes == ["b.txt"] && r[1].appends && r[2].reads == ["c.txt"] && r[4].feeds == ["d.sh"] && r.last().unwrap().writes == ["e.txt"], "{r:#?}");
         assert_eq!(runs("sort -u a | tee b <<< 'x'", X, None)[1].stdin.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_path_with_blanks_stays_one_word_for_the_program_that_is_started() {
+        let table: &[(&str, &[&str])] = &[
+            (r#"Start-Process msedge "C:\Dự án\web\a.html""#, &["msedge", r"C:\Dự án\web\a.html"]), (r"Start-Process python -ArgumentList 'a.py','C:\Dự án\b.csv'", &["python", "a.py", r"C:\Dự án\b.csv"]), (r#"Start-Process python -ArgumentList 'a.py "C:\Dự án\b.csv" --fast'"#, &["python", "a.py", r"C:\Dự án\b.csv", "--fast"]),
+            // Several words in one text, as before.
+            (r"Start-Process python -ArgumentList 'C:\x\a.py KeToan\b.csv'", &["python", r"C:\x\a.py", r"KeToan\b.csv"]), (r"Start-Process tool -ArgumentList 'C:\x --out C:\y'", &["tool", r"C:\x", "--out", r"C:\y"]), (r#"Start-Process cmd -ArgumentList '/c "git push"'"#, &["cmd", "/c", "git push"]),
+        ];
+        for (c, want) in table {
+            assert_eq!(runs(c, P, None)[1].words(), *want, "{c}");
+        }
+        assert!(inner(r#"Start-Process cmd -ArgumentList '/c "git push"'"#, P).contains(&"git push".to_string()));
+    }
+
+    /// The text a shell is started with keeps its quotation marks.
+    #[test]
+    fn a_shell_that_is_started_gets_its_text_whole() {
+        let table: &[(&str, &[&str])] = &[
+            (r#"Start-Process powershell -ArgumentList "-NoExit","-Command","cd 'C:\ws'; npm run dev""#, &["powershell", "-NoExit", "-Command", r"cd 'C:\ws'; npm run dev"]), (r#"Start-Process powershell.exe -ArgumentList "-NoExit -Command cd 'C:\ws'; npm run dev""#, &["powershell.exe", "-NoExit", "-Command", r"cd 'C:\ws'; npm run dev"]),
+            (r#"Start-Process powershell -ArgumentList '-WindowStyle','Hidden','-c','cd "C:\Dự án"; git push'"#, &["powershell", "-WindowStyle", "Hidden", "-c", r#"cd "C:\Dự án"; git push"#]), (r#"Start-Process pwsh "-NoExit cd 'C:\ws'; git push""#, &["pwsh", "-NoExit", r"cd 'C:\ws'; git push"]),
+            (r#"Start-Process cmd -ArgumentList '/k','cd /d "C:\Dự án\web" && npm run dev'"#, &["cmd", "/k", r#"cd /d "C:\Dự án\web" && npm run dev"#]), (r#"Start-Process cmd -ArgumentList '/k "cd /d "C:\Dự án\web" && npm run dev"'"#, &["cmd", "/k", r#"cd /d "C:\Dự án\web" && npm run dev"#]),
+            // The marks around all of it, or around its first command, are not part of it.
+            (r#"Start-Process cmd -ArgumentList '/c "git push" & pause'"#, &["cmd", "/c", "git push & pause"]), (r#"Start-Process cmd -ArgumentList '/c "C:\Program Files\x.exe" a'"#, &["cmd", "/c", r#""C:\Program Files\x.exe" a"#]), (r#"Start-Process powershell -ArgumentList '-Command "cat \"C:\x y\a.txt\""'"#, &["powershell", "-Command", r#"cat "C:\x y\a.txt""#]),
+            (r#"Start-Process powershell -ArgumentList '-Command "cd src"; git push "origin"'"#, &["powershell", "-Command", r#"cd src; git push "origin""#]), (r#"Start-Process bash -ArgumentList "-lc 'cat ~/a.txt'""#, &["bash", "-lc", "cat ~/a.txt"]),
+            // A script and what it is given, as before.
+            (r"Start-Process powershell -ArgumentList '-File C:\x\a.ps1 b.csv'", &["powershell", "-File", r"C:\x\a.ps1", "b.csv"]), (r"Start-Process powershell 'a.ps1 b.csv'", &["powershell", "a.ps1", "b.csv"]), (r"Start-Process bash 'a.sh -c b.csv'", &["bash", "a.sh", "-c", "b.csv"]),
+        ];
+        for (c, want) in table {
+            assert_eq!(runs(c, P, None)[1].words(), *want, "{c}");
+        }
+        for c in [r#"Start-Process powershell -ArgumentList @("-NoExit","-Command","cd 'C:\ws'; git push")"#, r#"Start-Process pwsh "-NoExit cd 'C:\ws'; git push""#, r#"Start-Process cmd -ArgumentList '/c "git push" & pause'"#, r#"Start-Process cmd -ArgumentList '/k "cd /d "C:\Dự án\web" && git push"'"#, r#"Start-Process bash -ArgumentList "-c 'git push'""#] {
+            assert!(inner(c, P).contains(&"git push".to_string()), "{c}: {:?}", inner(c, P));
+        }
+    }
+
+    /// cmd.exe's `cd` takes a folder with blanks without quotation marks, whoever
+    /// starts cmd.exe.
+    #[test]
+    fn cmd_goes_to_a_folder_with_blanks() {
+        for (c, d, want) in [
+            (r"cd /d C:\Dự án\web && dir", Dialect::Cmd, r"C:\Dự án\web"), (r"cd my src & dir", Dialect::Cmd, r"C:\ws\my src"), (r#"cd /d "C:\Dự án\web" && dir"#, Dialect::Cmd, r"C:\Dự án\web"), (r#"cmd //c "cd /d C:\Dự án\web && dir""#, X, r"C:\Dự án\web"), (r#"cmd /c "cd /d C:\Dự án\web && dir""#, P, r"C:\Dự án\web"),
+            // The digit in front of `>` is no part of the folder, one that ends its name is.
+            (r"cd /d C:\ws\a 2>nul && dir", Dialect::Cmd, r"C:\ws\a"), (r"cd /d C:\Dự án\web 2>nul && dir", Dialect::Cmd, r"C:\Dự án\web"), (r"cd /d C:\Dự án 2 && dir", Dialect::Cmd, r"C:\Dự án 2"), (r"cd /d C:\Dự án\web2>nul && dir", Dialect::Cmd, r"C:\Dự án\web2"),
+        ] {
+            assert_eq!(runs(c, d, Some(Path::new(r"C:\ws"))).last().and_then(|r| r.cwd.as_deref()), Some(Path::new(want)), "{c}");
+        }
     }
 }

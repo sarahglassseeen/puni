@@ -98,6 +98,7 @@ pub struct DingTalk {
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     /// Client that does not follow redirects (remote media, checked by hand).
     raw: reqwest::Client,
+    chats: util::InOrder,
 }
 
 /// How one stream connection ended.
@@ -110,7 +111,7 @@ enum End {
 impl DingTalk {
     fn new(ctx: ChannelContext, cfg: Settings) -> Self {
         let raw = no_redirect_client(&ctx);
-        Self { ctx, cfg, token: Default::default(), raw }
+        Self { ctx, cfg, token: Default::default(), raw, chats: Default::default() }
     }
 
     /// The app access token (cached until 60 s before it expires).
@@ -211,7 +212,7 @@ impl DingTalk {
                             if let Err(e) = socket.send(Message::Text(ack.to_string().into())).await {
                                 return End::Retry(format!("DingTalk stream: {e}"));
                             }
-                            tokio::spawn(self.clone().on_message(data));
+                            self.dispatch(&data);
                         }
                         Frame::Disconnect => {
                             let _ = tokio::time::timeout(Duration::from_secs(2), socket.close(None)).await;
@@ -224,14 +225,21 @@ impl DingTalk {
         }
     }
 
-    async fn on_message(self: Arc<Self>, data: Value) {
-        let m = parse_bot_message(&data);
+    /// Each conversation gets its messages in the order they come in.
+    fn dispatch(self: &Arc<Self>, data: &Value) {
+        let m = parse_bot_message(data);
         if m.sender_id.is_empty() {
             eprintln!("dingtalk: dropping a message without a sender id");
             return;
         }
         let is_group = m.conversation_type == "2" && !m.conversation_id.is_empty();
         let chat_id = if is_group { format!("group:{}", m.conversation_id) } else { m.sender_id.clone() };
+        let session_key = (is_group && self.cfg.group_isolation).then(|| format!("dingtalk:group:{}:{}", m.conversation_id, m.sender_id));
+        let (chat, words) = (session_key.clone().unwrap_or_else(|| chat_id.clone()), m.text.clone());
+        self.chats.run(&chat, &words, |place| self.clone().on_message(m, is_group, chat_id, session_key, place));
+    }
+
+    async fn on_message(self: Arc<Self>, m: BotMessage, is_group: bool, chat_id: String, session_key: Option<String>, place: util::Place) {
         if !is_group && self.cfg.disable_private {
             // A hard guard before allowFrom / pairing: even allowed senders
             // are sent to a group.
@@ -259,7 +267,6 @@ impl DingTalk {
             eprintln!("dingtalk: empty or unsupported message type '{}'", m.msgtype);
             return;
         }
-        let session_key = (is_group && self.cfg.group_isolation).then(|| format!("dingtalk:group:{}:{}", m.conversation_id, m.sender_id));
         let msg = Inbound {
             sender_id: m.sender_id.clone(),
             sender_name: Some(m.sender_name.clone()).filter(|s| !s.is_empty()),
@@ -272,6 +279,10 @@ impl DingTalk {
             authorized: Some(allowed),
             ..Default::default()
         };
+        // (DingTalk brings only messages of a group that mention the bot.)
+        if allowed && util::calls_off(&self.ctx, &*self, &msg, &place).await || !place.goes_on() {
+            return;
+        }
         let ch: Arc<dyn Channel> = self.clone();
         self.ctx.receive(ch, msg).await;
     }
@@ -337,7 +348,7 @@ impl DingTalk {
         let (data, name) = if is_url {
             self.fetch_remote(&reference).await?
         } else {
-            let data = std::fs::read(path).map_err(|e| SendError::fatal(format!("cannot read {reference}: {e}")))?;
+            let data = std::fs::read(path).map_err(|e| SendError::fatal(format!("cannot be read: {e}")))?;
             (data, path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
         };
         let name = if name.is_empty() { default_name(kind).to_string() } else { name };
@@ -355,9 +366,12 @@ impl DingTalk {
 
     async fn upload(&self, token: &str, data: Vec<u8>, kind: &str, name: &str) -> Result<String, SendError> {
         let mime = util::mime_for(Path::new(name));
+        let time = util::time_for(data.len() as u64).max(Duration::from_secs(120));
         let part = reqwest::multipart::Part::bytes(data).file_name(name.to_string()).mime_str(mime).map_err(|e| SendError::fatal(e.to_string()))?;
         let url = format!("{}/media/upload?access_token={}&type={kind}", self.cfg.oapi, urlencoding::encode(token));
-        let resp = self.ctx.http.post(url).multipart(reqwest::multipart::Form::new().part("media", part)).timeout(Duration::from_secs(120)).send().await?;
+        let resp = self.ctx.http.post(url).multipart(reqwest::multipart::Form::new().part("media", part)).timeout(time).send().await;
+        // (The address holds the token, and the model reads the error.)
+        let resp = resp.map_err(reqwest::Error::without_url)?;
         let status = resp.status().as_u16();
         let v: Value = resp.json().await.unwrap_or(Value::Null);
         if status >= 400 {
@@ -434,6 +448,7 @@ impl Channel for DingTalk {
             text.push_str(&format!("\n{}", row.iter().map(|b| format!("[{b}]")).collect::<Vec<_>>().join(" ")));
         }
         let text = text.trim().to_string();
+        let mut parts = util::Parts::new();
         if !text.is_empty() {
             // In groups, name the sender in a header so they spot the reply
             // (markdown robot messages cannot really @ someone).
@@ -448,20 +463,14 @@ impl Channel for DingTalk {
                 None => text,
             };
             for part in split_message(&text, MAX_TEXT, false) {
-                self.post_robot(&token, chat_id, "sampleMarkdown", json!({ "text": part, "title": "punibot" })).await?;
+                let param = json!({ "text": part, "title": "punibot" });
+                while parts.piece(&part, self.post_robot(&token, chat_id, "sampleMarkdown", param.clone()).await).await? {}
             }
         }
         for p in &msg.media {
-            if let Err(e) = self.send_media(&token, chat_id, p).await {
-                if e.retryable {
-                    return Err(e);
-                }
-                eprintln!("dingtalk: media send failed for {}: {e}", p.display());
-                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-                self.post_robot(&token, chat_id, "sampleMarkdown", json!({ "text": format!("[Attachment send failed: {name}]"), "title": "punibot" })).await?;
-            }
+            while parts.file(p, self.send_media(&token, chat_id, p).await).await {}
         }
-        Ok(())
+        parts.end()
     }
 }
 
@@ -802,6 +811,25 @@ mod tests {
         assert!(redirect_target(&cfg, "https://a.com/x.png", Some("https://evil.com/y")).is_err());
         assert!(redirect_target(&cfg, "https://a.com/x.png", None).is_err());
         assert_eq!(redirect_target(&cfg, "https://a.com/x", Some("https://CDN.example.com/z")).unwrap(), "https://cdn.example.com/z");
+    }
+
+    /// The line breaks while a file goes up: that can be tried again, and the
+    /// error, which the model and the chat get to see, does not tell the token.
+    #[tokio::test]
+    async fn a_lost_upload_keeps_the_token_to_itself() {
+        let root = std::env::temp_dir().join(format!("dingtalk-lost-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = punibot_core::config::Config::default();
+        let state = punibot_core::state::AppState::new(cfg.clone(), punibot_core::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        // Hangs up on everybody.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oapi = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let bot = DingTalk::new(ChannelContext::new(state, "dingtalk", Default::default(), &cfg), Settings { oapi, ..settings() });
+        let e = bot.upload("SECRET-TOKEN", vec![1, 2, 3], "file", "a.bin").await.unwrap_err();
+        assert!(e.retryable && e.message.contains("error sending request"), "{e}");
+        assert!(!e.message.contains("SECRET-TOKEN") && !e.message.contains("access_token"), "{e}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -4786,6 +4786,47 @@ fn switching_apps_cancels_only_empty_new_todos(){
     }
 }
 
+#[cfg(all(windows, feature="sdk-js"))]
+#[test]
+fn switching_apps_folds_the_island_away_from_a_plugin_field_and_keeps_its_text(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let id="example.sticky-notes";
+    let manifest=std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"),"/spike/examples/sticky-notes/plugin.json"));
+    let shown=|h:&H,label:&str|h.shapes.iter().find_map(|s|match &s.shape{
+        egui::Shape::Text(t) if t.galley.text()==label=>Some(t.visual_bounding_rect().center()),_=>None,
+    });
+    let away=Pos2::new(2.0,WIN_H-2.0);
+    for text in ["","mua sữa"]{
+        let mut h=H::new();
+        h.app.plugins.install(manifest).unwrap();h.app.plugins.enable(id,true).unwrap();
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while h.app.plugins.status_page(id).and_then(|(_,status,_)|status).is_none(){
+            assert!(std::time::Instant::now()<until,"the page of the plugin is not ready");
+            h.frame(vec![]);std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        h.app.show_status_page(id);h.hover(H::local(300.0,60.0),1.0);
+        let field=Pos2::new(H::local(205.0,0.0).x,shown(&h,"新便签").expect("the label of the field").y);
+        h.click(field);
+        if !text.is_empty(){h.frame(vec![egui::Event::Text(text.into())]);}
+        // (An opened page stays for 4 s by itself.)
+        h.hover(away,5.0);
+        assert!(h.app.open && h.app.is_editing(),"the mouse alone does not end the typing");
+        // The window of an input method is no other program.
+        h.frame(vec![egui::Event::Ime(egui::ImeEvent::Enabled)]);
+        h.app.foreground_changed(&h.ctx);h.frame(vec![]);
+        assert!(h.app.is_editing());
+        h.frame(vec![egui::Event::Ime(egui::ImeEvent::Disabled)]);h.frame(vec![]);
+        h.cmds.clear();h.app.foreground_changed(&h.ctx);h.frame(vec![egui::Event::WindowFocused(false)]);
+        assert!(!h.app.is_editing());
+        h.hover(away,1.0);
+        assert!(!h.app.open,"typed: {text:?}");
+        assert!(!h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::Focus)));
+        h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+        assert!(h.app.open && h.app.is_plugin_status_page() && !h.app.is_editing());
+        assert!(text.is_empty() || shown(&h,text).is_some(),"what was typed is still there");
+    }
+}
+
 #[test]
 fn drink_adds_water_and_todo_can_be_added() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -8878,6 +8919,20 @@ fn clock_12h_formats_boundaries_and_persists() {
     assert!(!crate::model::Settings::load().clock_12h);
     h.frame(vec![]);
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="09:41")));
+}
+
+#[test]
+fn clock_words_follow_the_language() {
+    use crate::locale::Language;
+    let mut settings=crate::model::Settings{clock_12h:true,clock_period:1,..Default::default()};
+    for (language,before,after) in [(Language::Vietnamese,"11:59 SA","2:05 CH"),(Language::English,"11:59 AM","2:05 PM"),(Language::Chinese,"上午 11:59","下午 2:05")] {
+        settings.language=language;
+        assert_eq!([settings.clock_text("11:59"),settings.clock_text("14:05:09")],[before,after]);
+    }
+    settings.language=Language::Vietnamese;settings.clock_12h=false;settings.clock_period=2;
+    for (time,label) in [("00:00","Sáng sớm"),("06:00","Sáng"),("11:00","Trưa"),("13:00","Chiều"),("17:59","Chiều"),("18:00","Tối"),("22:00","Đêm")] {
+        assert_eq!(settings.clock_text(time),format!("{label} {time}"));
+    }
 }
 
 #[test]

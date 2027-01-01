@@ -10,7 +10,7 @@ mod automations_form;
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
 use punibot_core::automation::{self, LocalTrigger};
 use punibot_core::config::{save_config, Config};
-use punibot_core::cron_jobs::{self, CronJobItem, JobDraft};
+use punibot_core::cron_jobs::{self, CronJobItem, CronScheduleSpec, JobDraft};
 use punibot_core::runtime::Runtime;
 use punibot_core::sessions::{self, SessionSummary};
 use punibot_core::state::AppState;
@@ -99,7 +99,8 @@ crate::tr_table! {
         days: "Các ngày", "Days";
         day_of_month: "Ngày trong tháng", "Day of month";
         cron_expr: "Biểu thức cron", "Cron expression";
-        cron_help: "5 trường: phút giờ ngày tháng thứ (0 hoặc 7 = Chủ nhật), ví dụ 30 8 * * 1-5", "5 fields: minute hour day month weekday (0 or 7 = Sunday), e.g. 30 8 * * 1-5";
+        cron_help: "5 trường: phút giờ ngày tháng thứ (0 hoặc 7 = Chủ nhật), ví dụ 30 8 * * 1-5. Ghi cả ngày trong tháng và thứ thì đúng một trong hai là chạy; muốn đúng cả hai mới chạy thì bật công tắc hiện ra bên dưới.", "5 fields: minute hour day month weekday (0 or 7 = Sunday), e.g. 30 8 * * 1-5. With both a day of the month and a weekday it runs on every day that fits either; to run only on days that fit both, turn on the switch that then shows below.";
+        both_days: "Chỉ chạy khi đúng cả ngày trong tháng lẫn thứ", "Only on days that fit both the date and the weekday";
         timezone: "Múi giờ", "Time zone";
         tz_hint: "trống = giờ máy ({tz}); UTC; +07:00", "empty = this computer ({tz}); UTC; +07:00";
         target: "Báo vào chat", "Report to chat";
@@ -122,6 +123,8 @@ crate::tr_table! {
         w_monthly: "Ngày {d} hằng tháng lúc {t}", "Monthly on day {d} at {t}";
         w_hourly: "Mỗi giờ vào phút {m}", "Hourly at :{m}";
         w_cron: "Cron {expr}", "Cron {expr}";
+        w_either_day: "chạy khi đúng ngày trong tháng hoặc đúng thứ", "on every day that fits the day of the month or the weekday";
+        w_both_days: "chỉ chạy khi đúng cả ngày trong tháng lẫn thứ", "only on days that fit both the day of the month and the weekday";
         weekdays_short: "T2,T3,T4,T5,T6,T7,CN", "Mon,Tue,Wed,Thu,Fri,Sat,Sun";
         month_names: "Tháng 1,Tháng 2,Tháng 3,Tháng 4,Tháng 5,Tháng 6,Tháng 7,Tháng 8,Tháng 9,Tháng 10,Tháng 11,Tháng 12", "January,February,March,April,May,June,July,August,September,October,November,December";
         month_title: "{month} năm {year}", "{month} {year}";
@@ -153,7 +156,7 @@ crate::tr_table! {
         no_chats: "Chưa có chat nào. Hãy chat với PUNI trước.", "No chats yet. Chat with PUNI first.";
         add: "Thêm", "Add";
         heartbeat: "Heartbeat", "Heartbeat";
-        heartbeat_help: "Định kỳ đọc HEARTBEAT.md, làm các việc trong mục “## Active Tasks” và chỉ báo vào chat gần nhất khi có điều đáng nói.", "Periodically reads HEARTBEAT.md, does the tasks under “## Active Tasks” and reports to the latest chat only when something is worth telling.";
+        heartbeat_help: "Định kỳ đọc HEARTBEAT.md, làm các việc trong mục “## Active Tasks” và chỉ báo khi có điều đáng nói, vào chat gần nhất của riêng bạn: chat trong app, hoặc chat riêng ở một kênh khi kênh đó chỉ cho phép mình bạn. Không bao giờ báo vào nhóm hay chat của người khác.", "Periodically reads HEARTBEAT.md, does the tasks under “## Active Tasks” and reports only when something is worth telling, to the latest chat of your own: one in the app, or the private one of a channel that lets in nobody but you. Never to a group or somebody else's chat.";
         hb_enabled: "Bật heartbeat", "Heartbeat on";
         hb_interval: "Mỗi (phút)", "Every (minutes)";
         hb_active: "HEARTBEAT.md có việc cần làm.", "HEARTBEAT.md has active tasks.";
@@ -276,6 +279,8 @@ pub struct AutomationsPage {
     trigger_name: String,
     trigger_chat: Option<String>,
     copied: Option<(String, Instant)>,
+    /// The minutes of the heartbeat while they are dragged.
+    hb_dragged: Option<u32>,
     hb_running: bool,
     hb_result: Arc<Mutex<Option<String>>>,
     hb_last: Option<String>,
@@ -301,6 +306,7 @@ impl Default for AutomationsPage {
             trigger_name: String::new(),
             trigger_chat: None,
             copied: None,
+            hb_dragged: None,
             hb_running: false,
             hb_result: Arc::new(Mutex::new(None)),
             hb_last: None,
@@ -669,8 +675,11 @@ impl AutomationsPage {
                 }
                 ui.add_space(16.0);
                 ui.label(t.hb_interval);
-                let mut minutes = (hb.interval_s / 60).max(1);
+                // (The field sets nothing any more in the frame in which it is let
+                // go: the stored minutes would be there again, and be saved.)
+                let mut minutes = self.hb_dragged.unwrap_or((hb.interval_s / 60).max(1));
                 let resp = ui.add_enabled(hb.enabled, egui::DragValue::new(&mut minutes).range(1..=1440));
+                self.hb_dragged = resp.dragged().then_some(minutes);
                 // Save when a value was typed or a drag ended, not on every drag step.
                 if (resp.changed() && !resp.dragged()) || resp.drag_stopped() {
                     actions.push(Action::HbInterval(minutes));
@@ -733,9 +742,13 @@ impl AutomationsPage {
             }
             Action::CreateTrigger => {
                 if let Some(chat) = self.trigger_chat.clone() {
-                    let tr = automation::create_trigger(&ws, &self.trigger_name, &chat);
-                    self.info(format!("{} · {}", tr.name, tr.id));
-                    self.trigger_name.clear();
+                    match automation::create_trigger(&ws, &self.trigger_name, &chat) {
+                        Ok(tr) => {
+                            self.info(format!("{} · {}", tr.name, tr.id));
+                            self.trigger_name.clear();
+                        }
+                        Err(e) => self.error(e),
+                    }
                     self.refresh(rt, state, true);
                 }
             }
@@ -873,6 +886,16 @@ impl AutomationsPage {
     }
 }
 
+/// How a cron schedule takes a day of the month and a weekday together: few can
+/// tell from the expression, and a job made up to version 0.7.2 wants both.
+fn days_words(t: &AutoTr, s: &CronScheduleSpec) -> String {
+    match cron_jobs::needs_both_days(s) {
+        Some(true) => format!(" · {}", t.w_both_days),
+        Some(false) => format!(" · {}", t.w_either_day),
+        None => String::new(),
+    }
+}
+
 /// "● name   details" as a collapsing-row title.
 fn row_title(name: &str, tail: &str, dot: Color32, p: &Palette) -> LayoutJob {
     let mut job = LayoutJob::default();
@@ -917,7 +940,7 @@ fn job_row(ui: &mut egui::Ui, t: &AutoTr, p: &Palette, data: &Data, job: &CronJo
         egui::Grid::new(("auto-job-grid", &job.id)).num_columns(2).spacing([12.0, 2.0]).min_row_height(18.0).show(ui, |ui| {
             let weak = |s: &str| RichText::new(s.to_string()).small().weak();
             ui.label(weak(t.schedule));
-            let mut words = schedule_words(t, &job.schedule);
+            let mut words = schedule_words(t, &job.schedule) + &days_words(t, &job.schedule);
             if job.delete_after_run {
                 words.push_str(&format!(" · {}", t.one_shot));
             }
@@ -996,4 +1019,77 @@ fn job_row(ui: &mut egui::Ui, t: &AutoTr, p: &Palette, data: &Data, job: &CronJo
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers that are drawn, and where.
+    fn numbers(shape: &egui::Shape, out: &mut Vec<(u32, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Vec(all) => all.iter().for_each(|s| numbers(s, out)),
+            egui::Shape::Text(t) => {
+                if let Ok(n) = t.galley.text().parse() {
+                    out.push((n, t.pos + t.galley.rect.center().to_vec2()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The minutes of the heartbeat were dragged and let go: the old ones were saved.
+    #[test]
+    fn a_dragged_interval_is_saved_once_when_it_is_let_go() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        style::install(&ctx);
+        let mut hb = punibot_core::config::HeartbeatConfig { interval_s: 30 * 60, ..Default::default() };
+        let mut page = AutomationsPage::default();
+        let mut saved: Vec<u32> = Vec::new();
+        let mut frame = |events: Vec<egui::Event>| -> (u32, egui::Pos2, usize) {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 400.0));
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut actions: Vec<Action> = Vec::new();
+            let mut drawn = ctx.run_ui(input, |ui| {
+                let p = style::palette(ui);
+                page.heartbeat_body(ui, AutoTr::get(&Lang::En), p, &mut actions, hb.clone());
+            });
+            drawn.textures_delta.clear();
+            for a in actions {
+                if let Action::HbInterval(minutes) = a {
+                    saved.push(minutes);
+                    hb.interval_s = minutes * 60;
+                }
+            }
+            let mut found = Vec::new();
+            drawn.shapes.iter().for_each(|s| numbers(&s.shape, &mut found));
+            let (n, at) = found.first().copied().unwrap_or_default();
+            (n, at, saved.len())
+        };
+        let press = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![]);
+        let (n, at, _) = frame(vec![]);
+        assert_eq!(n, 30);
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![press(at, true)]);
+        for dx in [20.0, 40.0, 60.0] {
+            assert_eq!(frame(vec![egui::Event::PointerMoved(at + egui::vec2(dx, 0.0))]).2, 0, "not at every step");
+        }
+        let (shown, _, _) = frame(vec![]);
+        assert!(shown > 30, "{shown}");
+        assert_eq!(frame(vec![press(at + egui::vec2(60.0, 0.0), false)]).2, 1);
+        let (n, _, times) = frame(vec![]);
+        assert_eq!((n, times), (shown, 1), "it stays there");
+        assert_eq!(saved, [shown]);
+    }
+
+    #[test]
+    fn a_cron_job_says_how_its_two_days_go_together() {
+        let words = |expr: &str, both_days: bool| days_words(&AutoTr::EN, &CronScheduleSpec { kind: "cron".into(), expr: Some(expr.into()), both_days, ..Default::default() });
+        assert!(words("0 9 1,15 * 1", false).contains("the day of the month or the weekday"));
+        assert!(words("0 9 1,15 * 1", true).contains("both") && words("0 9 */2 * 1", false).contains("both"));
+        assert_eq!(words("0 9 1 * *", true) + &words("30 8 * * 1-5", false), "");
+        assert_eq!(days_words(&AutoTr::EN, &CronScheduleSpec { kind: "every".into(), every_ms: Some(60_000), ..Default::default() }), "");
+    }
 }

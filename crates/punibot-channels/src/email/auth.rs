@@ -94,6 +94,9 @@ pub fn split_results(value: &str) -> Vec<String> {
 /// `key=value` pairs of one result; `None` when malformed.
 pub fn parse_assignments(value: &str) -> Option<Vec<(String, String)>> {
     let chars: Vec<char> = value.chars().collect();
+    // Where each of them stands in `value`: the rest is looked at once for every
+    // pair, and must not be copied each time.
+    let at: Vec<usize> = value.char_indices().map(|(at, _)| at).collect();
     let len = chars.len();
     let key_re = regex!(r"^([a-zA-Z][a-zA-Z0-9_-]*(?:\s*(?:\.\s*[a-zA-Z][a-zA-Z0-9_-]*|/\s*[0-9]+))?)\s*=");
     let mut out = Vec::new();
@@ -105,8 +108,7 @@ pub fn parse_assignments(value: &str) -> Option<Vec<(String, String)>> {
         if i >= len {
             break;
         }
-        let rest: String = chars[i..].iter().collect();
-        let m = key_re.captures(&rest)?;
+        let m = key_re.captures(&value[at[i]..])?;
         let key: String = m[1].chars().filter(|c| !c.is_whitespace()).collect();
         i += m[0].chars().count();
         while i < len && chars[i].is_whitespace() {
@@ -168,19 +170,24 @@ pub fn parse_assignments(value: &str) -> Option<Vec<(String, String)>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// (authserv-id, results). A trusted header that is malformed still yields
-/// its id with no results, so it counts against duplicates.
-pub fn parse_header(value: &str) -> Option<(String, Vec<AuthResult>)> {
-    let parts = split_results(value);
+/// Longer than any header a mail server writes about one mail.
+const MAX_HEADER: usize = 64 * 1024;
+
+/// What one of the `trusted` servers has found; `None` for the header of
+/// anybody else, which may say and be as long as its writer likes. A trusted
+/// one that is malformed or too long has no results, but it is there: it
+/// counts against duplicates.
+pub fn parse_header(value: &str, trusted: &[String]) -> Option<Vec<AuthResult>> {
+    let parts = split_results(&value[..value.floor_char_boundary(MAX_HEADER)]);
     let first = parts.first()?;
     let token = first.split_whitespace().next()?;
     let id = token.trim_matches('"').to_lowercase();
     let id = id.trim_end_matches('.').to_string();
-    if !regex!(r"^[a-z0-9][a-z0-9._:-]*$").is_match(&id) {
+    if !trusted.contains(&id) {
         return None;
     }
-    let none = Some((id.clone(), Vec::new()));
-    if parts.len() < 2 || !regex!(r#"^(?:"[a-zA-Z0-9][a-zA-Z0-9._:-]*"|[a-zA-Z0-9][a-zA-Z0-9._:-]*)(?:\s+1)?$"#).is_match(first) {
+    let none = Some(Vec::new());
+    if value.len() > MAX_HEADER || parts.len() < 2 || !regex!(r#"^(?:"[a-zA-Z0-9][a-zA-Z0-9._:-]*"|[a-zA-Z0-9][a-zA-Z0-9._:-]*)(?:\s+1)?$"#).is_match(first) {
         return none;
     }
     let mut results = Vec::new();
@@ -199,7 +206,7 @@ pub fn parse_header(value: &str) -> Option<(String, Vec<AuthResult>)> {
         let properties = a[1..].iter().filter(|(k, _)| k.contains('.')).map(|(k, v)| (k.to_lowercase(), v.clone())).collect();
         results.push(AuthResult { method, result: result.to_lowercase(), properties });
     }
-    Some((id, results))
+    Some(results)
 }
 
 fn punycode(input: &[char]) -> Option<String> {
@@ -275,6 +282,10 @@ pub fn address_domain(value: &str) -> String {
             continue;
         }
         let chars: Vec<char> = label.chars().collect();
+        // (Punycode has at least one character for each, and a label 63 at most.)
+        if chars.len() > 63 {
+            return String::new();
+        }
         let ok = chars.iter().all(|&ch| (ch.is_alphanumeric() && ch.to_lowercase().eq([ch]) || ch == '-') && !"ßς".contains(ch));
         match punycode(&chars).filter(|_| ok) {
             Some(p) => labels.push(format!("xn--{p}")),
@@ -322,7 +333,7 @@ pub fn check(from_headers: &[&str], ar_headers: &[&str], sender: &str, trusted: 
     if sender_domain.is_empty() || trusted.is_empty() {
         return (false, false);
     }
-    let mine: Vec<Vec<AuthResult>> = ar_headers.iter().filter_map(|h| parse_header(h)).filter(|(id, _)| trusted.contains(id)).map(|(_, r)| r).collect();
+    let mine: Vec<Vec<AuthResult>> = ar_headers.iter().filter_map(|h| parse_header(h, trusted)).collect();
     if mine.len() != 1 {
         return (false, false);
     }
@@ -395,6 +406,36 @@ mod tests {
         assert_eq!(one("mx.google.com; spf=pass smtp.mailfrom=example.com; dkim=fail"), (true, false));
         assert_eq!(one("mx.google.com; spf=fail smtp.mailfrom=example.com; dkim=pass header.d=example.com"), (false, true));
         assert_eq!(check(&["=?utf-8?b?5byg5LiJ?= <alice@example.com>"], &[PASS], "alice@example.com", &["mx.receiver.example".into()]), (true, true));
+    }
+
+    /// Whoever sends a mail writes its headers. Reading a long one takes as much
+    /// longer as it is longer, not the square of that: it holds one of the two
+    /// threads PUNI has.
+    #[test]
+    fn long_headers_do_not_hold_a_thread() {
+        fn soon<T>(what: &str, work: impl FnOnce() -> T) -> T {
+            let begun = std::time::Instant::now();
+            let done = work();
+            assert!(begun.elapsed().as_secs() < 4, "{what}: {:?}", begun.elapsed());
+            done
+        }
+        let stranger = format!("x; {}", "a=b ".repeat(25_000));
+        assert!(soon("a header of nobody we know", || both(&[&stranger, PASS])));
+        let pairs = format!("{}z={}", "a=b ".repeat(3_000), "é".repeat(400_000));
+        let read = soon("many pairs", || parse_assignments(&pairs)).unwrap();
+        assert_eq!((read.len(), read[3_000].1.chars().count()), (3_001, 400_000));
+        let label: String = ('\u{4e00}'..'\u{9000}').collect();
+        assert_eq!(soon("a long name", || address_domain(&format!("a@{label}.example"))), "");
+
+        // (Cut in the middle of a letter.)
+        assert!(both(&[&format!("x; {}", "é".repeat(50_000)), PASS]));
+        // A mail with many signatures is judged as before.
+        assert!(both(&[&format!("{PASS}{}", "; dkim=fail header.d=other.example".repeat(300))]));
+        // A trusted server's header that is too long proves nothing, and is no
+        // reason to believe another one that bears its name.
+        let long = format!("{PASS}; dkim=fail header.d={}", "x".repeat(MAX_HEADER));
+        assert!(!both(&[&long]));
+        assert!(!both(&[&long, PASS]));
     }
 
     #[test]

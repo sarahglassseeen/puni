@@ -8,7 +8,7 @@ use punibot_core::db::DbStore;
 use punibot_core::state::AppState;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -99,6 +99,11 @@ struct FakeBot {
     log: Mutex<Vec<(String, Value)>>,
     next_message: AtomicI64,
     next_update: AtomicI64,
+    /// It has had enough once ("busy.pdf").
+    was_busy: AtomicBool,
+    /// Changes of a message with "lost change" in it that have come so far: the first
+    /// three get no answer.
+    changes: AtomicI64,
 }
 
 impl FakeBot {
@@ -130,9 +135,26 @@ impl FakeBot {
         let Some((path, body)) = read_request(&mut sock).await else { return };
         let method = path.rsplit('/').next().unwrap_or("").to_string();
         assert!(path.starts_with(&format!("/bot{TOKEN}/")), "unexpected path {path}");
+        let words = String::from_utf8_lossy(&body).to_string();
+        let refused = words.contains("filename=\"refused.pdf\"");
         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if method != "getUpdates" {
             self.log.lock().unwrap().push((method.clone(), body.clone()));
+        }
+        if refused {
+            let no = json!({ "ok": false, "error_code": 413, "description": "Request Entity Too Large" });
+            return respond(&mut sock, 413, "application/json", &no.to_string()).await;
+        }
+        if words.contains("filename=\"lost.pdf\"") || words.contains("lost words") {
+            // It has all of it, and hangs up without an answer.
+            return;
+        }
+        if method == "editMessageText" && words.contains("lost change") && self.changes.fetch_add(1, Ordering::SeqCst) < 3 {
+            return;
+        }
+        if words.contains("filename=\"busy.pdf\"") && !self.was_busy.swap(true, Ordering::SeqCst) {
+            let no = json!({ "ok": false, "error_code": 429, "description": "Too Many Requests: retry after 1", "parameters": { "retry_after": 1 } });
+            return respond(&mut sock, 429, "application/json", &no.to_string()).await;
         }
         let result = match method.as_str() {
             "getMe" => json!({ "id": 999, "is_bot": true, "username": "testbot", "first_name": "Test" }),
@@ -174,7 +196,7 @@ async fn fake_bot() -> (Arc<FakeBot>, String) {
 struct Harness {
     bot: Arc<FakeBot>,
     llm: Arc<Mutex<Vec<Value>>>,
-    _state: Arc<AppState>,
+    state: Arc<AppState>,
 }
 
 static MESSAGE_ID: AtomicI64 = AtomicI64::new(1);
@@ -243,7 +265,7 @@ async fn start_with(reply: &str, extra: Value) -> Harness {
         let s = state.channels.status("telegram").await;
         if s.state == ChannelState::Running {
             assert_eq!(s.detail.as_deref(), Some("bot @testbot"));
-            return Harness { bot, llm, _state: state };
+            return Harness { bot, llm, state };
         }
         assert_ne!(s.state, ChannelState::Failed, "{:?}", s.error);
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -284,6 +306,127 @@ async fn allowed_dm_gets_a_reply() {
     assert_eq!(last.1["parse_mode"], "HTML");
     assert!(h.llm.lock().unwrap().iter().any(|r| r.to_string().contains("hello")));
     assert!(h.bot.calls().iter().any(|(m, _)| m == "deleteWebhook"));
+}
+
+/// The words are there, with the files that could go: whoever sent them hears
+/// which one is missing, and nothing about it stands in the chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_cannot_go_is_told() {
+    use punibot_core::channels::send_outbound;
+    let h = start("should not be used").await;
+    let dir = std::env::temp_dir().join(format!("punibot-tg-files-{}", uuid_like()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [dir.join("refused.pdf"), dir.join("small.txt")];
+    for f in &files {
+        std::fs::write(f, "x").unwrap();
+    }
+    let sent = || h.bot.calls().into_iter().map(|c| c.0).filter(|m| m.starts_with("send")).collect::<Vec<String>>();
+    let e = send_outbound(&h.state, "telegram", "111", "Here is the report", &files, &[]).await.unwrap_err();
+    assert!(e.starts_with("The message went out, but without refused.pdf (Request Entity Too Large") && !e.contains("small.txt"), "{e}");
+    assert_eq!(sent(), ["sendDocument", "sendDocument", "sendMessage"]);
+    assert_eq!(h.bot.texts(111)[0].1["text"], "Here is the report");
+    let e = send_outbound(&h.state, "telegram", "111", "", &files[..1], &[]).await.unwrap_err();
+    assert!(e.starts_with("Nothing was sent: refused.pdf ("), "{e}");
+    let e = send_outbound(&h.state, "telegram", "111", "And this", &[dir.join("gone.txt")], &[]).await.unwrap_err();
+    assert!(e.contains("without gone.txt (cannot be read"), "{e}");
+    assert_eq!(sent().len(), 5);
+    // With all its files it is a message like any other.
+    send_outbound(&h.state, "telegram", "111", "With it", &files[1..], &[]).await.unwrap();
+    assert_eq!(sent()[5..], ["sendDocument", "sendMessage"]);
+}
+
+/// A file that Telegram has got, but for which no answer came, may be there: it is
+/// not sent again, neither by itself nor with its words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_may_be_there_is_not_sent_again() {
+    use punibot_core::channels::send_outbound;
+    punibot_core::island::set_lang("en");
+    let h = start("should not be used").await;
+    let dir = std::env::temp_dir().join(format!("punibot-tg-lost-{}", uuid_like()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [dir.join("lost.pdf"), dir.join("busy.pdf")];
+    for f in &files {
+        std::fs::write(f, "x").unwrap();
+    }
+    let sent = || h.bot.calls().into_iter().map(|c| c.0).filter(|m| m.starts_with("send")).collect::<Vec<String>>();
+    let e = send_outbound(&h.state, "telegram", "111", "Here it is", &files[..1], &[]).await.unwrap_err();
+    assert!(e.starts_with("The message went out, but without lost.pdf (Telegram has got it, but never answered: it is not known whether it arrived"), "{e}");
+    let e = send_outbound(&h.state, "telegram", "111", "", &files[..1], &[]).await.unwrap_err();
+    assert!(e.starts_with("Not all of this is known to have arrived: lost.pdf ("), "{e}");
+    assert_eq!(sent(), ["sendDocument", "sendMessage", "sendDocument"]);
+    // Nor is it known of the words: they go once more, the file does not.
+    let e = send_outbound(&h.state, "telegram", "111", "lost words", &files[..1], &[]).await.unwrap_err();
+    assert!(e.starts_with("Telegram has got it, but never answered") && e.contains("; without lost.pdf ("), "{e}");
+    assert_eq!(sent()[3..], ["sendDocument", "sendMessage", "sendMessage"]);
+    // Telegram has not taken it yet: that can be tried again.
+    send_outbound(&h.state, "telegram", "111", "With it", &files[1..], &[]).await.unwrap();
+    assert_eq!(sent()[6..], ["sendDocument", "sendDocument", "sendMessage"]);
+}
+
+/// A text for which no answer came may be there. It goes once more, since an answer
+/// that is lost would be worse, and not a third time. What stands behind it goes all
+/// the same, and in the end it is told that nobody knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_that_may_be_there_goes_once_more() {
+    use punibot_core::channels::{send_outbound, Target};
+    punibot_core::island::set_lang("en");
+    let h = start("should not be used").await;
+    let long = format!("lost words {}\n\nTHE END", "word ".repeat(1000));
+    // Which of the messages in a chat, sent or changed, have the end in them.
+    let ends = |chat: i64| h.bot.texts(chat).iter().map(|(_, b)| b["text"].as_str().is_some_and(|t| t.ends_with("THE END"))).collect::<Vec<bool>>();
+    let e = send_outbound(&h.state, "telegram", "301", &long, &[], &[]).await.unwrap_err();
+    assert!(e.starts_with("This message went out, but it is not known whether the part that ends with "), "{e}");
+    assert_eq!(ends(301), [false, false, true]);
+
+    // An answer that is shown while it is written: once nobody knows whether its first
+    // words are there, no others are put beside them before its end.
+    let (telegram, _) = h.state.channels.get("telegram").await.unwrap();
+    let to = |chat: &str| Target { chat_id: chat.into(), ..Default::default() };
+    for words in ["lost words", "lost words, and"] {
+        assert!(telegram.stream_update(&to("302"), "s1", words, false).await.is_err());
+    }
+    assert_eq!(ends(302), [false]);
+    let e = telegram.stream_update(&to("302"), "s1", &long, true).await.unwrap_err();
+    assert!(e.may_be_there(), "{e}");
+    assert_eq!(ends(302), [false, false, false, true]);
+    // Its first message is full while it is written: that one is not sent for ever.
+    for done in [false, true] {
+        assert_eq!(telegram.stream_update(&to("303"), "s2", &long, done).await.map_err(|e| e.may_be_there()), if done { Err(true) } else { Ok(()) });
+    }
+    assert_eq!(ends(303), [false, false, true, true]);
+}
+
+/// The first message of an answer is full while Telegram gives no answer for a while.
+/// The change that completes it is made again before the answer goes on behind it: else
+/// that message ended for good where it stood, with a hole behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_got_no_answer_is_made_again() {
+    use punibot_core::channels::Target;
+    punibot_core::island::set_lang("en");
+    let h = start("should not be used").await;
+    let (telegram, _) = h.state.channels.get("telegram").await.unwrap();
+    let to = |chat: &str| Target { chat_id: chat.into(), ..Default::default() };
+    let long = |begin: &str| format!("{begin} {}\n\nTHE END", "word ".repeat(1000));
+    let ways = |chat: i64| h.bot.texts(chat).into_iter().map(|(m, _)| m).collect::<Vec<String>>();
+    let words = |chat: i64, n: usize| h.bot.texts(chat)[n].1["text"].as_str().unwrap().matches("word").count();
+
+    let text = long("lost change");
+    telegram.stream_update(&to("304"), "s3", &text[..2000], false).await.unwrap();
+    assert!(telegram.stream_update(&to("304"), "s3", &text, false).await.is_err());
+    assert_eq!(ways(304), ["sendMessage", "editMessageText", "editMessageText", "editMessageText"], "nothing goes on behind it");
+    for done in [false, true] {
+        telegram.stream_update(&to("304"), "s3", &text, done).await.unwrap();
+    }
+    assert_eq!(ways(304)[4..], ["editMessageText", "sendMessage", "editMessageText"]);
+    assert_eq!(words(304, 4) + words(304, 6), 1000, "every word stands in one of the two");
+
+    // At its end nothing comes that could make it again: the rest goes all the same, and
+    // it is told what nobody knows.
+    telegram.stream_update(&to("305"), "s4", "one moment", false).await.unwrap();
+    let e = telegram.stream_update(&to("305"), "s4", &long("lost words"), true).await.unwrap_err();
+    assert!(e.may_be_there(), "{e}");
+    assert_eq!(ways(305), ["sendMessage", "editMessageText", "editMessageText", "editMessageText", "sendMessage"]);
+    assert!(h.bot.texts(305)[4].1["text"].as_str().unwrap().ends_with("THE END"));
 }
 
 /// A group that is let in as a whole talks to PUNI, but its members do not

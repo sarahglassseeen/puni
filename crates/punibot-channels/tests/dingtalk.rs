@@ -2,11 +2,12 @@
 //! OpenAI server (same HTTP listener).
 
 use futures_util::{SinkExt, StreamExt};
-use punibot_core::channels::{self, ChannelContext, ChannelFactory, ChannelState};
+use punibot_core::channels::{self, ChannelContext, ChannelFactory, ChannelState, OutKind, Outbound, Target};
 use punibot_core::config::{Config, ProviderConfig};
 use punibot_core::db::DbStore;
 use punibot_core::state::AppState;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -60,6 +61,9 @@ async fn fake_http(log: Log, handler: Handler) -> String {
                     s.push_str("data: [DONE]\n\n");
                     ("text/event-stream", 200, s)
                 } else {
+                    if path.starts_with("/slow") {
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                    }
                     let (status, v) = handler(&method, &path, &body);
                     ("application/json", status, v.to_string())
                 };
@@ -156,7 +160,11 @@ async fn dingtalk_end_to_end() {
     let uris: Arc<Mutex<Vec<String>>> = Arc::default();
     let (events, _) = broadcast::channel(16);
     let ws_url = fake_stream(events.clone(), acks.clone(), uris.clone()).await;
+    let base: Arc<std::sync::OnceLock<String>> = Arc::default();
+    let files = base.clone();
     let handler: Handler = Arc::new(move |_m, path, body| match path {
+        "/v1.0/robot/messageFiles/download" => (200, json!({ "downloadUrl": format!("{}/slow.txt", files.get().unwrap()) })),
+        "/slow.txt" => (200, json!("the report")),
         "/v1.0/oauth2/accessToken" if body["appSecret"] == "secret" => (200, json!({ "accessToken": "tok", "expireIn": 7200 })),
         "/v1.0/oauth2/accessToken" => (400, json!({ "code": "invalidClientSecret", "message": "bad secret" })),
         "/v1.0/gateway/connections/open" => (200, json!({ "endpoint": ws_url, "ticket": "t/1+" })),
@@ -164,6 +172,7 @@ async fn dingtalk_end_to_end() {
         _ => (404, json!({})),
     });
     let http = fake_http(log.clone(), handler).await;
+    base.set(http.clone()).unwrap();
 
     let mut cfg = Config::default();
     cfg.agents.defaults.workspace = root.join("workspace").to_string_lossy().to_string();
@@ -238,6 +247,88 @@ async fn dingtalk_end_to_end() {
     let meta = state.db.lock().unwrap().get_metadata("dingtalk:group:cg:staff1");
     assert_eq!(meta["channel_target"]["chat_id"], "group:cg", "{meta:?}");
 
+    // A question that comes right behind a file is about that file. `/stop` waits for
+    // none: where nothing runs, neither the file nor the order behind it goes on.
+    punibot_core::island::set_lang("en");
+    let file = |conv_type: &str, conv: &str| {
+        let mut m = bot_message("staff1", conv_type, conv, "");
+        m["msgtype"] = json!("file");
+        m["content"] = json!({ "downloadCode": "f1", "fileName": "report.txt" });
+        m
+    };
+    let mut said = robot(&log.lock().unwrap()).len();
+    for (id, m) in [("m5", file("2", "cg")), ("m6", bot_message("staff1", "2", "cg", "sum it up")), ("m7", file("1", "c1")), ("m8", bot_message("staff1", "1", "c1", "tidy up by it")), ("m9", bot_message("staff1", "1", "c1", "/stop"))] {
+        events.send(callback(id, m)).unwrap();
+    }
+    let prompts = |l: &[Value], words: &str| -> Vec<String> { l.iter().filter(|r| r["path"] == "/v1/chat/completions").map(|r| r["body"].to_string()).filter(|b| b.contains(words)).collect() };
+    let l = wait_for(&log, "the question", |l| !prompts(l, "sum it up").is_empty()).await;
+    let asked = &prompts(&l, "sum it up")[0];
+    assert!(asked.find("report.txt").is_some_and(|file| file < asked.find("sum it up").unwrap()), "{asked}");
+    // (Answered before the file was there.)
+    let stopped = robot(&l)[said]["msgParam"]["text"].to_string();
+    assert!(stopped.contains("Stopped. Messages sent earlier"), "{stopped}");
+    said = robot(&l).len();
+    events.send(callback("m10", bot_message("staff1", "1", "c1", "how are you?"))).unwrap();
+    let l = wait_for(&log, "the next question", |l| !prompts(l, "how are you?").is_empty() && robot(l).len() > said).await;
+    assert!(prompts(&l, "tidy up by it").is_empty() && !prompts(&l, "how are you?")[0].contains("report.txt"));
+
     state.channels.stop_all().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A later part that fails is sent again by itself: what is there already does
+/// not come a second time. A file that does not go in the end is an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_has_arrived_is_not_sent_again() {
+    let root = std::env::temp_dir().join(format!("punibot-dingtalk-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&root).unwrap();
+    let log: Log = Arc::default();
+    // So many of the next uploads, and of the next posts with the end of a text, fail.
+    let failing = Arc::new(AtomicUsize::new(0));
+    let left = failing.clone();
+    let handler: Handler = Arc::new(move |_m, path, body| {
+        let upload = path.starts_with("/media/upload");
+        let later = upload || body["msgParam"].as_str().is_some_and(|p| p.contains("THE END"));
+        if later && left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return (502, json!({}));
+        }
+        match path {
+            "/v1.0/oauth2/accessToken" => (200, json!({ "accessToken": "tok", "expireIn": 7200 })),
+            _ if upload => (200, json!({ "errcode": 0, "media_id": "@m1" })),
+            _ => (200, json!({ "processQueryKey": "k" })),
+        }
+    });
+    let http = fake_http(log.clone(), handler).await;
+    let cfg = Config::default();
+    let state = AppState::new(cfg.clone(), DbStore::open(&root.join("s.sqlite3")).unwrap());
+    let section = json!({ "clientId": "ding1", "clientSecret": "secret", "apiBase": http, "oapiBase": http });
+    let ch = punibot_channels::dingtalk::Factory.create(ChannelContext::new(state, "dingtalk", section.as_object().unwrap().clone(), &cfg)).unwrap();
+    let file = root.join("report.zip");
+    std::fs::write(&file, "one file").unwrap();
+    let send = async |text: &str, files: &[&std::path::PathBuf], fails: usize| {
+        log.lock().unwrap().clear();
+        failing.store(fails, Ordering::SeqCst);
+        let media = files.iter().map(|f| f.to_path_buf()).collect();
+        let msg = Outbound { media, proactive: true, ..Outbound::text(Target::new("staff1"), text, OutKind::Answer) };
+        let sent = channels::send_with_retry(&cfg, ch.as_ref(), &msg).await.map_err(|e| e.message);
+        let posts: Vec<Value> = robot(&log.lock().unwrap());
+        (sent, posts)
+    };
+
+    let (sent, posts) = send("The report", &[&file], 1).await;
+    let keys: Vec<&str> = posts.iter().filter_map(|p| p["msgKey"].as_str()).collect();
+    assert_eq!((sent, keys), (Ok(()), vec!["sampleMarkdown", "sampleFile"]));
+
+    let (sent, posts) = send("The report", &[&file], 3).await;
+    let e = sent.unwrap_err();
+    assert!(e.starts_with("The message went out, but without report.zip (") && e.contains("HTTP 502"), "{e}");
+    assert_eq!(posts.len(), 1, "the words once, and nothing else: {posts:?}");
+
+    let (sent, posts) = send(&format!("{}THE END", "word ".repeat(1100)), &[], 1).await;
+    let ends: Vec<bool> = posts.iter().map(|p| p["msgParam"]["text"].as_str().unwrap().ends_with("THE END")).collect();
+    assert_eq!((sent, ends), (Ok(()), vec![false, true, true]));
+
+    let (sent, posts) = send("", &[&root.join("gone.zip")], 0).await;
+    assert!(sent.as_ref().is_err_and(|e| e.starts_with("Nothing was sent: gone.zip (cannot be read")) && posts.is_empty(), "{sent:?}");
     let _ = std::fs::remove_dir_all(root);
 }

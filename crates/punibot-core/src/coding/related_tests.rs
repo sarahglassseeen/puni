@@ -405,7 +405,7 @@ mod tests {
         let p = Project::new(&[("package.json", r#"{"scripts":{"test":"react-scripts test"}}"#), ("node_modules/jest/package.json", "{}"), ("src/a.js", ""), ("src/it's.js", "")]);
         assert_eq!(p.run(&["src/a.js"]), Vec::<String>::new(), "create-react-app sets Jest up itself");
         p.put("package.json", r#"{"scripts":{"test":"CI=1 jest --silent"}}"#);
-        assert_eq!(p.run(&["src/a.js", "src/it's.js"]), ["npx --no-install jest --findRelatedTests --passWithNoTests 'src/a.js' 'src/it''s.js'"]);
+        assert_eq!(p.run(&["src/a.js", "src/it's.js"]), ["npx --no-install jest --findRelatedTests --passWithNoTests 'src/a.js' \"src/it's.js\""]);
         // Vitest installed at the root of a workspace.
         let p = Project::new(&[("package.json", "{}"), ("node_modules/vitest/package.json", "{}"), ("packages/web/package.json", "{}"), ("packages/web/src/App.vue", ""), ("packages/web/src/types.d.ts", "")]);
         assert_eq!(p.run(&["packages/web/src/App.vue", "packages/web/src/types.d.ts"]), ["npx --no-install vitest related --run --passWithNoTests 'src/App.vue'"]);

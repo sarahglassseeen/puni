@@ -210,6 +210,40 @@ async fn the_tool_works_in_a_chat_that_is_restricted_to_a_project() {
     assert!(!memory::review_due(&b.state, &key));
 }
 
+/// Three failed calls in one answer, and from then on, days later too, the model
+/// only heard "could not be changed, again" in that chat, never why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_calls_are_counted_for_one_answer() {
+    let b = Bench::new(|_, req| {
+        let results = |r: &Value| r["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+        let n = results(req);
+        let call = |op: Value| {
+            let (status, body) = tool_call("memory", json!({ "target": "memory", "operations": [op] }));
+            (status, body.replace("\"c1\"", &format!("\"c{n}\"")))
+        };
+        match n {
+            0..=3 => call(json!({ "action": "remove", "old_text": format!("no such entry {n}") })),
+            4 if user_text(req).contains("pnpm") => call(json!({ "action": "add", "content": format!("Dùng pnpm {}", "y".repeat(300)) })),
+            4 => text("Mình không thấy mục nào như vậy."),
+            _ => text("Bộ nhớ đầy rồi, bỏ bớt mục nào nhé?"),
+        }
+    })
+    .await;
+    b.put(Target::Memory, &(0..80).map(|i| format!("- fact {i:02} {}", "x".repeat(88))).collect::<Vec<_>>().join("\n"));
+    let mut bus = b.state.subscribe();
+    let chat = sessions::new_chat(&b.state, None).await;
+    for words in ["bỏ giúp mình mấy ghi chú cũ", "nhớ là mình chuyển sang dùng pnpm"] {
+        send(&b.state, &chat, words).await;
+        assert_eq!(until_turn_end(&mut bus, &chat).await, "completed");
+    }
+    let last = b.requests().into_iter().rev().find(|r| user_text(r).contains("pnpm")).unwrap();
+    let heard: Vec<&str> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+    assert_eq!(heard.len(), 5, "{heard:?}");
+    assert!(heard[..3].iter().all(|h| h.contains("no such entry")), "{heard:?}");
+    assert!(heard[3].contains("could not be changed, again"), "enough for one answer: {heard:?}");
+    assert!(heard[4].contains("MEMORY.md is full") && heard[4].contains("fact 79"), "{heard:?}");
+}
+
 /// The memory stands in front of everything that was said: when it changes, a
 /// chat goes on with the text it began with, and hears what is new.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -655,7 +689,7 @@ async fn a_new_conversation_gets_a_new_name() {
     let (named, born, mine) = (b.chat("named", &said), b.chat("born", &said), b.chat("mine", &said));
     titles::spawn(&b.state, &named, said[0].1, "Đã sửa.");
     soon(|| b.title(&named) == "Sửa lỗi đăng nhập").await;
-    sessions::rename(&b.state, &mine, "Việc của mình").await;
+    sessions::rename(&b.state, &mine, "Việc của mình").await.unwrap();
     for chat in ["named", "born", "mine"] {
         send(&b.state, chat, "/new").await;
     }
@@ -677,12 +711,12 @@ async fn the_users_name_stays_and_failures_are_silent() {
     let b = Bench::new(|_, _| text("Model name")).await;
     let said = [(true, "fix the login button on mobile please, nothing happens when I press it"), (false, "done")];
     let key = b.chat("mine", &said);
-    sessions::rename(&b.state, &key, "  Việc của mình ").await;
+    sessions::rename(&b.state, &key, "  Việc của mình ").await.unwrap();
     titles::spawn(&b.state, &key, said[0].1, "done");
     // Given while the model is thinking: the answer comes too late.
     let late = b.chat("late", &said);
     titles::spawn(&b.state, &late, said[0].1, "done");
-    sessions::rename(&b.state, &late, "Mine too").await;
+    sessions::rename(&b.state, &late, "Mine too").await.unwrap();
     // Chats that are no local chats, forks, and old ones keep theirs.
     let fork = local_session_key(&sessions::fork(&b.state, &key, None).await.unwrap());
     titles::spawn(&b.state, &fork, said[0].1, "done");
@@ -782,6 +816,300 @@ async fn a_report_is_not_lost_with_the_call_that_looks_at_it() {
         assert_eq!(reports(sessions::messages(&b.state, HEARTBEAT_SESSION_KEY).await), heard, "{gate:?}");
         assert_eq!(b.requests().len(), 2);
     }
+}
+
+/// From the queue on the disk to the answer, as `PUNI trigger <id> "…"` does it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_wakes_its_chat_and_notes_how_it_went() {
+    use punibot_core::automation::{create_trigger, enqueue_trigger, list_triggers, spawn_trigger_queue};
+    let b = Bench::new(|_, _| text("Đã xem.")).await;
+    let ws = b.root.join("workspace");
+    let key = b.chat("build", &[(true, "chào bạn"), (false, "Chào bạn!")]);
+    let t = create_trigger(&ws, "build xong", &key).unwrap();
+    enqueue_trigger(&ws, &t.id, "bước một xong").unwrap();
+    let mut bus = b.state.subscribe();
+    spawn_trigger_queue(b.state.clone());
+    assert_eq!(until_turn_end(&mut bus, "build").await, "completed");
+    soon(|| list_triggers(&ws)[0].last_status.as_deref() == Some("ok")).await;
+    assert!(b.requests().iter().any(|r| user_text(r).contains("bước một xong")));
+    assert_eq!(std::fs::read_dir(ws.join("triggers").join("queue")).unwrap().count(), 0);
+}
+
+/// What the user gets to see or hear although no chat of his is open: the ends of
+/// turns that are not quiet, announcements, and the bare mark wherever it stands.
+fn told_outside(bus: &mut broadcast::Receiver<BusEvent>) -> Vec<String> {
+    let mut all = Vec::new();
+    while let Ok(ev) = bus.try_recv() {
+        let p = &ev.payload;
+        let said = p["text"].as_str().unwrap_or("");
+        match p["event"].as_str().unwrap_or("") {
+            "turn_end" if p["quiet"] != true => all.push(format!("the end of a turn: {p}")),
+            "notification" => all.push(said.to_string()),
+            _ if said.contains("NO_REPLY") => all.push(said.to_string()),
+            _ => {}
+        }
+    }
+    all
+}
+
+/// A run without news is not heard of at all, nor is a report the gate holds
+/// back; one that passes is announced once. When the model cannot be asked, the
+/// user hears of it once, until a run has worked again, and it stays in his chat:
+/// a notification is not shown while PUNI's window is in front.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_heartbeat_is_heard_only_when_there_is_news() {
+    use punibot_core::automation::heartbeat_tick;
+    const BILL: &str = "Hoá đơn tiền điện đến hạn ngày mai.";
+    const NOTHING_MUCH: &str = "Có một thư quảng cáo mới.";
+    const FAILS: &str = "";
+    let says = Arc::new(Mutex::new(FAILS));
+    let said = says.clone();
+    let b = Bench::new(move |_, req| {
+        if req["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "evaluate_notification")) {
+            return tool_call("evaluate_notification", json!({ "should_notify": user_text(req).contains(BILL) }));
+        }
+        match *said.lock().unwrap() {
+            FAILS => (402, r#"{"error":{"message":"Insufficient Balance"}}"#.into()),
+            words => text(words),
+        }
+    })
+    .await;
+    std::fs::write(b.root.join("workspace").join("HEARTBEAT.md"), "## Active Tasks\n- xem thư\n").unwrap();
+    let key = b.chat("latest", &[(true, "chào bạn"), (false, "Chào bạn!")]);
+    let mut bus = b.state.subscribe();
+    for (run, (words, times)) in [("NO_REPLY", 0), (NOTHING_MUCH, 0), (BILL, 1), (FAILS, 1), (FAILS, 0), (FAILS, 0), ("NO_REPLY", 0), (FAILS, 1)].into_iter().enumerate() {
+        *says.lock().unwrap() = words;
+        heartbeat_tick(&b.state).await;
+        let told = told_outside(&mut bus);
+        assert_eq!(told.len(), times, "run {run}: {told:?}");
+        assert!(words != BILL || told[0] == BILL, "{told:?}");
+    }
+    let kept: Vec<String> = sessions::messages(&b.state, &key).await.into_iter().map(|m| m.content).collect();
+    assert!(kept.len() == 3 && kept[0] == BILL, "the report, and each time it began to fail: {kept:?}");
+    assert!(kept[1..].iter().all(|m| m.contains("eartbeat") && m.contains("PUNI")), "{kept:?}");
+    let shown = sessions::thread_events(&b.state, &key, 100).await;
+    let failures = shown.iter().filter(|e| e["text"].as_str().is_some_and(|t| t.contains("eartbeat"))).count();
+    assert_eq!(failures, 2, "the chat shows them when it is opened again: {shown:?}");
+}
+
+/// An owner who writes only from his phone has no chat in the app to find that in:
+/// there is one then, and his chat on the phone has none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_heartbeat_is_told_where_no_chat_is_open() {
+    use punibot_core::automation::heartbeat_tick;
+    let b = Bench::new(|_, _| (402, r#"{"error":{"message":"Insufficient Balance"}}"#.into())).await;
+    std::fs::write(b.root.join("workspace").join("HEARTBEAT.md"), "## Active Tasks\n- xem thư\n").unwrap();
+    lets_in(&b, &json!(["55"])).await;
+    channel_chat(&b, "telegram:55", Some("55"));
+    for _ in 0..2 {
+        heartbeat_tick(&b.state).await;
+    }
+    let chats = sessions::list(&b.state, false).await;
+    let own: Vec<_> = chats.iter().filter(|s| s.key.starts_with("websocket:")).collect();
+    assert!(own.len() == 1 && !own[0].title.is_empty(), "{:?}", own.iter().map(|s| &s.title).collect::<Vec<_>>());
+    let said = sessions::messages(&b.state, &own[0].key).await;
+    assert!(said.len() == 1 && said[0].content.contains("eartbeat"), "{said:?}");
+    assert!(sessions::messages(&b.state, "telegram:55").await.is_empty());
+}
+
+/// The chat of the app where PUNI says that a run failed is no busier for it: the
+/// next report goes to the phone, where he wrote last, and not after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_failed_heartbeat_moves_no_later_report() {
+    use punibot_core::automation::heartbeat_tick;
+    for own_chat in [true, false] {
+        let works = Arc::new(Mutex::new(false));
+        let online = works.clone();
+        let b = Bench::new(move |_, req| {
+            let asks = req["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "evaluate_notification"));
+            match *online.lock().unwrap() {
+                false => (402, r#"{"error":{"message":"Insufficient Balance"}}"#.into()),
+                true if asks => tool_call("evaluate_notification", json!({ "should_notify": true })),
+                true => text("Hoá đơn tiền điện đến hạn ngày mai."),
+            }
+        })
+        .await;
+        std::fs::write(b.root.join("workspace").join("HEARTBEAT.md"), "## Active Tasks\n- xem thư\n").unwrap();
+        lets_in(&b, &json!(["55"])).await;
+        if own_chat {
+            b.chat("own", &[(true, "chào bạn"), (false, "Chào bạn!")]);
+        }
+        channel_chat(&b, "telegram:55", Some("55"));
+        let active = || -> Vec<Option<i64>> {
+            let rows = b.state.db.lock().unwrap().list_sessions(Some(false)).unwrap();
+            rows.iter().filter(|r| r.key.starts_with("websocket:")).map(|r| r.conversation_activity_ms).collect()
+        };
+        let before = active();
+        let mut bus = b.state.subscribe();
+        heartbeat_tick(&b.state).await;
+        assert_eq!(active(), if own_chat { before } else { vec![None] });
+        *works.lock().unwrap() = true;
+        heartbeat_tick(&b.state).await;
+        // (No Telegram runs here: what was meant for it is said on this PC.)
+        let mut told = Vec::new();
+        while let Ok(e) = bus.try_recv() {
+            if e.payload["event"] == "notification" {
+                told.push(e.payload["session_key"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(told, [if own_chat { "websocket:own" } else { "websocket:puni-news" }, "telegram:55"]);
+    }
+}
+
+// ----------------------------------------------- chats with other people in them
+
+/// A chat of a channel as its driver leaves it, with a message in it that is
+/// newer than all others; without a `person` it is a group.
+fn channel_chat(b: &Bench, key: &str, person: Option<&str>) {
+    let (channel, id) = key.split_once(':').unwrap();
+    let db = b.state.db.lock().unwrap();
+    db.ensure_session(key, None, None).unwrap();
+    let meta = json!({ "channel": channel, "channel_target": { "chat_id": id }, "channel_group": person.is_none(), "channel_person": person.map(|p| [p]) });
+    db.update_metadata(key, |m| m.extend(meta.as_object().unwrap().clone())).unwrap();
+    db.set_title_and_preview(key, Some("chat"), Some("chào"), chrono::Utc::now().timestamp_millis() + 1_000).unwrap();
+}
+
+async fn lets_in(b: &Bench, list: &Value) {
+    b.state.config.write().await.channels.insert("telegram".into(), json!({ "enabled": true, "allowFrom": list }));
+}
+
+/// Somebody writes in a chat of a channel; returns the requests that made.
+async fn writes(b: &Bench, key: &str, words: &str) -> Vec<Value> {
+    use punibot_core::agent::{deliver_background, TurnInput};
+    let before = b.requests().len();
+    let turn = deliver_background(&b.state, key, TurnInput::user(words.into(), vec![], vec![])).await.unwrap();
+    assert_eq!(turn.outcome, "completed");
+    b.requests().split_off(before).into_iter().filter(|r| r.get("tools").is_some()).collect()
+}
+
+fn offers_memory(req: &Value) -> bool {
+    req["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "memory")
+}
+
+/// Everybody in a group reads the answers, and may write: the owner's memory is
+/// not told there, and what a member says about himself does not go into it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_gets_nothing_of_the_memory_and_puts_nothing_into_it() {
+    use punibot_core::db::{StoredMessage, Unseen};
+    let add = json!({ "target": "user", "operations": [{ "action": "add", "content": "Tên là An" }] });
+    let b = Bench::new(move |i, _| match i {
+        0 => tool_call("memory", add.clone()),
+        1 => tool_call("call_tool", json!({ "name": "memory", "arguments": add.clone() })),
+        _ => text("Chào An!"),
+    })
+    .await;
+    b.put(Target::User, "- Lương trả ngày 10 hằng tháng\n");
+    VaultStore::open(&b.root.join("workspace")).unwrap().save("project", "phoenix", "", "Dự án Phoenix trả chị Hoa 20 triệu", 5, "s1").unwrap();
+    let group = "telegram:-100";
+    channel_chat(&b, group, None);
+    // What an older version has told in this chat goes with it no more.
+    let recalled = vault::recall_note(&b.root.join("workspace"), "dự án Phoenix của chị Hoa sao rồi?").expect("found in the vault");
+    let news = "[PUNI] What you remember has changed since the list in your instructions was made. This is background, not a request.\nNew:\n- Lương trả ngày 10";
+    let unseen = Unseen { added: recalled, notes: vec![news.into(), "[PUNI] Another note.".into()], ..Default::default() };
+    let old = StoredMessage { role: "user".into(), content: "chào bot".into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: 1_000, unseen: Some(unseen) };
+    b.state.db.lock().unwrap().append_message(group, &old).unwrap();
+
+    let mut asked = writes(&b, group, "mình tên An, dự án Phoenix của chị Hoa sao rồi?").await;
+    assert_eq!(asked.len(), 3);
+    asked.extend(writes(&b, group, "cảm ơn nhé").await);
+    let top = asked[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(top.contains("Several people read this chat") && !top.contains("# Memory"), "{top}");
+    for r in &asked {
+        let all = r.to_string();
+        assert!(!all.contains("Lương trả ngày 10") && !all.contains("20 triệu") && all.contains("Another note."), "{all}");
+        assert!(!offers_memory(r) && r["messages"][0]["content"] == top);
+    }
+    // By its name, or through call_tool: there is no such tool.
+    assert_eq!(asked[2]["messages"].to_string().matches("there is no tool 'memory'").count(), 2);
+    assert_eq!(b.file(Target::User), "- Lương trả ngày 10 hằng tháng\n");
+}
+
+/// The private chat of a channel is mostly the owner's own and keeps the memory.
+/// Where others are let in as well, the model hears that it may be one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_chat_keeps_the_memory_and_says_who_may_be_writing() {
+    let b = Bench::new(|_, _| text("Vâng.")).await;
+    b.put(Target::User, "- Thích trà\n");
+    channel_chat(&b, "telegram:55", Some("55"));
+    let mut tops: Vec<String> = Vec::new();
+    for list in [json!(["55"]), json!(["55", "77"]), json!(["55", "77"]), json!(["*"])] {
+        lets_in(&b, &list).await;
+        let asked = writes(&b, "telegram:55", "chào bạn").await;
+        assert!(offers_memory(&asked[0]));
+        tops.push(asked[0]["messages"][0]["content"].as_str().unwrap().to_string());
+    }
+    assert!(tops.iter().all(|t| t.contains("- Thích trà") && !t.contains("Several people read this chat")));
+    assert_eq!(tops.iter().map(|t| t.contains("More people than your owner")).collect::<Vec<_>>(), [false, true, true, true]);
+    assert_eq!(tops[1], tops[2], "the prompt stays the same from turn to turn");
+}
+
+/// A report is about the owner's mails and money: it goes to a chat that is
+/// surely his, whoever has written last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_heartbeat_reports_to_the_owner_alone() {
+    use punibot_core::automation::heartbeat_tick;
+    let bench = || async {
+        let b = Bench::new(|_, req| {
+            let asks = req["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "evaluate_notification"));
+            if asks { tool_call("evaluate_notification", json!({ "should_notify": true })) } else { text("Hoá đơn tiền điện đến hạn ngày mai.") }
+        })
+        .await;
+        std::fs::write(b.root.join("workspace").join("HEARTBEAT.md"), "## Active Tasks\n- xem thư\n").unwrap();
+        b
+    };
+    let told = |of: Vec<punibot_core::db::StoredMessage>| of.iter().any(|m| m.role == "assistant" && m.content.contains("Hoá đơn tiền điện"));
+    // Who has written last, who is let in, and whether the report goes there.
+    for (key, person, list, there) in [
+        ("telegram:-100", None, json!(["55", "-100"]), false),
+        ("telegram:77", Some("77"), json!(["55", "77"]), false),
+        ("telegram:55", Some("55"), json!(["*"]), false),
+        ("telegram:55", Some("55"), json!(["55", "-100"]), true),
+    ] {
+        let b = bench().await;
+        lets_in(&b, &list).await;
+        let own = b.chat("own", &[(true, "chào bạn"), (false, "Chào bạn!")]);
+        channel_chat(&b, key, person);
+        let mut bus = b.state.subscribe();
+        heartbeat_tick(&b.state).await;
+        // (No Telegram runs here: what was meant for it is said on this PC, and the
+        // chat does not hold what never arrived.)
+        let mut meant = false;
+        while let Ok(e) = bus.try_recv() {
+            meant |= e.payload["event"] == "notification" && e.payload["session_key"] == key;
+        }
+        let found = (meant, told(sessions::messages(&b.state, &own).await));
+        assert_eq!(found, (there, !there), "{key}, {list} let in");
+        assert!(!told(sessions::messages(&b.state, key).await));
+    }
+    // Nothing but a group: nobody to report to, so nothing is run either.
+    let b = bench().await;
+    lets_in(&b, &json!(["55", "-100"])).await;
+    channel_chat(&b, "telegram:-100", None);
+    heartbeat_tick(&b.state).await;
+    assert!(b.requests().is_empty() && !told(sessions::messages(&b.state, "telegram:-100").await));
+}
+
+/// `/new` in a channel leaves a record in the journal as well: what is said in a
+/// group is no fact about the user, and elsewhere Dream hears who may have written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dream_does_not_take_other_people_for_the_user() {
+    let b = Bench::new(|_, _| operations(json!([]))).await;
+    lets_in(&b, &json!(["55", "77"])).await;
+    channel_chat(&b, "telegram:-100", None);
+    channel_chat(&b, "telegram:77", Some("77"));
+    let store = b.store();
+    for (i, key) in ["telegram:-100", "telegram:77", "websocket:x", "telegram:-100"].into_iter().enumerate() {
+        store.append_history(key, &format!("record #{i} tên là An")).unwrap();
+    }
+    memory::run_dream(&b.state).await;
+    let asked = b.requests();
+    assert_eq!((asked.len(), records_in(&asked[0])), (1, vec![1, 2]));
+    let journal = user_text(&asked[0]);
+    let marked = |n: usize| journal.lines().any(|l| l.contains("somebody else than the user") && l.contains(&format!("record #{n}")));
+    assert!(marked(1) && !marked(2), "{journal}");
+    // The group is passed over for good, and its records stay in the journal.
+    assert_eq!(memory::run_dream(&b.state).await["had_input"], false);
+    assert!(store.pending_dream_entries().is_empty() && store.read_entries().len() == 4 && b.requests().len() == 1);
 }
 
 // ------------------------------------------------------------------- vault

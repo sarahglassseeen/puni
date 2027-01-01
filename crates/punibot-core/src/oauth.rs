@@ -592,6 +592,17 @@ pub async fn prepare_runtime(http: &reqwest::Client, rt: &ResolvedModelRuntime) 
     prepare_runtime_with(http, rt, false).await
 }
 
+/// Copilot refuses a request with a picture in it, also one of an earlier
+/// message, when its headers do not say so.
+pub fn announce_pictures(rt: &mut ResolvedModelRuntime, messages: &[Value]) {
+    const HEADER: &str = "Copilot-Vision-Request";
+    // Who has set it by hand (`extraHeaders`) keeps it as it is: two would be sent.
+    let set = rt.extra_headers.keys().any(|k| k.eq_ignore_ascii_case(HEADER));
+    if rt.backend == "github_copilot" && !set && crate::context::has_pictures(messages) {
+        rt.extra_headers.insert(HEADER.into(), "true".into());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +645,62 @@ mod tests {
         assert_eq!(params.get("state").map(String::as_str), Some("xy z"));
         reply_page(&mut sock, Some(true)).await;
         client.await.unwrap();
+    }
+
+    /// A server that refuses, as Copilot does, a picture the headers say nothing
+    /// of; here also the header when there is none.
+    #[tokio::test]
+    async fn copilot_is_told_of_pictures() {
+        use crate::config::{resolve_model_runtime, Config, ProviderConfig};
+        use crate::gemini_api::http::{bind, serve, Reply, Request};
+        let listener = bind("127.0.0.1", 0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = |req: Request| async move {
+            let told: Vec<&str> = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("copilot-vision-request")).map(|(_, v)| v.as_str()).collect();
+            let picture = String::from_utf8_lossy(&req.body).contains("data:image/png");
+            if told != vec!["true"; picture as usize] {
+                return Reply::json(400, &json!({ "error": { "message": "missing required Copilot-Vision-Request header for vision requests", "code": "" } }));
+            }
+            let chunk = json!({ "choices": [{ "index": 0, "delta": { "content": "ok" }, "finish_reason": "stop" }] });
+            Reply::bytes(200, "text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n").into_bytes())
+        };
+        tokio::spawn(serve(listener, 1 << 20, false, server, std::future::pending::<()>()));
+
+        let mut cfg = Config::default();
+        cfg.providers.insert("github_copilot".into(), ProviderConfig { api_base: Some(base.clone()), ..Default::default() });
+        cfg.agents.defaults.provider = "github_copilot".into();
+        cfg.agents.defaults.model = "gpt-4.1".into();
+        let rt = resolve_model_runtime(&cfg, None);
+        let mut blind = rt.clone();
+        blind.supports_images = Some(false);
+        let mut by_hand = rt.clone();
+        by_hand.extra_headers.insert("copilot-vision-request".into(), "true".into());
+
+        let url = "data:image/png;base64,AAAA".to_string();
+        let words = json!({ "role": "user", "content": "hi" });
+        let picture = json!({ "role": "user", "content": [{ "type": "text", "text": "what is this?" }, { "type": "image_url", "image_url": { "url": url } }] });
+        let earlier = vec![picture.clone(), json!({ "role": "assistant", "content": "A cat." }), words.clone()];
+        let shown = vec![
+            words.clone(),
+            json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "a.png" }),
+            crate::context::image_message(&[("read_file".to_string(), url.clone())]),
+        ];
+        let cases = [("words", &rt, vec![words]), ("a picture", &rt, vec![picture.clone()]), ("an earlier one", &rt, earlier), ("one of a tool", &rt, shown), ("left out", &blind, vec![picture.clone()]), ("set by hand", &by_hand, vec![picture])];
+
+        // Signed in: no request leaves this PC.
+        *COPILOT_CACHE.lock().unwrap() = Some(("token".into(), base.clone(), now_s() + 3_600));
+        let http = reqwest::Client::new();
+        let mut got = Vec::new();
+        for (what, rt, messages) in &cases {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+            let r = crate::providers::stream_chat(&http, rt, "", messages, &[], tx, stop_rx).await;
+            got.push((*what, r.map(|r| r.content).map_err(|e| e.message)));
+        }
+        *COPILOT_CACHE.lock().unwrap() = None;
+        for (what, r) in got {
+            assert_eq!(r, Ok("ok".to_string()), "{what}");
+        }
     }
 }

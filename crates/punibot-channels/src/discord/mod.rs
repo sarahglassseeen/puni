@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use punibot_core::channels::text::split_message;
-use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target};
+use punibot_core::channels::{async_trait, too_large, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target};
 use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
@@ -217,15 +217,6 @@ fn chunks(text: &str) -> Vec<String> {
     if text.trim().is_empty() { Vec::new() } else { split_message(text, MAX_MESSAGE_LEN, true) }
 }
 
-/// Text chunks to send; when there is no text and attachments failed, say so.
-pub(crate) fn build_chunks(content: &str, failed_media: &[String], sent_media: bool) -> Vec<String> {
-    let c = chunks(content);
-    if !c.is_empty() || failed_media.is_empty() || sent_media {
-        return c;
-    }
-    chunks(&failed_media.iter().map(|n| format!("[attachment: {n} - send failed]")).collect::<Vec<_>>().join("\n"))
-}
-
 /// Buttons as text lines (Discord gets no components from nanobot either).
 fn buttons_as_text(rows: &[Vec<String>]) -> String {
     rows.iter().map(|r| r.iter().map(|b| format!("[{b}]")).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
@@ -262,6 +253,7 @@ pub struct Discord {
     typing: Mutex<HashMap<String, JoinHandle<()>>>,
     working: Mutex<HashMap<String, JoinHandle<()>>>,
     reacted: Mutex<HashMap<String, String>>,
+    chats: util::InOrder,
 }
 
 impl Discord {
@@ -278,6 +270,7 @@ impl Discord {
             typing: Mutex::new(HashMap::new()),
             working: Mutex::new(HashMap::new()),
             reacted: Mutex::new(HashMap::new()),
+            chats: util::InOrder::default(),
         }
     }
 
@@ -300,7 +293,10 @@ impl Discord {
     fn dispatch(self: &Arc<Self>, event: &str, data: Value) {
         match event {
             "MESSAGE_CREATE" => {
-                tokio::spawn(self.clone().on_message(data));
+                let me = self.me.lock().unwrap().clone().unwrap_or_default();
+                let words = strip_mention(data.get("content").and_then(Value::as_str).unwrap_or(""), &me);
+                let channel = str_of(&data["channel_id"]);
+                self.chats.run(&channel, &words, |place| self.clone().on_message(data, place));
             }
             "GUILD_CREATE" => {
                 for ch in data.get("threads").and_then(Value::as_array).into_iter().flatten() {
@@ -344,7 +340,7 @@ impl Discord {
         }
     }
 
-    async fn on_message(self: Arc<Self>, msg: Value) {
+    async fn on_message(self: Arc<Self>, msg: Value, place: util::Place) {
         let Some(bot_id) = self.me.lock().unwrap().clone() else { return };
         let author = str_of(&msg["author"]["id"]);
         // Only our own messages are ignored; other bots may talk to us (as in nanobot).
@@ -398,6 +394,9 @@ impl Discord {
             session_key,
             meta,
         };
+        if allowed && util::calls_off(&self.ctx, &*self, &inbound, &place).await || !place.goes_on() {
+            return;
+        }
         if allowed {
             self.fresh.lock().unwrap().insert(format!("{channel_id}:{message_id}"));
         }
@@ -440,7 +439,11 @@ impl Discord {
         target.meta_str("message_id").map(str::to_string)
     }
 
-    fn with_reference(mut body: Value, reference: Option<&str>) -> Value {
+    /// The body of a new message. Discord takes none twice with the same `nonce`:
+    /// one that is tried again may be there, and only the word of it got lost.
+    fn new_message(mut body: Value, reference: Option<&str>) -> Value {
+        body["nonce"] = json!(uuid::Uuid::new_v4().simple().to_string()[..24]);
+        body["enforce_nonce"] = json!(true);
         if let Some(id) = reference {
             body["message_reference"] = json!({ "message_id": id, "fail_if_not_exists": false });
             body["allowed_mentions"] = json!({ "parse": ["users", "roles", "everyone"], "replied_user": false });
@@ -448,24 +451,33 @@ impl Discord {
         body
     }
 
-    /// Post a text message; returns its id.
-    async fn post_message(&self, channel: &str, content: &str, reference: Option<&str>) -> Result<String, SendError> {
-        let body = Self::with_reference(json!({ "content": content }), reference);
+    /// Post a text message (`new_message`); returns its id.
+    async fn post_message(&self, channel: &str, body: &Value) -> Result<String, SendError> {
         let path = format!("/channels/{channel}/messages");
         let sent = util::patiently(|| self.rest.call(Method::POST, &path, Some(body.clone()))).await?;
         Ok(str_of(&sent["id"]))
     }
 
-    /// Post one file (at most 20 MB) as a message attachment.
-    async fn post_file(&self, channel: &str, path: &Path, reference: Option<&str>) -> Result<(), SendError> {
-        let meta = std::fs::metadata(path).map_err(|e| SendError::fatal(format!("{}: {e}", path.display())))?;
+    /// Post a text in its pieces. Once something of the message is there (`parts`),
+    /// each of them is tried again by itself.
+    async fn post_pieces(&self, channel: &str, pieces: &[String], reference: Option<&str>, parts: &mut util::Parts<'_>) -> Result<(), SendError> {
+        for (i, piece) in pieces.iter().enumerate() {
+            let body = Self::new_message(json!({ "content": piece }), reference.filter(|_| i == 0));
+            while parts.piece(piece, self.post_message(channel, &body).await.map(|_| ())).await? {}
+        }
+        Ok(())
+    }
+
+    /// Post one file (at most 20 MB) as a message attachment. `payload` is the
+    /// message it comes with (`new_message`).
+    async fn post_file(&self, channel: &str, path: &Path, payload: &Value) -> Result<(), SendError> {
+        let meta = std::fs::metadata(path).map_err(|e| SendError::fatal(format!("cannot be read: {e}")))?;
         if !meta.is_file() {
-            return Err(SendError::fatal(format!("{} is not a file", path.display())));
+            return Err(SendError::fatal("it is not a file"));
         }
         if meta.len() > MAX_ATTACHMENT_BYTES {
-            return Err(SendError::fatal(format!("{} is larger than 20 MB", path.display())));
+            return Err(SendError::fatal(too_large(MAX_ATTACHMENT_BYTES, "Discord")));
         }
-        let payload = Self::with_reference(json!({}), reference);
         util::patiently(|| async {
             let form = reqwest::multipart::Form::new()
                 .text("payload_json", payload.to_string())
@@ -499,26 +511,18 @@ impl Channel for Discord {
     async fn send(&self, msg: &Outbound) -> Result<(), SendError> {
         let channel = &msg.target.chat_id;
         let reference = self.reply_reference(&msg.target, msg.kind);
-        let mut sent_media = false;
-        let mut failed = Vec::new();
+        let mut parts = util::Parts::new();
         for path in &msg.media {
-            match self.post_file(channel, path, if sent_media { None } else { reference.as_deref() }).await {
-                Ok(()) => sent_media = true,
-                Err(e) => {
-                    eprintln!("discord: attachment {} not sent: {e}", path.display());
-                    failed.push(path.file_name().unwrap_or_default().to_string_lossy().to_string());
-                }
-            }
+            let payload = Self::new_message(json!({}), reference.as_deref().filter(|_| !parts.begun()));
+            while parts.file(path, self.post_file(channel, path, &payload).await).await {}
         }
         let mut text = msg.text.clone();
         if !msg.buttons.is_empty() {
             text = format!("{}\n\n{}", text.trim_end(), buttons_as_text(&msg.buttons));
         }
-        for (i, chunk) in build_chunks(&text, &failed, sent_media).iter().enumerate() {
-            let r = if i == 0 && !sent_media { reference.as_deref() } else { None };
-            self.post_message(channel, chunk, r).await?;
-        }
-        Ok(())
+        let reference = reference.as_deref().filter(|_| !parts.begun());
+        self.post_pieces(channel, &chunks(&text), reference, &mut parts).await?;
+        parts.end()
     }
 
     fn streaming(&self) -> bool {
@@ -530,19 +534,16 @@ impl Channel for Discord {
     }
 
     async fn stream_update(&self, target: &Target, stream_id: &str, text: &str, done: bool) -> Result<(), SendError> {
-        let parts = chunks(text);
-        let Some(first) = parts.first() else { return Ok(()) };
+        let pieces = chunks(text);
+        let Some(first) = pieces.first() else { return Ok(()) };
         let existing = self.streams.lock().unwrap().get(stream_id).cloned();
         let Some(mut s) = existing else {
             let reference = self.reply_reference(target, OutKind::Answer);
             if done {
                 // Never shown: send the whole answer as normal messages.
-                for (i, chunk) in parts.iter().enumerate() {
-                    self.post_message(&target.chat_id, chunk, if i == 0 { reference.as_deref() } else { None }).await?;
-                }
-                return Ok(());
+                return self.post_pieces(&target.chat_id, &pieces, reference.as_deref(), &mut util::Parts::new()).await;
             }
-            let id = self.post_message(&target.chat_id, first, reference.as_deref()).await?;
+            let id = self.post_message(&target.chat_id, &Self::new_message(json!({ "content": first }), reference.as_deref())).await?;
             let s = Streamed { channel: target.chat_id.clone(), message_id: id, shown: first.clone(), not_before: None };
             self.streams.lock().unwrap().insert(stream_id.to_string(), s);
             return Ok(());
@@ -565,7 +566,7 @@ impl Channel for Discord {
             return r.map(|_| ());
         }
         self.streams.lock().unwrap().remove(stream_id);
-        let mut from = 1;
+        let mut anew = false;
         if *first != s.shown {
             // The end of the answer: what is refused now is tried until it is there.
             let mut tries = 0;
@@ -580,17 +581,19 @@ impl Channel for Discord {
                 // The message cannot be changed (somebody has deleted it, or the
                 // wait is too long): the answer comes as a new one, whole.
                 eprintln!("discord: the last change of an answer failed, sending it anew: {e}");
-                from = 0;
+                anew = true;
             }
         }
-        for chunk in &parts[from..] {
-            self.post_message(&s.channel, chunk, None).await?;
-        }
-        if from == 0 {
+        // The chat has seen the beginning: nobody sends this answer as a whole
+        // again, so the rest is tried here until it is there.
+        let mut parts = util::Parts::new();
+        parts.said(if anew { &s.shown } else { first });
+        if anew {
+            self.post_pieces(&s.channel, &pieces[..1], None, &mut parts).await?;
             // (Else its first half would stand there twice.)
             let _ = self.rest.call(Method::DELETE, &path, None).await;
         }
-        Ok(())
+        self.post_pieces(&s.channel, &pieces[1..], None, &mut parts).await
     }
 
     async fn stream_discard(&self, _target: &Target, stream_id: &str) {
@@ -705,11 +708,9 @@ mod tests {
     fn content_and_chunks() {
         assert_eq!(compose("", &[]), "[empty message]");
         assert_eq!(compose("hi", &["[attachment: a.png]".into()]), "hi\n[attachment: a.png]");
-        assert!(build_chunks("", &[], false).is_empty());
-        assert_eq!(build_chunks("", &["a.pdf".into()], false), vec!["[attachment: a.pdf - send failed]".to_string()]);
-        assert!(build_chunks("", &["a.pdf".into()], true).is_empty());
+        assert!(chunks("").is_empty());
         let long = "word ".repeat(1000);
-        let parts = build_chunks(&long, &[], false);
+        let parts = chunks(&long);
         assert!(parts.len() >= 3);
         assert!(parts.iter().all(|p| p.encode_utf16().count() <= MAX_MESSAGE_LEN));
     }

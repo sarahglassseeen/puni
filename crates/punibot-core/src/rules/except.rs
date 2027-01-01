@@ -168,17 +168,17 @@ fn closed(c: &Check) -> u32 {
             GitStep::Merge => DO_MERGE,
         },
         Check::Edit(_) => DO_EDIT | DO_DELETE,
-        Check::Delete(_) => DO_DELETE,
+        Check::Delete(_) | Check::Rows(_) => DO_DELETE,
         Check::Create(_) => DO_CREATE,
         Check::Read(_) | Check::Open(_) => DO_READ,
-        Check::Move(_) => DO_EDIT,
+        Check::Move(_) | Check::Into(_) | Check::OutOf(_) => DO_EDIT,
         Check::Pages => DO_RUN,
         Check::Dependency => DO_ADD | DO_RUN,
         Check::Send => DO_SEND,
         Check::Online | Check::Download => DO_RUN,
         Check::KeepOut(_) => DO_COMMIT,
         Check::Data => DO_DELETE,
-        Check::Software => DO_ADD | DO_RUN,
+        Check::Software | Check::Install(_) => DO_ADD | DO_RUN,
         Check::Tool(_) | Check::NoEmoji | Check::NoMarkdown | Check::Code(_) => DO_RUN | DO_WRITE,
         Check::Phrase(_) | Check::Secret => DO_WRITE,
         // What is not opened is closed.
@@ -459,7 +459,7 @@ fn share(ban: &str, free: &str, here: bool) -> bool {
         let ends = last.rsplit_once('.').is_some_and(|(s, e)| s.is_empty() || EXTS.contains(&e)) && !FOLDERS.contains(&last.as_str());
         if ends || FILE_NAMES.contains(&last.as_str()) { Named::File } else { Named::Folder }
     };
-    if ban == "*" || super::super::path_matches(std::path::Path::new(free), ban) {
+    if ban == "*" || super::super::path_matches(std::path::Path::new(&*super::super::reach::spelled_out(free)), ban) {
         return true;
     }
     match (named(ban), named(free)) {
@@ -586,7 +586,7 @@ impl<'a> Exception<'a> {
             }
             Check::OnlyEdit(open) => {
                 let named = self.files(l);
-                if named.is_empty() { here && !order } else { named.iter().any(|f| !open.iter().any(|p| super::super::path_matches(std::path::Path::new(f), p))) }
+                if named.is_empty() { here && !order } else { named.iter().any(|f| !open.iter().any(|p| super::super::path_matches(std::path::Path::new(&*super::super::reach::spelled_out(f)), p))) }
             }
             Check::Command { pattern, .. } => {
                 // "Được push" opens `git push`, not `git push --force`.
@@ -608,7 +608,7 @@ impl<'a> Exception<'a> {
                 // Other branches and pull requests were never closed.
                 !order && !says(&BRANCHES) && (apt || back || kinds.is_none() && places)
             }
-            Check::Edit(p) | Check::Delete(p) | Check::Create(p) | Check::Read(p) | Check::Move(p) | Check::Open(p) => {
+            Check::Edit(p) | Check::Delete(p) | Check::Rows(p) | Check::Create(p) | Check::Read(p) | Check::Move(p) | Check::Into(p) | Check::OutOf(p) | Check::Open(p) => {
                 let named = self.files(l);
                 if !named.is_empty() {
                     return named.iter().any(|f| share(p, f, here));
@@ -622,6 +622,7 @@ impl<'a> Exception<'a> {
                 }
             }
             Check::Dependency => !order && !says(&THERE) && (says(&DEP) || apt && open || here && cx.toks.get(l.object.start).and_then(Tok::word).is_some_and(|w| w.raw.is_ascii())),
+            Check::Install(_) => !order && (apt || back),
             Check::Send => kinds.is_some() || !says(&DRAFTS) && (apt || says(&MAIL)),
             Check::NoEmoji => says(&FACES) || open && (apt || back || says(&POSTS)),
             Check::NoMarkdown => says(&MARKDOWN) || open && (apt || back || says(&POSTS)),

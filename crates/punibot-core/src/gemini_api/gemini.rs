@@ -23,7 +23,7 @@ pub async fn route(api: &Arc<Api>, req: &Request, rest: &str) -> Option<Reply> {
     }
     if let Some(r) = rest.strip_prefix("/models/") {
         if let Some((model, op)) = r.split_once("/operations/") {
-            return (m == "GET").then(|| operation(api, model, op));
+            return (m == "GET").then(|| operation(api, req, model, op));
         }
         if let Some((model, action)) = r.rsplit_once(':') {
             if m != "POST" {
@@ -427,7 +427,7 @@ async fn predict(api: &Arc<Api>, req: &Request, model: &str) -> Reply {
     }
 }
 
-fn operation(api: &Arc<Api>, model: &str, op: &str) -> Reply {
+fn operation(api: &Arc<Api>, req: &Request, model: &str, op: &str) -> Reply {
     let j = match jobs::get(op) {
         Ok(j) => j,
         Err(e) => return video_error(&e),
@@ -441,7 +441,7 @@ fn operation(api: &Arc<Api>, model: &str, op: &str) -> Reply {
         "completed" => {
             v["response"] = json!({
                 "@type": "type.googleapis.com/google.ai.generativelanguage.v1beta.PredictLongRunningResponse",
-                "generateVideoResponse": { "generatedSamples": [{ "video": { "uri": format!("{}/gemini/v1beta/files/{}:download?alt=media", api.settings.base_url(), j.id), "encoding": "video/mp4" } }] }
+                "generateVideoResponse": { "generatedSamples": [{ "video": { "uri": format!("{}/gemini/v1beta/files/{}:download?alt=media", api.settings.address_for(req), j.id), "encoding": "video/mp4" } }] }
             });
         }
         "failed" => {

@@ -6,7 +6,9 @@
 //!
 //! - DMs (`p2p`) go through `allowFrom` + pairing; groups follow
 //!   `groupPolicy` (`mention`: only messages that @mention the bot).
-//! - `topicIsolation`: each group thread (root message) is its own session.
+//! - `topicIsolation`: each group thread (root message) is its own session. A
+//!   command beside them (`/stop`, also as an answer to a message of PUNI) goes
+//!   to the one it is about (`util::beside`).
 //! - `replyToMessage`: answers quote the user's message (in groups: in a
 //!   thread); messages inside a thread always stay in it.
 //! - `streaming`: answers stream into a CardKit card.
@@ -27,21 +29,31 @@ use std::time::Duration;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use punibot_core::channels::text::split_message;
-use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, Login, OutKind, Outbound, SendError, Stop, Target};
+use punibot_core::channels::{
+    async_trait, too_large, Channel, ChannelContext, ChannelFactory, Inbound, Login, OutKind, Outbound, SendError, Stop, Target,
+};
+use punibot_core::say;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::util;
+use crate::util::{self, beside::{about_a_topic, Beside}};
 use api::Api;
 use format::{Format, Mention};
 use frame::{Frame, METHOD_CONTROL, METHOD_DATA};
 
 const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+/// What Feishu takes (its documentation, December 2026).
+const MAX_FILE_BYTES: u64 = 30 * 1024 * 1024;
+const MAX_PICTURE_BYTES: u64 = 10 * 1024 * 1024;
+/// A group is asked for the names of its members again after this time.
+const NAMES_AGAIN: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFAULT_PING: Duration = Duration::from_secs(120);
 const SEEN_LIMIT: usize = 1000;
+/// So many of PUNI's loose messages in groups are remembered, with what they were about.
+const LOOSE_MAX: usize = 500;
 /// Characters of Markdown per card (a card body may be at most 30 KB).
 const CARD_TEXT_MAX_LEN: usize = 6000;
 /// Pieces of a card sent as plain text when the card is refused.
@@ -299,12 +311,19 @@ pub struct Feishu {
     seen: Mutex<(HashSet<String>, VecDeque<String>)>,
     /// Messages accepted since their turn started (they get the reaction).
     fresh: Mutex<HashSet<String>>,
+    /// What PUNI has said lately beside the topics of a group: the message, and the
+    /// session it came from. Whoever answers one with a command means that work.
+    loose: Mutex<VecDeque<(String, String)>>,
     /// Reactions to remove when the turn ends, per session: (message, reaction).
     reactions: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// Streaming cards by `chat_id \n stream_id`.
     streams: Mutex<HashMap<String, Stream>>,
     /// DM chats that just got the "new session" divider (the `/new` reply is skipped).
     new_session: Mutex<HashSet<String>>,
+    /// Names of people in groups, by open id, and when a group was asked for them.
+    names: Mutex<HashMap<String, String>>,
+    asked: tokio::sync::Mutex<HashMap<String, Instant>>,
+    chats: util::InOrder,
 }
 
 enum End {
@@ -331,9 +350,13 @@ impl Feishu {
             bot: Mutex::new(Bot::default()),
             seen: Mutex::new((HashSet::new(), VecDeque::new())),
             fresh: Mutex::new(HashSet::new()),
+            loose: Mutex::new(VecDeque::new()),
             reactions: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             new_session: Mutex::new(HashSet::new()),
+            names: Mutex::default(),
+            asked: Default::default(),
+            chats: Default::default(),
         }
     }
 
@@ -425,7 +448,7 @@ impl Feishu {
                     let Some(payload) = parts.add(&id, sum, seq, f.payload.clone().unwrap_or_default()) else { continue };
                     if f.header("type") == Some("event") {
                         match self.parse_event(&payload) {
-                            Some(ev) => { tokio::spawn(self.clone().on_event(ev)); }
+                            Some(ev) => self.dispatch(&ev),
                             None => eprintln!("feishu: unreadable event payload"),
                         }
                     }
@@ -455,8 +478,16 @@ impl Feishu {
         self.ctx.receive(me, msg).await;
     }
 
-    async fn on_event(self: Arc<Self>, event: Value) {
-        let Some(m) = parse_message(&event) else { return };
+    /// Each conversation gets its messages in the order they come in.
+    fn dispatch(self: &Arc<Self>, event: &Value) {
+        let Some(m) = parse_message(event) else { return };
+        let text = m.content.get("text").and_then(Value::as_str).unwrap_or("");
+        let words = format::strip_leading_bot_mention(text, &m.mentions, self.bot_open_id().as_deref());
+        let chat = session_key(&self.cfg, &self.ctx.name, &m).unwrap_or_else(|| m.chat_id.clone());
+        self.chats.run(&chat, &words, |place| self.clone().on_message(m, place));
+    }
+
+    async fn on_message(self: Arc<Self>, m: Incoming, place: util::Place) {
         let bot = self.bot_open_id();
         if !m.is_dm() && !group_message_for_bot(&self.cfg, &m, bot.as_deref()) {
             return;
@@ -527,14 +558,48 @@ impl Feishu {
         }
         if let Some(parent) = &m.parent_id {
             if let Some(ctx) = self.reply_context(parent).await {
-                parts.insert(0, ctx);
+                // A command is one only at the beginning, and `/stop` needs nothing behind it.
+                match parts.first().map(|p| p.trim()).filter(|p| p.starts_with('/')) {
+                    None => parts.insert(0, ctx),
+                    Some(command) if command.contains(char::is_whitespace) => parts.push(ctx),
+                    Some(_) => {}
+                }
             }
         }
         let content = parts.join("\n");
         if content.trim().is_empty() && media.is_empty() {
             return;
         }
-        if m.is_dm() && content.trim().eq_ignore_ascii_case("/new") {
+        let session = session_key(&self.cfg, &self.ctx.name, &m);
+        let chat_id = if m.is_dm() { m.sender_id.clone() } else { m.chat_id.clone() };
+        let react_key = session.clone().unwrap_or_else(|| format!("{}:{chat_id}", self.ctx.name));
+        let meta = json!({
+            "message_id": m.message_id, "chat_type": m.chat_type, "msg_type": m.msg_type, "sender_id": m.sender_id,
+            "parent_id": m.parent_id, "root_id": m.root_id, "thread_id": m.thread_id, "react_key": react_key,
+        });
+        let mut msg = Inbound {
+            sender_id: m.sender_id.clone(),
+            sender_name: None,
+            chat_id,
+            text: content,
+            media,
+            is_dm: m.is_dm(),
+            authorization_id: None,
+            session_key: session,
+            meta,
+            authorized: Some(true),
+        };
+        // (What waits in its own topic comes first: the work beside it is another matter.)
+        if util::calls_off(&self.ctx, &*self, &msg, &place).await || self.command_beside(&m, &msg.text, &msg.meta).await {
+            return;
+        }
+        if !m.is_dm() {
+            msg.sender_name = self.name_of(&m.chat_id, &m.sender_id).await;
+        }
+        if !place.goes_on() {
+            return;
+        }
+        if m.is_dm() && msg.text.trim().eq_ignore_ascii_case("/new") {
             // A "New session started." divider in the chat replaces the command reply.
             let divider = json!({ "type": "divider", "params": { "divider_text": { "text": "New session started." } } });
             match self.create(&m.sender_id, "system", divider.to_string()).await {
@@ -544,26 +609,72 @@ impl Feishu {
                 Err(e) => eprintln!("feishu: new-session divider failed: {e}"),
             }
         }
-        let session = session_key(&self.cfg, &self.ctx.name, &m);
-        let chat_id = if m.is_dm() { m.sender_id.clone() } else { m.chat_id.clone() };
-        let react_key = session.clone().unwrap_or_else(|| format!("{}:{chat_id}", self.ctx.name));
         self.fresh.lock().unwrap().insert(m.message_id.clone());
-        let msg = Inbound {
-            sender_id: m.sender_id.clone(),
-            sender_name: None,
-            chat_id,
-            text: content,
-            media,
-            is_dm: m.is_dm(),
-            authorization_id: None,
-            session_key: session,
-            meta: json!({
-                "message_id": m.message_id, "chat_type": m.chat_type, "msg_type": m.msg_type,
-                "parent_id": m.parent_id, "root_id": m.root_id, "thread_id": m.thread_id, "react_key": react_key,
-            }),
-            authorized: Some(true),
-        };
         self.deliver(msg).await;
+    }
+
+    /// Does what a command says that was written at the top of a group (`beside`), or
+    /// as an answer to a message that began no talk: PUNI's own steps and answers
+    /// stand loose in the group, and whoever answers one means the work it is about.
+    /// The reply stands beside it; where the topic has its own answers sent stays as
+    /// it was. False: this is a message like any other.
+    async fn command_beside(&self, m: &Incoming, text: &str, meta: &Value) -> bool {
+        let Some(command) = about_a_topic(text) else { return false };
+        let Some(own) = session_key(&self.cfg, &self.ctx.name, m) else { return false };
+        let bot = Some(self.bot.lock().unwrap().name.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "PUNI".into());
+        let choose = say!(
+            "To choose one, reply to the message that asked for it with: @{bot} {command}",
+            "Muốn chọn việc nào, bạn trả lời (reply) đúng tin đã giao việc đó với nội dung: @{bot} {command}"
+        );
+        let beside = Beside {
+            command,
+            text,
+            who: &m.sender_id,
+            group: format!("{}:{}", self.ctx.name, m.chat_id),
+            own,
+            pointed: m.root_id.as_deref().and_then(|root| self.is_about(root)),
+            below: m.root_id.is_some(),
+            names: self.names.lock().unwrap().clone(),
+            choose,
+        };
+        beside.run(&self.ctx, self, Target { chat_id: m.chat_id.clone(), meta: meta.clone() }).await
+    }
+
+    /// What the others in a group call somebody. The events carry only his id;
+    /// the list of members has the names, where the app may read it.
+    async fn name_of(&self, chat_id: &str, user: &str) -> Option<String> {
+        let known = || self.names.lock().unwrap().get(user).cloned();
+        if let Some(name) = known() {
+            return Some(name);
+        }
+        // (Two who write at once: the second waits for the list of the first.)
+        let mut asked = self.asked.lock().await;
+        if known().is_none() && asked.get(chat_id).is_none_or(|at| at.elapsed() >= NAMES_AGAIN) {
+            asked.insert(chat_id.to_string(), Instant::now());
+            // A message does not wait long for a name.
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.read_members(chat_id)).await;
+        }
+        known()
+    }
+
+    async fn read_members(&self, chat_id: &str) {
+        let mut next = String::new();
+        for _ in 0..10 {
+            let path = format!("/open-apis/im/v1/chats/{}/members?member_id_type=open_id&page_size=100{next}", enc(chat_id));
+            let list = match self.api.call(Method::GET, &path, None).await {
+                Ok(v) => v["data"].clone(),
+                Err(e) => return eprintln!("feishu: the names in {chat_id} cannot be read: {e}"),
+            };
+            for m in list["items"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(name)) = (m["member_id"].as_str(), m["name"].as_str()) {
+                    self.names.lock().unwrap().insert(id.to_string(), name.to_string());
+                }
+            }
+            match list["page_token"].as_str() {
+                Some(t) if list["has_more"] == true && !t.is_empty() => next = format!("&page_token={}", enc(t)),
+                _ => return,
+            }
+        }
     }
 
     /// `[Reply to: …]` with the text of the quoted message.
@@ -620,6 +731,11 @@ impl Feishu {
 
     // -- Outbound ---------------------------------------------------------
 
+    /// The conversation a message of PUNI was about that stands loose in a group.
+    fn is_about(&self, message_id: &str) -> Option<String> {
+        self.loose.lock().unwrap().iter().find(|(id, _)| id == message_id).map(|(_, session)| session.clone())
+    }
+
     /// Post a new message in a chat (`oc_…` group or `ou_…` user).
     async fn create(&self, chat_id: &str, msg_type: &str, content: String) -> Result<String, SendError> {
         let path = format!("/open-apis/im/v1/messages?receive_id_type={}", receive_id_type(chat_id));
@@ -648,35 +764,57 @@ impl Feishu {
                 }
             }
         }
-        self.create(&t.chat_id, msg_type, content).await
+        let id = self.create(&t.chat_id, msg_type, content).await?;
+        if is_group(t) {
+            let mut loose = self.loose.lock().unwrap();
+            loose.push_back((id.clone(), Self::react_key(t)));
+            if loose.len() > LOOSE_MAX {
+                loose.pop_front();
+            }
+        }
+        Ok(id)
     }
 
     /// Send a card; when Feishu refuses it, send `text` as plain text.
-    async fn post_card(&self, t: &Target, plan: &mut ReplyPlan, card: Value, text: &str) -> Result<String, SendError> {
-        match self.post(t, plan, "interactive", card.to_string()).await {
-            Err(e) if !e.retryable => {
-                eprintln!("feishu: card refused ({e}); sending text instead");
-                let mut last = String::new();
-                for piece in split_message(text, FALLBACK_TEXT_LEN, false) {
-                    last = self.post(t, plan, "text", json!({ "text": piece }).to_string()).await?;
+    async fn post_card(&self, t: &Target, plan: &mut ReplyPlan, card: Value, text: &str, parts: &mut util::Parts<'_>) -> Result<(), SendError> {
+        let card = card.to_string();
+        loop {
+            match self.post(t, plan, "interactive", card.clone()).await {
+                Err(e) if !e.retryable => {
+                    eprintln!("feishu: card refused ({e}); sending text instead");
+                    break;
                 }
-                Ok(last)
+                sent => {
+                    if !parts.piece(text, sent.map(|_| ())).await? {
+                        return Ok(());
+                    }
+                }
             }
-            r => r,
         }
+        for piece in split_message(text, FALLBACK_TEXT_LEN, false) {
+            self.post_piece(t, plan, "text", json!({ "text": piece }), &piece, parts).await?;
+        }
+        Ok(())
+    }
+
+    /// One piece of a text, which is tried again by itself when others are there.
+    async fn post_piece(&self, t: &Target, plan: &mut ReplyPlan, msg_type: &str, content: Value, text: &str, parts: &mut util::Parts<'_>) -> Result<(), SendError> {
+        let content = content.to_string();
+        while parts.piece(text, self.post(t, plan, msg_type, content.clone()).await.map(|_| ())).await? {}
+        Ok(())
     }
 
     /// Send text as `text`, `post` or cards, whichever renders it.
-    async fn send_text(&self, t: &Target, plan: &mut ReplyPlan, text: &str, kind: OutKind) -> Result<(), SendError> {
+    async fn send_text(&self, t: &Target, plan: &mut ReplyPlan, text: &str, kind: OutKind, parts: &mut util::Parts<'_>) -> Result<(), SendError> {
         // Pairing must not depend on rich-text or card permissions.
         let fmt = if kind == OutKind::Pairing { Format::Text } else { format::detect_format(text) };
         match fmt {
-            Format::Text => self.post(t, plan, "text", json!({ "text": text.trim() }).to_string()).await.map(|_| ()),
-            Format::Post => self.post(t, plan, "post", format::markdown_to_post(text).to_string()).await.map(|_| ()),
+            Format::Text => self.post_piece(t, plan, "text", json!({ "text": text.trim() }), text, parts).await,
+            Format::Post => self.post_piece(t, plan, "post", format::markdown_to_post(text), text, parts).await,
             Format::Card => {
                 for piece in split_message(text, CARD_TEXT_MAX_LEN, false) {
                     for group in format::split_by_tables(format::card_elements(&piece), 1) {
-                        self.post_card(t, plan, format::card(group), &piece).await?;
+                        self.post_card(t, plan, format::card(group), &piece, parts).await?;
                     }
                 }
                 Ok(())
@@ -684,14 +822,29 @@ impl Feishu {
         }
     }
 
+    async fn send_file(&self, t: &Target, plan: &mut ReplyPlan, path: &Path) -> Result<(), SendError> {
+        let (msg_type, content) = self.upload(path).await?;
+        self.post(t, plan, msg_type, content.to_string()).await.map(|_| ())
+    }
+
     async fn upload(&self, path: &Path) -> Result<(&'static str, Value), SendError> {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         let part = || util::file_part(path).map_err(SendError::fatal);
-        if IMAGE_EXTS.contains(&ext.as_str()) {
+        let picture = IMAGE_EXTS.contains(&ext.as_str());
+        let meta = std::fs::metadata(path).map_err(|e| SendError::fatal(format!("cannot be read: {e}")))?;
+        let (most, place) = if picture { (MAX_PICTURE_BYTES, "Feishu (for a picture)") } else { (MAX_FILE_BYTES, "Feishu") };
+        if !meta.is_file() {
+            return Err(SendError::fatal("it is not a file"));
+        } else if meta.len() == 0 {
+            return Err(SendError::fatal("it is empty, and Feishu takes no empty files"));
+        } else if meta.len() > most {
+            return Err(SendError::fatal(too_large(most, place)));
+        }
+        if picture {
             let url = self.api.url("/open-apis/im/v1/images");
             let v = self
                 .api
-                .send("image upload", |token| {
+                .send("image upload", api::UPLOAD_TIMEOUT, |token| {
                     let form = reqwest::multipart::Form::new().text("image_type", "message").part("image", part()?);
                     Ok(self.api.http.post(&url).bearer_auth(token).multipart(form))
                 })
@@ -712,7 +865,7 @@ impl Feishu {
         let url = self.api.url("/open-apis/im/v1/files");
         let v = self
             .api
-            .send("file upload", |token| {
+            .send("file upload", api::UPLOAD_TIMEOUT, |token| {
                 let form = reqwest::multipart::Form::new().text("file_type", file_type).text("file_name", name.clone()).part("file", part()?);
                 Ok(self.api.http.post(&url).bearer_auth(token).multipart(form))
             })
@@ -834,7 +987,7 @@ impl Feishu {
             eprintln!("feishu: streaming card {card} final update failed; sending the answer as a message");
         }
         let mut plan = ReplyPlan { reply_to: thread_reply_target(&self.cfg, t), every: true, in_thread: reply_in_thread(&self.cfg, t), first: true };
-        self.send_text(t, &mut plan, text, OutKind::Answer).await
+        self.send_text(t, &mut plan, text, OutKind::Answer, &mut util::Parts::new()).await
     }
 
     fn react_key(t: &Target) -> String {
@@ -913,20 +1066,12 @@ impl Channel for Feishu {
             let text = format::format_tool_hint(hint, &self.cfg.tool_hint_prefix);
             let card = format::card(vec![json!({ "tag": "markdown", "content": text })]);
             let mut plan = ReplyPlan { reply_to: thread_reply_target(&self.cfg, t), every: true, in_thread: reply_in_thread(&self.cfg, t), first: true };
-            return self.post_card(t, &mut plan, card, &text).await.map(|_| ());
+            return self.post_card(t, &mut plan, card, &text, &mut util::Parts::new()).await;
         }
         let mut plan = reply_plan(&self.cfg, t, msg.kind, msg.proactive);
+        let mut parts = util::Parts::new();
         for path in &msg.media {
-            if !path.is_file() {
-                eprintln!("feishu: file not found: {}", path.display());
-                continue;
-            }
-            match self.upload(path).await {
-                Ok((msg_type, content)) => {
-                    self.post(t, &mut plan, msg_type, content.to_string()).await?;
-                }
-                Err(e) => eprintln!("feishu: {} not uploaded: {e}", path.display()),
-            }
+            while parts.file(path, self.send_file(t, &mut plan, path).await).await {}
         }
         let mut text = msg.text.trim().to_string();
         if !msg.buttons.is_empty() {
@@ -934,9 +1079,15 @@ impl Channel for Feishu {
             text = format!("{text}\n\n{}", rows.join("\n")).trim().to_string();
         }
         if !text.is_empty() {
-            self.send_text(t, &mut plan, &text, msg.kind).await?;
+            self.send_text(t, &mut plan, &text, msg.kind, &mut parts).await?;
         }
-        Ok(())
+        parts.end()
+    }
+
+    /// Whoever answers in a group begins a chat of its own with that, and brings
+    /// along what he answers (`reply_context`).
+    async fn chat_of(&self, to: &str, _buttons: bool) -> Option<String> {
+        (!self.cfg.topic_isolation || receive_id_type(to) != "chat_id").then(|| to.to_string())
     }
 
     fn streaming(&self) -> bool {

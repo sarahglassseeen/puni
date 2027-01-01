@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::actions::Command;
-use super::code::{self, Lang};
+use super::code::{self, Filled, Lang};
 use crate::coding::command_files::{file, fits, only_checks, script_at, there, written, Effect, Put, INTERPRETERS};
 use crate::coding::command_risk::{program_name, Dialect, Run, Word};
 use crate::coding::command_runs::{package_json, script_of_shell};
@@ -42,6 +42,8 @@ pub(super) struct Program {
     /// Where it stands, or the command it was given with.
     pub from: Option<Source>,
     pub files: Vec<Effect>,
+    /// What it puts into files, as far as its text tells.
+    pub puts: Vec<Filled>,
     /// What to call it in a refusal.
     pub name: String,
     pub by: Origin,
@@ -148,7 +150,7 @@ impl Unfold {
                     None => (by, from.cloned()),
                     Some(f) => (origin, Some((f.clone(), None))),
                 };
-                self.programs.push(Program { by, from, text: p.text, file: p.file, files, name: p.name });
+                self.programs.push(Program { by, from, text: p.text, file: p.file, files, puts: done.puts, name: p.name });
             }
         }
     }

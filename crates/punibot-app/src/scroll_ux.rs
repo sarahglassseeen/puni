@@ -71,6 +71,16 @@ impl MiddleScroll {
         !matches!(self.state, State::Inactive)
     }
 
+    /// Esc while it scrolls ends that and is used up: nobody else hears of the key,
+    /// and an answer that is read along with this way goes on.
+    pub fn take_escape(&mut self, ctx: &egui::Context) -> bool {
+        let taken = self.active() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if taken {
+            self.cancel();
+        }
+        taken
+    }
+
     /// Process middle-mouse press/release/drag and cancel events inside `viewport`.
     /// Returns vertical scroll delta in egui `scroll_with_delta` sign convention:
     /// positive = scroll UP (toward top), negative = scroll DOWN (toward bottom).
@@ -380,6 +390,27 @@ mod tests {
         assert!(ms.active());
         ms.cancel();
         assert!(!ms.active());
+    }
+
+    /// The first Esc ends the scrolling, the next one is for the others.
+    #[test]
+    fn escape_ends_the_scrolling_and_nothing_else() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let mut ms = MiddleScroll::default();
+        ms.step(middle_press(egui::pos2(200.0, 300.0)), viewport());
+        let press = |ms: &mut MiddleScroll| {
+            let events = [true, false].map(|pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() }).to_vec();
+            let mut seen = (false, false);
+            let mut drawn = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                seen = (ms.take_escape(ui.ctx()), ui.input(|i| i.key_pressed(egui::Key::Escape)));
+            });
+            drawn.textures_delta.clear();
+            seen
+        };
+        assert_eq!(press(&mut ms), (true, false));
+        assert!(!ms.active());
+        assert_eq!(press(&mut ms), (false, true));
     }
 
     #[test]

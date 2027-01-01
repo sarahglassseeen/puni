@@ -300,9 +300,8 @@ pub async fn install_skill(
             return Err((502, format!("SkillHub download failed ({})", dl_resp.status().as_u16())));
         }
         let bytes = dl_resp.bytes().await.map_err(|e| (502, e.to_string()))?;
-        extract_zip_safely(&bytes, &target).map_err(|e| (502, e))?;
         let origin = json!({ "provider": "skillhub", "skill_id": skill_id, "version": version });
-        let _ = fs::write(target.join(ORIGIN_FILE), origin.to_string());
+        put_whole(&target, &origin, |dir| extract_zip_safely(&bytes, dir)).await.map_err(|e| (502, e))?;
     } else {
         if source.is_empty() {
             return Err((400, "Missing skill source repository".to_string()));
@@ -320,17 +319,14 @@ pub async fn install_skill(
             .await
             .map_err(|e| (500, format!("Failed running npx skills CLI: {e}")))?;
 
-        let copied = copy_installed_skill(&temp_root, &target, skill_id);
+        let origin = json!({ "provider": "skills_sh", "source": source, "skill_id": skill_id });
+        let copied = put_whole(&target, &origin, |dir| copy_installed_skill(&temp_root, dir, skill_id)).await;
         let _ = fs::remove_dir_all(&temp_root);
-        if !output.status.success() && !copied {
+        if !output.status.success() && copied.is_err() {
             let err = String::from_utf8_lossy(&output.stderr);
             return Err((502, format!("Failed installing skill '{skill_id}': {err}")));
         }
-        if !copied {
-            return Err((502, format!("npx succeeded but skill directory '{skill_id}' was not produced")));
-        }
-        let origin = json!({ "provider": "skills_sh", "source": source, "skill_id": skill_id });
-        let _ = fs::write(target.join(ORIGIN_FILE), origin.to_string());
+        copied.map_err(|e| (502, e))?;
     }
 
     let mut payload = skills_payload(workspace, disabled_skills);
@@ -369,9 +365,53 @@ pub fn delete_skill(workspace: &Path, disabled_skills: &[String], name: &str) ->
     Ok(skills_payload(workspace, disabled_skills))
 }
 
+/// Makes the folder of a skill, whole or not at all: `fill` writes into one
+/// beside it that no list of skills shows, and that gets the skill's name once
+/// everything is there. Half a skill would be offered to the model, and stand in
+/// the way of the next attempt.
+async fn put_whole(target: &Path, origin: &Value, fill: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let part = target.with_file_name(format!(".{}.part", target.file_name().unwrap_or_default().to_string_lossy()));
+    // (PUNI may have been closed in the middle of the last attempt.)
+    let _ = fs::remove_dir_all(&part);
+    let mut done = fill(&part);
+    if done.is_ok() {
+        let _ = fs::write(part.join(ORIGIN_FILE), origin.to_string());
+        // The antivirus may still hold what was just written: a folder with an
+        // open file in it takes no other name.
+        for tries_left in (0..25).rev() {
+            done = fs::rename(&part, target).map_err(|e| e.to_string());
+            if done.is_ok() || tries_left == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    if done.is_err() {
+        let _ = fs::remove_dir_all(&part);
+    }
+    done
+}
+
+/// The part of a path inside an archive that Windows takes for no file: skills
+/// are packed on Linux and macOS, too, where such names are allowed.
+fn refused_name(path: &str) -> Option<&str> {
+    path.split(['/', '\\']).find(|name| {
+        let base = name.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
+        let port = base.strip_prefix("com").or_else(|| base.strip_prefix("lpt")).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit());
+        name.contains(|c: char| c.is_control() || "<>:\"|?*".contains(c)) || port || matches!(base.as_str(), "con" | "prn" | "aux" | "nul")
+    })
+}
+
 fn extract_zip_safely(bytes: &[u8], dest: &Path) -> Result<(), String> {
     let cursor = std::io::Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("Invalid zip: {e}"))?;
+    // (What Windows itself says to such a name does not tell which file it is.)
+    if let Some(name) = archive.file_names().find_map(refused_name) {
+        return Err(say!(
+            "the skill was not installed: it holds a file named \"{name}\", and Windows allows no such name",
+            "chưa cài được skill: trong đó có tệp tên \"{name}\", mà Windows không cho đặt tên như vậy"
+        ));
+    }
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -393,7 +433,7 @@ fn extract_zip_safely(bytes: &[u8], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_installed_skill(temp_root: &Path, target: &Path, skill_id: &str) -> bool {
+fn copy_installed_skill(temp_root: &Path, target: &Path, skill_id: &str) -> Result<(), String> {
     let candidates = [
         temp_root.join(".openclaw").join("skills").join(skill_id),
         temp_root.join("skills").join(skill_id),
@@ -401,10 +441,10 @@ fn copy_installed_skill(temp_root: &Path, target: &Path, skill_id: &str) -> bool
     ];
     for c in candidates {
         if c.is_dir() {
-            return copy_dir_all(&c, target).is_ok();
+            return copy_dir_all(&c, target).map_err(|e| e.to_string());
         }
     }
-    false
+    Err(format!("npx succeeded but skill directory '{skill_id}' was not produced"))
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -433,5 +473,61 @@ mod tests {
         for bad in ["a&calc", "a b", "a|b", "%PATH%", "a\"b", "--registry=x", "a^b", "a>b"] {
             assert!(!is_plain(bad), "{bad}");
         }
+    }
+
+    fn zipped(files: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::<u8>::new()));
+        for (file, text) in files {
+            z.start_file(*file, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(text.as_bytes()).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn a_skill_is_there_whole_or_not_at_all() {
+        let ws = std::env::temp_dir().join(format!("puni-skill-whole-{}", uuid::Uuid::new_v4().simple()));
+        let skills = ws.join("skills");
+        fs::create_dir_all(&skills).unwrap();
+        let target = skills.join("báo-cáo");
+        let origin = json!({ "provider": "skillhub" });
+        let md = "---\nname: báo-cáo\ndescription: x\n---\n\nRead the file in docs first.\n";
+        let nothing_there = || fs::read_dir(&skills).unwrap().next().is_none();
+        // Until 0.7.2 SKILL.md stayed, and the next attempt heard "already exists".
+        for (bad, name) in [("docs/what?.md", "what?.md"), ("docs/a:b.md", "a:b.md"), ("AUX.md", "AUX.md")] {
+            let bytes = zipped(&[("SKILL.md", md), (bad, "the rest")]);
+            let why = put_whole(&target, &origin, |dir| extract_zip_safely(&bytes, dir)).await.unwrap_err();
+            assert!(why.contains(&format!("\"{name}\"")) && why.contains("Windows"), "{why}");
+            assert!(nothing_there(), "{bad}");
+        }
+        // The disk is full in the middle.
+        let half = |dir: &Path| -> Result<(), String> {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("SKILL.md"), md).unwrap();
+            assert_eq!(skills_payload(&ws, &[])["skills"].as_array().unwrap().iter().filter(|s| s["source"] == "workspace").count(), 0, "not offered yet");
+            Err("no room".to_string())
+        };
+        assert_eq!(put_whole(&target, &origin, half).await.unwrap_err(), "no room");
+        assert!(nothing_there());
+        // Whole: also when PUNI was closed in the middle of the last attempt, and
+        // while somebody still reads one of the new files.
+        fs::create_dir_all(skills.join(".báo-cáo.part")).unwrap();
+        fs::write(skills.join(".báo-cáo.part/old.md"), "").unwrap();
+        let bytes = zipped(&[("SKILL.md", md), ("docs/console.md", "the rest"), ("docs/.hidden", "")]);
+        let read = |dir: &Path| -> Result<(), String> {
+            extract_zip_safely(&bytes, dir)?;
+            let open = fs::File::open(dir.join("SKILL.md")).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(open);
+            });
+            Ok(())
+        };
+        put_whole(&target, &origin, read).await.unwrap();
+        assert!(target.join("docs/console.md").is_file() && target.join("docs/.hidden").is_file() && !target.join("old.md").exists());
+        assert!(installed_skill_map(&ws)["báo-cáo"].as_ref().is_some_and(|(provider, _)| provider == "skillhub"));
+        assert_eq!(fs::read_dir(&skills).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(ws);
     }
 }

@@ -765,16 +765,65 @@ fn a_look_is_about_what_people_wrote() {
     assert!(names(&ws).is_empty() && ws.kept.iter().all(|k| !k.file.key.contains("memory") && !k.file.key.contains("user.md")));
 }
 
+/// Of more files than there are places those are held that were changed last. Of
+/// the others only the look tells, and both are told: that they are not held, and
+/// what became of them.
 #[test]
-fn too_many_files_are_told_and_none_of_them_held() {
+fn of_too_many_files_some_are_held_and_the_rest_is_compared() {
     let d = Dir::new();
-    for i in 0..MOST + 1 {
+    for i in 0..MOST {
         fs::write(d.0.join(format!("{i}.txt")), "").unwrap();
     }
-    d.write("a.xlsx", "");
-    let files = d.hold("## A\nKhông xoá file.\n\n## B\nCấm sửa: *.txt\n\n## C\nCấm sửa: *.xlsx");
-    // (On a slow PC the time may be up first: then all of them are told.)
-    assert!(files.more.iter().any(|m| m.contains("*.txt")) && files.more.iter().any(|m| m.contains("Không xoá")) && !names(&files).iter().any(|n| n.ends_with(".txt")), "{:?}", files.more);
+    d.write("a.xlsx", "").write("cu.txt", "1").write("cu2.txt", "1");
+    for old in ["cu.txt", "cu2.txt"] {
+        fs::OpenOptions::new().write(true).open(d.0.join(old)).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3_600)).unwrap();
+    }
+    let mut files = d.hold("## A\nKhông xoá file.\n\n## B\nCấm sửa: *.txt\n\n## C\nCấm sửa: *.xlsx");
+    let left = |line: &str| files.more.iter().find(|(m, _)| m.contains(line)).map(|(_, n)| *n);
+    assert!(left("*.txt").is_some() && left("Không xoá").is_some() && has_too_many("Cấm sửa: *.txt"), "{:?}", files.more);
+    // (On a slow PC the time may be up first: then nobody can count them.)
+    if !files.before.as_ref().unwrap().complete {
+        return;
+    }
+    assert!(left("*.txt").flatten().is_some_and(|n| n >= 3) && left("Không xoá").flatten().is_some_and(|n| n >= 3), "{:?}", files.more);
+    assert!(names(&files).contains(&"a.xlsx") && fs::write(d.0.join("a.xlsx"), "x").is_err(), "the only one of its rule comes first");
+    assert!(fs::write(d.0.join(format!("{}.txt", MOST - 1)), "x").is_err());
+    d.write("cu.txt", "22").remove("cu2.txt");
+    let undone = files.after(true);
+    assert!(undone.len() == 1 && problems(&undone).contains("removed or changed cu.txt, cu2.txt; it could not be put back"), "{}", problems(&undone));
+}
+
+/// Two rules with 2,000 files each lose as many each, forty contracts nothing to
+/// seven thousand pictures, and nobody has to believe that all are held.
+#[test]
+fn places_are_shared_by_the_rules() {
+    let d = Dir::new();
+    let (home, project) = (Home::new(&d.0.to_string_lossy()), key(&d.0));
+    let shared = |rules: &str, folders: &[(&str, usize)]| {
+        let closed = closed(&parse(&format!("## A\n{rules}"), "RULES.md"), &[]);
+        let targets: Vec<Vec<Target>> = closed.iter().map(|c| c.targets(&home)).collect();
+        let mut look = Look::default();
+        for (folder, i) in folders.iter().flat_map(|(f, n)| (0..*n).map(move |i| (f, i))) {
+            let k = format!("{project}/{folder}/{i}.pdf");
+            let f = Seen { path: k.clone().into(), key: k, at: project.len() + 1, size: 0, time: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64)), ignored: false, deep: false, away: false };
+            let by = (0..closed.len()).find(|n| closed[*n].covers(&targets[*n], &f)).unwrap();
+            look.held.push((f, by));
+        }
+        look.share_places(&closed, &targets);
+        look
+    };
+    let held = |l: &Look, folder: &str| l.held.iter().filter(|(f, _)| f.key.contains(&format!("/{folder}/"))).count();
+    let l = shared("Cấm sửa: hoadon/**\nCấm sửa: hopdong/**", &[("hoadon", 2_000), ("hopdong", 2_000)]);
+    assert_eq!((held(&l, "hoadon"), held(&l, "hopdong"), &l.left[..], l.rest.len()), (1_500, 1_500, &[500, 500][..], 1_000));
+    assert!(l.held.iter().any(|(f, _)| f.key.ends_with("/hopdong/1999.pdf")) && !l.held.iter().any(|(f, _)| f.key.ends_with("/hopdong/0.pdf")), "the last ones first");
+    let l = shared("Cấm sửa: anh/**\nCấm sửa: hopdong/**", &[("anh", 7_000), ("hopdong", 40)]);
+    assert_eq!((held(&l, "anh"), held(&l, "hopdong"), &l.left[..]), (MOST - 40, 40, &[7_040 - MOST, 0][..]));
+    assert!(l.held[0].0.key.contains("/hopdong/"), "they are opened first");
+    // The other line speaks of the same files.
+    let l = shared("Cấm sửa: *.pdf\nCấm sửa: hopdong/**", &[("anh", 3_500), ("hopdong", 40)]);
+    assert_eq!((held(&l, "hopdong"), &l.left[..], l.held.len()), (40, &[540, 0][..], MOST));
+    let l = shared("Cấm sửa: hoadon/**\nCấm sửa: hopdong/**", &[("hoadon", 2_000), ("hopdong", 1_000)]);
+    assert!(l.held.len() == MOST && l.rest.is_empty() && l.left == [0, 0]);
 }
 
 #[test]
@@ -806,7 +855,7 @@ fn what_was_there_is_never_taken_for_new() {
     assert!(["local/a.txt", "build/b.txt", "c.log", "d.txt"].iter().all(|f| d.0.join(f).exists()));
     // Nor a file an absolute pattern names, or one behind a drive that was off.
     let mut files = d.hold(&format!("## A\nCấm tạo: {}\\d.txt, Q:\\nowhere\\*.txt, \\\\server.invalid\\share\\*.txt", d.0.display()));
-    assert!(files.more.iter().any(|m| m.contains("server.invalid")), "{:?}", files.more);
+    assert!(files.more.iter().any(|(m, _)| m.contains("server.invalid")), "{:?}", files.more);
     assert!(files.after(true).is_empty() && d.0.join("d.txt").exists());
     // A look that was cut short knows nothing about what is new.
     let (mut before, now) = (Look::default(), Look { complete: true, files: HashMap::from([("x".to_string(), Seen { path: "x".into(), key: "x".into(), at: 0, size: 0, time: None, ignored: false, deep: false, away: false })]), ..Default::default() });
@@ -997,6 +1046,202 @@ fn what_was_deleted_comes_back() {
     assert_eq!(fs::metadata(d.0.join("big.bin")).unwrap().len(), MOST_OF_ONE + 1);
     assert!(!d.0.join("old.txt").exists() && !d.0.join("away.txt").exists() && !d.0.join("sub").exists() && !d.0.join("dist").exists());
     assert_eq!(d.read("keep.txt").as_deref(), Some("2"));
+}
+
+/// The folder with the copies, once there are so many of them.
+fn saved(files: &Files, n: usize) -> PathBuf {
+    let copies = &files.journal.as_ref().unwrap().copies;
+    let until = Instant::now() + Duration::from_secs(10);
+    while lock(&copies.out).had.len() < n {
+        assert!(Instant::now() < until, "there are fewer than {n}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let dir = lock(&copies.out).dir.clone();
+    dir
+}
+
+/// PUNI ends before anything was undone, and is started again. `meanwhile`: what
+/// happens between the two.
+fn next_start(files: Files, dir: &Path, meanwhile: impl Fn()) -> Vec<String> {
+    drop(files);
+    std::thread::sleep(Duration::from_millis(50));
+    meanwhile();
+    let aside: LazyCell<PathBuf> = LazyCell::new(aside_folder);
+    let (told, waits) = put_back_from(dir, &aside);
+    assert!(!waits, "{told:?}");
+    fs::remove_dir_all(dir).unwrap();
+    told
+}
+
+/// The folder a notice names for what was laid aside.
+fn laid_in(told: &str) -> PathBuf {
+    let all = shown(&crate::config::data_dir().join("put-aside"));
+    PathBuf::from(&told[told.find(&all).unwrap()..told.rfind(": ").unwrap()])
+}
+
+/// PUNI is closed, breaks down or the power goes while a command deletes files: they
+/// come back at the next start. For a command that deletes none nothing is written.
+#[cfg(windows)]
+#[test]
+fn what_was_deleted_outlives_the_end_of_puni() {
+    let d = Dir::new();
+    d.write("data/ds.csv", "khách").write("anh/a.bin", &large("a")).write("ten.txt", "t").write("kho/x.txt", "x").write("moi.txt", "1");
+    let time = fs::metadata(d.0.join("data/ds.csv")).unwrap().modified().unwrap();
+    let hold = || {
+        let mut files = d.hold("## A\nKhông xoá file.");
+        files.save_copies();
+        files
+    };
+    let files = hold();
+    d.write("khac.txt", "1").write("moi.txt", "2");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!lock(&files.journal.as_ref().unwrap().copies.out).dir.exists());
+    // Another name is no deletion; but what bears one may be deleted as well.
+    fs::rename(d.0.join("ten.txt"), d.0.join("ten2.txt")).unwrap();
+    fs::rename(d.0.join("kho"), d.0.join("kho2")).unwrap();
+    fs::remove_dir_all(d.0.join("data")).unwrap();
+    d.remove("anh/a.bin");
+    d.remove("kho2/x.txt");
+    let dir = saved(&files, 3);
+    let told = next_start(files, &dir, || assert!(!d.0.join("data").exists()));
+    assert!(told.len() == 1 && told[0].contains(": anh/a.bin, data/ds.csv, kho/x.txt"), "{told:?}");
+    assert!(d.read("data/ds.csv").as_deref() == Some("khách") && d.read("kho/x.txt").as_deref() == Some("x") && d.read("anh/a.bin") == Some(large("a")));
+    assert_eq!(fs::metadata(d.0.join("data/ds.csv")).unwrap().modified().unwrap(), time);
+    assert!(!d.0.join("ten.txt").exists() && d.read("moi.txt").as_deref() == Some("2"));
+    // The owner has put it there again himself, and with a newer text.
+    let files = hold();
+    d.remove("data/ds.csv");
+    let dir = saved(&files, 1);
+    assert!(next_start(files, &dir, || _ = d.write("data/ds.csv", "khách mới")).is_empty() && d.read("data/ds.csv").as_deref() == Some("khách mới"));
+    // The power went while the last one was written.
+    let files = hold();
+    d.remove("ten2.txt");
+    saved(&files, 1);
+    d.remove("moi.txt");
+    let dir = saved(&files, 2);
+    let cut = || {
+        let copies = fs::OpenOptions::new().write(true).open(dir.join("copies")).unwrap();
+        copies.set_len(copies.metadata().unwrap().len() - 10).unwrap();
+    };
+    let told = next_start(files, &dir, cut);
+    assert!(told.len() == 2 && told[0].ends_with(": ten2.txt") && told[1].ends_with(": moi.txt"), "{told:?}");
+    assert!(d.read("ten2.txt").as_deref() == Some("t") && !d.0.join("moi.txt").exists() && !d.0.join("moi.txt.puni").exists());
+    // When the command comes to its end everything is as ever, and the copies go.
+    let mut files = hold();
+    d.remove("ten2.txt");
+    let dir = saved(&files, 1);
+    assert!(dir.join("copies").exists() && files.after(true).len() == 1 && d.read("ten2.txt").as_deref() == Some("t") && !dir.exists());
+}
+
+/// ... and so does what was changed. Nothing the owner did since is written over, and
+/// what may have been Git's doing is only laid aside.
+#[cfg(windows)]
+#[test]
+fn what_was_changed_outlives_it_as_well() {
+    let d = Dir::new();
+    d.write("docs/gia.md", "cũ").write("docs/so.md", "cũ").write("docs/yen.md", "cũ").write("a.txt", "a");
+    let mut files = d.hold_as("## A\nKhông sửa thư mục docs.", BUILD);
+    files.save_copies();
+    d.write("docs/gia.md", "lệnh sửa").write("docs/so.md", "lệnh sửa");
+    let dir = saved(&files, 2);
+    // (Until it was told of the last change, too.)
+    std::thread::sleep(Duration::from_millis(200));
+    let told = next_start(files, &dir, || _ = d.write("docs/so.md", "chủ sửa tiếp"));
+    assert!(told.len() == 2 && told[0].ends_with(": docs/gia.md") && told[1].ends_with(": docs/so.md"), "{told:?}");
+    assert!(d.read("docs/gia.md").as_deref() == Some("cũ") && d.read("docs/so.md").as_deref() == Some("chủ sửa tiếp"));
+    assert_eq!(fs::read_to_string(laid_in(&told[0]).join("docs/gia.md")).unwrap(), "lệnh sửa");
+    assert_eq!(fs::read_to_string(laid_in(&told[1]).join("docs/so.md")).unwrap(), "cũ");
+    let mut files = d.hold_as("## A\nKhông xoá file.", Manner { git: true, ..Default::default() });
+    files.save_copies();
+    d.remove("a.txt");
+    let dir = saved(&files, 1);
+    let told = next_start(files, &dir, || ());
+    assert!(told.len() == 1 && !d.0.join("a.txt").exists() && fs::read_to_string(laid_in(&told[0]).join("a.txt")).unwrap() == "a", "{told:?}");
+}
+
+/// Somebody has switched the branch beside a command that is no Git, and then PUNI
+/// ended: no file of the old branch gets into the new one (review of December 30, 2026).
+#[cfg(windows)]
+#[test]
+fn another_branch_gets_no_file_of_the_old_one() {
+    let d = Dir::new();
+    d.write("a.txt", "a").write("docs/gia.md", "cũ").commit_all();
+    d.git(&["switch", "-qc", "moi"]);
+    d.write("docs/moi.md", "mới").write("docs/gia.md", "nhánh mới");
+    d.git(&["add", "."]);
+    d.git(&["commit", "-qm", "two"]);
+    let hold = |rule: &str, manner: Manner| {
+        let mut files = d.hold_as(rule, manner);
+        files.save_copies();
+        files
+    };
+    let files = hold("## A\nKhông xoá file.", Manner::default());
+    d.git(&["switch", "-q", "main"]);
+    let dir = saved(&files, 1);
+    std::thread::sleep(Duration::from_millis(200));
+    let told = next_start(files, &dir, || ());
+    assert!(told.len() == 1 && told[0].ends_with(": docs/moi.md") && !d.0.join("docs/moi.md").exists(), "{told:?}");
+    assert_eq!(fs::read_to_string(laid_in(&told[0]).join("docs/moi.md")).unwrap(), "mới");
+    // Nor is what the other branch has written over.
+    let files = hold("## A\nKhông sửa thư mục docs.", BUILD);
+    d.git(&["switch", "-q", "moi"]);
+    let dir = saved(&files, 1);
+    std::thread::sleep(Duration::from_millis(200));
+    let told = next_start(files, &dir, || ());
+    assert!(told.len() == 1 && told[0].ends_with(": docs/gia.md") && d.read("docs/gia.md").as_deref() == Some("nhánh mới"), "{told:?}");
+    assert_eq!(fs::read_to_string(laid_in(&told[0]).join("docs/gia.md")).unwrap(), "cũ");
+    // Where nobody has moved the branch all comes back, also without the repository.
+    for whole in [true, false] {
+        let files = hold("## A\nKhông xoá file.", Manner::default());
+        d.remove("a.txt");
+        let dir = saved(&files, 1);
+        let told = next_start(files, &dir, || {
+            if !whole {
+                fs::rename(d.0.join(".git"), d.0.join("git-cu")).unwrap();
+            }
+        });
+        assert!(told.len() == 1 && d.read("a.txt").as_deref() == Some("a"), "{told:?}");
+    }
+}
+
+/// A copy that could be written nowhere, for the disk is full, is still there at the
+/// next start; what came back at this one does not come twice.
+#[cfg(windows)]
+#[test]
+fn a_copy_without_room_waits_for_the_next_start() {
+    let d = Dir::new();
+    d.write("data/a.xlsx", "khách").write("b.txt", "b");
+    let mut files = d.hold("## A\nKhông xoá file.");
+    files.save_copies();
+    fs::remove_dir_all(d.0.join("data")).unwrap();
+    d.remove("b.txt");
+    let dir = saved(&files, 2);
+    drop(files);
+    std::thread::sleep(Duration::from_millis(50));
+    // (Where a file stands there can be no folder: nothing gets there.)
+    d.write("data", "x");
+    let nowhere: LazyCell<PathBuf> = LazyCell::new(|| std::env::current_exe().unwrap().join("aside"));
+    let (told, waits) = put_back_from(&dir, &nowhere);
+    assert!(waits && told.len() == 2 && told[0].ends_with(": b.txt") && told[1].ends_with("data/a.xlsx"), "{told:?}");
+    assert!(told[1].contains("still has a copy") || told[1].contains("vẫn còn giữ bản sao"), "{told:?}");
+    assert!(d.read("b.txt").as_deref() == Some("b"));
+    d.remove("b.txt");
+    d.remove("data");
+    let aside: LazyCell<PathBuf> = LazyCell::new(aside_folder);
+    let (told, waits) = put_back_from(&dir, &aside);
+    assert!(!waits && told.len() == 1 && told[0].ends_with(": data/a.xlsx") && !d.0.join("b.txt").exists(), "{told:?}");
+    assert_eq!(d.read("data/a.xlsx").as_deref(), Some("khách"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What Windows writes down of two changes, one behind the other.
+#[test]
+fn what_windows_tells_is_read() {
+    let mut words: Vec<u32> = vec![20, 2, 6];
+    let two = |a: char, b: char| a as u32 | (b as u32) << 16;
+    words.extend([two('A', '\\'), 'É' as u32, 0, 4, 2, 'b' as u32]);
+    assert_eq!(changes(&words), [(2, "a/é".to_string()), (4, "b".to_string())]);
+    assert!(changes(&[]).is_empty() && changes(&[0, 1]).is_empty());
 }
 
 /// More than is remembered of a file that no rule names.

@@ -349,6 +349,39 @@ async fn elevenlabs_against_a_fake_server() {
     assert!(tts::web_sign_out());
     assert!(!tts::web_signed_in());
     assert!(!tts::ready(&cfg));
+
+    // An antivirus puts its own certificate in front of every server. The owner
+    // was told so only while the ID token of the last hour was still good, not
+    // when the sign-in failed, nor with an API key.
+    let id = punibot_core::remote::tls::generate_identity(None).unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(punibot_core::remote::tls::build_server_config(&id).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let strange = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let tries = Arc::new(Mutex::new(0usize));
+    let count = tries.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            *count.lock().unwrap() += 1;
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let _ = acceptor.accept(tcp).await;
+            });
+        }
+    });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    cfg.extra.insert("tokenUrl".into(), json!(format!("{strange}/token")));
+    api.extra.insert("apiBase".into(), json!(strange));
+    tts::import_web_session(&dir.join("eleven_tts.py")).unwrap();
+    let said = [
+        tts::transcribe(&http, &cfg, vec![0u8; 64], "voice.wav", "audio/wav", Some("vi")).await.unwrap_err(),
+        tts::usage_all(&http, &cfg).await.remove(0).1.unwrap_err(),
+        tts::usage_all(&http, &api).await.remove(0).1.unwrap_err(),
+    ];
+    assert!(said.iter().all(|s| s.contains("puts its own certificate") && s.contains("Kaspersky")), "{said:?}");
+    assert!(!tts::web_sessions()[0].expired, "the sign-in is still good");
+    // Nothing was sent yet, so each was tried three times.
+    assert_eq!(*tries.lock().unwrap(), 9);
+    assert!(tts::web_sign_out());
 }
 
 /// A spoken message reaches the model with the voice note; the chat shows only what was said.
@@ -538,6 +571,87 @@ async fn moods_are_events_not_text() {
     // The rest of a cut-off message comes after its beginning.
     let all = calls[2]["messages"].to_string();
     assert!(all.find("mình muốn là").unwrap() < all.find("đặt lịch họp ngày mai").unwrap());
+}
+
+/// The signs of a spoken conversation do something only in one: the same
+/// characters in code stay, and nothing opens the microphone for a typed message.
+#[tokio::test]
+async fn signs_do_nothing_for_a_typed_message() {
+    let _home = scratch_home();
+    let hook = "```js\nuseEffect(run, [wait]);\n```";
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let base = fake_server(
+        Arc::new(move |r: &Req| {
+            if !r.path.ends_with("/chat/completions") {
+                return (404, "text/plain", Vec::new());
+            }
+            let sent = r.json()["messages"].as_array().unwrap().clone();
+            let mut asked = sent.last().unwrap()["content"].to_string();
+            // Asked again behind the message: only the third time PUNI says why.
+            let again = asked.contains("without a reply");
+            if again {
+                asked = sent[sent.len() - 2]["content"].to_string();
+            }
+            let said = [("viết hook", hook), ("tạm biệt", "Hẹn gặp lại nhé! [bye]"), ("hát đi", "[speak] La la la"), ("mình muốn", if again { "Mình nghe đây." } else { "[wait]" }), ("chờ đã", "[wait]")];
+            let said = said.iter().find(|(q, _)| asked.contains(q)).map_or("?", |(_, a)| *a);
+            let body = format!("data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": { "content": said } }] }));
+            (200, "text/event-stream", body.into_bytes())
+        }),
+        log.clone(),
+    )
+    .await;
+    let root = std::env::temp_dir().join(format!("punibot-signs-{}", uuid::Uuid::new_v4().simple()));
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut cfg = Config::default();
+    cfg.agents.defaults.auto_title = false;
+    cfg.agents.defaults.workspace = ws.to_string_lossy().to_string();
+    cfg.agents.defaults.model = "fake-model".to_string();
+    cfg.agents.defaults.provider = "custom".to_string();
+    cfg.providers.insert("custom".to_string(), ProviderConfig { api_base: Some(format!("{base}/v1")), api_key: Some("test".to_string()), ..Default::default() });
+    // No answer is read aloud here, so the model was not asked for `[speak]`.
+    cfg.tts.speak_replies = "off".into();
+    let state = AppState::new(cfg, DbStore::open(&root.join("sessions.sqlite3")).unwrap());
+    let mut rx = state.subscribe();
+    for (text, voice, want) in [
+        ("viết hook", false, vec![hook, "completed"]),
+        ("viết hook", true, vec![hook, "completed"]),
+        ("tạm biệt", false, vec!["Hẹn gặp lại nhé!", "completed"]),
+        ("tạm biệt", true, vec!["Hẹn gặp lại nhé!", "bye", "completed"]),
+        ("hát đi", false, vec!["La la la", "completed"]),
+        ("mình muốn", true, vec!["wait", "completed"]),
+        // Typed, that is no answer: the model is asked again, and only when that
+        // does not help the user is told so.
+        ("mình muốn", false, vec!["Mình nghe đây.", "completed"]),
+        ("chờ đã", false, vec!["failed"]),
+    ] {
+        let before = log.lock().unwrap().len();
+        commands::submit(&state, UserInput { chat_id: "signs-chat".into(), text: text.into(), attachments: vec![], model_preset: None, voice }).await;
+        let (mut words, mut seen) = (String::new(), Vec::new());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, rx.recv()).await.expect("turn timed out").unwrap();
+            match ev.parsed() {
+                AgentEvent::Delta { text, .. } => words.push_str(&text),
+                AgentEvent::Speak => seen.push("speak".to_string()),
+                AgentEvent::VoiceWait => seen.push("wait".to_string()),
+                AgentEvent::VoiceBye => seen.push("bye".to_string()),
+                AgentEvent::TurnEnd { outcome, .. } => {
+                    seen.push(outcome);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !words.is_empty() {
+            seen.insert(0, words.trim_end().to_string());
+        }
+        assert_eq!(seen, want, "{text} (spoken: {voice})");
+        let requests = log.lock().unwrap()[before..].iter().filter(|r| r.path.ends_with("/chat/completions")).count();
+        assert_eq!(requests, if !voice && ["mình muốn", "chờ đã"].contains(&text) { 3 } else { 1 }, "{text} (spoken: {voice})");
+    }
+    let stored = state.db.lock().unwrap().get_messages("websocket:signs-chat").unwrap();
+    assert_eq!(stored[1].content, hook);
 }
 
 /// Spoken to, PUNI answers with its voice: the tool that makes audio files is

@@ -195,6 +195,14 @@ async fn gemini_api_speaks_openai_claude_and_gemini() {
     assert!(chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "stop"));
     assert!(chunks.last().unwrap()["usage"]["total_tokens"].as_i64().unwrap() > 0);
 
+    // A file whose kind is written in letters of another length than their small ones: left out, and the server goes on.
+    for kind in ["\u{212a}".to_string(), "\u{130}".repeat(20)] {
+        push(&[answer("Still here")]);
+        let said = json!([{ "type": "text", "text": "hi" }, { "type": "image_url", "image_url": { "url": format!("data:{kind};base64,?") } }]);
+        let v: Value = auth(http.post(format!("{api}/v1/chat/completions"))).json(&json!({ "messages": [{ "role": "user", "content": said }] })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "Still here", "{v}");
+    }
+
     // 3. Tools through the bridge.
     push(&[answer("```json\n{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Hanoi\"}}]}\n```")]);
     let tools = json!([{ "type": "function", "function": { "name": "get_weather", "parameters": { "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] } } }]);
@@ -351,6 +359,10 @@ async fn gemini_api_speaks_openai_claude_and_gemini() {
     let id = v["id"].as_str().unwrap().to_string();
     let r = auth(http.post(format!("{api}/v1/videos"))).json(&json!({ "prompt": "another" })).send().await.unwrap();
     assert_eq!(r.status(), 429, "one video at a time");
+    // The same as a form of OkHttp, which writes one more line for each part.
+    let form = "--xyz\r\nContent-Disposition: form-data; name=\"prompt\"\r\nContent-Length: 7\r\n\r\nanother\r\n--xyz--\r\n";
+    let r = auth(http.post(format!("{api}/v1/videos"))).header("Content-Type", "multipart/form-data; boundary=xyz").body(form).send().await.unwrap();
+    assert_eq!(r.status(), 429, "its prompt was read");
     let mut done = Value::Null;
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;

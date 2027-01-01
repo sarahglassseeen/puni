@@ -1,5 +1,6 @@
 //! Channel manifests (`assets/channel_manifests.json`, generated from
-//! nanobot's per-channel `manifest.py`) and helpers for the settings page.
+//! nanobot's per-channel `manifest.py`, without the settings PUNI has no use for)
+//! and helpers for the settings page.
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -207,5 +208,30 @@ mod tests {
         sec.insert("deviceId".into(), json!("D"));
         assert!(missing_requirements(&m, &sec).is_empty());
         assert!(parse_field("int", "x").is_err());
+    }
+
+    /// A setting that is offered does something: the driver asks for it by its name,
+    /// or the core does. (Fourteen of nanobot's did nothing here.)
+    #[test]
+    fn every_field_is_read() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_default().split("#[cfg(test)]").next().unwrap_or("").to_string();
+        let (core, drivers) = (crates.join("punibot-core/src/channels"), crates.join("punibot-channels/src"));
+        let shared = read(core.join("mod.rs")) + &read(core.join("relay.rs"));
+        for m in all_channel_manifests() {
+            // (There is no driver for WhatsApp as a linked device, only one that says so.)
+            if m.name == "whatsapp" || m.fields.is_empty() {
+                continue;
+            }
+            let mut code = read(drivers.join(format!("{}.rs", m.name)));
+            for f in std::fs::read_dir(drivers.join(&m.name)).into_iter().flatten().flatten() {
+                code.push_str(&read(f.path()));
+            }
+            assert!(!code.is_empty(), "{}", m.name);
+            for f in &m.fields {
+                let name = format!("\"{}\"", f.field);
+                assert!(code.contains(&name) || shared.contains(&name), "{}: nobody reads {name}", m.name);
+            }
+        }
     }
 }

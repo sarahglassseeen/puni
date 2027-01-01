@@ -22,6 +22,17 @@ pub fn of_chat(state: &AppState, session_key: &str) -> Option<String> {
     crate::plan_mode::read(state, session_key).get(KEY).and_then(Value::as_str).map(str::to_string)
 }
 
+/// A message came with this preset: the chat keeps it for its helpers and for
+/// turns that begin without a front end (the report of a command). Nobody is
+/// told: whoever sent the message knows it.
+pub(crate) fn keep(state: &AppState, session_key: &str, preset: &str) {
+    if of_chat(state, session_key).as_deref() != Some(preset) {
+        crate::plan_mode::change(state, session_key, |m| {
+            m.insert(KEY.into(), json!(preset));
+        });
+    }
+}
+
 /// Gives a chat a preset (`None`: the main model again) and tells the front end
 /// with a `chat_model` event (not stored). It counts from the chat's next turn.
 pub fn set(state: &AppState, session_key: &str, preset: Option<&str>) {

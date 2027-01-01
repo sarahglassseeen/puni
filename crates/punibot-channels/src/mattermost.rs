@@ -19,15 +19,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use punibot_core::channels::text::split_message;
+use punibot_core::channels::text::{is_bare_command, split_message};
 use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, Outbound, SendError, Stop, Target};
+use punibot_core::say;
 use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
-use crate::util;
+use crate::util::{self, beside::{about_a_topic, Beside}};
 
 pub const MAX_MESSAGE_LEN: usize = 16383;
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -141,31 +142,40 @@ fn is_word(c: char) -> bool {
 /// Byte ranges of `@username` not glued to other word characters or `@`
 /// (Python: `(?<![@\w])@name(?![@\w])`, here case-insensitive).
 fn mention_spans(text: &str, username: &str) -> Vec<(usize, usize)> {
-    if username.is_empty() {
-        return Vec::new();
-    }
-    let needle = format!("@{}", username.to_lowercase());
-    let lower = text.to_lowercase();
-    if lower.len() != text.len() {
-        // Lowercasing changed byte offsets (rare scripts): exact match only.
-        return find_spans(text, &format!("@{username}"));
-    }
-    find_spans(&lower, &needle)
-}
-
-fn find_spans(hay: &str, needle: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    if username.is_empty() {
+        return out;
+    }
+    let glued = |c: Option<char>| c.is_some_and(|c| c == '@' || is_word(c));
     let mut from = 0;
-    while let Some(i) = hay[from..].find(needle).map(|i| i + from) {
-        let end = i + needle.len();
-        let before = hay[..i].chars().next_back();
-        let after = hay[end..].chars().next();
-        if !before.is_some_and(|c| c == '@' || is_word(c)) && !after.is_some_and(|c| c == '@' || is_word(c)) {
-            out.push((i, end));
+    while let Some(start) = text[from..].find('@').map(|i| i + from) {
+        from = start + 1;
+        let Some(len) = name_len(&text[from..], username) else { continue };
+        let end = from + len;
+        if !glued(text[..start].chars().next_back()) && !glued(text[end..].chars().next()) {
+            out.push((start, end));
         }
         from = end;
     }
     out
+}
+
+/// How many bytes at the start of `text` say `name`, in whatever case. Compared
+/// letter by letter in the text itself: in a lowercased copy the letters stand
+/// elsewhere (`İ` grows, `ẞ` shrinks), so a place found there can lie in the
+/// middle of a letter here. A cut in it ends the whole app, and anybody who can
+/// write to the bot could send such a message.
+fn name_len(text: &str, name: &str) -> Option<usize> {
+    let mut left = name.chars().flat_map(char::to_lowercase).peekable();
+    for (i, c) in text.char_indices() {
+        if left.peek().is_none() {
+            return Some(i);
+        }
+        if !c.to_lowercase().all(|l| left.next() == Some(l)) {
+            return None;
+        }
+    }
+    left.peek().is_none().then_some(text.len())
 }
 
 fn is_mentioned(text: &str, username: &str) -> bool {
@@ -207,7 +217,10 @@ fn format_thread_context(lines: &[String], text: &str) -> String {
     if lines.is_empty() {
         return text.to_string();
     }
-    format!("Mattermost thread context before this mention:\n{}\n\nCurrent message:\n{text}", lines.join("\n"))
+    let before = format!("Mattermost thread context before this mention:\n{}", lines.join("\n"));
+    // (`/goal <task>` is a command only at the beginning.)
+    let task = text.split_whitespace().next().is_some_and(is_bare_command);
+    if task { format!("{text}\n\n{before}") } else { format!("{before}\n\nCurrent message:\n{text}") }
 }
 
 fn buttons_as_text(text: &str, buttons: &[Vec<String>]) -> String {
@@ -216,6 +229,38 @@ fn buttons_as_text(text: &str, buttons: &[Vec<String>]) -> String {
     }
     let rows: Vec<String> = buttons.iter().map(|r| r.iter().map(|b| format!("[{b}]")).collect::<Vec<_>>().join(" ")).collect();
     format!("{}\n\n{}", text.trim_end(), rows.join("\n"))
+}
+
+/// How long a post may wait for its turn, while another one runs. A turn that begins
+/// later is that of a job: the post is only the newest there is in the chat, maybe a
+/// command of yesterday.
+const OWN_TURN: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mark {
+    /// It came then, and no turn has begun with it.
+    Came(Instant),
+    /// A turn answers it. Whether it carries `reactEmoji`.
+    Works(bool),
+}
+
+/// Posts that have come in, and those a running turn answers.
+#[derive(Default)]
+struct Marks(HashMap<String, Mark>);
+
+impl Marks {
+    fn came(&mut self, post: &str, when: Instant) {
+        // (No turn begins with a command, or with what another turn has read.)
+        self.0.retain(|_, m| !matches!(m, Mark::Came(at) if at.elapsed() >= OWN_TURN));
+        self.0.insert(post.to_string(), Mark::Came(when));
+    }
+
+    /// A turn begins with this post. Returns whether it is to be marked.
+    fn begins(&mut self, post: &str) -> bool {
+        let own = matches!(self.0.get(post), Some(Mark::Came(at)) if at.elapsed() < OWN_TURN);
+        self.0.insert(post.to_string(), Mark::Works(own));
+        own
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +277,7 @@ pub struct Mattermost {
     /// stream key -> posts shown so far: (post id, message)
     streams: Mutex<HashMap<String, Vec<(String, String)>>>,
     thread_context_done: Mutex<HashSet<String>>,
+    marks: Mutex<Marks>,
     /// Last inbound task per channel, so messages of one chat stay in order.
     chains: Mutex<HashMap<String, JoinHandle<()>>>,
 }
@@ -247,6 +293,7 @@ impl Mattermost {
             channels: Default::default(),
             streams: Default::default(),
             thread_context_done: Default::default(),
+            marks: Default::default(),
             chains: Default::default(),
         })
     }
@@ -354,6 +401,10 @@ impl Mattermost {
     }
 
     async fn upload(&self, channel_id: &str, path: &std::path::Path) -> Result<String, SendError> {
+        let meta = std::fs::metadata(path).map_err(|e| SendError::fatal(format!("cannot be read: {e}")))?;
+        if !meta.is_file() {
+            return Err(SendError::fatal("it is not a file"));
+        }
         let part = util::file_part(path).map_err(SendError::fatal)?;
         let form = reqwest::multipart::Form::new().text("channel_id", channel_id.to_string()).part("files", part);
         let resp = self.ctx.http.post(self.url("/files")).bearer_auth(&self.cfg.token).multipart(form).timeout(Duration::from_secs(300)).send().await?;
@@ -363,6 +414,18 @@ impl Mattermost {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .ok_or_else(|| SendError::fatal(format!("Mattermost upload returned no file id for {}", path.display())))
+    }
+
+    /// The same with as many tries as a message has: a file that fails here is
+    /// left out, and nobody tries it again.
+    async fn upload_surely(&self, channel_id: &str, path: &std::path::Path) -> Result<String, SendError> {
+        for wait in [1, 2] {
+            match util::patiently(|| self.upload(channel_id, path)).await {
+                Err(e) if e.retryable => tokio::time::sleep(Duration::from_secs(wait)).await,
+                r => return r,
+            }
+        }
+        self.upload(channel_id, path).await
     }
 
     async fn download(&self, file_id: &str) -> Result<PathBuf, String> {
@@ -495,13 +558,20 @@ impl Mattermost {
                 text = format!("{}\n{}", text, notes.join("\n")).trim().to_string();
             }
             if !root_id.is_empty() && self.cfg.thread_context {
-                text = self.with_thread_context(text, &channel_id, &root_id, &post_id).await;
+                // (With the thread in front of it a command would be none any more.)
+                if !is_bare_command(&text) {
+                    text = self.with_thread_context(text, &channel_id, &root_id, &post_id).await;
+                } else if matches!(about_a_topic(&text).as_deref(), Some("/new" | "/reset")) {
+                    // What was said before does not come back behind it.
+                    self.thread_context_done.lock().unwrap().insert(format!("{channel_id}:{root_id}"));
+                }
             }
+            self.marks.lock().unwrap().came(&post_id, Instant::now());
         }
         let sender_name = if allowed { self.username(&sender).await } else { None };
         let msg = Inbound {
             authorized: Some(allowed),
-            sender_id: sender,
+            sender_id: sender.clone(),
             sender_name,
             chat_id: channel_id,
             text,
@@ -509,9 +579,38 @@ impl Mattermost {
             is_dm,
             authorization_id: own,
             session_key,
-            meta: json!({ "post_id": post_id, "root_id": thread_ts.unwrap_or_default(), "channel_type": ctype }),
+            meta: json!({ "post_id": post_id, "root_id": thread_ts.unwrap_or_default(), "channel_type": ctype, "sender_id": sender }),
         };
+        if allowed && self.command_beside(&msg, !root_id.is_empty()).await {
+            return;
+        }
         self.deliver(msg, pre_auth).await;
+    }
+
+    /// Does what a command says that stands at the top of a channel: a post there begins
+    /// a thread, which is a conversation of its own, so it is about the work that runs
+    /// beside it (`util::beside`). The reply stands in a thread below it, and whoever
+    /// answers there (`in_thread`) means that work as well. False: this is a message
+    /// like any other.
+    async fn command_beside(&self, msg: &Inbound, in_thread: bool) -> bool {
+        let (Some(command), Some(own)) = (about_a_topic(&msg.text), msg.session_key.clone()) else { return false };
+        let (_, bot) = self.bot();
+        let choose = say!(
+            "To choose one, write in its thread: @{bot} {command}",
+            "Muốn chọn việc nào, bạn viết vào đúng luồng (thread) của việc đó: @{bot} {command}"
+        );
+        let beside = Beside {
+            command,
+            text: &msg.text,
+            who: &msg.sender_id,
+            group: format!("mattermost:{}", msg.chat_id),
+            own,
+            pointed: None,
+            below: in_thread,
+            names: self.users.lock().unwrap().iter().filter_map(|(id, user)| Some((id.clone(), user["username"].as_str()?.to_string()))).collect(),
+            choose,
+        };
+        beside.run(&self.ctx, self, Target { chat_id: msg.chat_id.clone(), meta: msg.meta.clone() }).await
     }
 
     /// Interactive-message selections (Python `_handle_action_event`).
@@ -612,6 +711,10 @@ impl Mattermost {
         let (mut tx, mut rx) = ws.split();
         let challenge = json!({ "seq": 1, "action": "authentication_challenge", "data": { "token": self.cfg.token } });
         tx.send(WsMsg::text(challenge.to_string())).await.map_err(|e| e.to_string())?;
+        // The server reads in order: its answer says that it took the token, too.
+        if resume.is_some() {
+            tx.send(WsMsg::Ping(Default::default())).await.map_err(|e| e.to_string())?;
+        }
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
         let mut last_seen = Instant::now();
@@ -639,6 +742,7 @@ impl Mattermost {
                             let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else { continue };
                             self.on_ws_message(v, resume, attempt)?;
                         }
+                        WsMsg::Pong(_) => self.goes_on(resume, attempt),
                         WsMsg::Close(_) => return Err("websocket closed by the server".into()),
                         _ => {}
                     }
@@ -647,11 +751,25 @@ impl Mattermost {
         }
     }
 
+    /// The server says `hello` only to a new session. One it has taken up again
+    /// is connected with the first thing that comes back on it. (That the socket
+    /// opened says nothing yet: a proxy opens one as well.)
+    fn goes_on(&self, resume: &Option<(String, i64)>, attempt: &mut u32) {
+        if resume.is_some() && *attempt > 0 {
+            *attempt = 0;
+            self.ctx.set_connected(Some(format!("bot @{}", self.bot().1)));
+        }
+    }
+
     fn on_ws_message(self: &Arc<Self>, v: Value, resume: &mut Option<(String, i64)>, attempt: &mut u32) -> Result<(), String> {
         if v["seq_reply"].as_i64() == Some(1) && v["status"].as_str() == Some("FAIL") {
             return Err(format!("websocket authentication failed: {}", v["error"]));
         }
-        let Some(event) = v["event"].as_str() else { return Ok(()) };
+        let event = v["event"].as_str();
+        if event.is_some_and(|e| e != "hello") || v["status"].as_str() == Some("OK") {
+            self.goes_on(resume, attempt);
+        }
+        let Some(event) = event else { return Ok(()) };
         let seq = v["seq"].as_i64().unwrap_or(0);
         if event == "hello" {
             let cid = v["data"]["connection_id"].as_str().unwrap_or("").to_string();
@@ -752,20 +870,30 @@ impl Channel for Mattermost {
 
     async fn send(&self, msg: &Outbound) -> Result<(), SendError> {
         let chat = &msg.target.chat_id;
-        let mut file_ids = Vec::new();
+        let (mut file_ids, mut left_out) = (Vec::new(), Vec::new());
         for p in &msg.media {
-            file_ids.push(self.upload(chat, p).await?);
+            match self.upload_surely(chat, p).await {
+                Ok(id) => file_ids.push(id),
+                Err(e) => left_out.push((p.as_path(), e.message)),
+            }
         }
         let text = buttons_as_text(&msg.text, &msg.buttons);
         if text.trim().is_empty() && file_ids.is_empty() {
-            return Ok(());
+            return if left_out.is_empty() { Ok(()) } else { Err(SendError::without_files(&left_out, false)) };
         }
         let text = if text.trim().is_empty() { " ".to_string() } else { text };
         let root = self.root_of(&msg.target);
         for (i, chunk) in split_message(&text, MAX_MESSAGE_LEN, false).iter().enumerate() {
             self.create_post(chat, chunk, root, if i == 0 { &file_ids } else { &[] }).await?;
         }
-        Ok(())
+        if left_out.is_empty() { Ok(()) } else { Err(SendError::without_files(&left_out, true)) }
+    }
+
+    /// In a channel an answer stands in a thread. That is a chat of its own, which
+    /// brings along what it answers (`with_thread_context`). (Buttons are words
+    /// here: no click comes back to the channel itself.)
+    async fn chat_of(&self, to: &str, _buttons: bool) -> Option<String> {
+        (!self.cfg.reply_in_thread || self.channel_info(to).await.0 == "dm").then(|| to.to_string())
     }
 
     fn streaming(&self) -> bool {
@@ -812,13 +940,18 @@ impl Channel for Mattermost {
     }
 
     async fn turn_started(&self, target: &Target) {
-        if let Some(post) = target.meta_str("post_id") {
+        let Some(post) = target.meta_str("post_id") else { return };
+        let own = self.marks.lock().unwrap().begins(post);
+        if own {
             self.react(post, &self.cfg.react_emoji, true).await;
         }
     }
 
     async fn turn_finished(&self, target: &Target) {
-        if let Some(post) = target.meta_str("post_id") {
+        let Some(post) = target.meta_str("post_id") else { return };
+        let mark = self.marks.lock().unwrap().0.remove(post);
+        // (Not known: the turn began under the driver before this one, which marked it.)
+        if matches!(mark, None | Some(Mark::Works(true))) {
             self.react(post, &self.cfg.react_emoji, false).await;
             self.react(post, &self.cfg.done_emoji, true).await;
         }
@@ -852,6 +985,62 @@ mod tests {
         }
     }
 
+    /// A command, and a post that was read by a turn it did not begin, are the newest of
+    /// their chat when a job says something there the next morning: it marks nothing.
+    #[test]
+    fn only_a_new_post_is_marked() {
+        let (mut marks, now) = (Marks::default(), Instant::now());
+        marks.came("p1", now);
+        marks.came("p2", now);
+        assert!(marks.begins("p1") && marks.0.remove("p1") == Some(Mark::Works(true)));
+        assert!(marks.begins("p2"), "it had to wait for the end of the first");
+        assert!(!marks.begins("p0"), "of last week");
+        let Some(yesterday) = now.checked_sub(OWN_TURN) else { return };
+        marks.came("p3", yesterday);
+        assert!(!marks.begins("p3"));
+        // What is old goes when the next one comes, but not what a turn is still about.
+        marks.came("p4", yesterday);
+        marks.came("p5", now);
+        assert_eq!((marks.0.get("p3"), marks.0.contains_key("p4"), marks.0.len()), (Some(&Mark::Works(false)), false, 4));
+    }
+
+    /// The server sends no `hello` when it takes up a session again (`web_hub.go`:
+    /// only for `reuseCount == 0`).
+    #[tokio::test]
+    async fn a_session_that_goes_on_counts_as_connected() {
+        use punibot_core::channels::ChannelState;
+        let root = std::env::temp_dir().join(format!("puni-mm-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = punibot_core::config::Config::default();
+        let state = punibot_core::state::AppState::new(cfg.clone(), punibot_core::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let section = json!({ "serverUrl": "http://127.0.0.1:9", "token": "t" }).as_object().unwrap().clone();
+        let ctx = ChannelContext::new(state, "mattermost", section, &cfg);
+        let mm = Arc::new(Mattermost::new(ctx.clone()).unwrap());
+        let (mut resume, mut attempt) = (None, 0u32);
+        let hello = json!({ "event": "hello", "seq": 0, "data": { "connection_id": "c1" } });
+        // A new session is connected with its `hello`, and with nothing before it.
+        ctx.set_reconnecting("not there yet");
+        attempt += 1;
+        mm.on_ws_message(json!({ "status": "OK", "seq_reply": 1 }), &mut resume, &mut attempt).unwrap();
+        assert_eq!((ctx.status().state, attempt), (ChannelState::Starting, 1));
+        mm.on_ws_message(hello, &mut resume, &mut attempt).unwrap();
+        assert_eq!((ctx.status().state, attempt), (ChannelState::Running, 0));
+
+        for first in [json!({ "status": "OK", "seq_reply": 1 }), json!({ "event": "typing", "seq": 1, "data": {} })] {
+            // The connection breaks: what `run` does.
+            ctx.set_reconnecting("websocket closed");
+            attempt += 1;
+            mm.on_ws_message(first, &mut resume, &mut attempt).unwrap();
+            assert_eq!((ctx.status().state, ctx.status().error, attempt), (ChannelState::Running, None, 0));
+        }
+        assert_eq!(resume, Some(("c1".to_string(), 1)));
+        // A token that is refused is no sign of life.
+        ctx.set_reconnecting("websocket closed");
+        attempt += 1;
+        assert!(mm.on_ws_message(json!({ "status": "FAIL", "seq_reply": 1, "error": {} }), &mut resume, &mut attempt).is_err());
+        assert_eq!((ctx.status().state, attempt), (ChannelState::Starting, 1));
+    }
+
     #[test]
     fn ws_url_follows_scheme() {
         assert_eq!(ws_url("https://mm.example"), "wss://mm.example/api/v4/websocket");
@@ -873,6 +1062,81 @@ mod tests {
         assert_eq!(strip_mention("@punibot  what time is it?", "punibot"), "what time is it?");
         assert_eq!(strip_mention("hi @punibot, ok", "punibot"), "hi , ok");
         assert_eq!(strip_mention("no mention", "punibot"), "no mention");
+    }
+
+    /// These texts are as long in lower case as they are, with the mention at
+    /// another place in between. `on_posted` cuts it out of every message, a
+    /// stranger's too, and a panic there ends the release build.
+    #[test]
+    fn letters_that_change_their_length_leave_the_mention_where_it_is() {
+        for (text, name, rest) in [("İ @punibot，ẞ", "punibot", "İ ，ẞ"), ("ẞ—@bot İ", "bot", "ẞ—İ"), ("İ @bot，ẞ", "bot", "İ ，ẞ")] {
+            assert_eq!(text.len(), text.to_lowercase().len());
+            assert!(is_mentioned(text, name));
+            assert_eq!(strip_mention(text, name), rest);
+        }
+        // Where only one of them stands the name counts in any case as well.
+        assert_eq!(strip_mention("İyi günler @PuniBot, nasılsın?", "punibot"), "İyi günler , nasılsın?");
+        assert_eq!(strip_mention("GROẞ @BOT hi", "bot"), "GROẞ hi");
+        let c = cfg("mention", "mention", &[]);
+        assert!(should_respond(&c, "İyi günler @PuniBot", "c1", false, "punibot"));
+        // They are letters: glued to the name they make it another one.
+        for text in ["İ@bot", "ẞ@bot", "@botİ", "@botẞ", "@bot\u{212a}", "@bot@bot", "@@bot"] {
+            assert!(!is_mentioned(text, "bot"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_read_letter_by_letter() {
+        // The Kelvin sign is a k of three bytes, a dotted I is no plain one.
+        assert_eq!(mention_spans("@\u{212a}im hi", "kim"), [(0, 6)]);
+        assert_eq!(strip_mention("@\u{212a}im hi", "kim"), "hi");
+        for text in ["@KİM hi", "@k hi", "@ki", "@"] {
+            assert!(!is_mentioned(text, "kim"), "{text}");
+        }
+        assert!(!is_mentioned("@haİ hi", "hai"));
+        assert_eq!(strip_mention("@Puni.Bot-2_x: hi", "puni.bot-2_x"), ": hi");
+        // At both ends, twice, beside an emoji and beside combining marks.
+        assert_eq!(strip_mention("@bot", "bot"), "");
+        assert_eq!(strip_mention("ẞ @bot", "bot"), "ẞ");
+        assert_eq!(mention_spans("@bot İ @BOT ẞ", "bot"), [(0, 4), (8, 12)]);
+        assert_eq!(strip_mention("@bot İ @BOT ẞ", "bot"), "İ ẞ");
+        assert_eq!(strip_mention("👍@bot👍", "bot"), "👍👍");
+        assert_eq!(mention_spans("e\u{301} @bot\u{301}", "bot"), [(4, 8)]);
+        assert_eq!(strip_mention("CẢM ƠN @Bot, mấy giờ rồi?", "bot"), "CẢM ƠN , mấy giờ rồi?");
+        // Nobody is called nothing (the bot's name is not known yet).
+        assert!(mention_spans("İ @ ẞ @bot", "").is_empty());
+        assert_eq!(strip_mention(" İ @ ẞ ", ""), "İ @ ẞ");
+    }
+
+    #[test]
+    fn no_letters_around_a_mention_break_the_cut() {
+        let odd = [
+            "", " ", "a", "_", "@", "@bot", "@KIM ", "İ", "ı", "ẞ", "ß", "\u{212a}", "\u{212b}", "Σ", "ŉ", "Ậ", "\u{10400}", "\u{301}", "\u{307}", "，", "—", "\u{3000}", "\u{a0}", "👍", "\u{fe0f}", "\u{200d}", "\0",
+        ];
+        for name in ["bot", "kim"] {
+            let (first, others) = name.split_at(1);
+            for a in odd {
+                for b in odd {
+                    for c in odd {
+                        for text in [format!("{a}{b}@{name}{c}"), format!("{a}@{name}{b}{c}"), format!("{a}@{first}{b}{others}{c}")] {
+                            let spans = mention_spans(&text, name);
+                            let mut last = 0;
+                            for &(s, e) in &spans {
+                                assert!(s >= last && text.is_char_boundary(s) && text.is_char_boundary(e), "{text:?} {spans:?}");
+                                assert_eq!(text[s..e].to_lowercase(), format!("@{name}"), "{text:?}");
+                                last = e;
+                            }
+                            strip_mention(&text, name);
+                        }
+                        // The mention in the middle counts when it stands free.
+                        let (before, text) = (format!("{a}{b}"), format!("{a}{b}@{name}{c}"));
+                        let free = |c: Option<char>| !c.is_some_and(|c| c == '@' || is_word(c));
+                        let here = (before.len(), before.len() + 1 + name.len());
+                        assert_eq!(mention_spans(&text, name).contains(&here), free(before.chars().next_back()) && free(c.chars().next()), "{text:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -900,6 +1164,12 @@ mod tests {
         let t = format_thread_context(&["- @ann: first".into()], "hi");
         assert!(t.starts_with("Mattermost thread context before this mention:\n- @ann: first"));
         assert!(t.ends_with("Current message:\nhi"));
+        // A task stays a command, with what it speaks of behind it.
+        let t = format_thread_context(&["- @ann: first".into()], "/goal do what she says");
+        assert_eq!(t, "/goal do what she says\n\nMattermost thread context before this mention:\n- @ann: first");
+        for text in ["/var/log/app.log is full", "/tomtat this"] {
+            assert!(format_thread_context(&["- @ann: first".into()], text).ends_with(&format!("Current message:\n{text}")));
+        }
     }
 
     #[test]

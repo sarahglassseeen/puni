@@ -659,6 +659,50 @@ mod tests {
         assert_eq!(parse(&stored, Some(&json!({"messageID":"msg_4"}))).len(), 1);
     }
 
+    /// The chat went on here, and there B was undone, done again, undone once more, and
+    /// C asked instead.
+    #[tokio::test]
+    async fn what_is_undone_and_done_again_comes_in_once() {
+        use super::super::{import, sync_chat, ForeignSession};
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+        let db = root.join("opencode.db");
+        let c = make_db(&db);
+        const BEGUN: i64 = 1_770_000_000_000;
+        let turn = |n: i64, q: &str| {
+            let (at, asked, answered) = (BEGUN + n * 1_000, format!("msg_{n}a"), format!("msg_{n}b"));
+            add_message(&c, "ses_r", &asked, at, user(at), &[text(q)]);
+            let mut a = assistant(&asked);
+            a["time"] = json!({ "created": at + 1 });
+            add_message(&c, "ses_r", &answered, at + 1, a, &[text(&format!("answer {q}"))]);
+        };
+        let revert = |to: Option<&str>, n: i64| {
+            let to = to.map(|id| json!({ "messageID": id }).to_string());
+            c.execute("UPDATE session SET revert = ?1, time_updated = ?2 WHERE id = 'ses_r'", rusqlite::params![to, BEGUN + n * 1_000]).unwrap();
+        };
+        add_session(&c, "ses_r", None, "C:/work", "Undo", BEGUN, None);
+        turn(1, "A");
+        turn(2, "B");
+        let found = ForeignSession { source: "opencode", path: db.clone(), id: "ses_r".into(), cwd: String::new(), title: "Undo".into(), turns: 4, modified_ms: 0 };
+        let key = crate::events::local_session_key(&import(&state, &found).await.unwrap().chat_id);
+        let here = crate::db::StoredMessage { role: "user".into(), content: "said here".into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis(), unseen: None };
+        state.db.lock().unwrap().append_message(&key, &here).unwrap();
+        let mut want = ["A", "answer A", "B", "answer B", "said here"].map(String::from).to_vec();
+        for (to, n) in [(Some("msg_2a"), 3), (None, 4), (Some("msg_2a"), 5)] {
+            revert(to, n);
+            assert_eq!((sync_chat(&state, &key).await, texts(&key)), (Ok(0), want.clone()), "{to:?} {n}");
+        }
+        // The next question clears away what was undone.
+        c.execute_batch("DELETE FROM part WHERE message_id >= 'msg_2'; DELETE FROM message WHERE id >= 'msg_2'").unwrap();
+        revert(None, 6);
+        turn(6, "C");
+        assert_eq!(sync_chat(&state, &key).await, Ok(2));
+        want.extend(["C", "answer C"].map(String::from));
+        assert_eq!(texts(&key), want);
+        drop(c);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn listing_reads_the_tables_not_the_transcripts() {
         let dir = Scratch::new();

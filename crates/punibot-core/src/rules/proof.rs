@@ -9,8 +9,9 @@
 //! messages, and a check may end in the background.
 //!
 //! Prints cost two or three processes and are taken only when a rule of these
-//! kinds exists: before the first step of a turn that acts, when a check has
-//! ended, before a commit and at the end of the work.
+//! kinds exists: before the first step of a turn that acts, before a check runs
+//! and when it has ended (what was saved meanwhile it may not have seen), before
+//! a commit and at the end of the work.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -20,7 +21,8 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::Value;
 
 use super::line::{self, Waiting};
-use super::{actions, Check, Guard, Kind, Rule, Violation};
+use super::{actions, scripts, Check, Guard, Kind, Rule, Violation};
+use crate::coding::command_files::{effects, Only};
 use crate::coding::project::{git_root, is_outer};
 use crate::coding::project_commands;
 use crate::state::WorkspaceScope;
@@ -109,12 +111,10 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 
 /// Runs a Git command that only looks. `None` when it failed.
 async fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut cmd = tokio::process::Command::new("git");
-    crate::proc::hide(&mut cmd)
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
+    let mut cmd = tokio::process::Command::from(crate::proc::aside(|| crate::coding::git::command(root)));
+    cmd.args(["--no-optional-locks", "-c", "core.quotepath=false"])
         .args(args)
         .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -155,7 +155,8 @@ impl Tree {
         let at = SystemTime::now();
         if let Some(root) = git_root(folder) {
             let own = same_folder(&root, workspace);
-            if let Some(out) = git(&root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=none"]).await {
+            let submodules = crate::coding::git::past_submodules(&root).unwrap_or("--ignore-submodules=none");
+            if let Some(out) = git(&root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--no-renames", submodules]).await {
                 return tokio::task::spawn_blocking(move || Self::in_git(root, &out, own, at)).await.ok();
             }
         }
@@ -261,15 +262,22 @@ impl Tree {
         }
         // Committed since: fine when it was seen before. Another branch, or
         // somebody else's commits, are other files.
-        let range = [old.head.as_str(), self.head.as_str()];
-        let names = if old.head.starts_with('(') { git(&self.root, &["ls-tree", "-r", "--name-only", "-z", range[1]]).await } else { git(&self.root, &["diff", "--name-only", "--no-renames", "-z", range[0], range[1]]).await };
-        names.is_some_and(|n| String::from_utf8_lossy(&n).split('\0').filter(|n| !n.is_empty()).all(|n| old.files.contains_key(n)))
+        self.committed_since(old).await.is_some_and(|files| files.iter().all(|(n, _)| old.files.contains_key(n)))
     }
 
-    /// Whether since `old` only new files came: what a check writes beside the
-    /// project's own (a coverage report).
-    fn only_grew(&self, old: &Tree) -> bool {
-        self.git == old.git && self.head == old.head && self.differs(old).iter().all(|n| !old.files.contains_key(n) && self.files.get(n).is_some_and(|m| m.as_ref().is_some_and(|m| m.new)))
+    /// The files in which the last commit differs from that at `old`, each with
+    /// whether it is a new one. `None` when Git cannot tell.
+    async fn committed_since(&self, old: &Tree) -> Option<Vec<(String, bool)>> {
+        let first = old.head.starts_with('(');
+        let out = if first { git(&self.root, &["ls-tree", "-r", "--name-only", "-z", &self.head]).await } else { git(&self.root, &["diff", "--name-status", "--no-renames", "-z", &old.head, &self.head]).await };
+        let out = out?;
+        let text = String::from_utf8_lossy(&out);
+        let mut words = text.split('\0').filter(|w| !w.is_empty());
+        let mut files = Vec::new();
+        while let Some(w) = words.next() {
+            files.push(if first { (w.to_string(), true) } else { (words.next()?.to_string(), w == "A") });
+        }
+        Some(files)
     }
 
     /// Files somebody worked on since `old`: changed, or changed and committed.
@@ -322,10 +330,12 @@ struct Passed {
 /// A check that went on in the background.
 struct Behind {
     /// What it shows when it ends well, and the files as they stood when it
-    /// was sent there.
+    /// began, or else when it was sent there.
     steps: Vec<(Shown, Option<Tree>)>,
     acts: u64,
     alone: bool,
+    /// See [`repairs`].
+    repairs: bool,
 }
 
 /// A check a command line has run.
@@ -335,6 +345,14 @@ struct Shown {
     place: PathBuf,
     /// Something behind it in the same line may have changed files.
     changed: bool,
+}
+
+/// Whether a line runs something, also out of a script of the project, that is there
+/// to change the files it reads: a formatter, a linter that repairs. What changes then
+/// is what it was run for, and the checks beside it have seen that.
+fn repairs(line: actions::Command) -> bool {
+    let (commands, _) = scripts::unfold(vec![line]);
+    commands.iter().any(|c| c.runs.iter().flat_map(|r| effects(r, c.cwd.as_deref())).any(|e| matches!(e.only, Only::Kinds(_))))
 }
 
 /// A call that runs.
@@ -373,8 +391,13 @@ struct Chat {
     /// Goes up when a call that acts begins and when it ends, a helper's too.
     acts: u64,
     running: HashMap<String, Running>,
+    /// Calls that run checks, by name and arguments, with the files as they stood
+    /// right before ([`Proofs::look`]).
+    before: HashMap<String, Vec<(String, Tree)>>,
     /// Checks whose last run did not show how it went, and that line.
     masked: HashMap<String, String>,
+    /// Checks that ran well while files changed, and which.
+    unseen: HashMap<String, String>,
     work: Option<Work>,
     /// When it was last asked for: the oldest are forgotten.
     used: u64,
@@ -495,6 +518,7 @@ impl Proofs {
             }
             (alone, own.map_or_else(SystemTime::now, |r| r.since))
         });
+        let mut before = with(&self.key, |c| c.before.remove(&format!("{} {}", d.name, d.args))).unwrap_or_default();
         if !d.ran || !matches!(d.name.as_str(), "exec" | "exec_session") {
             return;
         }
@@ -516,22 +540,31 @@ impl Proofs {
             Some(true) => {
                 let masked: Vec<String> = self.wanted.iter().filter(|w| !shown.iter().any(|s| s.step == **w) && steps.iter().any(|s| s.is(w))).cloned().collect();
                 let line: String = c.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
-                with(&self.key, |c| masked.into_iter().for_each(|m| drop(c.masked.insert(m, line.clone()))));
-                self.passed(shown, alone, since).await;
+                with(&self.key, |c| {
+                    for m in masked {
+                        c.unseen.remove(&m);
+                        c.masked.insert(m, line.clone());
+                    }
+                });
+                self.passed(shown, alone, since, &before).await;
             }
-            Some(false) => {}
+            Some(false) => with(&self.key, |c| shown.iter().for_each(|s| drop(c.unseen.remove(&s.step)))),
             None => {
                 let Some(id) = goes_on_in(&d.output).filter(|_| !shown.is_empty()) else { return };
                 let mut seen = Vec::new();
                 let mut steps = Vec::new();
                 for s in shown {
-                    let tree = self.tree_at(&s.place, &mut seen).await;
+                    let tree = match before.iter().position(|(w, _)| *w == s.step) {
+                        Some(i) => Some(before.swap_remove(i).1),
+                        None => self.tree_at(&s.place, &mut seen).await,
+                    };
                     steps.push((s, tree));
                 }
+                let repairs = repairs(c);
                 with(&self.key, |c| {
                     // (The call itself has just been counted.)
                     let acts = c.acts;
-                    c.behind.insert(id.to_string(), Behind { steps, acts, alone })
+                    c.behind.insert(id.to_string(), Behind { steps, acts, alone, repairs })
                 });
             }
         }
@@ -548,15 +581,101 @@ impl Proofs {
         Some(t)
     }
 
+    /// Right before a call runs: the files as its checks find them. Where the line
+    /// itself may change some in front of a check there is nothing to compare: what
+    /// differs in the end may be its own work, and that the check has seen. Nor is there
+    /// beside a formatter, which may be a check of the rules itself ([`repairs`]).
+    async fn look(&self, name: &str, args: &Value, scope: &WorkspaceScope) {
+        let Some(c) = actions::commands_of(name, args, scope).into_iter().next().filter(|_| actions::starts_command(name, args)) else { return };
+        let steps = line::steps(&c.text, c.dialect, c.cwd.as_deref());
+        let checks: Vec<(&String, usize)> = self.wanted.iter().filter_map(|w| steps.iter().rposition(|s| s.sure && s.is(w)).map(|i| (w, i))).collect();
+        if checks.is_empty() || repairs(c) {
+            return;
+        }
+        let (mut seen, mut before) = (Vec::new(), Vec::new());
+        for (w, i) in checks {
+            let place = steps[i].place().unwrap_or_else(|| self.project.clone());
+            let root = git_root(&place).unwrap_or_else(|| place.clone());
+            // (What stands in front of it, asked as if it stood behind.)
+            let ahead: Vec<_> = std::iter::once(&steps[i]).chain(&steps[..i]).cloned().collect();
+            if !line::changed_after(&ahead, 0, &root, &self.wanted) {
+                before.extend(self.tree_at(&place, &mut seen).await.map(|t| (w.clone(), t)));
+            }
+        }
+        if before.is_empty() {
+            return;
+        }
+        with(&self.key, |c| {
+            // (A call that was refused in the end never comes back for its own.)
+            if c.before.len() > 8 {
+                c.before.clear();
+            }
+            c.before.insert(format!("{name} {args}"), before);
+        });
+    }
+
+    /// Whether the check `step`, which began when the files stood as at `was`, has
+    /// seen them as they stand `now`. One that somebody saved meanwhile it may have
+    /// read before that. What is new counts for its own (a report), and so do lock
+    /// files, builds and what has changed once before while it ran: a check that writes
+    /// files (snapshots, a bundle) does so after every edit, and must not have to run
+    /// twice each time. A program is rather the owner's, who may well save it in two
+    /// runs: only one that has changed in two before is the check's.
+    async fn saw_all(&self, step: &str, was: &Tree, now: &Tree) -> bool {
+        /// In how many runs of a check each file has changed.
+        type Runs = HashMap<(PathBuf, String), HashMap<String, u32>>;
+        static RUNS: LazyLock<Mutex<Runs>> = LazyLock::new(Default::default);
+        let is_new = |n: &String| !was.files.contains_key(n) && now.files.get(n).and_then(Option::as_ref).is_some_and(|m| m.new);
+        let mut changed: Vec<(String, bool)> = now.differs(was).into_iter().map(|n| { let new = is_new(&n); (n, new) }).collect();
+        // The line may have committed behind the check: its lock file and its report,
+        // but also what somebody saved meanwhile.
+        let committed = if now.head == was.head { Some(Vec::new()) } else { now.committed_since(was).await };
+        let known = committed.is_some();
+        changed.extend(committed.into_iter().flatten().filter(|(n, _)| !was.files.contains_key(n)));
+        changed.sort();
+        changed.dedup_by(|a, b| a.0 == b.0);
+        // (A report is an index.html, too.)
+        let program = |n: &str| !n.ends_with(".html") && project_commands::has_programs(&[PathBuf::from(n)]);
+        let saved: Vec<String> = {
+            let mut all = RUNS.lock().unwrap_or_else(|p| p.into_inner());
+            let runs = all.entry((now.root.clone(), step.to_string())).or_default();
+            let its_own = |(n, new): &(String, bool)| {
+                let times = runs.entry(n.clone()).or_default();
+                *times += 1;
+                super::reach::is_for_tools(n) || if program(n) { *times > 2 } else { *new || *times > 1 }
+            };
+            let (_, saved): (Vec<_>, Vec<_>) = changed.into_iter().partition(its_own);
+            saved.into_iter().map(|(n, _)| n).collect()
+        };
+        if saved.is_empty() && known {
+            return true;
+        }
+        let more = if saved.len() > 3 { format!(" and {} more", saved.len() - 3) } else { String::new() };
+        let named = if saved.is_empty() { "the last commit".to_string() } else { format!("{}{more}", saved.iter().take(3).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")) };
+        with(&self.key, |c| {
+            c.masked.remove(step);
+            c.unseen.insert(step.to_string(), named);
+        });
+        false
+    }
+
     /// Keeps what has passed with the files as they stand now. When somebody
     /// else worked beside it (not `alone`), or the line itself went on to change
-    /// files, what was written `since` it began may not have been seen.
-    async fn passed(&self, shown: Vec<Shown>, alone: bool, since: SystemTime) {
+    /// files, what was written `since` it began may not have been seen; nor may
+    /// what differs from `before`.
+    async fn passed(&self, shown: Vec<Shown>, alone: bool, since: SystemTime, before: &[(String, Tree)]) {
         let mut seen = Vec::new();
         for s in shown {
             let Some(tree) = self.tree_at(&s.place, &mut seen).await else { continue };
             if !(alone && !s.changed) && tree.written_since(since) {
                 continue;
+            }
+            // (Of a folder too large to be seen whole nobody can tell.)
+            let was = before.iter().find(|(w, t)| *w == s.step && t.whole && tree.whole && !s.changed);
+            if let Some((_, was)) = was {
+                if !self.saw_all(&s.step, was, &tree).await {
+                    continue;
+                }
             }
             self.keep(s.step, tree);
         }
@@ -565,6 +684,7 @@ impl Proofs {
     fn keep(&self, step: String, tree: Tree) {
         with(&self.key, |c| {
             c.masked.remove(&step);
+            c.unseen.remove(&step);
             // The last few: files that are put back stand as they once did.
             if c.passed.iter().filter(|p| p.step == step).count() > 5 {
                 if let Some(i) = c.passed.iter().position(|p| p.step == step) {
@@ -582,7 +702,7 @@ impl Proofs {
             let steps = line::steps(command, actions::dialect_of(command, None), Some(folder));
             shown.extend(self.wanted.iter().filter(|w| steps.iter().any(|s| s.sure && s.is(w))).map(|w| Shown { step: w.clone(), place: folder.clone(), changed: false }));
         }
-        self.passed(shown, true, SystemTime::now()).await;
+        self.passed(shown, true, SystemTime::now(), &[]).await;
     }
 
     /// The result of a command that had gone on in the background.
@@ -600,7 +720,8 @@ impl Proofs {
             let Some(was) = was else { continue };
             let Some(now) = self.tree_at(&was.root, &mut seen).await else { continue };
             // An edit made meanwhile has not been checked.
-            if now.same_as(&was, quiet).await || quiet && !s.changed && now.only_grew(&was) {
+            let saw_all = if quiet && !s.changed { b.repairs || self.saw_all(&s.step, &was, &now).await } else { now.same_as(&was, quiet).await };
+            if saw_all {
                 self.keep(s.step, now);
             }
         }
@@ -642,9 +763,18 @@ impl Proofs {
         true
     }
 
-    /// What the rules say about a call that commits. `None`: it may, or it is
-    /// no commit.
+    /// What the rules say about a call that commits, asked right before it runs.
+    /// `None`: it may, or it is no commit. (A call that runs a check gets the print
+    /// it is compared with here: see [`Self::look`].)
     pub async fn commit(&self, rules: &[Rule], name: &str, args: &Value, scope: &WorkspaceScope) -> Option<Verdict> {
+        let verdict = self.verdict(rules, name, args, scope).await;
+        if !matches!(verdict, Some(Verdict::Refused(_))) {
+            self.look(name, args, scope).await;
+        }
+        verdict
+    }
+
+    async fn verdict(&self, rules: &[Rule], name: &str, args: &Value, scope: &WorkspaceScope) -> Option<Verdict> {
         let mut seen = Vec::new();
         let mut absent: Vec<Waiting> = Vec::new();
         for w in line::before_commit(rules, name, args, scope) {
@@ -658,8 +788,8 @@ impl Proofs {
                 absent.push(w);
                 continue;
             }
-            let masked = with(&self.key, |c| c.masked.get(&w.step).cloned());
-            return Some(Verdict::Refused(missing(&w, found.as_deref(), masked.as_deref())));
+            let (masked, unseen) = with(&self.key, |c| (c.masked.get(&w.step).cloned(), c.unseen.get(&w.step).cloned()));
+            return Some(Verdict::Refused(missing(&w, found.as_deref(), masked.as_deref(), unseen.as_deref())));
         }
         let w = absent.first()?;
         let (what, cua) = if w.step.is_empty() { ("tests".to_string(), "test".to_string()) } else { (format!("`{}`", w.step), format!("`{}`", w.step)) };
@@ -715,22 +845,31 @@ impl Proofs {
 }
 
 /// The refusal of a commit, with the way that is open.
-fn missing(w: &Waiting, found: Option<&str>, masked: Option<&str>) -> Violation {
+fn missing(w: &Waiting, found: Option<&str>, masked: Option<&str>, unseen: Option<&str>) -> Violation {
     let named = !w.step.is_empty();
     let what = if named { format!("`{}`", w.step) } else { "the tests".to_string() };
     let run = found.filter(|_| !named).unwrap_or(&w.step);
     let does = w.does();
     let makes = if does == "push" { "pushes" } else { "commits" };
     let mut problem = match &w.changed_by {
+        Some(c) if w.again => format!("{makes} twice in one line, and with the second what `{c}` may change behind the first, before {what} could see it"),
         Some(c) => format!("{makes} what `{c}` may change in the same line, before {what} could see it"),
         None => format!("{makes} before {what} ran well since the last change of a file"),
     };
     if let Some(m) = masked.filter(|_| w.changed_by.is_none()) {
         problem.push_str(&format!(" (the last run, `{m}`, does not show whether it passed: nothing but && or | may stand behind the check)"));
     }
-    let one_line = if run.is_empty() { String::new() } else { format!("; or both in one line: `{run} && git {does} …`") };
+    if let Some(files) = unseen.filter(|_| w.changed_by.is_none()) {
+        problem.push_str(&format!(" (it ran well, but {files} changed while it ran, which it may not have seen: run it once more)"));
+    }
+    let one_line = if run.is_empty() { String::new() } else { format!("; or both in one line: `{run} && {} …`", w.by) };
     let how = if named || run.is_empty() { what } else { format!("the tests (`{run}`)") };
-    Violation { rule: w.rule.clone(), said: w.item.line.clone(), problem, fix: format!("run {how} first, put right what fails, then {does}{one_line}"), kind: Kind::Other, ..Default::default() }
+    let fix = if w.again {
+        format!("make the two {makes} in two calls: run {how} and {does}; then make the change, run {how} again, put right what fails, and {does} the rest")
+    } else {
+        format!("run {how} first, put right what fails, then {does}{one_line}")
+    };
+    Violation { rule: w.rule.clone(), said: w.item.line.clone(), problem, fix, kind: Kind::Other, ..Default::default() }
 }
 
 #[cfg(test)]

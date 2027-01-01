@@ -342,6 +342,14 @@ impl Part {
         from_disp.or_else(|| self.content_type().1.remove("name")).map(|n| decode_words(&n).trim().to_string()).filter(|n| !n.is_empty())
     }
 
+    /// A file that stands between the lines of a mail (Apple Mail sends a PDF that
+    /// way): it has a name, and is neither the text nor a picture the text shows.
+    fn is_inline_file(&self) -> bool {
+        let ctype = self.content_type().0;
+        let shown = matches!(ctype.as_str(), "text/plain" | "text/html") || ctype.starts_with("image/") && self.header("Content-ID").is_some();
+        !shown && !self.is_multipart() && self.children.is_empty() && self.filename().is_some()
+    }
+
     pub fn is_multipart(&self) -> bool {
         self.content_type().0.starts_with("multipart/")
     }
@@ -401,12 +409,13 @@ pub fn extract_text(msg: &Part) -> String {
     String::new()
 }
 
-/// Every leaf part with `Content-Disposition: attachment`, in order.
+/// Every file in the mail, in order: the leaf parts with `Content-Disposition:
+/// attachment`, and those between the lines.
 pub fn attachments(msg: &Part) -> Vec<&Part> {
     let mut out = Vec::new();
     let mut stack = vec![msg];
     while let Some(p) = stack.pop() {
-        if p.disposition().as_deref() == Some("attachment") {
+        if p.disposition().as_deref() == Some("attachment") || p.is_inline_file() {
             out.push(p);
         } else {
             stack.extend(p.children.iter().rev());
@@ -758,6 +767,25 @@ Subject: fwd\r\n\r\nForwarded text\r\n--outer--\r\nepilogue\r\n";
         assert_eq!(atts[0].filename().as_deref(), Some("doc.pdf"));
         assert_eq!(atts[0].decoded(), b"%PDF-1.4");
         assert_eq!(atts[1].content_type().0, "message/rfc822");
+    }
+
+    #[test]
+    fn files_between_the_lines_are_attachments() {
+        let part = |headers: &str| format!("--b\r\n{headers}\r\n\r\nxx\r\n");
+        let raw = [
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n".to_string(),
+            part("Content-Type: text/plain"),
+            part("Content-Type: application/pdf; name=a.pdf\r\nContent-Disposition: inline; filename=a.pdf"),
+            part("Content-Type: text/csv; name=b.csv"),
+            // A logo in a signature, a text, and something without a name.
+            part("Content-Type: image/png; name=logo.png\r\nContent-ID: <logo@x>\r\nContent-Disposition: inline"),
+            part("Content-Type: text/plain; name=note.txt\r\nContent-Disposition: inline"),
+            part("Content-Type: text/calendar"),
+            part("Content-Type: image/jpeg\r\nContent-Disposition: inline; filename=c.jpg"),
+        ];
+        let m = parse(format!("{}--b--\r\n", raw.concat()).as_bytes());
+        assert_eq!(attachments(&m).iter().filter_map(|p| p.filename()).collect::<Vec<_>>(), ["a.pdf", "b.csv", "c.jpg"]);
+        assert_eq!(extract_text(&m), "xx\n\nxx");
     }
 
     #[test]

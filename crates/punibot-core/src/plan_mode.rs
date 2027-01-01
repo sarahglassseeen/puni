@@ -31,6 +31,10 @@ use crate::state::{AppState, WorkspaceScope};
 const MODE: &str = "plan_mode";
 /// The chat's own approval mode, over `tools.coding.approval`.
 const APPROVAL: &str = "approval_override";
+/// There while that mode is the `ask` of an accepted plan: what the user had
+/// chosen for the chat before it, null when nothing. Without it the mode is his
+/// own choice, and no plan takes it back.
+const BEFORE: &str = "approval_before_plan";
 /// The model was told about plan mode, so it has to hear when it ends.
 const TOLD: &str = "plan_told";
 /// The file of the latest plan: `{ path, seen, accepted }`.
@@ -96,8 +100,8 @@ pub fn is_on(state: &AppState, session_key: &str) -> bool {
     modes(state, session_key).planning
 }
 
-/// The approval mode of a chat: its own when a plan was started with "ask
-/// before each change", else the configured one.
+/// The approval mode of a chat: its own when the user chose one for it, or
+/// started a plan with "ask before each change", else the configured one.
 pub fn approval_mode(state: &AppState, session_key: &str, configured: &str) -> String {
     read(state, session_key).get(APPROVAL).and_then(Value::as_str).unwrap_or(configured).to_string()
 }
@@ -113,38 +117,64 @@ pub fn set(state: &AppState, session_key: &str, on: bool) {
     publish(state, session_key);
 }
 
-/// Ask before each change in this chat, whatever the settings say; or no longer.
+/// Takes back the asking an accepted plan had set: what the user had chosen
+/// before it counts again.
+fn give_back(m: &mut Map<String, Value>) {
+    match m.remove(BEFORE) {
+        Some(Value::String(own)) => _ = m.insert(APPROVAL.into(), json!(own)),
+        Some(_) => _ = m.remove(APPROVAL),
+        None => {}
+    }
+}
+
+/// Ask before each change in this chat, whatever the settings say; or no longer,
+/// whoever had wanted it.
 pub fn set_asking(state: &AppState, session_key: &str, on: bool) {
     change(state, session_key, |m| {
         if on {
+            m.remove(BEFORE);
             m.insert(APPROVAL.into(), json!("ask"));
-        } else {
+            return;
+        }
+        give_back(m);
+        if modes_in(m).asking {
             m.remove(APPROVAL);
         }
     });
     publish(state, session_key);
+}
+
+/// The conversation is over (`/new`), and the plan in it: the asking it had set
+/// goes along. What the user chose for the chat himself stays.
+pub fn end_asking(state: &AppState, session_key: &str) {
+    if read(state, session_key).contains_key(BEFORE) {
+        change(state, session_key, give_back);
+        publish(state, session_key);
+    }
 }
 
 /// Sets or clears a chat's own approval mode override (`"auto"`, `"smart"`,
-/// `"ask"`, or `None` to inherit the configured default).
+/// `"ask"`, or `None` to inherit the configured default). The user's own choice:
+/// it also counts over what a plan had set, and stays when that plan is done.
 pub fn set_approval_mode(state: &AppState, session_key: &str, mode: Option<&str>) {
     let norm = mode.map(|m| m.trim().to_ascii_lowercase());
-    change(state, session_key, |m| match norm.as_deref() {
-        Some(v @ ("auto" | "smart" | "ask")) => {
-            m.insert(APPROVAL.into(), json!(v));
-        }
-        _ => {
-            m.remove(APPROVAL);
+    change(state, session_key, |m| {
+        m.remove(BEFORE);
+        match norm.as_deref() {
+            Some(v @ ("auto" | "smart" | "ask")) => _ = m.insert(APPROVAL.into(), json!(v)),
+            _ => _ = m.remove(APPROVAL),
         }
     });
     publish(state, session_key);
 }
 
-/// Tells the front end (`plan_mode` event).
+/// Tells the front end (`plan_mode` event). `approval`: the chat's own approval
+/// mode, null when it goes by the settings.
 fn publish(state: &AppState, session_key: &str) {
     let chat = chat_id_of(session_key).to_string();
-    let now = modes(state, session_key);
-    let payload = json!({ "event": "plan_mode", "chat_id": chat, "on": now.planning, "asking": now.asking });
+    let m = read(state, session_key);
+    let now = modes_in(&m);
+    let payload = json!({ "event": "plan_mode", "chat_id": chat, "on": now.planning, "asking": now.asking, "approval": m.get(APPROVAL) });
     let _ = state.events.send(BusEvent { chat_id: Some(chat), payload });
 }
 
@@ -276,7 +306,7 @@ pub fn refuses(tool: &str, args: &Value, scope: &WorkspaceScope, presents: bool)
     let why = match tool {
         "read_file" | "list_dir" | "find_files" | "grep" | "search_content" | "rg" | "code_search" | "lsp" | "git" | "web_search" | "web_fetch" | "history_search" | "search_sessions" | "read_session" | "skill" | "tool_search"
         | "list_exec_sessions" | "todo_write" | "ask_user" | "present_plan" => None,
-        "exec" => command_changes(s("command").or_else(|| s("cmd")).unwrap_or("")),
+        "exec" => command_changes(crate::tools::shell::command_of(args).unwrap_or("")),
         "exec_session" => match s("action") {
             Some("start") => command_changes(s("command").unwrap_or("")),
             _ => (!only_waits(args)).then(|| "typing into a command or ending it can change something".to_string()),
@@ -497,9 +527,14 @@ async fn settle(state: &AppState, chat_id: &str, id: &str, decision: Decision, r
             p.insert("accepted".into(), json!(true));
         }
         if decision == Decision::StartAsking {
+            // (The plan before it may have set the mode that stands there.)
+            if !m.contains_key(BEFORE) {
+                let own = m.get(APPROVAL).cloned().unwrap_or(Value::Null);
+                m.insert(BEFORE.into(), own);
+            }
             m.insert(APPROVAL.into(), json!("ask"));
         } else {
-            m.remove(APPROVAL);
+            give_back(m);
         }
     });
     publish(state, &key);
@@ -760,6 +795,87 @@ mod tests {
         // Starting without asking ends what the plan before had set.
         decided(&state, &chat, "Khác", "x", Decision::Start, "").await;
         assert_eq!(approval_mode(&state, &key, "auto"), "auto");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// "Start" takes back what a plan had set, never what the user had chosen.
+    #[tokio::test]
+    async fn a_plan_leaves_the_mode_the_user_chose() {
+        let (state, chat, root) = state_with_chat();
+        let key = local_session_key(&chat);
+        let own = || read(&state, &key).get(APPROVAL).and_then(Value::as_str).map(str::to_string);
+        for mode in [Some("smart"), Some("ask"), Some("auto"), None] {
+            set_approval_mode(&state, &key, mode);
+            let chosen = mode.map(str::to_string);
+            settle(&state, &chat, "p", Decision::Start, "").await;
+            assert_eq!(own(), chosen, "started");
+            // Two plans one after the other: it is not the first one's asking
+            // that is kept for later.
+            for _ in 0..2 {
+                settle(&state, &chat, "p", Decision::StartAsking, "").await;
+                assert_eq!(approval_mode(&state, &key, "auto"), "ask");
+            }
+            settle(&state, &chat, "p", Decision::KeepPlanning, "").await;
+            assert_eq!(approval_mode(&state, &key, "auto"), "ask", "nothing was decided yet");
+            settle(&state, &chat, "p", Decision::Start, "").await;
+            assert_eq!(own(), chosen, "given back");
+            // The end of the conversation does the same, once.
+            settle(&state, &chat, "p", Decision::StartAsking, "").await;
+            end_asking(&state, &key);
+            assert_eq!(own(), chosen, "a new conversation");
+            end_asking(&state, &key);
+            assert_eq!(own(), chosen);
+            // The switch under the text field ends the asking, whoever wanted it.
+            settle(&state, &chat, "p", Decision::StartAsking, "").await;
+            set_asking(&state, &key, false);
+            assert_eq!(own(), chosen.filter(|m| m != "ask"), "switched off");
+        }
+        // Chosen while a plan is carried out: his own from then on.
+        for mode in [Some("ask"), Some("smart"), None] {
+            settle(&state, &chat, "p", Decision::StartAsking, "").await;
+            set_approval_mode(&state, &key, mode);
+            settle(&state, &chat, "p", Decision::Start, "").await;
+            end_asking(&state, &key);
+            assert_eq!(own().as_deref(), mode);
+        }
+        // Another start of the app, and a chat without a row, know it as well.
+        settle(&state, &chat, "p", Decision::StartAsking, "").await;
+        let again = AppState::new(crate::config::Config::default(), crate::db::DbStore::open(&root.join("s.sqlite3")).unwrap());
+        end_asking(&again, &key);
+        assert_eq!(own(), None);
+        let fresh = uuid::Uuid::new_v4().to_string();
+        let key = local_session_key(&fresh);
+        set_approval_mode(&state, &key, Some("smart"));
+        settle(&state, &fresh, "p", Decision::StartAsking, "").await;
+        settle(&state, &fresh, "p", Decision::Start, "").await;
+        assert_eq!(approval_mode(&state, &key, "auto"), "smart");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Front ends hear the mode itself, not only whether it is "ask".
+    #[tokio::test]
+    async fn the_event_says_which_mode_the_chat_has() {
+        let (state, chat, root) = state_with_chat();
+        let key = local_session_key(&chat);
+        let mut bus = state.subscribe();
+        let mut heard = || {
+            let mut last = Value::Null;
+            while let Ok(ev) = bus.try_recv() {
+                if ev.payload["event"] == "plan_mode" {
+                    last = ev.payload;
+                }
+            }
+            assert!(last.get("approval").is_some(), "{last}");
+            (last["asking"].clone(), last["approval"].clone())
+        };
+        set_approval_mode(&state, &key, Some("smart"));
+        assert_eq!(heard(), (json!(false), json!("smart")));
+        settle(&state, &chat, "p", Decision::StartAsking, "").await;
+        assert_eq!(heard(), (json!(true), json!("ask")));
+        settle(&state, &chat, "p", Decision::Start, "").await;
+        assert_eq!(heard(), (json!(false), json!("smart")));
+        set_approval_mode(&state, &key, None);
+        assert_eq!(heard(), (json!(false), Value::Null));
         let _ = std::fs::remove_dir_all(root);
     }
 

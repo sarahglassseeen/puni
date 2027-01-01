@@ -171,7 +171,8 @@ impl App {
                     let top=mid-if self.settings.clock_seconds {8.0}else{1.0};
                     c.text(cx, top, &hour, 13.5, W::Bold, theme::WHITE, H::Center);
                     c.text(cx, top + 14.0, &minute, 13.5, W::Bold, theme::WHITE, H::Center);
-                    if self.settings.clock_seconds {c.text(cx,top+28.0,text.rsplit(':').next().unwrap_or("--"),12.0,W::Bold,theme::GRAY,H::Center);}
+                    // (Without the AM / PM or SA / CH behind them.)
+                    if self.settings.clock_seconds {c.text(cx,top+28.0,text.rsplit(':').next().and_then(|rest|rest.split(' ').next()).unwrap_or("--"),12.0,W::Bold,theme::GRAY,H::Center);}
                 }
                 SideItem::Date(_) => if let Some(day)=resident_day {day.draw_side(c,cx,mid);},
                 SideItem::Weather => self.draw_side_weather(c,cx,mid),
@@ -233,6 +234,8 @@ mod tests {
     fn clock_splits_into_two_lines() {
         assert_eq!(side_clock("09:41"), ("09".into(), "41".into()));
         assert_eq!(side_clock("下午 9:05"), ("9".into(), "05".into()));
+        assert_eq!(side_clock("Sáng sớm 5:05"), ("5".into(), "05".into()));
+        assert_eq!(side_clock("9:05:30 CH"), ("9".into(), "05".into()));
         assert_eq!(side_clock("--:--"), ("--".into(), "--".into()));
     }
 }

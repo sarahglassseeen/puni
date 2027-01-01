@@ -98,7 +98,8 @@ fn worth(name: &str, v: &str) -> Worth {
     }
     if let Some((_, rest)) = v.split_once("://") {
         let known = |p: &str| is_common(p) || p.starts_with(['$', '{', '<']);
-        if LOGIN.captures(v).is_some_and(|c| !known(&c[1])) || !redact::secrets(v).is_empty() || v.split(['?', '&', '/']).any(looks_random) {
+        // (Eight characters at least, as everything that is looked for everywhere.)
+        if n >= 8 && (LOGIN.captures(v).is_some_and(|c| !known(&c[1])) || !redact::secrets(v).is_empty() || v.split(['?', '&', '/']).any(looks_random)) {
             return Worth::Everywhere;
         }
         let host = rest.split(['/', '?', '#']).next().unwrap_or("").rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("");
@@ -261,8 +262,10 @@ fn tells(text: &str, piece: &str) -> bool {
     !text.trim().contains(' ') || n >= 24 && (piece.contains(|c: char| c.is_ascii_digit()) || piece.len() * 2 >= text.len())
 }
 
+/// The first eight bytes. (Filled up with zeros where there are fewer: whatever a
+/// closed file holds, reading it must never end the program.)
 fn head(b: &[u8]) -> [u8; 8] {
-    b[..8].try_into().expect("eight bytes")
+    b.first_chunk().copied().unwrap_or_else(|| std::array::from_fn(|i| b.get(i).copied().unwrap_or(0)))
 }
 
 /// How many bytes two texts begin with together, whole characters.
@@ -460,7 +463,7 @@ impl Closed {
         let mut stamps: Vec<Stamp> = Vec::new();
         for (i, f) in folders.iter().enumerate() {
             if !folders[..i].iter().any(|g| path_is_within(g, f)) {
-                stamps.extend(self.files(f).iter().filter_map(|p| stamp(p)));
+                stamps.extend(self.told_in(f).iter().filter_map(|p| stamp(p)));
             }
         }
         stamps.sort();

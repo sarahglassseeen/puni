@@ -9,12 +9,20 @@
 //! with the guild intent in `intents`). QQ only delivers group messages that
 //! @mention the bot.
 //!
+//! QQ takes only a few replies to one message (four in a private chat). They
+//! are counted ([`Replies`]) and kept for the answer: what PUNI says on the way
+//! to it goes out only while enough of them are left, and an answer that needs
+//! more goes on as messages of our own, without `msg_id`. A long text that is
+//! left out goes in front of the answer: it can be the better part of it.
+//! What answers nobody (a job of the morning after) is a message of our own from
+//! the start: QQ takes no reply to a message that is older than an hour.
+//!
 //! Hidden settings (for tests): `tokenUrl`, `apiBase`, `gatewayUrl`,
 //! `portalBase`, `intents`.
 
 use crate::ws;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,8 +30,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use punibot_core::channels::text::split_message;
-use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, Login, LoginStep, Outbound, SendError, Stop, Target};
+use punibot_core::channels::text::{gap, open_fence, split_message, with_quote};
+use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, Login, LoginStep, OutKind, Outbound, SendError, Stop, Target};
+use punibot_core::say;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 use tokio::io::AsyncWriteExt;
@@ -41,6 +50,12 @@ const INTENTS: i64 = (1 << 25) | (1 << 12);
 const MAX_TEXT: usize = 4000;
 const QUOTE_MAX: usize = 4000;
 const SEEN_MAX: usize = 1000;
+/// From so many characters on, what the model writes beside a call can be its
+/// whole answer (as in `thrift`).
+const WHOLE_ANSWER: usize = 200;
+/// How long the replies to a message are remembered. (Longer than QQ takes any:
+/// a job of the next morning still knows that yesterday's message is too old.)
+const REPLIES_KEPT: Duration = Duration::from_secs(24 * 3600);
 const DEFAULT_ACK: &str = "⏳ Processing...";
 const FILE_TYPE_IMAGE: u8 = 1;
 const FILE_TYPE_FILE: u8 = 4;
@@ -236,6 +251,84 @@ impl Kind {
             None => Kind::C2c,
         }
     }
+
+    /// How many replies QQ takes to one message, for how long (its
+    /// documentation, December 2026), and how many of them stay reserved for
+    /// the answer. (A group run by the bot's developer himself has 50, but
+    /// nothing says which one that is. In guilds only the time counts.)
+    fn replies(self) -> (u32, Duration, u32) {
+        match self {
+            Kind::C2c => (4, Duration::from_secs(60 * 60), 2),
+            Kind::Group => (5, Duration::from_secs(60 * 60), 3),
+            Kind::Dm | Kind::Channel => (u32::MAX, Duration::from_secs(5 * 60), 0),
+        }
+    }
+}
+
+/// The replies PUNI has sent to one message of a user.
+struct Replies {
+    since: Instant,
+    used: u32,
+    /// QQ has said that it takes no more, whatever was counted here.
+    over: bool,
+}
+
+impl Replies {
+    fn left(&self, kind: Kind, now: Instant) -> u32 {
+        let (most, time, _) = kind.replies();
+        if self.over || now.saturating_duration_since(self.since) >= time {
+            return 0;
+        }
+        most.saturating_sub(self.used)
+    }
+}
+
+/// What a message is to the few replies QQ takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Use {
+    /// The answer: all that are left are for it.
+    Answer,
+    /// Said by the way: left out when it cannot be a reply.
+    Aside,
+    /// Of our own accord. It takes none the answer may need; but where QQ
+    /// refuses messages of our own, a reply is better than silence.
+    Own,
+}
+
+/// Why a call failed: the error for the manager, and QQ's own code (0: none).
+struct Refusal {
+    error: SendError,
+    code: i64,
+}
+
+impl From<SendError> for Refusal {
+    fn from(error: SendError) -> Self {
+        Self { error, code: 0 }
+    }
+}
+
+/// QQ takes no (more) replies to that message: too many, too late, or it does
+/// not know the message any more.
+fn reply_over(code: i64) -> bool {
+    matches!(code, 40034128 | 40034005 | 40034024 | 304103 | 304026 | 304027)
+}
+
+/// QQ has had a reply to that message under this `msg_seq`. It says nothing of
+/// how many more it takes.
+const NUMBER_USED: i64 = 40054005;
+
+/// QQ takes no message of our own here: the bot may not, the user has switched
+/// them off, or there were too many. Nothing of that changes within seconds.
+fn own_refused(code: i64) -> bool {
+    matches!(code, 40034100..=40034105 | 40054013 | 304022 | 304035 | 304045..=304050)
+}
+
+/// The same in words, for whoever waits for the message in vain.
+fn no_own(why: &SendError) -> SendError {
+    SendError::fatal(say!(
+        "QQ lets the bot write here only in reply to a new message: its own messages are switched off there or used up for today. {why}",
+        "QQ chỉ cho bot nhắn ở đây khi trả lời một tin mới: tin bot tự gửi đang bị tắt trong chat đó hoặc đã hết lượt hôm nay. {why}"
+    ))
 }
 
 pub struct QQ {
@@ -245,9 +338,15 @@ pub struct QQ {
     /// Passive replies to one message need distinct sequence numbers.
     seq: AtomicU64,
     seen: Mutex<VecDeque<String>>,
+    /// By the id of the message they answer.
+    replied: Mutex<HashMap<String, Replies>>,
+    /// By chat, and whether PUNI speaks of its own accord: the last long text of
+    /// the running turn that no reply was left for. The next answer brings it along.
+    kept: Mutex<HashMap<(String, bool), String>>,
     /// The bot's user id (from READY), to strip its mentions.
     me: Mutex<Option<String>>,
     raw: reqwest::Client,
+    chats: util::InOrder,
 }
 
 /// What survives a reconnect.
@@ -341,7 +440,10 @@ impl QQ {
             b = b.proxy(p);
         }
         let raw = b.build().unwrap_or_else(|_| ctx.http.clone());
-        Self { ctx, cfg, token: Default::default(), seq: AtomicU64::new(1), seen: Mutex::default(), me: Mutex::default(), raw }
+        // Each driver begins at another number, for QQ still knows those the
+        // last one has used. Seconds do: it takes replies for an hour only.
+        let seq = AtomicU64::new(chrono::Utc::now().timestamp().rem_euclid(60_000) as u64);
+        Self { ctx, cfg, token: Default::default(), seq, seen: Mutex::default(), replied: Mutex::default(), kept: Mutex::default(), me: Mutex::default(), raw, chats: Default::default() }
     }
 
     /// The app access token (cached until 60 s before it expires).
@@ -367,6 +469,10 @@ impl QQ {
     }
 
     async fn api(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, SendError> {
+        self.call(method, path, body).await.map_err(|r| r.error)
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, Refusal> {
         let token = self.token().await?;
         let mut req = self
             .ctx
@@ -376,19 +482,21 @@ impl QQ {
             .header("X-Union-Appid", &self.cfg.app_id)
             .timeout(Duration::from_secs(60));
         if let Some(b) = body {
-            req = req.json(&b);
+            // (A file travels in the body.)
+            let file = b["file_data"].as_str().map_or(0, str::len);
+            req = req.json(&b).timeout(util::time_for(file as u64));
         }
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(SendError::from)?;
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status == 401 {
             // The token expired early: get a new one and retry.
             *self.token.lock().await = None;
-            return Err(SendError::retry(format!("QQ HTTP 401 {}", api_error(&v))));
+            return Err(SendError::retry(format!("QQ HTTP 401 {}", api_error(&v))).into());
         }
         if !(200..300).contains(&status) {
-            return Err(SendError::from_status(status, format!("QQ HTTP {status} {}", api_error(&v))));
+            return Err(Refusal { error: SendError::from_status(status, format!("QQ HTTP {status} {}", api_error(&v))), code: error_code(&v) });
         }
         Ok(v)
     }
@@ -526,12 +634,13 @@ impl QQ {
             "AT_MESSAGE_CREATE" => Kind::Channel,
             _ => return,
         };
-        tokio::spawn(self.clone().on_message(kind, d));
-    }
-
-    async fn on_message(self: Arc<Self>, kind: Kind, d: Value) {
         let me = self.me.lock().unwrap().clone();
         let Some(r) = parse_event(kind, &d, me.as_deref()) else { return };
+        let (chat, words) = (r.chat_id.clone(), r.text.clone());
+        self.chats.run(&chat, &words, |place| self.clone().on_message(kind, r, place));
+    }
+
+    async fn on_message(self: Arc<Self>, kind: Kind, r: Received, place: util::Place) {
         {
             let mut seen = self.seen.lock().unwrap();
             if seen.contains(&r.id) {
@@ -558,6 +667,8 @@ impl QQ {
             }
             return;
         }
+        // From now on QQ's time for replies runs.
+        self.replies(&r.id, |_| ());
         let mut text = r.text;
         let mut media = Vec::new();
         let mut failed = Vec::new();
@@ -580,11 +691,14 @@ impl QQ {
             return;
         }
         if !self.cfg.ack.is_empty() {
-            if let Err(e) = self.post_text(&target, &self.cfg.ack, Some(&r.id)).await {
+            if let Err(e) = self.aside(&target, &self.cfg.ack, Some(&r.id)).await {
                 eprintln!("qq: acknowledgement failed: {e}");
             }
         }
         let msg = Inbound { sender_id: r.user, chat_id: r.chat_id, text, media, is_dm: dm, meta, authorized: Some(true), ..Default::default() };
+        if util::calls_off(&self.ctx, &*self, &msg, &place).await || !place.goes_on() {
+            return;
+        }
         self.ctx.receive(ch, msg).await;
     }
 
@@ -617,13 +731,16 @@ impl QQ {
             file.flush().await.map_err(|e| e.to_string())
         }
         .await;
-        match result.and(tokio::fs::rename(&part, &target).await.map_err(|e| e.to_string())) {
-            Ok(()) => Ok(target),
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&part).await;
-                Err(e)
-            }
+        // (Only a whole file gets its name: a cut-off one would pass for it.)
+        let result = match result {
+            Ok(()) => tokio::fs::rename(&part, &target).await.map_err(|e| e.to_string()),
+            failed => failed,
+        };
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(e);
         }
+        Ok(target)
     }
 
     /// Where messages to this target go.
@@ -637,7 +754,121 @@ impl QQ {
         }
     }
 
-    async fn post_text(&self, target: &Target, text: &str, msg_id: Option<&str>) -> Result<(), SendError> {
+    /// Looks at, or changes, what is known of the replies to this message. One
+    /// that is not known (PUNI has been started anew) counts as just come: QQ
+    /// says so when it is not.
+    fn replies<T>(&self, msg_id: &str, look: impl FnOnce(&mut Replies) -> T) -> T {
+        let now = Instant::now();
+        let mut all = self.replied.lock().unwrap();
+        all.retain(|_, r| now.saturating_duration_since(r.since) < REPLIES_KEPT);
+        let known = all.entry(msg_id.to_string()).or_insert(Replies { since: now, used: 0, over: false });
+        look(known)
+    }
+
+    /// Posts a reply, and once more under the next number when QQ has had one
+    /// under this number (of the driver that ran before this one).
+    async fn reply(&self, path: &str, mut body: Value) -> Result<Value, Refusal> {
+        let sent = self.call(Method::POST, path, Some(body.clone())).await;
+        if !matches!(&sent, Err(r) if r.code == NUMBER_USED) {
+            return sent;
+        }
+        if let Some(seq) = body.get_mut("msg_seq") {
+            *seq = json!(self.seq.fetch_add(1, Ordering::SeqCst) + 1);
+        }
+        self.call(Method::POST, path, Some(body)).await
+    }
+
+    /// Posts a message. One made as a reply (`msg_id`) goes out as such while
+    /// QQ takes one more, else as a message of our own. QQ takes few of those
+    /// in guilds, and none where the user does not want them, so they are not
+    /// spent on what is only said by the way (`Use::Aside`): `false` if that was
+    /// left out.
+    async fn post(&self, kind: Kind, target: &Target, body: Value, how: Use) -> Result<bool, SendError> {
+        let path = Self::messages_path(kind, target);
+        let Some(id) = body.get("msg_id").and_then(Value::as_str).map(str::to_string) else {
+            return match self.call(Method::POST, &path, Some(body)).await {
+                Ok(_) => Ok(true),
+                Err(r) if own_refused(r.code) => Err(no_own(&r.error)),
+                Err(r) => Err(r.error),
+            };
+        };
+        let kept = if how == Use::Own { kind.replies().2 } else { 0 };
+        // (Counted before it is sent: QQ may count what it fails to deliver. How
+        // old a message is that PUNI does not remember, nobody can say.)
+        let free = (how != Use::Own || self.remembers(&id))
+            && self.replies(&id, |r| {
+                let free = r.left(kind, Instant::now()) > kept;
+                r.used = r.used.saturating_add(u32::from(free));
+                free
+            });
+        if free {
+            match self.reply(&path, body.clone()).await {
+                Ok(_) => return Ok(true),
+                Err(r) if reply_over(r.code) => self.replies(&id, |r| r.over = true),
+                Err(r) if r.code == NUMBER_USED => {}
+                Err(r) => return Err(r.error),
+            }
+        }
+        if how == Use::Aside {
+            return Ok(false);
+        }
+        let mut own = body.clone();
+        if let Some(fields) = own.as_object_mut() {
+            fields.remove("msg_id");
+        }
+        if let Some(seq) = own.get_mut("msg_seq") {
+            *seq = json!(self.seq.fetch_add(1, Ordering::SeqCst) + 1);
+        }
+        let Err(refused) = self.call(Method::POST, &path, Some(own)).await else { return Ok(true) };
+        if !own_refused(refused.code) {
+            return Err(refused.error);
+        }
+        // Our count can be too strict: a group may have 50 replies, and QQ may
+        // not have counted what failed. Only its own word is the last one.
+        if !self.replies(&id, |r| r.over) {
+            match self.reply(&path, body).await {
+                Ok(_) => return Ok(true),
+                Err(r) if reply_over(r.code) => self.replies(&id, |r| r.over = true),
+                Err(r) => return Err(r.error),
+            }
+        }
+        // Never tried again, whatever the HTTP status: it would be refused once
+        // more, after all that has arrived of this answer had been sent anew.
+        Err(no_own(&refused.error))
+    }
+
+    /// Whether anything is known of the replies to this message.
+    fn remembers(&self, msg_id: &str) -> bool {
+        self.replied.lock().unwrap().contains_key(msg_id)
+    }
+
+    /// Says what the answer can do without (acknowledgement, progress, tool
+    /// lines), if that leaves the answer its share of the replies. Returns what
+    /// was left out.
+    async fn aside(&self, target: &Target, text: &str, msg_id: Option<&str>) -> Result<String, SendError> {
+        let Some(id) = msg_id else { return Ok(text.to_string()) };
+        let kind = Kind::of(target);
+        let (_, _, reserved) = kind.replies();
+        let parts = split_message(text, MAX_TEXT, false);
+        if self.replies(id, |r| r.left(kind, Instant::now())) < reserved + parts.len() as u32 {
+            return Ok(text.to_string());
+        }
+        for (i, part) in parts.iter().enumerate() {
+            match self.post_text(target, part, msg_id, Use::Aside).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(parts[i..].join("\n")),
+                // What is there already must not come again: only the rest is left out.
+                Err(e) if i > 0 => {
+                    eprintln!("qq: {e}");
+                    return Ok(parts[i..].join("\n"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(String::new())
+    }
+
+    async fn post_text(&self, target: &Target, text: &str, msg_id: Option<&str>, how: Use) -> Result<bool, SendError> {
         let kind = Kind::of(target);
         let body = match kind {
             Kind::C2c | Kind::Group => {
@@ -652,16 +883,16 @@ impl QQ {
                 b
             }
         };
-        self.api(Method::POST, &Self::messages_path(kind, target), Some(body)).await.map(|_| ())
+        self.post(kind, target, body, how).await
     }
 
     /// Upload a file (base64) and send it as a rich media message.
-    async fn send_media(&self, target: &Target, path: &Path, msg_id: Option<&str>) -> Result<(), SendError> {
+    async fn send_media(&self, target: &Target, path: &Path, msg_id: Option<&str>, how: Use) -> Result<(), SendError> {
         let kind = Kind::of(target);
         if !matches!(kind, Kind::C2c | Kind::Group) {
             return Err(SendError::fatal("attachments are only supported in C2C and group chats"));
         }
-        let data = std::fs::read(path).map_err(|e| SendError::fatal(format!("cannot read {}: {e}", path.display())))?;
+        let data = std::fs::read(path).map_err(|e| SendError::fatal(format!("cannot be read: {e}")))?;
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
         let body = upload_body(&name, &data);
         let files = Self::messages_path(kind, target).replace("/messages", "/files");
@@ -672,7 +903,7 @@ impl QQ {
         if let Some(id) = msg_id {
             msg["msg_id"] = json!(id);
         }
-        self.api(Method::POST, &Self::messages_path(kind, target), Some(msg)).await.map(|_| ())
+        self.post(kind, target, msg, how).await.map(|_| ())
     }
 }
 
@@ -703,26 +934,61 @@ impl Channel for QQ {
     }
 
     async fn send(&self, msg: &Outbound) -> Result<(), SendError> {
-        // Passive reply to the user's message; proactive sends have none.
-        let msg_id = msg.target.meta_str("msg_id").filter(|_| !msg.proactive);
-        for p in &msg.media {
-            if let Err(e) = self.send_media(&msg.target, p, msg_id).await {
-                if e.retryable {
-                    return Err(e);
-                }
-                eprintln!("qq: media send failed for {}: {e}", p.display());
-                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-                self.post_text(&msg.target, &format!("[Attachment send failed: {name}]"), msg_id).await?;
+        let msg_id = msg.target.meta_str("msg_id");
+        let how = if msg.proactive { Use::Own } else { Use::Answer };
+        let turn = (msg.target.chat_id.clone(), msg.proactive);
+        if matches!(msg.kind, OutKind::Progress | OutKind::ToolHint) {
+            let msg_id = msg_id.filter(|id| how != Use::Own || self.remembers(id));
+            let left_out = self.aside(&msg.target, msg.text.trim(), msg_id).await?;
+            // The model often writes its answer beside a last small call
+            // (`memory`, `cron`) and says only "Done." behind it.
+            if msg.kind == OutKind::Progress && left_out.chars().count() >= WHOLE_ANSWER {
+                self.kept.lock().unwrap().insert(turn, left_out);
             }
+            return Ok(());
         }
-        let mut text = msg.text.trim().to_string();
+        let answers = msg.kind == OutKind::Answer;
+        let kept = self.kept.lock().unwrap().get(&turn).filter(|_| answers).cloned();
+        let mut parts = util::Parts::new();
+        for p in &msg.media {
+            while parts.file(p, self.send_media(&msg.target, p, msg_id, how).await).await {}
+        }
+        let mut text = with_kept(kept.as_deref(), msg.text.trim());
         for row in &msg.buttons {
             text.push_str(&format!("\n{}", row.iter().map(|b| format!("[{b}]")).collect::<Vec<_>>().join(" ")));
         }
-        for part in split_message(text.trim(), MAX_TEXT, false) {
-            self.post_text(&msg.target, &part, msg_id).await?;
+        let text = text.trim();
+        if text.is_empty() {
+            return parts.end();
         }
-        Ok(())
+        let kind = Kind::of(&msg.target);
+        let left = msg_id.filter(|_| how != Use::Own).map_or(u32::MAX, |id| self.replies(id, |r| r.left(kind, Instant::now())));
+        // (Each try counts as a reply: QQ may have counted the one that failed.)
+        let mut sent = Ok(());
+        'pieces: for part in pieces(text, left, self.cfg.markdown) {
+            loop {
+                match parts.piece(&part, self.post_text(&msg.target, &part, msg_id, how).await.map(|_| ())).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        sent = Err(e);
+                        break 'pieces;
+                    }
+                }
+            }
+        }
+        if answers && (sent.is_ok() || parts.has_said()) {
+            // (Only now: an answer that failed is sent again, with that text.)
+            self.kept.lock().unwrap().remove(&turn);
+        }
+        sent.and_then(|_| parts.end())
+    }
+
+    /// What was kept for the answer of a turn that never gave one (stopped,
+    /// failed) is none of the next turn's. A message that comes while a turn
+    /// runs starts no turn, and changes nothing here.
+    async fn turn_started(&self, target: &Target) {
+        self.kept.lock().unwrap().retain(|(chat, _), _| *chat != target.chat_id);
     }
 }
 
@@ -734,6 +1000,53 @@ fn api_error(v: &Value) -> String {
     match v.get("code").or(v.get("err_code")).filter(|c| !c.is_null()) {
         Some(c) => format!("{msg} (code {c})"),
         None => msg.to_string(),
+    }
+}
+
+/// The code in an error of QQ (0: none).
+fn error_code(v: &Value) -> i64 {
+    ["err_code", "code"].iter().find_map(|k| id_string(v.get(*k)).parse::<i64>().ok().filter(|c| *c != 0)).unwrap_or(0)
+}
+
+/// The answer behind the text that no reply was left for, when that is the
+/// longer one: then it was hardly said by the way. Not twice, though, if the
+/// answer says it again.
+fn with_kept(kept: Option<&str>, answer: &str) -> String {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    match kept {
+        Some(kept) if kept.chars().count() > answer.chars().count() && !flat(answer).contains(&flat(kept)) => format!("{kept}\n\n{answer}"),
+        _ => answer.to_string(),
+    }
+}
+
+/// An answer as the messages it is sent in. When the cuts between paragraphs
+/// make more of them than there are replies left, it is cut at the ends of
+/// lines, or of words, into as few as can hold it. A line of code keeps its place.
+fn pieces(text: &str, left: u32, markdown: bool) -> Vec<String> {
+    let nice = split_message(text, MAX_TEXT, false);
+    // (In Markdown a code block has to be closed at a cut, which only those do.)
+    if nice.len() as u32 <= left.max(1) || (markdown && text.contains("```")) {
+        return nice;
+    }
+    let at = |s: &str, n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    let mut few = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let chars = rest.chars().count();
+        // This one has to hold at least what the others have no room for.
+        let others = chars.div_ceil(MAX_TEXT) - 1;
+        let (least, most) = (at(rest, chars - others * MAX_TEXT), at(rest, MAX_TEXT));
+        let room = &rest[least..most];
+        let cut = room.rfind('\n').or_else(|| room.rfind(' ')).map_or(most, |i| least + i);
+        // (Of nothing but blanks QQ takes no message.)
+        few.extend(Some(rest[..cut].trim_end()).filter(|piece| !piece.is_empty()).map(str::to_string));
+        let in_code = open_fence(&text[..text.len() - rest.len() + cut]).is_some();
+        rest = &rest[cut + gap(&rest[cut..], in_code)..];
+    }
+    if few.len() < nice.len() {
+        few
+    } else {
+        nice
     }
 }
 
@@ -853,7 +1166,7 @@ fn parse_event(kind: Kind, d: &Value, me: Option<&str>) -> Option<Received> {
     }
     let mut text = text.trim().to_string();
     if let Some(q) = quoted_content(d) {
-        text = if text.is_empty() { format!("[Reply to: {q}]") } else { format!("[Reply to: {q}]\n{text}") };
+        text = with_quote(&format!("[Reply to: {q}]"), &text);
     }
     let attachments = d
         .get("attachments")
@@ -904,6 +1217,11 @@ mod tests {
         assert_eq!(quoted_content(&d).as_deref(), Some("quoted"));
         let r = parse_event(Kind::C2c, &json!({ "id": "q", "author": { "user_openid": "U" }, "content": "and?", "message_scene": d["message_scene"], "msg_elements": d["msg_elements"] }), None).unwrap();
         assert_eq!(r.text, "[Reply to: quoted]\nand?");
+        // A command stays one, whatever it answers.
+        for (words, text) in [(" /stop ", "/stop"), ("/new", "/new"), ("/goal do it", "/goal do it\n[Reply to: quoted]"), ("", "[Reply to: quoted]")] {
+            let r = parse_event(Kind::Group, &json!({ "id": "q", "group_openid": "G", "author": { "member_openid": "M" }, "content": words, "message_scene": d["message_scene"], "msg_elements": d["msg_elements"] }), None).unwrap();
+            assert_eq!(r.text, text, "{words}");
+        }
         assert_eq!(quoted_content(&json!({ "message_scene": { "ext": ["ref_msg_idx=X"] }, "msg_elements": [] })), None);
         assert_eq!(quoted_content(&json!({ "message_scene": { "ext": ["ref_msg_idx=X"] }, "msg_elements": [{ "msg_idx": "X", "content": "  " }] })), None);
         assert_eq!(quoted_content(&json!({ "message_scene": "bad" })), None);
@@ -928,6 +1246,81 @@ mod tests {
     }
 
     #[test]
+    fn replies_run_out() {
+        let since = Instant::now();
+        let left = |kind, used, over, minutes: u64| Replies { since, used, over }.left(kind, since + Duration::from_secs(minutes * 60));
+        assert_eq!((left(Kind::C2c, 0, false, 0), left(Kind::C2c, 3, false, 59), left(Kind::C2c, 4, false, 1)), (4, 1, 0));
+        assert_eq!((left(Kind::Group, 0, false, 0), left(Kind::Group, 5, false, 0), left(Kind::Group, 9, false, 0)), (5, 0, 0));
+        // An hour in chats and groups, five minutes in guilds, where nothing is counted.
+        assert_eq!((left(Kind::C2c, 0, false, 60), left(Kind::Group, 0, false, 60)), (0, 0));
+        assert!(left(Kind::Dm, 500, false, 4) > 1000 && left(Kind::Channel, 500, false, 4) > 1000);
+        assert_eq!((left(Kind::Dm, 0, false, 5), left(Kind::Channel, 0, false, 5)), (0, 0));
+        // QQ's word counts for more than ours.
+        assert_eq!((left(Kind::C2c, 0, true, 0), left(Kind::Dm, 0, true, 0)), (0, 0));
+
+        assert_eq!(error_code(&json!({ "err_code": 40034128, "message": "x", "trace_id": "t" })), 40034128);
+        assert_eq!(error_code(&json!({ "code": 304027, "message": "x" })), 304027);
+        assert_eq!((error_code(&json!({ "err_code": 0, "code": "40034005" })), error_code(&Value::Null)), (40034005, 0));
+        assert!(reply_over(40034128) && reply_over(40034005) && !reply_over(NUMBER_USED) && !reply_over(40034100) && !reply_over(40034006) && !reply_over(0));
+        assert!(own_refused(40034100) && own_refused(40034105) && !own_refused(40034128) && !own_refused(50055002) && !own_refused(0));
+    }
+
+    #[test]
+    fn a_text_that_was_left_out_goes_in_front_of_a_shorter_answer() {
+        for (kept, answer, sent) in [
+            (None, "Done.", "Done."),
+            (Some("It rains in Hanoi."), "Done.", "It rains in Hanoi.\n\nDone."),
+            // As long or longer: the answer stands for itself.
+            (Some("It rains."), "It is dry.", "It is dry."),
+            (Some("It rains."), "It snows.", "It snows."),
+            // It says the same again, only without the blank line.
+            (Some("It rains:\n\n\n- all day"), "It rains:\n- all day", "It rains:\n- all day"),
+        ] {
+            assert_eq!(with_kept(kept, answer), sent, "{kept:?} / {answer}");
+        }
+    }
+
+    #[test]
+    fn answers_are_cut_into_few_pieces() {
+        let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        let same = |parts: &[String], text: &str| {
+            assert!(parts.iter().all(|p| !p.is_empty() && p.chars().count() <= MAX_TEXT), "{:?}", parts.iter().map(|p| p.chars().count()).collect::<Vec<_>>());
+            assert_eq!(words(&parts.join("\n")), words(text));
+        };
+        // A short beginning, then a long list: nice cuts make three of it.
+        let list: String = (0..180).map(|i| format!("- mục số {i} của danh sách\n")).collect();
+        let text = format!("{}\n\n{}", "mở đầu ".repeat(280).trim(), list.trim());
+        let nice = pieces(&text, 9, false);
+        assert_eq!((nice.len(), text.chars().count().div_ceil(MAX_TEXT)), (3, 2));
+        assert_eq!(nice, split_message(&text, MAX_TEXT, false));
+        let few = pieces(&text, 2, false);
+        assert_eq!(few.len(), 2);
+        same(&few, &text);
+        assert!(few[1].starts_with("- mục số"), "cut at the end of a line: {:.40}", few[1]);
+        // With none left it is still as few as possible, of messages of our own.
+        assert_eq!(pieces(&text, 0, false), few);
+        // Nothing to cut at, and just as much as fits.
+        let solid = "字".repeat(MAX_TEXT * 2);
+        assert_eq!(pieces(&solid, 2, false).iter().map(|p| p.chars().count()).collect::<Vec<_>>(), [MAX_TEXT, MAX_TEXT]);
+        // Lines of code keep their blanks at a cut, and an empty line stays one.
+        let line = |i: usize| format!("    if x == {i}:\n        y = {i}\n{}", if i % 9 == 0 { "\n" } else { "" });
+        let program: String = (0..180).map(line).collect();
+        for before in 290..310 {
+            let text = format!("{}\n\n```python\ndef f(x):\n{}\n```", "mở đầu ".repeat(before).trim(), program.trim_end());
+            let few = pieces(&text, 2, false);
+            assert_eq!((few.len(), split_message(&text, MAX_TEXT, false).len()), (2, 3));
+            same(&few, &text);
+            let (lines, sent): (Vec<&str>, Vec<&str>) = (text.lines().collect(), few.iter().flat_map(|p| p.lines()).collect());
+            // (An empty line at the end of a message is not to be seen there.)
+            assert!(sent.iter().all(|l| lines.contains(l)) && lines.len() - sent.len() < few.len(), "{:?}", few.iter().map(|p| p.lines().next()).collect::<Vec<_>>());
+        }
+        // Code in Markdown keeps its closed blocks.
+        let code = format!("{}\n\n```\n{}\n```", "mở đầu ".repeat(280).trim(), list.trim());
+        assert_eq!(pieces(&code, 2, true), split_message(&code, MAX_TEXT, false));
+        assert_eq!((pieces("hi", 0, false), pieces("hi", 4, true)), (vec!["hi".to_string()], vec!["hi".to_string()]));
+    }
+
+    #[test]
     fn names() {
         assert!(download_name("https://x/a/b.jpg?x", "", "").ends_with(".jpg"));
         assert_eq!(download_name("https://x/dl", "../../etc/passwd", ""), "passwd.bin");
@@ -935,6 +1328,43 @@ mod tests {
         assert_eq!(download_name("https://x/dl", "文件（1）.jpg", ""), "文件（1）.jpg");
         assert!(download_name("https://x/dl", "", "application/pdf").starts_with("qq_file_"));
         assert!(is_image_name("x.svg") && !is_image_name("x.pdf"));
+    }
+
+    /// Whatever breaks off leaves nothing behind that looks like the file.
+    #[tokio::test]
+    async fn only_a_whole_download_is_kept() {
+        use punibot_core::{config::Config, db::DbStore, state::AppState};
+        use tokio::io::AsyncReadExt;
+        // Stands in for QQ's file server (as a proxy, so nothing goes online).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for sent in [1000, 3000] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/zip\r\ncontent-length: 3000\r\nconnection: close\r\n\r\n").await;
+                let _ = sock.write_all(&vec![7u8; sent]).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let root = std::env::temp_dir().join(format!("punibot-qq-download-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = root.join("media");
+        let cfg = Config::default();
+        let state = AppState::new(cfg.clone(), DbStore::open(&root.join("s.sqlite3")).unwrap());
+        let section = json!({ "appId": "1", "secret": "s", "mediaDir": folder.to_string_lossy() });
+        let ctx = ChannelContext::new(state, "qq", section.as_object().unwrap().clone(), &cfg);
+        let settings = Settings::from_ctx(&ctx).unwrap();
+        let mut qq = QQ::new(ctx, settings);
+        qq.raw = reqwest::Client::builder().proxy(reqwest::Proxy::http(&proxy).unwrap()).build().unwrap();
+        let kept = || std::fs::read_dir(&folder).unwrap().flatten().map(|f| f.path()).collect::<Vec<_>>();
+
+        assert!(qq.download("http://93.184.216.34/report.zip", "report.zip").await.is_err());
+        assert_eq!(kept(), Vec::<PathBuf>::new());
+        let whole = qq.download("http://93.184.216.34/report.zip", "report.zip").await.unwrap();
+        assert!(whole.to_string_lossy().ends_with("_report.zip") && std::fs::metadata(&whole).unwrap().len() == 3000);
+        assert_eq!(kept(), [whole]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

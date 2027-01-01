@@ -474,12 +474,19 @@ impl Settings {
         let (pm, hour) = time.hour12();
         let mut digits=if self.clock_12h {format!("{}:{:02}",hour,time.minute())}else{time.format("%H:%M").to_string()};
         if self.clock_seconds {digits.push_str(&format!(":{:02}",time.second()));}
-        if self.language == Language::English && self.clock_period == 1 {
-            let period = if pm { "PM" } else { "AM" };
+        if self.language != Language::Chinese && self.clock_period == 1 {
+            let period = match (self.language == Language::Vietnamese, pm) {
+                (true, false) => "SA", (true, true) => "CH",
+                (false, false) => "AM", (false, true) => "PM",
+            };
             return format!("{digits} {period}");
         }
         let period=match self.clock_period {
             1=>if pm {"下午"}else{"上午"},
+            2 if self.language == Language::Vietnamese => match time.hour() {
+                0..=5 => "Sáng sớm", 6..=10 => "Sáng", 11..=12 => "Trưa",
+                13..=17 => "Chiều", 18..=21 => "Tối", _ => "Đêm",
+            },
             2 if self.language == Language::English => match time.hour() {
                 0..=5 => "Early morning", 6..=10 => "Morning", 11..=12 => "Noon",
                 13..=16 => "Afternoon", 17..=18 => "Evening", _ => "Night",

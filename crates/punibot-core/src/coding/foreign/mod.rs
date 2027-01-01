@@ -13,7 +13,9 @@
 //! `imported_from`) and `<data>/imports.json` remembers which chat a
 //! conversation became, so importing it again, opening the chat, or the
 //! background pass for `tools.coding.syncSources` ([`spawn_sync_loop`]) bring
-//! that chat up to date ([`sync_chat`]) instead of making a second one.
+//! that chat up to date ([`sync_chat`]) instead of making a second one. It also
+//! knows the sessions PUNI itself has had these CLIs work in ([`remember_own`]),
+//! which are not listed.
 
 pub mod aizen;
 pub mod antigravity;
@@ -252,47 +254,112 @@ fn stamp(p: &Path) -> (i64, u64) {
     (modified_ms(p), fs::metadata(p).map(|m| m.len()).unwrap_or(0))
 }
 
-/// Strips harness envelopes (`<system-reminder>`, `<command-name>` …) from a prompt.
-pub fn strip_envelopes(text: &str) -> String {
-    const TAGS: &[&str] = &[
-        "local-command-caveat",
-        "local-command-stdout",
-        "local-command-stderr",
-        "command-name",
-        "command-message",
-        "command-args",
-        "environment_context",
-        "system-reminder",
-        "user-prompt-submit-hook",
-        "user_instructions",
-        "instructions",
-        "task-notification",
-        "bash-input",
-        "bash-stdout",
-        "bash-stderr",
-        "ide_opened_file",
-        "ide_selection",
-        "ide_diagnostics",
-        "user-memory-input",
-        "turn_aborted",
-    ];
+/// What the harnesses put around or beside a prompt.
+const ENVELOPES: &[&str] = &[
+    "local-command-caveat",
+    "local-command-stdout",
+    "local-command-stderr",
+    "command-name",
+    "command-message",
+    "command-args",
+    "environment_context",
+    "system-reminder",
+    "user-prompt-submit-hook",
+    "task-notification",
+    "bash-input",
+    "bash-stdout",
+    "bash-stderr",
+    "ide_opened_file",
+    "ide_selection",
+    "ide_diagnostics",
+    "user-memory-input",
+    "turn_aborted",
+];
+
+/// `text` without the blocks a harness wrote: closed, and where it puts them, at the
+/// beginning of a line or behind everything else. A tag within a sentence was typed
+/// ("Why does <system-reminder> show up?"), and so was one that is never closed.
+/// `tag`: the name of the block that opens with this `<…`.
+fn without_blocks(text: &str, tag: impl Fn(&str) -> Option<String>) -> String {
     let mut s = text.to_string();
-    for tag in TAGS {
-        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
-        while let Some(start) = s.find(&open) {
-            match s[start..].find(&close) {
-                Some(end) => s.replace_range(start..start + end + close.len(), ""),
-                None => s.truncate(start),
+    let mut from = 0;
+    while let Some(i) = s[from..].find('<').map(|i| i + from) {
+        let begins = s[..i].rsplit('\n').next().is_none_or(|l| l.trim().is_empty());
+        let end = tag(&s[i..]).and_then(|t| {
+            let close = format!("</{t}>");
+            let end = i + s[i..].find(&close)? + close.len();
+            // (One that was only spoken of does not begin the block behind it.)
+            (begins || s[end..].trim().is_empty() && !s[i + 1..end].contains(&format!("<{t}"))).then_some(end)
+        });
+        match end {
+            Some(end) => {
+                s.replace_range(i..end, "");
+                // (One in front of it may stand behind everything else now.)
+                from = 0;
             }
+            None => from = i + 1,
         }
     }
-    s.trim().to_string()
+    s
+}
+
+/// The first of `tags` that opens with this `<…`; `attributes`: also `<tag name=…>`.
+fn opens(at: &str, tags: &[&str], attributes: bool) -> Option<String> {
+    let is = |t: &str| at[1..].strip_prefix(t).and_then(|r| r.chars().next()).is_some_and(|c| c == '>' || attributes && c.is_whitespace());
+    tags.iter().find(|t| is(t)).map(|t| t.to_string())
+}
+
+/// Strips harness envelopes (`<system-reminder>`, `<command-name>` …) from a prompt.
+pub fn strip_envelopes(text: &str) -> String {
+    let s = without_blocks(text, |at| opens(at, ENVELOPES, false));
+    // The project's instructions in front of a prompt. (Prompts are written in tags
+    // like `<instructions>` as well, and no harness is known that writes that one.)
+    let behind = s.trim_start().strip_prefix("<user_instructions>").and_then(|r| r.split_once("</user_instructions>")).map(|(_, rest)| rest.trim());
+    behind.filter(|rest| !rest.is_empty()).unwrap_or(s.trim()).to_string()
+}
+
+/// Up to version 0.7.2 such tags were cut out wherever they stood, one left open with
+/// all that followed, and a prompt of which nothing was left was not read at all: in
+/// Codex the answers around it became one. So how many messages it had read is no
+/// measure where such a prompt stands. `read`: that number (`n`), if `raw` still begins
+/// with them (of the last one only the role is compared).
+///
+/// Where in `raw` what it had read ends: behind all that was said before the file was
+/// written last (`until`), or without times (Grok, Aizen) behind the last message that
+/// it had `stored` in the chat. `None`: nobody can tell.
+fn read_by_072(raw: &[Msg], n: usize, read: Option<usize>, until: i64, stored: &[StoredMessage]) -> Option<usize> {
+    let timed = until > 0 && raw.iter().any(|m| m.at > 0);
+    let known = if timed {
+        Some(raw.iter().rposition(|m| m.at <= until).map_or(0, |i| i + 1))
+    } else {
+        // People and tools say the same again ("Done.", "(no output)"). Of the `n` messages it
+        // had read the `k`th from the end stands where it stood, or a little behind that when
+        // some were lost: the first one there is it. (In front of that only when the
+        // conversation was cut.)
+        stored.iter().rev().enumerate().find_map(|(k, c)| {
+            let same = |i: &usize| !c.content.is_empty() && raw[*i].role == c.role && raw[*i].content == c.content;
+            let at = n.saturating_sub(k + 1).min(raw.len());
+            (at..raw.len()).find(same).or_else(|| (0..at).rfind(same)).map(|i| i + 1)
+        })
+    };
+    let in_tags = |m: &Msg| m.role == "user" && m.content.starts_with('<');
+    // (Without times nothing was joined: one lost earlier shows in `read`, and a prompt in
+    // tags behind these is new.)
+    let until_here = if timed { known } else { read };
+    match read {
+        Some(n) if !raw.iter().take(until_here.unwrap_or(0)).skip(n.saturating_sub(1)).any(in_tags) => read,
+        _ => known.max(read),
+    }
 }
 
 /// The first line a person typed, for a title: not harness text, not a
 /// leftover tag, not a compaction summary.
 /// A slash command typed in the other CLI, as it was typed: "/name args".
 fn command_line(text: &str) -> Option<String> {
+    // (In a sentence they are only spoken of.)
+    if !text.lines().any(|l| l.trim_start().starts_with("<command-")) {
+        return None;
+    }
     let tag = |name: &str| text.split_once(&format!("<{name}>")).and_then(|(_, r)| r.split_once(&format!("</{name}>"))).map(|(v, _)| v.trim().to_string());
     // Both tags: a lone `<command-name>` is not a command the person ran.
     let (cmd, args) = (tag("command-name").filter(|c| !c.is_empty())?, tag("command-args")?);
@@ -622,6 +689,98 @@ pub fn parse_claude(lines: &[Value]) -> Vec<Msg> {
     out
 }
 
+/// Which records of a Claude Code transcript were taken back. Who winds a
+/// conversation back and asks something else leaves the old prompts and answers in
+/// the file: the new ones follow the same record as they do (`parentUuid`), and the
+/// branch with the newest message is the conversation. Only what plainly left that
+/// branch counts. The parts of one answer and the results of its calls follow a
+/// record side by side; what a compaction summed up was said, although the branch
+/// may go on without it; and of a record with an unknown parent nobody knows.
+fn taken_back(lines: &[Value]) -> HashSet<usize> {
+    /// In front of the first prompt: a conversation can be wound back to there, too.
+    const BEGINNING: usize = usize::MAX;
+    fn word<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+        v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+    fn answer(v: &Value) -> Option<&str> {
+        v.pointer("/message/id").and_then(Value::as_str)
+    }
+    /// The calls a record makes, or has the results of.
+    fn calls<'a>(v: &'a Value, kind: &str, id: &str) -> Vec<&'a str> {
+        let parts = v.pointer("/message/content").and_then(Value::as_array);
+        parts.into_iter().flatten().filter(|p| word(p, "type") == Some(kind)).filter_map(|p| word(p, id)).collect()
+    }
+    let says = |v: &Value, key: &str| v.get(key).and_then(Value::as_bool) == Some(true);
+    let message = |v: &Value| matches!(word(v, "type"), Some("user" | "assistant")) && word(v, "uuid").is_some() && !["isSidechain", "isMeta", "isCompactSummary"].iter().any(|k| says(v, k));
+    // (Of several with the same id the first counts, as in `parse_claude`.)
+    let by_id: HashMap<&str, usize> = lines.iter().enumerate().rev().filter_map(|(i, v)| Some((word(v, "uuid")?, i))).collect();
+    let up = |i: usize| -> Option<usize> {
+        let v = lines.get(i)?;
+        match word(v, "parentUuid").or_else(|| word(v, "logicalParentUuid")) {
+            Some(id) => by_id.get(id).copied(),
+            // (A compaction that does not say what it follows begins nothing.)
+            None => (v.get("parentUuid").is_some_and(Value::is_null) && !says(v, "isCompactSummary") && word(v, "subtype") != Some("compact_boundary")).then_some(BEGINNING),
+        }
+    };
+
+    let mut branch: HashSet<usize> = HashSet::new();
+    // The records a compaction goes on from, and where in the file it stands.
+    let mut summed: HashMap<usize, usize> = HashMap::new();
+    let mut at = lines.iter().rev().filter(|v| message(v)).find_map(|v| by_id.get(word(v, "uuid")?).copied());
+    while let Some(i) = at.filter(|i| branch.insert(*i)) {
+        at = up(i);
+        if let Some(n) = at.filter(|n| *n != BEGINNING && word(&lines[i], "parentUuid").is_none()) {
+            summed.insert(n, i);
+        }
+    }
+
+    // Where the records that lead to one leave the branch; `None`: they were never on it.
+    let mut known: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut left_at = |i: usize| -> Option<usize> {
+        let (mut path, mut at) = (Vec::new(), Some(i));
+        let found = loop {
+            let Some(n) = at else { break None };
+            if branch.contains(&n) {
+                break Some(n);
+            }
+            if let Some(k) = known.get(&n).copied() {
+                break k;
+            }
+            // (Those that follow each other in a circle lead nowhere.)
+            known.insert(n, None);
+            path.push(n);
+            at = up(n);
+        };
+        known.extend(path.into_iter().map(|n| (n, found)));
+        found
+    };
+    let answers: HashSet<&str> = branch.iter().filter_map(|i| answer(lines.get(*i)?)).collect();
+    let mut made: HashSet<&str> = HashSet::new();
+    let mut gone = HashSet::new();
+    for (i, v) in lines.iter().enumerate() {
+        let stays = !message(v)
+            || branch.contains(&i)
+            || left_at(i).is_none_or(|n| summed.get(&n).is_some_and(|compacted| i < *compacted))
+            || answer(v).is_some_and(|id| answers.contains(id))
+            || calls(v, "tool_result", "tool_use_id").iter().any(|id| made.contains(id));
+        if stays {
+            made.extend(calls(v, "tool_use", "id"));
+        } else {
+            gone.insert(i);
+        }
+    }
+    gone
+}
+
+/// A Claude Code transcript as the conversation it is now.
+fn claude_messages(path: &Path) -> Vec<Msg> {
+    let mut lines = read_lines(path, None);
+    let gone = taken_back(&lines);
+    let mut at = 0..;
+    lines.retain(|_| at.next().is_some_and(|i| !gone.contains(&i)));
+    parse_claude(&lines)
+}
+
 /// Makes an imported history valid for providers: duplicate call ids are
 /// renamed, results without a call before them are dropped, and calls left
 /// without a result get a placeholder right after their own results.
@@ -869,6 +1028,7 @@ fn candidates(base: &Path, source: Option<&str>) -> Vec<Candidate> {
     if want("antigravity") {
         out.extend(antigravity::list(base));
     }
+    leave_out_own(&mut out, &index_read());
     out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| b.path.cmp(&a.path)));
     out
 }
@@ -1010,7 +1170,7 @@ pub fn counts() -> Vec<(&'static str, usize)> {
 /// conversation).
 fn raw_messages(source: &str, path: &Path, id: &str) -> Vec<Msg> {
     match source {
-        "claude" => parse_claude(&read_lines(path, None)),
+        "claude" => claude_messages(path),
         "codex" => codex::messages(path),
         "minimax" => pi::parse_minimax(&read_lines(path, None)),
         "pi" => pi::parse_pi(&read_lines(path, None)),
@@ -1107,6 +1267,40 @@ pub fn imported_chat(s: &ForeignSession) -> Option<String> {
     index_read().get("chats").and_then(|c| c.get(s.key())).and_then(Value::as_str).map(str::to_string)
 }
 
+/// The sessions `coding_agent` had a CLI work in: copies of what the user sees in the
+/// chat that ordered the work, not conversations of his. (Codex says so in its files
+/// itself, see [`codex`].)
+fn own_sessions(index: &serde_json::Map<String, Value>) -> HashSet<&str> {
+    index.get("own").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+/// PUNI has this CLI work in `session`, by the name the CLI has for it.
+pub(crate) fn remember_own(agent: &str, session: &str) {
+    let Some(source) = source_id(agent).filter(|s| *s != "codex" && !session.is_empty()) else { return };
+    let key = format!("{source}:{session}");
+    // (One that goes on is known already.)
+    if own_sessions(&index_read()).contains(key.as_str()) {
+        return;
+    }
+    index_update(|m| {
+        if let Some(own) = m.entry("own").or_insert_with(|| json!([])).as_array_mut() {
+            own.push(json!(key));
+        }
+    });
+}
+
+fn leave_out_own(found: &mut Vec<Candidate>, index: &serde_json::Map<String, Value>) {
+    let own = own_sessions(index);
+    if own.is_empty() {
+        return;
+    }
+    found.retain(|c| {
+        // (A file of its own is named after the session.)
+        let name = if c.id.is_empty() { c.path.file_stem().unwrap_or_default().to_string_lossy() } else { c.id.as_str().into() };
+        !own.contains(format!("{}:{name}", c.source).as_str())
+    });
+}
+
 fn remember_import(key: &str, chat_id: &str) {
     index_update(|m| {
         let chats = m.entry("chats").or_insert_with(|| json!({}));
@@ -1178,6 +1372,54 @@ fn raw_fingerprint(raw: &[Msg]) -> String {
     fp.done()
 }
 
+/// When the last of a transcript's messages was said (0 or less: it has no times).
+fn newest(raw: &[Msg]) -> i64 {
+    raw.iter().map(|m| m.at).max().unwrap_or(0)
+}
+
+/// The turns of a transcript: where each begins, and its mark. The first half of a mark
+/// ([`question`]) stands for what was asked, the second for all that was said.
+fn turns(raw: &[Msg]) -> Vec<(usize, String)> {
+    let begins: Vec<usize> = (0..raw.len()).filter(|i| raw[*i].role == "user").collect();
+    let mark = |part: &[Msg]| chat_fingerprint(part.iter().map(|m| (m.role.as_str(), m.content.as_str())))[..8].to_string();
+    begins.iter().enumerate().map(|(k, &i)| (i, mark(&raw[i..=i]) + &mark(&raw[i..begins.get(k + 1).copied().unwrap_or(raw.len())]))).collect()
+}
+
+fn question(mark: &str) -> &str {
+    mark.get(..8).unwrap_or(mark)
+}
+
+/// Where what is new begins in a transcript that does not begin any more with what was
+/// read of it (`had`: the marks of its turns then), always with a question: it was wound
+/// back and went on from there, or its beginning was summed up. `now`: its turns.
+/// `until`: nothing read then was said later; without it the last turn both have tells.
+/// `None`: they have none.
+fn behind_the_known(raw: &[Msg], now: &[(usize, String)], had: &[&str], until: Option<i64>) -> Option<usize> {
+    let mut at = match until {
+        Some(until) => {
+            let l = raw.iter().rposition(|m| m.at <= until).map_or(0, |i| i + 1);
+            // The rest of the answer that was read last.
+            if l > 0 && raw[l - 1].at == until && raw.get(l).is_some_and(|m| m.role != "user") {
+                return Some(l);
+            }
+            now.partition_point(|(i, _)| *i < l)
+        }
+        // By the questions: of an old answer a tool's result may be cleared later.
+        None => match now.iter().zip(had).take_while(|((_, n), h)| question(n) == question(h)).count() {
+            0 => 1 + now.iter().rposition(|(_, n)| had.contains(&n.as_str()))?,
+            same => same,
+        },
+    };
+    while now.get(at).is_some_and(|(_, n)| had.contains(&n.as_str())) {
+        at += 1;
+    }
+    Some(now.get(at).map_or(raw.len(), |(i, _)| *i))
+}
+
+/// How long a question that is being answered over there waits for the end of its answer.
+/// (Stopped there, it never has one.)
+const ANSWERED_WITHIN: i64 = 600_000;
+
 /// What [`import`] did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Imported {
@@ -1217,7 +1459,7 @@ pub async fn import(state: &AppState, s: &ForeignSession) -> Result<Imported, St
     let title = format!("{}: {}", s.source_label(), if s.title.is_empty() { "imported chat" } else { &s.title });
     let from = json!({
         "source": s.source, "path": s.path.to_string_lossy(), "id": s.id, "db_id": db_id(s),
-        "raw": raw.len(), "raw_fp": raw_fingerprint(&raw),
+        "raw": raw.len(), "raw_fp": raw_fingerprint(&raw), "raw_at": newest(&raw), "turns": turns(&raw).into_iter().map(|(_, mark)| mark).collect::<Vec<_>>(),
         "stored": msgs.len(), "fp": chat_fingerprint(msgs.iter().map(|m| (m.role.as_str(), m.content.as_str()))),
         "mtime": mtime, "size": size,
     });
@@ -1246,9 +1488,10 @@ fn preview_of(msgs: &[Msg]) -> String {
 /// returns how many messages it gained. A chat nobody wrote in here since is
 /// rebuilt from its source (the other CLI may have rewound or compacted it);
 /// one that went on here gets what came after what was read last, at its
-/// end, and keeps doing so (it is never rebuilt over again). A chat whose
-/// turn is running is left for later; a source that is gone or reads empty
-/// leaves the chat as it is.
+/// end, and keeps doing so (it is never rebuilt over again), also when the
+/// conversation was wound back there meanwhile: whole turns, and a line in the
+/// chat says so. A chat whose turn is running is left for later; a source that is
+/// gone or reads empty leaves the chat as it is.
 pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
     let _one = one_at_a_time(format!("chat:{key}")).await;
     let from = state.db.lock().unwrap().get_metadata(key).get("imported_from").cloned().ok_or_else(|| "This chat was not imported from another CLI.".to_string())?;
@@ -1287,14 +1530,27 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
         }
     }
     let num = |k: &str| from.get(k).and_then(Value::as_i64).unwrap_or(-1);
+    // Nothing read so far was said after this. Up to version 0.7.2 only the time the
+    // file was written last was kept: about the same, but what was written while it
+    // was being read is newer.
+    let read_until = from.get("raw_at").and_then(Value::as_i64);
+    let until = read_until.unwrap_or_else(|| num("mtime"));
     // (0, 0) is a stamp that could not be read: the conversation is read to tell.
-    if (mtime, size) != (0, 0) && num("mtime") == mtime && num("size") == size as i64 {
+    let unchanged = (mtime, size) != (0, 0) && num("mtime") == mtime && num("size") == size as i64;
+    // (0.7.2 left out some prompts: what it has imported is read once more. And so is
+    // one with a question that waited long enough for its answer.)
+    let quiet = chrono::Utc::now().timestamp_millis() - mtime >= ANSWERED_WITHIN;
+    let waits = from.get("waits").and_then(Value::as_bool) == Some(true);
+    if unchanged && read_until.is_some() && !(waits && quiet) {
         return Ok(0);
     }
     let chat_id = crate::events::chat_id_from_key(key).to_string();
     if crate::sessions::is_running(state, &chat_id).await {
         return Ok(0);
     }
+    // Whether a message has the time it was said at for good. (In Qoder's database a
+    // whole answer is one row, with the time it was written last: it grows.)
+    let keeps_times = source != "qoder" || db_id.is_empty();
     let p = path.clone();
     let raw = tokio::task::spawn_blocking(move || raw_messages(source, &p, &db_id)).await.unwrap_or_default();
     // Nothing read (a database locked or being rewritten): tried again later.
@@ -1304,7 +1560,6 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
         return Ok(0);
     }
     let mut msgs = repair(raw.clone());
-    let raw_fp = raw_fingerprint(&raw);
     let count = |k: &str| from.get(k).and_then(Value::as_u64).map(|n| n as usize);
     let (added, changed) = {
         let db = state.db.lock().unwrap();
@@ -1332,7 +1587,12 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
         // The messages and what the chat knows of its source change together
         // (a rebuild that fails half-way never leaves it emptied).
         db.atomically(|| {
-            let mut fields: Vec<(&str, Value)> = vec![("raw", json!(raw.len())), ("raw_fp", json!(raw_fp)), ("mtime", json!(mtime)), ("size", json!(size))];
+            let mut fields: Vec<(&str, Value)> = vec![("mtime", json!(mtime)), ("size", json!(size))];
+            let now = turns(&raw);
+            let up_to = |n: usize| {
+                let marks: Vec<&str> = now.iter().filter(|(i, _)| *i < n).map(|(_, mark)| mark.as_str()).collect();
+                [("raw", json!(n)), ("raw_fp", json!(raw_fingerprint(&raw[..n]))), ("raw_at", json!(until.max(newest(&raw[..n])))), ("turns", json!(marks))]
+            };
             let (added, changed) = if untouched {
                 let same = msgs.len() == current.len() && msgs.iter().zip(&current).all(|(m, c)| m.role == c.role && m.content == c.content);
                 if !same {
@@ -1358,30 +1618,72 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
                         .map_err(|e| e.to_string())?;
                     }
                 }
+                fields.extend(up_to(raw.len()));
                 fields.push(("stored", json!(msgs.len())));
                 fields.push(("fp", json!(chat_fingerprint(msgs.iter().map(|m| (m.role.as_str(), m.content.as_str()))))));
                 (msgs.len().saturating_sub(current.len()), !same)
             } else {
                 // The chat went on here: what the source has after what was
-                // read last is added at its end. Only while the source still
-                // begins with what was read then: one that rewrote its earlier
-                // messages (rewound, compacted) has nothing that can be put
-                // after this chat, so it is read from here on. The first
-                // version kept no counts: from now on, too.
-                let start = match (count("raw"), from.get("raw_fp").and_then(Value::as_str)) {
-                    (Some(n), Some(fp)) => (raw.len() >= n && raw_fingerprint(&raw[..n]) == fp).then_some(n),
-                    (Some(n), None) => Some(n),
-                    (None, _) => None,
+                // read last is added at its end. While the source still
+                // begins with what was read then, that is what stands behind
+                // it. (Of the last message only the role is compared, an answer
+                // grows; and the questions: another one may stand in its place, or,
+                // as the times tell, the same one once more.) One that was wound back
+                // has it behind the last turn both have. The first version kept no
+                // counts: what comes from now on is new.
+                let had: Option<Vec<&str>> = from.get("turns").and_then(Value::as_array).map(|t| t.iter().filter_map(Value::as_str).collect());
+                let asked = had.as_ref().is_none_or(|h| now.len() >= h.len() && now.iter().zip(h).all(|((_, n), h)| question(n) == question(h)));
+                let same = |n: &usize| asked && from.get("raw_fp").and_then(Value::as_str).is_none_or(|fp| raw.len() >= *n && raw_fingerprint(&raw[..*n]) == fp);
+                let read = count("raw").filter(same);
+                let timed = keeps_times && until > 0 && raw.iter().any(|m| m.at > 0);
+                let later = if timed { raw.iter().position(|m| m.at > until) } else { None };
+                let mut wound_back = false;
+                let start = match (read_until, read) {
+                    (Some(_), Some(n)) if later.is_none_or(|l| l >= n || raw[l].role != "user") => Some(n),
+                    (Some(_), _) => {
+                        let start = behind_the_known(&raw, &now, had.as_deref().unwrap_or_default(), timed.then_some(until));
+                        // (Not when only something in an old answer was changed.)
+                        let grown = had.as_ref().filter(|_| asked).and_then(|h| now.get(h.len())).map(|(i, _)| *i);
+                        wound_back = start.is_none_or(|n| Some(n) != grown && raw.get(n).is_none_or(|m| m.role == "user"));
+                        start
+                    }
+                    (None, _) if unchanged || count("raw").is_none() => None,
+                    // (What was written here since tells nothing of the source.)
+                    (None, _) => read_by_072(&raw, count("raw").unwrap_or(0), read, until, &current[..count("stored").unwrap_or(0).min(current.len())]),
                 };
+                // A question comes with its answer: one that is being answered there waits,
+                // or what is said here meanwhile would stand between them.
+                let answered = raw.last().is_some_and(|m| m.role == "assistant" && m.calls.is_empty() && !m.content.trim().is_empty());
+                let end = if answered || quiet || start.is_none() && !wound_back { raw.len() } else { now.last().map_or(0, |(i, _)| *i).max(start.unwrap_or(0)) };
                 let used: HashSet<String> = current.iter().filter_map(|m| m.tool_calls.as_ref()).filter_map(Value::as_array).flatten().filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_string)).collect();
                 let tail = match start {
-                    Some(n) if raw.len() > n => repair_with(raw[n..].to_vec(), used, false),
+                    Some(n) if end > n => repair_with(raw[n..end].to_vec(), used, false),
                     _ => Vec::new(),
                 };
+                let label = source_label(source);
+                let told = if wound_back && !tail.is_empty() {
+                    Some(crate::say!(
+                        "In {label} this conversation is no longer the one above: it was wound back or shortened there. What follows was said there since.",
+                        "Bên {label}, cuộc trò chuyện này không còn như phần ở trên: đã được quay lại hoặc rút gọn. Từ đây là phần mới bên đó."
+                    ))
+                } else if start.is_none() && had.is_some() {
+                    Some(crate::say!(
+                        "In {label} this conversation was rewritten, and nothing of what was brought in before is left of it. PUNI cannot tell what is new there, so nothing was added. What is said there from now on comes in as before.",
+                        "Bên {label}, cuộc trò chuyện này đã được viết lại, không còn phần nào giống phần đã nhập trước đây. PUNI không biết chắc đâu là phần mới nên chưa thêm gì. Từ giờ, câu hỏi mới bên đó vẫn được thêm vào đây như trước."
+                    ))
+                } else {
+                    None
+                };
+                // (Behind what was said here and the end of its turn, also
+                // when it is older: a fork takes events by their time.)
+                let mut here = current.last().map_or(0, |m| m.created_at_ms).max(db.last_event_ms(key));
+                if let Some(text) = &told {
+                    here += 1;
+                    let turn = format!("import-{}", uuid::Uuid::new_v4().simple());
+                    let event = json!({ "event": "message", "kind": "notice", "turn_phase": "activity", "text": text, "chat_id": chat_id, "turn_id": turn, "turn_seq": 1, "created_at_ms": here });
+                    db.append_thread_event(key, Some(&turn), 1, &event, here).map_err(|e| e.to_string())?;
+                }
                 if !tail.is_empty() {
-                    // (Behind what was said here and the end of its turn, also
-                    // when it is older: a fork takes events by their time.)
-                    let here = current.last().map_or(0, |m| m.created_at_ms).max(db.last_event_ms(key));
                     let last = write_messages(&db, key, &tail, here, mtime)?;
                     let preview = Some(preview_of(&tail))
                         .filter(|p| !p.is_empty())
@@ -1389,9 +1691,15 @@ pub async fn sync_chat(state: &AppState, key: &str) -> Result<usize, String> {
                         .unwrap_or_default();
                     let _ = db.set_title_and_preview(key, None, Some(&preview), last);
                 }
+                // Without news what was read stays what it was: what was only taken back
+                // there may come back (OpenCode's /redo), and is known then.
+                if !tail.is_empty() || start.is_none() || had.is_none() {
+                    fields.extend(up_to(end));
+                }
+                fields.push(("waits", json!(end < raw.len())));
                 fields.push(("stored", json!(current.len() + tail.len())));
                 fields.push(("went_on", json!(true)));
-                (tail.len(), !tail.is_empty())
+                (tail.len(), !tail.is_empty() || told.is_some())
             };
             // A chat of the first version learns the id its conversation is known by.
             if from.get("id").is_none() {
@@ -1618,7 +1926,7 @@ fn write_messages(db: &crate::db::DbStore, key: &str, msgs: &[Msg], after: i64, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// "What did I do this week?" goes by these times.
@@ -1842,8 +2150,57 @@ mod tests {
         assert_ne!(chat(&[("user", "ab"), ("assistant", "")]), chat(&[("user", "a"), ("assistant", "b")]));
     }
 
+    /// What PUNI had Aizen and Claude Code do is no conversation of the user's.
+    #[test]
+    fn work_puni_ordered_itself_is_not_listed() {
+        let base = std::env::temp_dir().join(format!("puni-own-{}", uuid::Uuid::new_v4().simple()));
+        let (aizen, claude) = (base.join(".aizen").join("sessions"), base.join(".claude").join("projects").join("C--a"));
+        let mut found = Vec::new();
+        for (source, dir, files) in [("aizen", &aizen, ["sua-loi.json", "sua-loi-2.json"]), ("claude", &claude, ["0f-1.jsonl", "0f-2.jsonl"])] {
+            fs::create_dir_all(dir).unwrap();
+            for f in files {
+                fs::write(dir.join(f), "{}").unwrap();
+                found.push(Candidate::file(source, dir.join(f)));
+            }
+        }
+        // (In a database a session has its id.)
+        found.push(Candidate { id: "ses_1".into(), ..Candidate::file("opencode", base.join("opencode.db")) });
+        let left = |own: Value| {
+            let mut all: Vec<Candidate> = found.iter().map(|c| Candidate { id: c.id.clone(), ..Candidate::file(c.source, c.path.clone()) }).collect();
+            leave_out_own(&mut all, json!({ "chats": {}, "own": own }).as_object().unwrap());
+            all.iter().map(|c| if c.id.is_empty() { c.path.file_name().unwrap().to_string_lossy().into_owned() } else { c.id.clone() }).collect::<Vec<_>>()
+        };
+        let all = ["sua-loi.json", "sua-loi-2.json", "0f-1.jsonl", "0f-2.jsonl", "ses_1"];
+        assert_eq!(left(json!(["aizen:sua-loi", "claude:0f-2", "opencode:ses_1"])), ["sua-loi-2.json", "0f-1.jsonl"]);
+        // The same name in another CLI is somebody else.
+        assert_eq!(left(json!(["claude:sua-loi", "aizen:0f-1", "codex:x"])), all);
+        assert_eq!((left(json!([])), left(Value::Null)), (all.map(String::from).to_vec(), all.map(String::from).to_vec()));
+        // And in the list that everything is made from.
+        let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
+        let name = format!("own-{}", uuid::Uuid::new_v4().simple());
+        fs::write(aizen.join(format!("{name}.json")), "{}").unwrap();
+        fs::create_dir_all(index_path().parent().unwrap()).unwrap();
+        let listed = || candidates(&base, Some("aizen")).len();
+        assert_eq!(listed(), 3);
+        for _ in 0..2 {
+            remember_own("aizen", &name);
+        }
+        for (agent, session) in [("aizen", ""), ("codex", name.as_str()), ("copilot", name.as_str())] {
+            remember_own(agent, session);
+        }
+        assert_eq!(listed(), 2);
+        let index = index_read();
+        assert_eq!(index["own"].as_array().unwrap().iter().filter(|k| k.as_str().unwrap().contains(&name)).count(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Held by tests that look for what they have just written into the index: the
+    /// next one replaces the file.
+    pub(crate) static ALONE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn an_index_that_cannot_be_read_is_never_written_over() {
+        let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
         let path = index_path();
         // Never the real data folder.
         if !path.starts_with(std::env::temp_dir()) {
@@ -1878,6 +2235,582 @@ mod tests {
         ];
         let texts: Vec<String> = repair(parse_claude(&lines)).into_iter().map(|m| m.content).collect();
         assert_eq!(texts, ["fix it", "Fixed.", "now the tests"]);
+    }
+
+    /// A record of a Claude Code transcript; a prompt when its id begins with a "u".
+    fn record(id: &str, parent: Option<&str>, text: &str) -> Value {
+        let kind = if id.starts_with('u') { "user" } else { "assistant" };
+        json!({ "type": kind, "uuid": id, "parentUuid": parent, "isSidechain": false, "message": { "role": kind, "id": format!("m-{id}"), "content": text } })
+    }
+
+    fn write_records(file: &Path, records: &[Value]) {
+        fs::write(file, records.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+    }
+
+    /// People write prompts in tags, too, and speak of those of the harness.
+    #[test]
+    fn only_what_the_harness_wrote_is_taken_out() {
+        let lines = |prompt: &str| {
+            vec![
+                json!({ "type": "user", "uuid": "u1", "message": { "role": "user", "content": prompt } }),
+                json!({ "type": "assistant", "uuid": "a1", "message": { "role": "assistant", "id": "m1", "content": "Done." } }),
+            ]
+        };
+        let typed = |prompt: &str| repair(parse_claude(&lines(prompt))).into_iter().map(|m| m.content).collect::<Vec<String>>();
+        for prompt in [
+            "<instructions>Refactor the parser and keep the tests green.</instructions>",
+            "<instructions>\nSửa lỗi này\n</instructions>\n\n<input>\n1, 2\n</input>",
+            "Why does <system-reminder> show up in my transcript, and how do I turn it off?",
+            "What do <command-name>x</command-name> and <command-args>y</command-args> mean?",
+            "Is <bash-input>ls</bash-input> typed by me?",
+            "<system-reminder> never ends",
+            "if a < b { c } else { <turn_aborted }",
+        ] {
+            assert_eq!(typed(prompt), [prompt, "Done."]);
+        }
+        // Blocks of their own go, wherever the harness puts them.
+        for (text, kept) in [
+            ("<system-reminder>\nctx\n</system-reminder>\nfix it", "fix it"),
+            ("fix it\n\n<system-reminder>\nctx\n</system-reminder>", "fix it"),
+            ("fix it<system-reminder>a</system-reminder><user-prompt-submit-hook>b</user-prompt-submit-hook>\n", "fix it"),
+            ("<ide_opened_file>a.rs</ide_opened_file>\n  <ide_selection>x</ide_selection>why <b>this</b>?", "why <b>this</b>?"),
+            ("<bash-stdout>x</bash-stdout><bash-stderr></bash-stderr>", ""),
+            ("<user_instructions>\nbe brief\n</user_instructions>\n\nfix it", "fix it"),
+            ("Why <system-reminder>?\n<system-reminder>ctx</system-reminder>", "Why <system-reminder>?"),
+            ("<command-name>/x</command-name>\n            <command-message>x</command-message>\n            <command-args>src</command-args>", "/x src"),
+        ] {
+            assert_eq!(typed_text(text), kept, "{text}");
+        }
+    }
+
+    /// 0.7.2 read less of such a conversation: that is no change of it. (Without times,
+    /// as in Grok; with them see below.)
+    #[tokio::test]
+    async fn a_chat_imported_by_072_goes_on_where_it_was() {
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+        let stored = |role: &str, content: &str| StoredMessage { role: role.into(), content: content.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: 1, unseen: None };
+        let asked = ["<instructions>Refactor the parser.</instructions>", "Why does <system-reminder> show up?"];
+        for went_on in [true, false] {
+            let file = root.join(format!("{went_on}.jsonl"));
+            let mut turns = vec![(asked[0], "r1"), (asked[1], "r2")];
+            transcript(&file, &turns);
+            let key = crate::events::local_session_key(&import(&state, &of_claude(&file)).await.unwrap().chat_id);
+            assert_eq!(texts(&key), [asked[0], "r1", asked[1], "r2"]);
+            // What it was then: the first prompt gone and its answer with it, the
+            // second one cut off.
+            let raw = [Msg::text("assistant", "r1".into()), Msg::text("user", "Why does".into()), Msg::text("assistant", "r2".into())];
+            let then = [("user", "Why does"), ("assistant", "r2")];
+            {
+                let db = state.db.lock().unwrap();
+                db.clear_messages_and_events(&key).unwrap();
+                then.iter().for_each(|(role, text)| db.append_message(&key, &stored(role, text)).unwrap());
+                db.update_metadata(&key, |m| {
+                    let from = m["imported_from"].as_object_mut().unwrap();
+                    from.extend([("raw".to_string(), json!(3)), ("raw_fp".to_string(), json!(raw_fingerprint(&raw))), ("stored".to_string(), json!(2)), ("fp".to_string(), json!(chat_fingerprint(then.into_iter())))]);
+                    from.remove("raw_at");
+                })
+                .unwrap();
+                if went_on {
+                    db.append_message(&key, &stored("user", "said here")).unwrap();
+                }
+            }
+            turns.push(("p3", "r3"));
+            transcript(&file, &turns);
+            assert_eq!(sync_chat(&state, &key).await, Ok(if went_on { 2 } else { 4 }));
+            let want = if went_on { vec!["Why does", "r2", "said here", "p3", "r3"] } else { vec![asked[0], "r1", asked[1], "r2", "p3", "r3"] };
+            assert_eq!(texts(&key), want);
+            // And from there on as always.
+            turns.push(("p4", "r4"));
+            transcript(&file, &turns);
+            assert_eq!(sync_chat(&state, &key).await, Ok(2));
+            assert_eq!(texts(&key)[want.len()..], ["p4", "r4"]);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Nothing says when it was said there, and people say the same again.
+    #[tokio::test]
+    async fn what_is_new_in_a_chat_of_072_without_times_comes_whole() {
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+        // Prompts (">…") and answers; `lost`: with what 0.7.2 did not read.
+        let write = |file: &Path, source: &str, said: &[&str], lost: bool| {
+            let said: Vec<&str> = said.iter().copied().filter(|t| lost || *t != LOST).collect();
+            if source == "grok" {
+                let line = |(i, t): (usize, &&str)| match t.strip_prefix('>') {
+                    Some(p) => json!({ "type": "user", "prompt_index": i, "content": [{ "type": "text", "text": p }] }),
+                    None => json!({ "type": "assistant", "content": t }),
+                };
+                return write_records(file, &said.iter().enumerate().map(line).collect::<Vec<Value>>());
+            }
+            let message = |(i, t): (usize, &&str)| match t.strip_prefix('>') {
+                Some(p) => json!({ "role": "user", "content": p, "aizen_user_turn_id": format!("t{i}") }),
+                None => json!({ "role": "assistant", "content": t }),
+            };
+            fs::write(file, json!({ "version": 3, "messages": said.iter().enumerate().map(message).collect::<Vec<Value>>() }).to_string()).unwrap();
+        };
+        const LOST: &str = "><instructions>Refactor the parser.</instructions>";
+        let cases: [&[&str]; 4] = [
+            &[">p1", "r1"],
+            &[">p1", "Done.", LOST, "Done."],
+            // (Not answered yet; the second one is no harness's.)
+            &[">p1", "r1", LOST, ">p2"],
+            &[">p1", "r1", "><b>x</b> is not bold"],
+        ];
+        let next = ["><Button> does not react", "r2", ">tiếp tục", "Done."];
+        for (i, (source, said)) in ["aizen", "grok"].into_iter().flat_map(|s| cases.map(|c| (s, c))).enumerate() {
+            let case = format!("{source} {said:?}");
+            let file = root.join(format!("{i}.jsonl"));
+            write(&file, source, said, false);
+            let key = crate::events::local_session_key(&import(&state, &ForeignSession { source, ..of_claude(&file) }).await.unwrap().chat_id);
+            let mut want = texts(&key);
+            {
+                let db = state.db.lock().unwrap();
+                db.update_metadata(&key, |m| {
+                    assert!(m["imported_from"].as_object_mut().unwrap().remove("raw_at").is_some());
+                })
+                .unwrap();
+                for (role, text) in [("user", "tiếp tục"), ("assistant", "Done.")] {
+                    let here = StoredMessage { role: role.into(), content: text.into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis(), unseen: None };
+                    db.append_message(&key, &here).unwrap();
+                    want.push(text.into());
+                }
+            }
+            let mut all = said.to_vec();
+            for new in [&next[..], &[">p4", "r4"]] {
+                all.extend(new);
+                write(&file, source, &all, true);
+                assert_eq!(sync_chat(&state, &key).await, Ok(new.len()), "{case}");
+                want.extend(new.iter().map(|t| t.trim_start_matches('>').to_string()));
+                assert_eq!(texts(&key), want, "{case}");
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// What it left out is there at the next look, and a chat that went on here gets what
+    /// is new, once: also where Codex's answers around the lost prompt were one.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_chat_of_072_is_read_once_more() {
+        // (What has been imported before is looked up in the index.)
+        let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
+        fs::create_dir_all(index_path().parent().unwrap()).unwrap();
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+        let begun = chrono::Utc::now().timestamp_millis() - 3_600_000;
+        // One a minute: a prompt (">"), an answer ("<"), a call ("c") or its result ("r").
+        let line = |source: &str, (i, (who, text)): (usize, &(char, &str))| {
+            let message = |role: &str, content: Value| json!({ "type": role, "uuid": format!("{i}"), "message": { "role": role, "id": format!("m{i}"), "content": content } });
+            let item = |payload: Value| json!({ "type": "response_item", "payload": payload });
+            let mut v = match (source, *who) {
+                ("claude", '>') => message("user", json!(text)),
+                ("claude", '<') => message("assistant", json!([{ "type": "text", "text": text }])),
+                ("claude", 'c') => message("assistant", json!([{ "type": "tool_use", "id": text, "name": "Read", "input": {} }])),
+                ("claude", _) => message("user", json!([{ "type": "tool_result", "tool_use_id": text, "content": format!("result {text}") }])),
+                (_, '>') => item(json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] })),
+                (_, '<') => item(json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": text }] })),
+                (_, 'c') => item(json!({ "type": "function_call", "name": "shell", "arguments": "{}", "call_id": text })),
+                _ => item(json!({ "type": "function_call_output", "call_id": text, "output": format!("result {text}") })),
+            };
+            v["timestamp"] = json!(begun + i as i64 * 60_000);
+            v
+        };
+        // The file as it was a second after its last record; `lost`: with what 0.7.2 did not read.
+        let write = |file: &Path, source: &str, said: &[(char, &str)], lost: bool| {
+            let records: Vec<Value> = said.iter().enumerate().filter(|(_, (_, text))| lost || !text.starts_with("<instructions>")).map(|r| line(source, r)).collect();
+            write_records(file, &records);
+            let at = records.last().unwrap()["timestamp"].as_i64().unwrap() + 1_000;
+            fs::File::options().write(true).open(file).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(at as u64)).unwrap();
+        };
+        const LOST: (char, &str) = ('>', "<instructions>Refactor the parser.</instructions>");
+        let cases: [&[(char, &str)]; 5] = [
+            &[('>', "p1"), ('<', "r1"), ('c', "c1"), ('r', "c1"), ('<', "r2")],
+            &[('>', "p1"), ('<', "r1"), LOST, ('<', "r2")],
+            &[('>', "p1"), ('<', "r1"), LOST, ('c', "c1"), ('r', "c1"), ('<', "r2")],
+            &[LOST, ('<', "r0"), ('>', "p1"), ('c', "c1"), ('r', "c1"), ('<', "r1")],
+            // (Not answered yet.)
+            &[('>', "p1"), ('<', "r1"), LOST, ('>', "p2")],
+        ];
+        let next = [('>', "p3"), ('c', "c3"), ('r', "c3"), ('<', "r3")];
+        for (i, (source, said)) in ["claude", "codex"].into_iter().flat_map(|s| cases.map(|c| (s, c))).enumerate() {
+            // It went on here or not; and there, before this version looked at it?
+            for (k, (went_on, grown)) in [(true, true), (true, false), (false, false)].into_iter().enumerate() {
+                let case = format!("{source} {said:?} {went_on} {grown}");
+                let file = root.join(format!("{i}-{k}.jsonl"));
+                write(&file, source, said, false);
+                let found = ForeignSession { source, ..of_claude(&file) };
+                let key = crate::events::local_session_key(&import(&state, &found).await.unwrap().chat_id);
+                write(&file, source, said, true);
+                {
+                    let db = state.db.lock().unwrap();
+                    db.update_metadata(&key, |m| {
+                        let from = m["imported_from"].as_object_mut().unwrap();
+                        assert!(from.remove("raw_at").is_some());
+                        from.insert("size".into(), json!(stamp(&file).1));
+                    })
+                    .unwrap();
+                    if went_on {
+                        let here = StoredMessage { role: "user".into(), content: "said here".into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis(), unseen: None };
+                        db.append_message(&key, &here).unwrap();
+                    }
+                }
+                let mut want = texts(&key);
+                if !grown {
+                    // Asked for by hand; the file is what it was.
+                    let whole: Vec<String> = messages(&found).into_iter().map(|m| m.content).collect();
+                    let added = if went_on { 0 } else { whole.len() - want.len() };
+                    let again = import(&state, &found).await.unwrap();
+                    assert_eq!((again.existed, again.added), (true, added), "{case}");
+                    want = if went_on { want } else { whole };
+                    assert_eq!((texts(&key), sync_chat(&state, &key).await), (want.clone(), Ok(0)), "{case}");
+                }
+                let all = [said, &next[..], &[('>', "p4"), ('<', "r4")]].concat();
+                write(&file, source, &all[..said.len() + 4], true);
+                assert_eq!(sync_chat(&state, &key).await, Ok(4), "{case}");
+                want.extend(["p3", "", "result c3", "r3"].map(String::from));
+                assert_eq!(texts(&key), want, "{case}");
+                // And from there on as always.
+                write(&file, source, &all, true);
+                assert_eq!(sync_chat(&state, &key).await, Ok(2), "{case}");
+                want.extend(["p4", "r4"].map(String::from));
+                assert_eq!(texts(&key), want, "{case}");
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Wound back to before B, and C was asked instead; or to the very beginning.
+    #[test]
+    fn what_was_taken_back_in_claude_code_is_left_out() {
+        let file = std::env::temp_dir().join(format!("puni-rewound-{}.jsonl", uuid::Uuid::new_v4().simple()));
+        let said = |source: &str, records: &[Value]| {
+            write_records(&file, records);
+            repair(raw_messages(source, &file, "")).into_iter().map(|m| m.content).collect::<Vec<String>>()
+        };
+        let (a, b) = ([record("u1", None, "A"), record("a1", Some("u1"), "answer A")], [record("u2", Some("a1"), "B"), record("a2", Some("u2"), "answer B")]);
+        let c = [record("u3", Some("a1"), "C"), record("a3", Some("u3"), "answer C")];
+        let all = [&a[..], &b, &c].concat();
+        for source in ["claude", "qoder"] {
+            assert_eq!(said(source, &all), ["A", "answer A", "C", "answer C"], "{source}");
+        }
+        // Until something else is asked nobody can tell.
+        assert_eq!(said("claude", &all[..4]), ["A", "answer A", "B", "answer B"]);
+        // What came after the prompt that was taken back is gone with it.
+        let more = [&a[..], &b, &[record("u4", Some("a2"), "B2"), record("a4", Some("u4"), "answer B2")], &c].concat();
+        assert_eq!(said("claude", &more), ["A", "answer A", "C", "answer C"]);
+        let anew = [&a[..], &[record("u9", None, "Z"), record("a9", Some("u9"), "answer Z")]].concat();
+        assert_eq!(said("claude", &anew), ["Z", "answer Z"]);
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn what_only_looks_taken_back_stays() {
+        let with = |mut r: Value, more: Value| {
+            for (k, v) in more.as_object().unwrap() {
+                r[k] = v.clone();
+            }
+            r
+        };
+        let call = |id: &str, parent: &str, call: &str| with(record(id, Some(parent), ""), json!({ "message": { "role": "assistant", "id": "m-work", "content": [{ "type": "tool_use", "id": call, "name": "Read", "input": {} }] } }));
+        let result = |id: &str, parent: &str, call: &str| with(record(id, Some(parent), ""), json!({ "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": call, "content": format!("result {call}") }] } }));
+        // Two calls of one answer: each result follows its own call.
+        let work = [
+            record("u1", None, "A"),
+            call("a1", "u1", "t1"),
+            call("a2", "a1", "t2"),
+            result("u-r1", "a1", "t1"),
+            result("u-r2", "a2", "t2"),
+            with(record("a-side", Some("u-r2"), "a helper's words"), json!({ "isSidechain": true })),
+            record("a3", Some("u-r2"), "answer A"),
+        ];
+        let rewound = [record("u2", Some("a3"), "B"), record("a4", Some("u2"), "answer B"), record("u3", Some("a3"), "C"), record("a5", Some("u3"), "answer C")];
+        let compacted = |follows: Option<&str>| {
+            let boundary = json!({ "type": "system", "subtype": "compact_boundary", "uuid": "b1", "parentUuid": null, "logicalParentUuid": follows });
+            [boundary, with(record("u-sum", Some("b1"), "This session is being continued …"), json!({ "isCompactSummary": true })), record("u4", Some("u-sum"), "D"), record("a6", Some("u4"), "answer D")]
+        };
+        let said = |records: &[Value]| {
+            let gone = taken_back(records);
+            let kept: Vec<Value> = records.iter().enumerate().filter(|(i, _)| !gone.contains(i)).map(|(_, r)| r.clone()).collect();
+            repair(parse_claude(&kept)).into_iter().map(|m| m.content).collect::<Vec<String>>()
+        };
+        let begins = ["A", "", "result t1", "result t2", "answer A"];
+        let whole = |rest: &[&str]| begins.iter().chain(rest).map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(said(&work), whole(&[]));
+        // The newest message is the result that came last, of the first call.
+        let late = [&work[..3], &[work[4].clone(), work[3].clone()]].concat();
+        assert_eq!(said(&late), ["A", "", "result t2", "result t1"]);
+        assert_eq!(said(&[&work[..], &rewound].concat()), whole(&["C", "answer C"]));
+        // What was said before a compaction is known by what that one follows.
+        assert_eq!(said(&[&work[..], &rewound, &compacted(Some("a5"))].concat()), whole(&["C", "answer C", "D", "answer D"]));
+        // Summed up from "answer A" on, or it is not said from where: nothing is lost.
+        for follows in [Some("a3"), Some("gone"), None] {
+            assert_eq!(said(&[&work[..], &rewound, &compacted(follows)].concat()), whole(&["B", "answer B", "C", "answer C", "D", "answer D"]), "{follows:?}");
+        }
+        // Records with an unknown parent, in a circle, or without any.
+        let mut lost = rewound.clone();
+        lost[2]["parentUuid"] = json!("gone");
+        assert_eq!(said(&[&work[..], &lost].concat()), whole(&["B", "answer B", "C", "answer C"]));
+        let mut circle = [&work[..], &rewound].concat();
+        circle[0]["parentUuid"] = json!("a3");
+        assert_eq!(said(&circle), whole(&["C", "answer C"]));
+        let mut old = [&work[..], &rewound].concat();
+        for r in &mut old {
+            r.as_object_mut().unwrap().remove("parentUuid");
+        }
+        assert_eq!(said(&old), whole(&["B", "answer B", "C", "answer C"]));
+        for r in &mut old {
+            r.as_object_mut().unwrap().remove("uuid");
+        }
+        assert_eq!(said(&old), whole(&["B", "answer B", "C", "answer C"]));
+        assert!(taken_back(&[]).is_empty());
+    }
+
+    /// A chat nobody wrote in here becomes what the conversation is now. One that
+    /// went on here keeps every word, and gets what was said there instead of B.
+    /// (These records have no times; with them see below.)
+    #[tokio::test]
+    async fn an_imported_chat_follows_a_conversation_that_was_wound_back() {
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+        let mut records = vec![record("u1", None, "A"), record("a1", Some("u1"), "answer A"), record("u2", Some("a1"), "B"), record("a2", Some("u2"), "answer B")];
+        let (mut keys, files) = (Vec::new(), ["left.jsonl", "used.jsonl"].map(|f| root.join(f)));
+        for file in &files {
+            write_records(file, &records);
+            keys.push(crate::events::local_session_key(&import(&state, &of_claude(file)).await.unwrap().chat_id));
+        }
+        let here = StoredMessage { role: "user".into(), content: "said here".into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis(), unseen: None };
+        state.db.lock().unwrap().append_message(&keys[1], &here).unwrap();
+
+        records.extend([record("u3", Some("a1"), "C"), record("a3", Some("u3"), "answer C")]);
+        files.iter().for_each(|f| write_records(f, &records));
+        for (key, added) in keys.iter().zip([0, 2]) {
+            assert_eq!(sync_chat(&state, key).await, Ok(added));
+        }
+        assert_eq!(texts(&keys[0]), ["A", "answer A", "C", "answer C"]);
+        assert_eq!(texts(&keys[1]), ["A", "answer A", "B", "answer B", "said here", "C", "answer C"]);
+        records.extend([record("u4", Some("a3"), "D"), record("a4", Some("u4"), "answer D")]);
+        files.iter().for_each(|f| write_records(f, &records));
+        for key in &keys {
+            assert_eq!(sync_chat(&state, key).await, Ok(2));
+        }
+        assert_eq!(texts(&keys[0]), ["A", "answer A", "C", "answer C", "D", "answer D"]);
+        assert_eq!(texts(&keys[1])[4..], ["said here", "C", "answer C", "D", "answer D"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The chat went on here, and there the conversation was wound back to before B.
+    /// The pass falls where it likes: while B is answered or behind it, while the new
+    /// question is answered or behind it.
+    #[tokio::test]
+    async fn what_is_asked_after_a_rewind_comes_once_and_with_its_question() {
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+        let begun = chrono::Utc::now().timestamp_millis() - 3_600_000;
+        let said = |minute: i64, id: &str, parent: Option<&str>, text: &str| {
+            let mut r = record(id, parent, text);
+            r["timestamp"] = json!(begun + minute * 60_000);
+            r
+        };
+        // The file as it was a second after its last record.
+        let write = |file: &Path, records: &[Value]| {
+            write_records(file, records);
+            let at = records.last().unwrap()["timestamp"].as_i64().unwrap() + 1_000;
+            fs::File::options().write(true).open(file).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(at as u64)).unwrap();
+        };
+        let old = [said(0, "u1", None, "A"), said(1, "a1", Some("u1"), "answer A"), said(2, "u2", Some("a1"), "B"), said(3, "a2", Some("u2"), "answer B")];
+        let here = StoredMessage { role: "user".into(), content: "said here".into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis(), unseen: None };
+        // The records there are at the import and at each pass. 0.7.2 kept no time of
+        // the last message.
+        let cases: [(&str, bool, usize, &[usize]); 9] = [
+            ("claude", false, 4, &[6]),
+            ("claude", false, 4, &[5, 6]),
+            ("claude", false, 3, &[6]),
+            ("claude", false, 3, &[5, 6]),
+            ("claude", false, 3, &[4, 6]),
+            ("claude", true, 4, &[6]),
+            ("claude", true, 4, &[5, 6]),
+            ("qoder", false, 4, &[6]),
+            ("qoder", false, 3, &[5, 6]),
+        ];
+        for (i, (source, by_072, first, passes)) in cases.into_iter().enumerate() {
+            // Something else, or the same once more (of which 0.7.2 kept nothing that
+            // tells it from the first time).
+            for (k, asked) in ["C", "B"].into_iter().enumerate().take(if by_072 { 1 } else { 2 }) {
+                let case = format!("{source} {by_072} {first} {passes:?} {asked}");
+                let file = root.join(format!("{i}-{k}.jsonl"));
+                let all = [&old[..], &[said(4, "u3", Some("a1"), asked), said(5, "a3", Some("u3"), "answer C"), said(6, "u4", Some("a3"), "D"), said(7, "a4", Some("u4"), "answer D")]].concat();
+                write(&file, &all[..first]);
+                let key = crate::events::local_session_key(&import(&state, &ForeignSession { source, ..of_claude(&file) }).await.unwrap().chat_id);
+                let mut want = texts(&key);
+                assert_eq!(want.len(), first, "{case}");
+                {
+                    let db = state.db.lock().unwrap();
+                    db.append_message(&key, &here).unwrap();
+                    if by_072 {
+                        db.update_metadata(&key, |m| {
+                            assert!(m["imported_from"].as_object_mut().unwrap().remove("raw_at").is_some());
+                        })
+                        .unwrap();
+                    }
+                }
+                want.push("said here".into());
+                want.extend(passes.contains(&4).then(|| "answer B".to_string()));
+                want.extend([asked, "answer C"].map(String::from));
+                for n in passes {
+                    write(&file, &all[..*n]);
+                    sync_chat(&state, &key).await.unwrap();
+                }
+                assert_eq!(texts(&key), want, "{case}");
+                // And from there on as always.
+                write(&file, &all);
+                assert_eq!(sync_chat(&state, &key).await, Ok(2), "{case}");
+                want.extend(["D", "answer D"].map(String::from));
+                assert_eq!(texts(&key), want, "{case}");
+            }
+        }
+
+        // What 0.7.2 had read of a conversation wound back before that was counted
+        // with the part taken back: it has it all, and gets only what is new.
+        let file = root.join("before.jsonl");
+        let mut all = [&old[..], &[said(4, "u3", Some("a2"), "C"), said(5, "a3", Some("u3"), "answer C")]].concat();
+        write(&file, &all);
+        let key = crate::events::local_session_key(&import(&state, &of_claude(&file)).await.unwrap().chat_id);
+        {
+            let db = state.db.lock().unwrap();
+            db.append_message(&key, &here).unwrap();
+            db.update_metadata(&key, |m| {
+                m["imported_from"].as_object_mut().unwrap().remove("raw_at");
+            })
+            .unwrap();
+        }
+        all[4]["parentUuid"] = json!("a1");
+        all.extend([said(6, "u4", Some("a3"), "D"), said(7, "a4", Some("u4"), "answer D")]);
+        write(&file, &all);
+        assert_eq!(sync_chat(&state, &key).await, Ok(2));
+        assert_eq!(texts(&key), ["A", "answer A", "B", "answer B", "C", "answer C", "said here", "D", "answer D"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// What was read then, what stands there now ("?A" asks), and where what is new begins.
+    #[test]
+    fn what_is_new_begins_behind_the_last_common_turn() {
+        let said = |all: &str| all.split(' ').map(|t| Msg::text(if t.starts_with('?') { "user" } else { "assistant" }, t.into())).collect::<Vec<Msg>>();
+        let found = |then: &[Msg], now: &[Msg], until: Option<i64>| {
+            let had = turns(then);
+            let had: Vec<&str> = had.iter().map(|(_, mark)| mark.as_str()).collect();
+            behind_the_known(now, &turns(now), &had, until)
+        };
+        for (then, now, want) in [
+            ("?A a ?B b", "?A a ?C c", Some(2)),
+            ("?A a ?B b ?C c", "?A a ?D d ?E e", Some(2)),
+            // Only taken back.
+            ("?A a ?B b", "?A a", Some(2)),
+            // A tool's result in an old answer was cleared.
+            ("?A a ?B b", "?A cleared ?B b ?C c", Some(4)),
+            // Its beginning was summed up, or what stood behind it.
+            ("?A a ?B b", "?S s ?B b ?C c", Some(4)),
+            ("?A a ?B b ?C c", "?A a ?C c ?D d", Some(4)),
+            ("?A a ?B b", "?X x ?Y y", None),
+        ] {
+            assert_eq!(found(&said(then), &said(now), None), want, "{then} -> {now}");
+        }
+        // With times: the same question once more, a sum in front that was written just
+        // now, all of it written anew, and the rest of an answer.
+        let at = |all: &str, times: &[i64]| said(all).into_iter().zip(times).map(|(m, at)| Msg { at: *at, ..m }).collect::<Vec<Msg>>();
+        let then = at("?A a ?B b", &[1, 2, 3, 4]);
+        let timed: [(&str, &[i64], usize); 5] = [
+            ("?A a ?B other", &[1, 2, 5, 6], 2),
+            ("?S s ?B b ?C c", &[7, 7, 3, 4, 8, 9], 4),
+            ("?A a ?B b ?C c", &[11, 12, 13, 14, 15, 16], 4),
+            ("?A changed ?B b more ?C c", &[1, 2, 3, 4, 5, 6, 7], 4),
+            ("?A a", &[1, 2], 2),
+        ];
+        for (now, times, want) in timed {
+            assert_eq!(found(&then, &at(now, times), Some(4)), Some(want), "{now}");
+        }
+    }
+
+    /// As in Codex (`thread_rolled_back`), with times and without: B was taken back and C
+    /// asked instead. The pass falls where it likes.
+    #[tokio::test]
+    async fn after_a_rewind_whole_turns_come_in() {
+        let (state, _, root) = crate::ask_user::tests::state_with_chat();
+        let texts = |key: &str| -> Vec<String> { state.db.lock().unwrap().get_messages(key).unwrap().into_iter().map(|m| m.content).collect() };
+        // The questions in the thread, and "-" for a line of PUNI's own.
+        let shown = |key: &str| -> Vec<String> {
+            let (events, _, _) = state.db.lock().unwrap().get_thread_events(key, 1000).unwrap();
+            let of = |e: &Value| if e["kind"] == "notice" { Some("-".to_string()) } else { (e["event"] == "user_message").then(|| e["text"].as_str().unwrap().to_string()) };
+            events.iter().filter_map(of).collect()
+        };
+        let begun = chrono::Utc::now().timestamp_millis() - 3_600_000;
+        let said = |role: &str, text: &str| json!({ "type": "response_item", "payload": { "type": "message", "role": role, "content": [{ "type": if role == "user" { "input_text" } else { "output_text" }, "text": text }] } });
+        let turn = |q: &str| [said("user", q), said("assistant", &format!("answer {q}"))];
+        let undo = [json!({ "type": "event_msg", "payload": { "type": "thread_rolled_back", "num_turns": 1 } })];
+        let all = [&turn("A")[..], &turn("B"), &undo, &turn("C"), &turn("D"), &turn("E")].concat();
+        let passes: [&[usize]; 4] = [&[7], &[5, 7], &[6, 7], &[5, 6, 7]];
+        for (timed, (k, passes)) in [true, false].into_iter().flat_map(|t| passes.iter().enumerate().map(move |p| (t, p))) {
+            let case = format!("{timed} {passes:?}");
+            let file = root.join(format!("{timed}-{k}.jsonl"));
+            let write = |n: usize| {
+                let mut records = all[..n].to_vec();
+                if timed {
+                    records.iter_mut().enumerate().for_each(|(i, r)| r["timestamp"] = json!(begun + i as i64 * 1_000));
+                }
+                write_records(&file, &records);
+            };
+            write(4);
+            let key = crate::events::local_session_key(&import(&state, &ForeignSession { source: "codex", ..of_claude(&file) }).await.unwrap().chat_id);
+            let here = StoredMessage { role: "user".into(), content: "said here".into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis(), unseen: None };
+            state.db.lock().unwrap().append_message(&key, &here).unwrap();
+            let mut want: Vec<String> = ["A", "answer A", "B", "answer B", "said here"].map(String::from).to_vec();
+            for n in *passes {
+                // (C waits for its answer.)
+                assert_eq!(texts(&key), want, "{case}");
+                write(*n);
+                sync_chat(&state, &key).await.unwrap();
+            }
+            want.extend(["C", "answer C"].map(String::from));
+            assert_eq!(texts(&key), want, "{case}");
+            write(9);
+            assert_eq!(sync_chat(&state, &key).await, Ok(2), "{case}");
+            want.extend(["D", "answer D"].map(String::from));
+
+            // E is stopped there: without the end of an answer it comes after a while.
+            write(10);
+            assert_eq!((sync_chat(&state, &key).await, texts(&key)), (Ok(0), want.clone()), "{case}");
+            assert_eq!(sync_chat(&state, &key).await, Ok(0), "{case}");
+            fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1_200)).unwrap();
+            state.db.lock().unwrap().update_metadata(&key, |m| m["imported_from"]["mtime"] = json!(stamp(&file).0)).unwrap();
+            assert_eq!(sync_chat(&state, &key).await, Ok(1), "{case}");
+            write(11);
+            assert_eq!(sync_chat(&state, &key).await, Ok(1), "{case}");
+            want.extend(["E", "answer E"].map(String::from));
+            assert_eq!(texts(&key), want, "{case}");
+            assert_eq!(shown(&key), ["A", "B", "-", "C", "D", "E"], "{case}");
+        }
+
+        // Nothing of what was read is left: that is said, once, and nothing is added
+        // but what is asked from then on.
+        let file = root.join("other.jsonl");
+        write_records(&file, &[turn("A"), turn("B")].concat());
+        let key = crate::events::local_session_key(&import(&state, &ForeignSession { source: "codex", ..of_claude(&file) }).await.unwrap().chat_id);
+        let here = StoredMessage { role: "user".into(), content: "said here".into(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: chrono::Utc::now().timestamp_millis(), unseen: None };
+        state.db.lock().unwrap().append_message(&key, &here).unwrap();
+        let mut records = [turn("X"), turn("Y"), turn("Z")].concat();
+        let last = records.pop().unwrap();
+        for _ in 0..2 {
+            write_records(&file, &records);
+            assert_eq!(sync_chat(&state, &key).await, Ok(0));
+        }
+        assert_eq!((texts(&key).len(), shown(&key)), (5, ["A", "B", "-"].map(String::from).to_vec()));
+        records.push(last);
+        write_records(&file, &records);
+        assert_eq!(sync_chat(&state, &key).await, Ok(2));
+        assert_eq!((&texts(&key)[4..], &shown(&key)[2..]), (&["said here", "Z", "answer Z"].map(String::from)[..], &["-", "Z"].map(String::from)[..]));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

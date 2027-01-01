@@ -1158,7 +1158,8 @@ fn events_in_range(xml:&str,lo:chrono::DateTime<chrono::Utc>,hi:chrono::DateTime
 fn parse_events_in_range(xml:&str,lo:chrono::DateTime<chrono::Utc>,hi:chrono::DateTime<chrono::Utc>)->ParsedEvents{
     let mut report=ReadReport::default();let mut blocks=Vec::new();
     for data in calendar_data(xml){
-        let lines=ical_lines(&data);
+        // From here on every zone is one that the recurrence rules can read, too.
+        let lines=crate::mail::zones::settle(ical_lines(&data));
         if lines.iter().any(|line|line=="METHOD:CANCEL"){report.cancelled+=lines.iter().filter(|line|line.as_str()=="BEGIN:VEVENT").count();continue;}
         let mut body=None::<String>;
         for line in lines{match line.as_str(){
@@ -1181,7 +1182,7 @@ fn parse_events_in_range(xml:&str,lo:chrono::DateTime<chrono::Utc>,hi:chrono::Da
     let mut overrides=std::collections::HashSet::new();let mut invalid_series=std::collections::HashSet::new();
     for body in &blocks{if let Some(id)=field(body,"RECURRENCE-ID"){
         let synthetic=format!("BEGIN:VEVENT\n{}\nEND:VEVENT",id.replacen("RECURRENCE-ID","DTSTART",1));
-        let at=crate::mail::meetings_of(&synthetic).first().map(|m|m.start);
+        let at=if crate::mail::zones::readable(&id){crate::mail::meetings_of(&synthetic).first().map(|m|m.start)}else{None};
         let valid_start=cancelled(body)||!crate::mail::meetings_of(&format!("BEGIN:VEVENT\n{body}END:VEVENT")).is_empty();
         if id.contains("RANGE=")||at.is_none()||!valid_start{
             if let Some(uid)=field(body,"UID"){invalid_series.insert(uid);}
@@ -1462,7 +1463,7 @@ mod tests {
     #[test]
     fn malformed_events_are_not_reported_as_an_empty_calendar(){
         let lo="2026-11-01T00:00:00Z".parse().unwrap();let hi="2026-12-01T00:00:00Z".parse().unwrap();
-        let xml="<calendar-data>BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:test\nDTSTART;TZID=Unsupported/Zone:20261104T100000\nEND:VEVENT\nEND:VCALENDAR</calendar-data>";
+        let xml="<calendar-data>BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:test\nDTSTART:20261104T250000\nEND:VEVENT\nEND:VCALENDAR</calendar-data>";
         assert!(events_in_range(xml,lo,hi).is_err());
         let cancelled=xml.replace("UID:test","UID:test\nSTATUS:CANCELLED");
         assert!(events_in_range(&cancelled,lo,hi).unwrap().is_empty());
@@ -1742,6 +1743,31 @@ mod tests {
         let xml="<c:calendar-data>BEGIN:VEVENT\nUID:weekly\nDTSTART;TZID=America/New_York:20261025T090000\nRRULE:FREQ=WEEKLY;COUNT=2\nEND:VEVENT</c:calendar-data>";
         let events=events_in_range(xml,"2026-10-01T00:00:00Z".parse().unwrap(),"2026-12-01T00:00:00Z".parse().unwrap()).unwrap();
         assert_eq!(events.len(),2);assert_eq!(events[1].start-events[0].start,7*86400+3600);
+    }
+
+    #[test]
+    fn windows_time_zones_are_read_in_single_and_recurring_events(){
+        let (lo,hi)=("2026-10-01T00:00:00Z".parse().unwrap(),"2026-12-31T00:00:00Z".parse().unwrap());
+        let read=|zone:&str,block:&str|{
+            let ics=format!("BEGIN:VCALENDAR\n{block}BEGIN:VEVENT\nUID:weekly\nSUMMARY:Họp tuần\nDTSTART;TZID={zone}:20261020T090000\nDTEND;TZID={zone}:20261020T100000\nRRULE:FREQ=WEEKLY;COUNT=4;BYDAY=TU\nEXDATE;TZID={zone}:20261103T090000\nEND:VEVENT\nBEGIN:VEVENT\nUID:weekly\nSUMMARY:Dời giờ\nRECURRENCE-ID;TZID={zone}:20261110T090000\nDTSTART;TZID={zone}:20261110T150000\nDTEND;TZID={zone}:20261110T160000\nEND:VEVENT\nBEGIN:VEVENT\nUID:once\nSUMMARY:Một lần\nDTSTART;TZID={zone}:20261222T140000\nEND:VEVENT\nEND:VCALENDAR");
+            let parsed=inspect_ics(&ics,lo,hi).unwrap();
+            assert_eq!((parsed.report.received,parsed.report.invalid),(3,0),"{zone}: {}",parsed.report.warning());
+            parsed.events
+        };
+        let utc=|events:&[crate::mail::Meeting]|events.iter().map(|event|format!("{} {}",chrono::DateTime::from_timestamp(event.start,0).unwrap().format("%m%dT%H%M"),event.title)).collect::<Vec<_>>();
+        // Nine o'clock stays nine o'clock when summer time ends on October 25.
+        let berlin=["1020T0700 Họp tuần","1027T0800 Họp tuần","1110T1400 Dời giờ","1222T1300 Một lần"];
+        assert_eq!(utc(&read("W. Europe Standard Time","")),berlin);
+        assert_eq!(utc(&read("\"(UTC+01:00) Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna\"","")),berlin);
+        let block="BEGIN:VTIMEZONE\nTZID:Customized Time Zone\nBEGIN:STANDARD\nDTSTART:16010101T030000\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0100\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10\nEND:STANDARD\nBEGIN:DAYLIGHT\nDTSTART:16010101T020000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0200\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3\nEND:DAYLIGHT\nEND:VTIMEZONE\n";
+        assert_eq!(utc(&read("Customized Time Zone",block)),berlin);
+        assert_eq!(utc(&read("SE Asia Standard Time","")),["1020T0200 Họp tuần","1027T0200 Họp tuần","1110T0800 Dời giờ","1222T0700 Một lần"]);
+        // A zone nobody knows: this PC's hours, each event with a word about it, the series still whole.
+        crate::locale::set(crate::locale::Language::Vietnamese);
+        let events=read("Unsupported/Zone","");
+        let here:Vec<_>=events.iter().map(|event|chrono::DateTime::from_timestamp(event.start,0).unwrap().with_timezone(&chrono::Local).format("%m%dT%H%M").to_string()).collect();
+        assert_eq!(here,["1020T0900","1027T0900","1110T1500","1222T1400"]);
+        assert!(events.iter().all(|event|event.title.starts_with("Chưa rõ múi giờ · ") && event.title.matches("Chưa rõ").count()==1));
     }
 
     #[test]

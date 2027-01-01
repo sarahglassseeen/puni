@@ -60,6 +60,11 @@ pub fn is_playing(path: &str) -> bool {
     false
 }
 
+/// Whether any file plays now.
+pub fn plays() -> bool {
+    PLAYING.with_borrow(|p| p.clone()).is_some_and(|p| is_playing(&p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

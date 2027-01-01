@@ -6,7 +6,9 @@
 //! Only a command whose exit code is the check's own counts: after
 //! `cargo test; git status` or `npm test || true` nobody knows how it went.
 
+use regex::Regex;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use super::launchers::{self, Place};
 
@@ -60,6 +62,33 @@ pub fn checks_in(cmd: &str) -> Vec<Check> {
         }
     }
     out
+}
+
+/// Whether one command, taken apart into its words, runs tests. Wider than
+/// [`check`], which the gate relies on: `python test.py` may be anything, but who
+/// ran it may speak of a test.
+pub(crate) fn runs_tests(words: &[String]) -> bool {
+    static BY_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:(?:\S*[/\\])?py(?:thon[\d.]*)?(?:\.exe)? (?:-\S+ )*(?:\S*[/\\])?(?:test_\w*|\w*_tests?|tests?)\.py|make check|zig build test)(?: |$)").expect("regex"));
+    check(words).iter().any(|c| c.tests) || BY_NAME.is_match(&words.join(" "))
+}
+
+/// For a line in which tests stand plainly: whether all of them have passed when
+/// it ends with 0, whether its failing may be that of something behind them, and
+/// whether it runs tests more than once.
+pub(crate) fn tests_in(cmd: &str) -> Option<(bool, bool, bool)> {
+    let parts = chain(&crate::tools::shell_pick::joined(cmd));
+    let from: Vec<usize> = (0..parts.len()).filter(|i| runs_tests(&parts[*i].0)).collect();
+    let only = |i: usize, ops: &[&str]| parts[i..].iter().all(|(_, op)| ops.contains(op));
+    (!from.is_empty()).then(|| (from.iter().all(|i| only(*i, &["&&", "|", ""])), from.iter().any(|i| !only(*i, &["|", ""])), from.len() > 1))
+}
+
+/// Whether a line whose tests passed may have failed of a build or a check behind
+/// them. `| tail -5` only reads, and of `cargo test && git push` nobody asks that.
+pub(crate) fn fails_behind_tests(cmd: &str) -> bool {
+    let parts = chain(&crate::tools::shell_pick::joined(cmd));
+    let from = parts.iter().position(|(w, _)| runs_tests(w)).map_or(parts.len(), |i| i + 1);
+    let builds = |w: &[String]| folder_change(w).is_none() && !matches!(program(&w[0]).as_str(), "git" | "echo");
+    (from..parts.len()).any(|i| parts[i - 1].1 != "|" && builds(&parts[i].0))
 }
 
 /// The commands of a line, each with the operator behind it. Blocks and
@@ -437,6 +466,34 @@ mod tests {
         }
         for c in ["cargo check && git commit -m 'x; y'", "cargo test | tee log.txt", "git pull; cargo check"] {
             assert!(is_check_command(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn whose_exit_code_a_line_of_tests_has() {
+        for (c, want) in [
+            ("cargo test", Some((true, false, false))),
+            ("cd web; npm test 2>&1 | tail -5", Some((true, false, false))),
+            ("cargo test && git push", Some((true, true, false))),
+            ("cargo test; echo $?", Some((false, true, false))),
+            ("npm test || true", Some((false, true, false))),
+            ("pytest a; pytest b", Some((false, true, true))),
+            ("npm run test:unit && npm run test:e2e", Some((true, true, true))),
+            ("python tests/test_a.py", Some((true, false, false))),
+            ("cargo build; echo done", None),
+            ("pip install pytest", None),
+        ] {
+            assert_eq!(tests_in(c), want, "{c}");
+        }
+        for (c, want) in [
+            ("npm test && npm run build", true),
+            ("cargo test 2>&1 | tail -5 && cargo clippy", true),
+            ("pytest && cd web && node build.js", true),
+            ("npm run build && npm test", false),
+            ("cargo test 2>&1 | tail -5 && cd .. && git push; echo done", false),
+            ("cargo build", false),
+        ] {
+            assert_eq!(fails_behind_tests(c), want, "{c}");
         }
     }
 

@@ -20,6 +20,8 @@ npx --yes clawhub@latest update --all --workdir '<agent workspace>'
 ```
 `<agent workspace>` is PUNI's own workspace folder, named in the system prompt (usually `%USERPROFILE%\.punibot\workspace`); skills go into `skills\` below it. Without `--workdir` they land in the folder you are working in.
 
+A chat that is "Giới hạn" (Restricted) and works in a project cannot write into the agent workspace. There, install for that project: `--workdir . --dir .agents/skills` in place of the `--workdir` above. For every chat the user installs it in the tab "Chợ skill", or switches this chat to "Toàn quyền" (Full access) under the message field.
+
 ## From a repository
 Any folder with a `SKILL.md` is a skill. Copy it to `<agent workspace>\skills\<name>\` for every chat, or to `.agents\skills\<name>\` in a project for that project alone.
 

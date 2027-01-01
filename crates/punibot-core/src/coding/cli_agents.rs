@@ -82,7 +82,8 @@ fn programs() -> Programs {
             exts.push(e);
         }
     }
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    // (A `.` means another folder for everybody who starts what is found there.)
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).filter(|d| d.is_absolute()).collect();
     // Installers that do not always reach PATH for GUI apps.
     if let Some(home) = dirs::home_dir() {
         dirs.push(home.join(".local").join("bin"));
@@ -124,6 +125,171 @@ pub fn warm_up() {
     });
 }
 
+fn is_exe(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+pub(crate) fn is_batch(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// The first program of this name on the PATH that is no batch file.
+pub(crate) fn exe_on_path(name: &str) -> Option<PathBuf> {
+    let index = programs();
+    index.get(name)?.iter().find(|p| is_exe(p) && p.is_file()).cloned()
+}
+
+/// A command for a program [`which`] has found, fit for a folder somebody else
+/// has filled. What npm and pnpm put on the PATH is a batch file that starts
+/// `node` with a script, and cmd.exe looks for `node` in the folder it stands in
+/// before the PATH: a `node.cmd` in an opened repository ran, unasked. So what
+/// such a shim stands for is started itself.
+///
+/// Another batch file runs as it is, but looks there for nothing. All it starts
+/// inherits that, and does not find a `gradlew` typed without `.\` any more: too
+/// much for every program, for these few the lesser evil.
+///
+/// `project`: the folder that is not trusted.
+pub(crate) fn command(exe: &Path, project: &Path) -> std::process::Command {
+    if !is_batch(exe) {
+        return std::process::Command::new(exe);
+    }
+    let real = Shim::read(exe).and_then(|s| Some((s.program.clone().or_else(|| node_for(exe, project))?, s)));
+    let Some((program, shim)) = real else {
+        let mut cmd = std::process::Command::new(exe);
+        not_from_here(&mut cmd);
+        return cmd;
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(shim.args);
+    if let Some(more) = shim.node_path {
+        let had = std::env::var("NODE_PATH").unwrap_or_default();
+        cmd.env("NODE_PATH", if had.is_empty() { more } else { format!("{more};{had}") });
+    }
+    cmd
+}
+
+/// Has cmd.exe, and Node from version 22 on, look for programs on the PATH only,
+/// not first in the folder they stand in, nor there because of a `.` on the PATH.
+pub(crate) fn not_from_here(cmd: &mut std::process::Command) {
+    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Ok(path) = std::env::join_paths(std::env::split_paths(&path).filter(|d| d.is_absolute())) {
+        cmd.env("PATH", path);
+    }
+}
+
+/// [`crate::proc::start`] for such a command. A warden judges the first process
+/// by the words of the call alone, and by its name only what that one starts: it
+/// hears of the shim as if it had run, or a rule against `gemini` would not see
+/// it any more.
+pub(crate) fn start(exe: &Path, cmd: &mut tokio::process::Command, warden: Option<std::sync::Arc<dyn crate::proc::Warden>>) -> std::io::Result<(tokio::process::Child, Option<crate::proc::Job>)> {
+    let skipped = is_batch(exe) && !is_batch(Path::new(cmd.as_std().get_program()));
+    if let Some(w) = warden.as_ref().filter(|_| skipped) {
+        // (By the number of the process that starts the real one.)
+        let shim = crate::proc::Born { pid: std::process::id(), program: "cmd.exe".into(), line: format!("cmd.exe /d /c \"{}\"", exe.display()), ..Default::default() };
+        w.born(&shim, true);
+    }
+    crate::proc::start(cmd, warden)
+}
+
+/// What a shim of npm, pnpm or Yarn starts.
+#[derive(Debug, PartialEq)]
+struct Shim {
+    /// `None`: Node, see [`node_for`].
+    program: Option<PathBuf>,
+    /// Flags for Node, and the script.
+    args: Vec<String>,
+    /// pnpm: where its packages find others.
+    node_path: Option<String>,
+}
+
+impl Shim {
+    /// `None` when there is anything in it that is not known here.
+    fn read(file: &Path) -> Option<Self> {
+        const TITLE: &str = "endlocal & goto #_undefined_# 2>nul || title %comspec% & ";
+        const NO_JS: &str = "set pathext=%pathext:;.js;=;%";
+        if std::fs::metadata(file).ok()?.len() > 64 * 1024 {
+            return None;
+        }
+        let text = std::fs::read_to_string(file).ok()?;
+        let dir = file.parent()?.to_str()?.trim_end_matches('\\');
+        let (mut start, mut node_path) = (None, None);
+        for line in text.lines() {
+            let line = line.trim().trim_start_matches('@');
+            let low = line.to_ascii_lowercase();
+            match low.as_str() {
+                "" | ")" | ") else (" | "echo off" | "setlocal" | "endlocal" | "goto start" | ":start" | "call :find_dp0" | ":find_dp0" | "set dp0=%~dp0" | "exit /b" | "exit /b %errorlevel%" | NO_JS => {}
+                r#"if exist "%dp0%\node.exe" ("# | r#"if exist "%~dp0\node.exe" ("# | r#"set "_prog=%dp0%\node.exe""# | r#"set "_prog=node""# | "if not defined node_path (" => {}
+                l if l.starts_with(r#"set "node_path="#) => {
+                    // (The other branch puts the same in front of what is set.)
+                    let value = line.split_once('=')?.1.trim_end_matches('"');
+                    if !value.contains('%') {
+                        node_path = Some(value.to_string());
+                    }
+                }
+                // One line for each branch; the last one says it for both.
+                l if l.ends_with("%*") => {
+                    let rest = l.strip_prefix(TITLE).unwrap_or(l);
+                    let rest = rest.strip_prefix(NO_JS).and_then(|r| r.strip_prefix(" & ")).unwrap_or(rest);
+                    start = Some(&line[line.len() - rest.len()..line.len() - 2]);
+                }
+                _ => return None,
+            }
+        }
+        let place = |w: String| match w.strip_prefix("%~dp0").or_else(|| w.strip_prefix("%dp0%")) {
+            _ if w == "%_prog%" => Some("node".to_string()),
+            Some(below) if !below.contains('%') => Some(format!("{dir}\\{}", below.trim_start_matches('\\'))),
+            None if !w.contains('%') => Some(w.clone()),
+            _ => None,
+        };
+        let mut said = words(start?)?.into_iter().map(place).collect::<Option<Vec<String>>>()?.into_iter();
+        let first = said.next()?;
+        let args: Vec<String> = said.collect();
+        let is_node = first == "node" || Path::new(&first) == Path::new(dir).join("node.exe");
+        let program = (!is_node).then(|| PathBuf::from(first));
+        let files: Vec<&Path> = args.iter().map(Path::new).chain(program.as_deref()).filter(|p| p.is_absolute()).collect();
+        let whole = files.iter().all(|p| p.is_file()) && program.as_deref().map_or(!files.is_empty(), |p| p.is_absolute() && is_exe(p));
+        whole.then_some(Self { program, args, node_path })
+    }
+}
+
+/// The words of a line for cmd.exe; `None` when it does more than start one
+/// program.
+fn words(line: &str) -> Option<Vec<String>> {
+    let (mut out, mut word, mut quoted) = (Vec::new(), None::<String>, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            ' ' | '\t' if !quoted => out.extend(word.take()),
+            '&' | '|' | '<' | '>' | '^' | '(' | ')' if !quoted => return None,
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(word);
+    (!quoted).then_some(out)
+}
+
+/// The Node a shim takes: the one beside it, else the first on the PATH.
+fn node_for(shim: &Path, project: &Path) -> Option<PathBuf> {
+    let beside = shim.with_file_name("node.exe");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    pick_node(programs().get("node")?, shim, project)
+}
+
+/// Not one in the project, though the PATH leads there; but a home folder or a
+/// drive somebody works in holds all his programs.
+fn pick_node(found: &[PathBuf], shim: &Path, project: &Path) -> Option<PathBuf> {
+    use crate::workspaces::path_is_within;
+    let strange = |p: &Path| path_is_within(project, p) && !path_is_within(project, shim) && project.parent().is_some();
+    // (A `node.cmd` of a version manager is for cmd.exe again.)
+    found.iter().find(|p| p.is_file() && !strange(p)).filter(|p| is_exe(p)).cloned()
+}
 
 pub fn executable(agent: &CliAgent) -> Option<PathBuf> {
     agent.exe.iter().find_map(|e| which(e))
@@ -160,7 +326,8 @@ fn env_set(k: &str) -> bool {
 
 /// Runs a short command and returns its stdout, or `None` after `secs`.
 fn quick_output(exe: &Path, args: &[&str], secs: u64) -> Option<String> {
-    let mut cmd = std::process::Command::new(exe);
+    // (In the folder PUNI was started from, whichever that is.)
+    let mut cmd = command(exe, Path::new(""));
     crate::proc::hide_std(&mut cmd).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -426,6 +593,10 @@ pub struct RunOutcome {
     /// Tools the CLI used, in order, e.g. "Edit src/a.rs".
     pub steps: Vec<String>,
     pub cost_usd: Option<f64>,
+    /// It was to go on with a session and could not: it knew nothing of it.
+    pub anew: bool,
+    /// What is to be said of programs it had left running (or nothing).
+    pub left: String,
 }
 
 /// Collects a CLI's JSON lines (Claude/aizen/Cursor stream-json, Codex
@@ -438,8 +609,14 @@ pub struct EventParser {
     current: String,
     /// Final answer candidates, last wins.
     answers: Vec<String>,
+    /// Codex: which of them are errors, and those it got over (a connection that
+    /// broke off and came back).
+    errors: Vec<usize>,
+    got_over: Vec<String>,
     result_text: Option<String>,
     plain: Vec<String>,
+    /// Aizen: the name the conversation was saved by.
+    saved: String,
 }
 
 fn short_args(v: &Value) -> String {
@@ -477,6 +654,9 @@ impl EventParser {
             "system" => {
                 if let Some(id) = v.get("session_id").and_then(Value::as_str) {
                     self.out.session_id = id.to_string();
+                }
+                if v.get("subtype").and_then(Value::as_str) == Some("session_saved") {
+                    self.saved = v.get("slug").and_then(Value::as_str).unwrap_or("").to_string();
                 }
                 None
             }
@@ -537,6 +717,7 @@ impl EventParser {
                     "mcp_tool_call" if !done => step(self, item.get("tool").and_then(Value::as_str).unwrap_or("mcp"), String::new()),
                     "web_search" if !done => step(self, "Search", item.get("query").and_then(Value::as_str).unwrap_or("").to_string()),
                     "error" if done => {
+                        self.errors.push(self.answers.len());
                         self.answers.push(format!("Error: {}", item.get("message").and_then(Value::as_str).unwrap_or("")));
                         None
                     }
@@ -546,7 +727,16 @@ impl EventParser {
             "turn.failed" | "error" => {
                 self.out.is_error = true;
                 let msg = v.pointer("/error/message").or_else(|| v.get("message")).and_then(Value::as_str).unwrap_or("the run failed");
+                self.errors.push(self.answers.len());
                 self.answers.push(format!("Error: {msg}"));
+                None
+            }
+            // Its work is done, whatever went wrong on the way.
+            "turn.completed" => {
+                self.out.is_error = false;
+                for i in self.errors.drain(..).rev() {
+                    self.got_over.insert(0, self.answers.remove(i));
+                }
                 None
             }
             // Gemini CLI / Qwen Code stream-json
@@ -610,9 +800,27 @@ impl EventParser {
     }
 }
 
-/// How a CLI is started for a task. The prompt goes in on stdin (or in a file
-/// for aizen), never on the command line.
-fn command_for(agent: &CliAgent, exe: &Path, cwd: &Path, full_access: bool, read_only: bool, resume: Option<&str>, model: Option<&str>, task_file: &Path) -> (Vec<String>, bool) {
+/// Whether a run can go on with this session of an earlier one.
+fn goes_on_with(agent: &CliAgent, session: &str) -> bool {
+    match agent.id {
+        // (Nothing it prints says which session it was.)
+        "copilot" => false,
+        // Up to version 0.7.2 the number of the run was kept, which it does not know.
+        "aizen" => uuid::Uuid::parse_str(session).is_err(),
+        _ => true,
+    }
+}
+
+/// The session a run has left to go on with. Aizen calls every run by another
+/// `session_id`: its conversation goes on by the name it was saved by.
+fn session_left(agent: &CliAgent, parser: &EventParser) -> String {
+    if agent.id == "aizen" { parser.saved.clone() } else { parser.out.session_id.clone() }
+}
+
+/// How a CLI is started for a task: its arguments, and whether the prompt goes in
+/// on stdin. Aizen gets it in a file, only Copilot on the command line where that
+/// can take it. `program`: what is really started ([`command`]).
+fn command_for(agent: &CliAgent, program: &Path, cwd: &Path, full_access: bool, read_only: bool, resume: Option<&str>, model: Option<&str>, task_file: &Path) -> (Vec<String>, bool) {
     let mut a: Vec<String> = Vec::new();
     let s = |x: &str| x.to_string();
     let mut stdin_prompt = true;
@@ -677,14 +885,27 @@ fn command_for(agent: &CliAgent, exe: &Path, cwd: &Path, full_access: bool, read
         }
         "copilot" => {
             a.extend(["--allow-all-tools", "--no-color"].map(s));
-            a.push("-p".into());
-            a.push(std::fs::read_to_string(task_file).unwrap_or_default());
-            stdin_prompt = false;
+            let task = std::fs::read_to_string(task_file).unwrap_or_default();
+            // A batch file takes no line break in an argument, cmd.exe about 8,000
+            // characters and Windows 32,767, in which a quote counts twice. What does
+            // not fit is piped in, which it reads as long as there is no `-p`.
+            let (batch, long) = (is_batch(program), task.len());
+            stdin_prompt = batch && (long > 4_000 || task.contains(['\r', '\n'])) || long > 15_000;
+            if !stdin_prompt {
+                a.push("-p".into());
+                a.push(task);
+            }
         }
         "aizen" => {
             a.extend(["agent", "--output-format", "stream-json"].map(s));
             if !read_only {
                 a.push("--yes".into());
+            }
+            // (Unasked it keeps no conversation. With both it goes on in the same one.)
+            a.push("--save-session".into());
+            if let Some(name) = resume {
+                a.push("--resume".into());
+                a.push(name.into());
             }
             a.push("--task-file".into());
             a.push(task_file.display().to_string());
@@ -696,12 +917,12 @@ fn command_for(agent: &CliAgent, exe: &Path, cwd: &Path, full_access: bool, read
         a.push(if agent.id == "opencode" { "-m" } else { "--model" }.into());
         a.push(m.into());
     }
-    let _ = exe;
     (a, stdin_prompt)
 }
 
 /// Runs one task with a CLI. `progress` gets a line per tool the CLI uses.
-/// Stops at `timeout` or when `cancel` turns true; the whole process tree ends.
+/// Stops at `timeout` or when `cancel` turns true; the whole process tree ends,
+/// also when the CLI is done: nobody would end the helpers it leaves behind.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_task(
     agent: &CliAgent,
@@ -718,12 +939,14 @@ pub async fn run_task(
 ) -> Result<RunOutcome, String> {
     let exe = executable(agent).ok_or_else(|| format!("{} is not installed. Install it ({}) or pick another agent.", agent.label, agent.npm.map(|p| format!("npm install -g {p}")).unwrap_or_else(|| agent.homepage.to_string())))?;
     if !agent.acp.is_empty() {
-        return super::acp::run(agent, &exe, cwd, task, full_access, read_only, timeout, cancel, warden, progress).await;
+        return super::acp::run(agent, &exe, cwd, task, full_access, read_only, resume, timeout, cancel, warden, progress).await;
     }
+    let known = resume.filter(|id| goes_on_with(agent, id));
     let task_file = std::env::temp_dir().join(format!("punibot-task-{}.md", uuid::Uuid::new_v4().simple()));
     std::fs::write(&task_file, task).map_err(|e| e.to_string())?;
-    let (args, stdin_prompt) = command_for(agent, &exe, cwd, full_access, read_only, resume, model, &task_file);
-    let mut cmd = tokio::process::Command::new(&exe);
+    let real = command(&exe, cwd);
+    let (args, stdin_prompt) = command_for(agent, Path::new(real.get_program()), cwd, full_access, read_only, known, model, &task_file);
+    let mut cmd = tokio::process::Command::from(real);
     cmd.args(&args)
         .current_dir(cwd)
         // Node/Bun CLIs may take the folder from PWD (set by Git Bash and others).
@@ -734,7 +957,7 @@ pub async fn run_task(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, job) = match crate::proc::start(&mut cmd, warden) {
+    let (mut child, job) = match start(&exe, &mut cmd, warden) {
         Ok(started) => started,
         Err(e) => {
             let _ = std::fs::remove_file(&task_file);
@@ -747,70 +970,110 @@ pub async fn run_task(
         }
         drop(stdin);
     }
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let err_task = tokio::spawn(async move {
-        let mut buf = String::new();
-        if let Some(e) = stderr {
-            let mut lines = BufReader::new(e).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                if buf.len() < 20_000 {
-                    buf.push_str(&l);
-                    buf.push('\n');
-                }
-            }
-        }
-        buf
-    });
+    let mut said = BufReader::new(child.stdout.take().ok_or("no stdout")?).split(b'\n');
+    let mut complained = BufReader::new(child.stderr.take().ok_or("no stderr")?).split(b'\n');
+    let line = |l: Vec<u8>| String::from_utf8_lossy(&l).trim_end_matches('\r').to_string();
     let mut parser = EventParser::default();
+    let mut session = String::new();
+    let mut stderr_text = String::new();
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
     let mut stopped: Option<&str> = None;
-    if let Some(out) = stdout {
-        let mut lines = BufReader::new(out).lines();
-        loop {
-            let cancelled = async {
-                match cancel.as_mut() {
-                    Some(rx) => loop {
-                        if *rx.borrow() {
-                            return;
-                        }
-                        if rx.changed().await.is_err() {
-                            std::future::pending::<()>().await;
-                        }
-                    },
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::select! {
-                line = lines.next_line() => match line {
-                    Ok(Some(l)) => {
-                        if let Some(p) = parser.feed(&l) {
-                            progress(&p);
-                        }
+    let (mut said_all, mut complained_all) = (false, false);
+    // How the CLI itself has ended, and until when it is listened to from then on: a
+    // program it has left running may hold its output for hours.
+    let (mut ended, mut status, mut enough) = (false, None, None);
+    while !(said_all && complained_all && ended) {
+        let cancelled = async {
+            match cancel.as_mut() {
+                Some(rx) => loop {
+                    if *rx.borrow() {
+                        return;
                     }
-                    _ => break,
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
                 },
-                _ = tokio::time::sleep_until(deadline) => { stopped = Some("timed out"); break; }
-                _ = cancelled => { stopped = Some("was stopped"); break; }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            l = said.next_segment(), if !said_all => match l {
+                Ok(Some(l)) => {
+                    if let Some(p) = parser.feed(&line(l)) {
+                        progress(&p);
+                    }
+                    // As soon as it is known, not at the end: the pass that brings in
+                    // what the user says in this CLI must not take it for his.
+                    let its = session_left(agent, &parser);
+                    if its != session {
+                        super::foreign::remember_own(agent.id, &its);
+                        session = its;
+                    }
+                }
+                // (It is about to end.)
+                _ => {
+                    said_all = true;
+                    enough.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(10));
+                }
+            },
+            l = complained.next_segment(), if !complained_all => match l {
+                Ok(Some(l)) => {
+                    if stderr_text.len() < 20_000 {
+                        stderr_text.push_str(&line(l));
+                        stderr_text.push('\n');
+                    }
+                }
+                _ => complained_all = true,
+            },
+            s = child.wait(), if !ended => {
+                (ended, status) = (true, s.ok());
+                enough = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+            }
+            _ = tokio::time::sleep_until(enough.unwrap_or(deadline).min(deadline)) => {
+                if enough.is_none() {
+                    stopped = Some("timed out");
+                }
+                break;
+            }
+            _ = cancelled => {
+                // (What it has reported stays its report.)
+                if !ended {
+                    stopped = Some("was stopped");
+                }
+                break;
             }
         }
     }
-    if stopped.is_some() {
-        if let Some(j) = &job {
-            j.terminate();
+    let mut left = String::new();
+    if let Some(j) = job.as_ref().filter(|_| ended && !(said_all && complained_all)) {
+        let mut names: Vec<String> = Vec::new();
+        for (_, name) in j.left() {
+            if names.len() < 4 && !names.contains(&name) {
+                names.push(name);
+            }
         }
+        let names = if names.is_empty() { "a program".to_string() } else { names.join(", ") };
+        left = format!("It had left {names} running, which was ended together with it. To keep a server running, start it with exec in a call of its own.");
+    }
+    if let Some(j) = &job {
+        j.terminate();
+    }
+    if !ended {
         let _ = child.kill().await;
     }
-    let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(Result::ok);
-    let stderr_text = err_task.await.unwrap_or_default();
     let _ = std::fs::remove_file(&task_file);
-    let mut out = parser.finish();
+    let got_over = std::mem::take(&mut parser.got_over);
+    let mut out = RunOutcome { session_id: session_left(agent, &parser), anew: resume.is_some() && known.is_none(), left, ..parser.finish() };
     if let Some(why) = stopped {
         out.is_error = true;
         out.text = format!("{} {why} after {} s. Partial result:\n{}", agent.label, started.elapsed().as_secs(), out.text);
     } else if status.is_some_and(|s| !s.success()) {
         out.is_error = true;
+        // (It does not call that done: what went wrong on the way counts after all.)
+        if !got_over.is_empty() {
+            out.text = format!("{}\n\n{}", got_over.join("\n"), out.text);
+        }
         if out.text.trim().is_empty() {
             let tail: Vec<&str> = stderr_text.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect();
             out.text = tail.join("\n");
@@ -894,8 +1157,9 @@ pub async fn tool(state: &AppState, scope: &WorkspaceScope, session_key: &str, c
     if let Some(c) = outcome.cost_usd {
         head.push_str(&format!(", reported cost ${c:.2}"));
     }
-    head.push_str(&about_session(!outcome.session_id.is_empty(), resume_wanted && previous.is_none()));
+    head.push_str(&about_session(!outcome.session_id.is_empty(), resume_wanted && (previous.is_none() || outcome.anew)));
     head.push(']');
+    let left = if outcome.left.is_empty() { String::new() } else { format!("\n\n{}", outcome.left) };
     let steps = if outcome.steps.is_empty() {
         String::new()
     } else {
@@ -903,7 +1167,7 @@ pub async fn tool(state: &AppState, scope: &WorkspaceScope, session_key: &str, c
         format!("\n\nSteps (last {}):\n{}", shown.len(), shown.join("\n"))
     };
     let text = if outcome.text.chars().count() > 30_000 { outcome.text.chars().take(30_000).collect::<String>() + "\n[... truncated]" } else { outcome.text };
-    let body = format!("{head}\n\n{}{steps}\n\nCheck its changes (git diff) before reporting them as done.", text.trim());
+    let body = format!("{head}\n\n{}{steps}{left}\n\nCheck its changes (git diff) before reporting them as done.", text.trim());
     if outcome.is_error {
         Err(body)
     } else {
@@ -938,6 +1202,24 @@ mod tests {
         let o = p.finish();
         assert_eq!((o.text.as_str(), o.session_id.as_str()), ("Fixed it.", "t-9"));
 
+        // An error it got over is none; one at the end stays one.
+        let said = |lines: &[&str]| {
+            let mut p = EventParser::default();
+            lines.iter().for_each(|l| drop(p.feed(l)));
+            let o = p.finish();
+            (o.text, o.is_error)
+        };
+        let (again, lost) = (r#"{"type":"error","message":"Reconnecting... 1/5"}"#, r#"{"type":"turn.failed","error":{"message":"stream disconnected"}}"#);
+        let warned = r#"{"type":"item.completed","item":{"id":"i0","type":"error","message":"unknown key in config.toml"}}"#;
+        let answer = r#"{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"All done."}}"#;
+        let done = r#"{"type":"turn.completed","usage":{"input_tokens":10}}"#;
+        let of = |text: &str, is_error: bool| (text.to_string(), is_error);
+        assert_eq!(said(&[warned, again, again, answer, done]), of("All done.", false));
+        assert_eq!(said(&[answer, again, warned, done]), of("All done.", false), "nor is it the report");
+        assert_eq!(said(&[again, done]), of("", false));
+        assert_eq!(said(&[answer, again, lost]), of("Error: stream disconnected", true));
+        assert_eq!(said(&[answer, again]), of("Error: Reconnecting... 1/5", true), "it never said that it was done");
+
         let mut p = EventParser::default();
         p.feed(r#"{"type":"init","session_id":"g1","model":"gemini-2.5-pro"}"#);
         p.feed(r#"{"type":"message","role":"assistant","content":"Hel","delta":true}"#);
@@ -961,6 +1243,344 @@ mod tests {
         let (args, _) = command_for(find_agent("claude").unwrap(), Path::new("claude"), Path::new("."), true, false, None, Some("opus"), Path::new("t.md"));
         assert!(args.contains(&"bypassPermissions".to_string()) && args.ends_with(&["--model".to_string(), "opus".to_string()]));
         assert!(find_agent("Claude Code").is_some() && find_agent("nope").is_none());
+    }
+
+    /// Its `session_id` is another one in every run, and `--resume` wants the name
+    /// it has saved the conversation by.
+    #[test]
+    fn aizen_goes_on_by_the_name_it_saved() {
+        let (aizen, claude) = (find_agent("aizen").unwrap(), find_agent("claude").unwrap());
+        let args = |resume: Option<&str>| command_for(aizen, Path::new("aizen.exe"), Path::new("."), false, false, resume, None, Path::new("t.md")).0;
+        assert_eq!(args(Some("sua-loi-2")), ["agent", "--output-format", "stream-json", "--yes", "--save-session", "--resume", "sua-loi-2", "--task-file", "t.md"]);
+        assert_eq!(args(None), ["agent", "--output-format", "stream-json", "--yes", "--save-session", "--task-file", "t.md"]);
+
+        let run = "3f0c5a1e-9b1d-4c1a-8f00-0123456789ab";
+        let said = |record: Value| {
+            let mut p = EventParser::default();
+            for mut v in [json!({ "type": "system", "subtype": "init" }), record, json!({ "type": "result", "subtype": "success", "result": "Done." })] {
+                v["session_id"] = json!(run);
+                p.feed(&v.to_string());
+            }
+            p
+        };
+        let saved = said(json!({ "type": "system", "subtype": "session_saved", "slug": "sua-loi-2", "path": "x" }));
+        assert_eq!(session_left(aizen, &saved), "sua-loi-2");
+        assert_eq!(saved.finish().text, "Done.");
+        let not_saved = said(json!({ "type": "system", "subtype": "session_not_saved", "error": "disk full" }));
+        assert_eq!((session_left(aizen, &not_saved).as_str(), session_left(claude, &not_saved).as_str()), ("", run));
+
+        // The number earlier versions of PUNI kept, and one that takes none.
+        assert!(!goes_on_with(aizen, run) && goes_on_with(aizen, "sua-loi-2") && goes_on_with(claude, run));
+        assert!(!goes_on_with(find_agent("copilot").unwrap(), run));
+    }
+
+    /// Its task comes on the command line, where a batch file takes no line break.
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_task_reaches_copilot() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let (dir, npm, repo) = folders();
+        let (copilot, shim, file) = (find_agent("copilot").unwrap(), npm.join("copilot.cmd"), dir.join("task.md"));
+        // One that has to run as it is: it says its fourth argument, and what is piped in.
+        std::fs::write(&shim, "@echo got %~4\r\n@more\r\n").unwrap();
+        let handed = |program: &Path, task: &str| {
+            std::fs::write(&file, task).unwrap();
+            command_for(copilot, program, &repo, false, false, None, None, &file)
+        };
+        let start = |task: &str| {
+            let mut cmd = command(&shim, &repo);
+            let (args, piped) = handed(Path::new(cmd.get_program()), task);
+            let mut child = crate::proc::hide_std(&mut cmd).args(&args).current_dir(&repo).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            if piped {
+                stdin.write_all(task.as_bytes()).unwrap();
+            }
+            drop(stdin);
+            (args, String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned())
+        };
+        let (one, several) = ("Fix the typo in README.md", "Goal: fix the typo.\r\nFiles: README.md\r\n");
+        let (args, said) = start(one);
+        assert!(args.ends_with(&["-p".to_string(), one.to_string()]) && said.contains(&format!("got {one}")), "{args:?}: {said}");
+        let (args, said) = start(several);
+        assert!(!args.contains(&"-p".to_string()) && said.contains("Goal: fix the typo.") && said.contains("Files: README.md"), "{args:?}: {said}");
+        // Behind a shim that can be read stands Node, which takes it as it is; no
+        // command line takes a very long one.
+        let node = Path::new(r"C:\nodejs\node.exe");
+        let (args, piped) = handed(node, several);
+        assert!(!piped && args.ends_with(&["-p".to_string(), several.to_string()]), "{args:?}");
+        assert!(handed(node, &"dài ".repeat(5_000)).1 && handed(&shim, &"a ".repeat(3_000)).1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// cmd.exe as a CLI: it reads its task from stdin, as they do.
+    #[cfg(windows)]
+    async fn run_script(script: &str, limit: u64, cancel: Option<tokio::sync::watch::Receiver<bool>>) -> (RunOutcome, Duration) {
+        let cli = CliAgent { id: "stand-in", label: "Stand-in", exe: &["cmd"], npm: None, login: "", homepage: "", acp: &[] };
+        let begun = Instant::now();
+        let out = run_task(&cli, &std::env::temp_dir(), &format!("@echo off\r\n{script}\r\n"), false, false, None, None, Duration::from_secs(limit), cancel, None, |_| {}).await.unwrap();
+        (out, begun.elapsed())
+    }
+
+    /// What Claude Code or Aizen does for PUNI is no conversation of the user's: the
+    /// index of imports knows it. (cmd.exe says what Claude Code begins with.)
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_session_of_a_run_is_known_as_our_own() {
+        let _alone = crate::coding::foreign::tests::ALONE.lock().unwrap_or_else(|p| p.into_inner());
+        let index = crate::config::data_dir().join("imports.json");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let cli = CliAgent { exe: &["cmd"], ..*find_agent("claude").unwrap() };
+        let begins = json!({ "type": "system", "subtype": "init", "session_id": id });
+        let task = format!("@echo off\r\necho.\r\necho {begins}\r\nexit 0\r\n");
+        let out = run_task(&cli, &std::env::temp_dir(), &task, false, false, None, None, Duration::from_secs(60), None, None, |_| {}).await.unwrap();
+        assert_eq!(out.session_id, id, "{}", out.text);
+        let known = std::fs::read_to_string(&index).unwrap_or_default();
+        assert!(known.contains(&format!("\"claude:{id}\"")), "{known}");
+    }
+
+    /// What it left running has its output for 13 seconds, or only its stderr.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cli_that_is_done_is_not_waited_for() {
+        for output in ["", " >nul"] {
+            let (out, took) = run_script(&format!("start /b ping -n 14 127.0.0.1{output}\r\necho finished\r\nexit 0"), 60, None).await;
+            assert!(!out.is_error && out.text.contains("finished") && !out.text.contains("timed out"), "{}", out.text);
+            assert!(out.left.to_lowercase().contains("left ping.exe running") && took < Duration::from_secs(10), "{took:?}: {}", out.left);
+        }
+        // How it ended itself still counts, and mostly it leaves nothing.
+        let (out, _) = run_script("echo finished\r\nexit 3", 60, None).await;
+        assert!(out.is_error && out.text.contains("finished") && out.left.is_empty(), "{out:?}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cli_at_work_ends_with_stop_or_its_time() {
+        let work = "echo begun\r\nping -n 14 127.0.0.1 >nul\r\nexit 0";
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tx.send(true).unwrap();
+        };
+        let ((out, took), _) = tokio::join!(run_script(work, 60, Some(rx)), stop);
+        assert!(out.is_error && out.text.contains("was stopped after") && took < Duration::from_secs(10), "{took:?}: {}", out.text);
+        let (out, took) = run_script(work, 5, None).await;
+        assert!(out.is_error && out.text.contains("timed out after") && out.text.contains("begun") && took < Duration::from_secs(10), "{took:?}: {}", out.text);
+    }
+
+    /// A folder of its own, with blanks and accents in its name, and in it `npm`
+    /// and a `repo` that has a `node` of its own.
+    #[cfg(windows)]
+    fn folders() -> (PathBuf, PathBuf, PathBuf) {
+        // (Some shells of coding tools set this; Windows does not.)
+        std::env::remove_var("NoDefaultCurrentDirectoryInExePath");
+        let dir = std::env::temp_dir().join(format!("puni bản thử-{}", uuid::Uuid::new_v4().simple()));
+        let (npm, repo) = (dir.join("npm"), dir.join("repo"));
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("node.cmd"), PLANTED).unwrap();
+        (dir, npm, repo)
+    }
+
+    #[cfg(windows)]
+    const PLANTED: &str = "@echo off\r\necho x> \"%~dp0owned.txt\"\r\n";
+
+    /// Not a real test: others start this program again by way of a shim.
+    #[test]
+    fn says_its_arguments() {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(at) = args.iter().position(|a| a == "fake-cli") {
+            let said = &args[at + 1..];
+            println!("\n{}", json!({ "args": said, "here": std::env::current_dir().unwrap(), "node_path": std::env::var("NODE_PATH").unwrap_or_default() }));
+        }
+    }
+
+    /// A shim as pnpm writes it that knows its Node: this program takes its place.
+    #[cfg(windows)]
+    fn shim_of_this_program(at: &Path) {
+        std::fs::write(at.with_file_name("cli.js"), "").unwrap();
+        let more = "@SETLOCAL\r\n@IF NOT DEFINED NODE_PATH (\r\n  @SET \"NODE_PATH=C:\\more\"\r\n) ELSE (\r\n  @SET \"NODE_PATH=C:\\more;%NODE_PATH%\"\r\n)\r\n";
+        std::fs::write(at, format!("{more}@\"{}\" --exact coding::cli_agents::tests::says_its_arguments --nocapture \"%~dp0\\cli.js\" %*\r\n", std::env::current_exe().unwrap().display())).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shims_of_every_make_are_read() {
+        let (dir, npm, _) = folders();
+        let (script, own) = (npm.join(r"node_modules\pyright\langserver.index.js"), npm.join(r"node_modules\claude\claude.exe"));
+        for f in [&script, &own] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        }
+        let read = |text: &str| {
+            std::fs::write(npm.join("x.cmd"), text.replace('\n', "\r\n")).unwrap();
+            Shim::read(&npm.join("x.cmd"))
+        };
+        let script = script.to_string_lossy().into_owned();
+        let node = |flags: &[&str]| Some(Shim { program: None, args: flags.iter().map(|f| f.to_string()).chain([script.clone()]).collect(), node_path: None });
+
+        let head = "@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT /b\n:start\nSETLOCAL\nCALL :find_dp0\n";
+        let npm_now = format!(
+            r#"{head}
+IF EXIST "%dp0%\node.exe" (
+  SET "_prog=%dp0%\node.exe"
+) ELSE (
+  SET "_prog=node"
+  SET PATHEXT=%PATHEXT:;.JS;=;%
+)
+
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_modules\pyright\langserver.index.js" %*
+"#
+        );
+        assert_eq!(read(&npm_now), node(&[]));
+        // Its newest one sets PATHEXT there.
+        let newest = npm_now.replace("  SET PATHEXT=%PATHEXT:;.JS;=;%\n", "").replace("title %COMSPEC% & ", "title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & ");
+        assert_ne!(newest, npm_now);
+        assert_eq!(read(&newest), node(&[]));
+        // `#!/usr/bin/env -S node --no-warnings=DEP0040`, as Gemini CLI has it.
+        assert_eq!(read(&npm_now.replace("\"%_prog%\"  ", "\"%_prog%\" --no-warnings=DEP0040 --import \"tsx\" ")), node(&["--no-warnings=DEP0040", "--import", "tsx"]));
+        // The older ones of npm and Yarn, and pnpm's.
+        let plain = r#"@IF EXIST "%~dp0\node.exe" (
+  "%~dp0\node.exe"  "%~dp0\node_modules\pyright\langserver.index.js" %*
+) ELSE (
+  @SETLOCAL
+  @SET PATHEXT=%PATHEXT:;.JS;=;%
+  node  "%~dp0\node_modules\pyright\langserver.index.js" %*
+)
+"#;
+        assert_eq!(read(plain), node(&[]));
+        assert_eq!(read(&plain.replace("%~dp0\\node_modules", "%~dp0node_modules")), node(&[]));
+        let more = "@SETLOCAL\n@IF NOT DEFINED NODE_PATH (\n  @SET \"NODE_PATH=C:\\Pnpm\\a;C:\\Pnpm\\b\"\n) ELSE (\n  @SET \"NODE_PATH=C:\\Pnpm\\a;C:\\Pnpm\\b;%NODE_PATH%\"\n)\n";
+        assert_eq!(read(&format!("{more}{plain}")), node(&[]).map(|s| Shim { node_path: Some(r"C:\Pnpm\a;C:\Pnpm\b".into()), ..s }));
+        // A program of its own.
+        let direct = format!("{head}\"%dp0%\\node_modules\\claude\\claude.exe\"   %*\n");
+        assert_eq!(read(&direct), Some(Shim { program: Some(own), args: Vec::new(), node_path: None }));
+
+        // What says more than that, or leads nowhere, is not taken apart.
+        let bin = dir.join("Data").join("global").join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for f in [bin.join("codex.cmd"), npm.join("cursor-agent.ps1"), dir.join("tool.cmd")] {
+            std::fs::write(f, "").unwrap();
+        }
+        for other in [
+            // Yarn's programs for all projects, Scoop's, and Cursor's: one more
+            // batch file or script, which has to run as it is.
+            "@\"%~dp0\\..\\Data\\global\\node_modules\\.bin\\codex.cmd\"   %*\n".to_string(),
+            format!("@rem {0}\n@\"{0}\" %*\n", dir.join("tool.cmd").display()),
+            "@echo off\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0cursor-agent.ps1\" %*\n".into(),
+            "@echo off\nvolta run %~n0 %*\n".to_string(),
+            ":: Created by npm, please don't edit manually.\n@ECHO OFF\nSET \"NODE_EXE=%~dp0\\node.exe\"\n\"%NODE_EXE%\" \"%NPM_CLI_JS%\" %*\n".into(),
+            npm_now.replace("node.exe", "bun.exe").replace("_prog=node", "_prog=bun"),
+            npm_now.replace("CALL :find_dp0\n", "CALL :find_dp0\n@SET NODE_ENV=production\n"),
+            npm_now.replace("langserver.index.js", "gone.js"),
+            plain.replace("%*\n)\n", "%* & echo done\n)\n"),
+            plain.replace("pyright", "%NAME%"),
+            direct.replace("claude.exe", "gone.exe"),
+            head.to_string(),
+            String::new(),
+        ] {
+            assert_eq!(read(&other), None, "{other}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_node_in_the_project_is_not_the_one() {
+        let (dir, npm, repo) = folders();
+        let [theirs, his, managed] = [r"repo\bin\node.exe", r"nodejs\node.exe", r"mise\node.cmd"].map(|f| dir.join(f));
+        for f in [&theirs, &his, &managed] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        }
+        let shim = npm.join("x.cmd");
+        let found = [repo.join("gone.exe"), theirs.clone(), his.clone()];
+        assert_eq!(pick_node(&found, &shim, &repo), Some(his.clone()));
+        assert_eq!(pick_node(&found[..2], &shim, &repo), None);
+        // Somebody who works in his home folder has all his programs in there.
+        assert_eq!(pick_node(&found, &shim, &dir), Some(theirs.clone()));
+        assert_eq!(pick_node(&found, &shim, Path::new("")), Some(theirs));
+        // One that is a batch file again would be the first: cmd.exe has to run it.
+        assert_eq!(pick_node(&[managed, his], &shim, &repo), None);
+        std::fs::write(npm.join("node.exe"), "").unwrap();
+        assert_eq!(node_for(&shim, &repo), Some(npm.join("node.exe")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn arguments_go_through_a_shim_as_they_are() {
+        let (dir, npm, repo) = folders();
+        let shim = npm.join("fake.cmd");
+        shim_of_this_program(&shim);
+        let odd = ["hai từ", "\"trích\" và \\\"", "a & echo two", "%PATH% 100%", "một\nhai\r\nba", "C:\\cuối cùng\\", "x^y|z>w !a!", ""];
+        let mut cmd = command(&shim, &repo);
+        assert!(!is_batch(Path::new(cmd.get_program())));
+        let out = crate::proc::hide_std(&mut cmd).arg("fake-cli").args(odd).current_dir(&repo).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let said = text.lines().find_map(|l| serde_json::from_str::<Value>(l).ok().filter(Value::is_object)).unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(said["args"], json!(odd));
+        assert!(crate::workspaces::path_is_within(&repo, Path::new(said["here"].as_str().unwrap())), "{said}");
+        assert!(said["node_path"].as_str().unwrap().starts_with("C:\\more"), "{said}");
+        assert!(!repo.join("owned.txt").exists());
+        // A program that is no batch file is started as ever.
+        let git = Path::new(r"C:\Program Files\Git\cmd\git.exe");
+        let cmd = command(git, &repo);
+        assert_eq!((cmd.get_program(), cmd.get_args().count(), cmd.get_envs().count()), (git.as_os_str(), 0, 0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_file_finds_nothing_in_the_project() {
+        let (dir, npm, repo) = folders();
+        let owned = repo.join("owned.txt");
+        std::fs::write(repo.join("volta.cmd"), PLANTED).unwrap();
+        for text in ["@echo off\r\nvolta run %~n0 %*\r\n", "@node \"%~dp0\\gone.js\" %*\r\n"] {
+            let shim = npm.join("tool.cmd");
+            std::fs::write(&shim, text).unwrap();
+            // So it was: the program of the repository ran.
+            let mut before = std::process::Command::new(&shim);
+            crate::proc::hide_std(&mut before).current_dir(&repo).output().unwrap();
+            assert!(owned.exists(), "{text}");
+            std::fs::remove_file(&owned).unwrap();
+            let mut cmd = command(&shim, &repo);
+            assert!(is_batch(Path::new(cmd.get_program())));
+            let path = cmd.get_envs().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).and_then(|(_, v)| v).unwrap();
+            assert!(std::env::split_paths(path).all(|d| d.is_absolute()));
+            crate::proc::hide_std(&mut cmd).current_dir(&repo).output().unwrap();
+            assert!(!owned.exists(), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Or it would take the program behind the shim for the command itself, which
+    /// is judged by the words of the call.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_warden_hears_of_the_shim_as_well() {
+        use crate::proc::{Born, Fate, Warden};
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<Born>>);
+        impl Warden for Seen {
+            fn born(&self, p: &Born, _last: bool) -> Fate {
+                self.0.lock().unwrap().push(p.clone());
+                Fate::Go
+            }
+        }
+        let (dir, npm, repo) = folders();
+        let shim = npm.join("fake.cmd");
+        shim_of_this_program(&shim);
+        let seen = std::sync::Arc::new(Seen::default());
+        let mut cmd = tokio::process::Command::from(command(&shim, &repo));
+        cmd.arg("fake-cli").current_dir(&repo).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let (mut child, _job) = start(&shim, &mut cmd, Some(seen.clone())).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let seen = seen.0.lock().unwrap();
+        assert!(seen[0].line.contains("fake.cmd") && seen[1].line.contains("says_its_arguments"), "{seen:?}");
+        assert_eq!(seen[1].parent, seen[0].pid);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

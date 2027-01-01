@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,8 @@ const LONGEST_CALL: usize = 100;
 /// Calls in one lesson, and kept in all (the newest).
 pub const LESSON: usize = 4;
 const CALLS_KEPT: usize = 12;
+/// A lesson ends when no call came for this long: whoever began it has gone.
+const LESSON_WAITS: Duration = Duration::from_secs(60);
 
 impl Taught {
     fn file() -> std::path::PathBuf {
@@ -128,17 +130,51 @@ impl Taught {
         }
     }
 
-    /// Takes a call of a lesson in, unless it is too short or long for the two
-    /// words, or nothing like the ones before it. `fresh`: those of this lesson.
-    pub fn learn(&mut self, call: &Print, fresh: &[Print]) -> bool {
-        if !(SHORTEST_CALL..=LONGEST_CALL).contains(&call.len()) || closest(fresh, call).is_some_and(|(d, _)| d > 0.95) {
-            return false;
+    /// Takes the calls of a lesson in.
+    fn learn(&mut self, calls: Vec<Print>) {
+        self.calls.extend(calls);
+        let over = self.calls.len().saturating_sub(CALLS_KEPT);
+        self.calls.drain(..over);
+    }
+}
+
+/// A lesson that runs. What it hears counts once it has all its calls: talk in
+/// the room after the user has left the page must not become their "Hey PUNI".
+struct Class {
+    calls: Vec<Print>,
+    /// Things in a row that were no call like the others.
+    unlike: u32,
+    /// When it heard the last call, or began.
+    at: Instant,
+}
+
+impl Class {
+    fn new() -> Self {
+        Self { calls: Vec::new(), unlike: 0, at: Instant::now() }
+    }
+
+    /// Whether this can be a call: neither too short nor too long for the two
+    /// words, and like the ones before it.
+    fn is_call(&self, p: &Print) -> bool {
+        p.len() <= LONGEST_CALL && closest(&self.calls, p).is_none_or(|(apart, _)| apart <= 0.95)
+    }
+
+    /// Takes in what the ear has looked at since the last time (often nothing).
+    fn hear(&mut self, mut looks: Vec<Print>, now: Instant) -> Option<Lesson> {
+        // "Hey" alone is half a call: wait for the rest of it.
+        looks.retain(|p| p.len() >= SHORTEST_CALL);
+        if looks.is_empty() {
+            return (now.saturating_duration_since(self.at) >= LESSON_WAITS).then_some(Lesson::Stopped);
         }
-        self.calls.push(call.clone());
-        if self.calls.len() > CALLS_KEPT {
-            self.calls.remove(0);
-        }
-        true
+        let Some(call) = looks.into_iter().find(|p| self.is_call(p)) else {
+            // The end of one call and the beginning of the next may be taken
+            // for one: only several in a row are worth a word.
+            self.unlike += 1;
+            return (self.unlike >= 3).then_some(Lesson::Unclear);
+        };
+        self.calls.push(call);
+        (self.unlike, self.at) = (0, now);
+        (self.calls.len() == LESSON).then_some(Lesson::Learned)
     }
 }
 
@@ -460,17 +496,55 @@ pub enum Lesson {
     Learned,
     /// The last thing heard was no call like the others.
     Unclear,
+    /// It was broken off, and nothing of it was kept.
+    Stopped,
 }
 
 struct Control {
     stop: AtomicBool,
     deaf: AtomicBool,
     sensitivity: AtomicU8,
-    /// Calls still to hear in the running lesson (0: none runs).
-    lesson: AtomicU8,
+    lesson: Mutex<Option<Class>>,
     learned: Mutex<Option<Lesson>>,
     taught: Mutex<Taught>,
     forget: AtomicBool,
+}
+
+impl Control {
+    fn new(taught: Taught, sensitivity: Sensitivity) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            deaf: AtomicBool::new(false),
+            sensitivity: AtomicU8::new(sensitivity as u8),
+            lesson: Mutex::new(None),
+            learned: Mutex::new(None),
+            taught: Mutex::new(taught),
+            forget: AtomicBool::new(false),
+        }
+    }
+
+    /// What the ear has looked at goes to the lesson that runs, if one does:
+    /// `true` then, and nothing of it is a call. `known`: what the ear knows.
+    fn teach(&self, looks: Vec<Print>, known: &mut Taught, now: Instant) -> bool {
+        let mut lesson = self.lesson.lock().unwrap();
+        let Some(class) = lesson.as_mut() else { return false };
+        let told = class.hear(looks, now);
+        let calls = if told == Some(Lesson::Learned) { std::mem::take(&mut class.calls) } else { Vec::new() };
+        if matches!(told, Some(Lesson::Learned | Lesson::Stopped)) {
+            *lesson = None;
+        }
+        // (The window asks for the lesson in every frame: it does not wait for the file.)
+        drop(lesson);
+        if told.is_some() {
+            *self.learned.lock().unwrap() = told;
+        }
+        if !calls.is_empty() {
+            known.learn(calls);
+            *self.taught.lock().unwrap() = known.clone();
+            known.save();
+        }
+        true
+    }
 }
 
 pub struct WakeListener {
@@ -482,21 +556,11 @@ impl WakeListener {
     /// Listens to `mic` until dropped. Positions in a [`Call`] are the microphone's.
     pub fn start(mic: Arc<Mic>, sensitivity: Sensitivity, ctx: egui::Context) -> Self {
         let taught = Taught::load();
-        let control = Arc::new(Control {
-            stop: AtomicBool::new(false),
-            deaf: AtomicBool::new(false),
-            sensitivity: AtomicU8::new(sensitivity as u8),
-            lesson: AtomicU8::new(0),
-            learned: Mutex::new(None),
-            taught: Mutex::new(taught.clone()),
-            forget: AtomicBool::new(false),
-        });
+        let control = Arc::new(Control::new(taught.clone(), sensitivity));
         let (tx, calls) = mpsc::channel();
         let c = control.clone();
         let _ = std::thread::Builder::new().name("puni-wake".into()).spawn(move || {
             let mut ear = Ear::new(taught, sensitivity);
-            let mut fresh: Vec<Print> = Vec::new();
-            let mut unlike = 0;
             let mut at = mic.now();
             let origin = at;
             while !c.stop.load(Ordering::Relaxed) {
@@ -507,12 +571,7 @@ impl WakeListener {
                 if samples.is_empty() {
                     continue;
                 }
-                let lesson = c.lesson.load(Ordering::Relaxed);
-                if lesson as usize == LESSON {
-                    fresh.clear();
-                    unlike = 0;
-                }
-                ear.deaf = c.deaf.load(Ordering::Relaxed) && lesson == 0;
+                ear.deaf = c.deaf.load(Ordering::Relaxed) && c.lesson.lock().unwrap().is_none();
                 ear.sensitivity = match c.sensitivity.load(Ordering::Relaxed) {
                     0 => Sensitivity::Strict,
                     2 => Sensitivity::Keen,
@@ -525,29 +584,8 @@ impl WakeListener {
                 }
                 ear.prints.clear();
                 let call = ear.feed(&samples);
-                if lesson > 0 {
-                    // "Hey" alone is half a call: wait for the rest of it.
-                    ear.prints.retain(|p| p.len() >= SHORTEST_CALL);
-                    if ear.prints.is_empty() {
-                        continue;
-                    }
-                    let looks = std::mem::take(&mut ear.prints);
-                    if let Some(p) = looks.into_iter().find(|p| ear.taught.learn(p, &fresh)) {
-                        fresh.push(p);
-                        unlike = 0;
-                        ear.taught.save();
-                        *c.taught.lock().unwrap() = ear.taught.clone();
-                        c.lesson.store(lesson - 1, Ordering::Relaxed);
-                        *c.learned.lock().unwrap() = (lesson == 1).then_some(Lesson::Learned);
-                    } else {
-                        // The end of one call and the beginning of the next may be taken
-                        // for one: only several in a row are worth a word.
-                        unlike += 1;
-                        if unlike >= 3 {
-                            *c.learned.lock().unwrap() = Some(Lesson::Unclear);
-                        }
-                    }
-                    ctx.request_repaint();
+                // (The page draws all the time while a lesson runs: its spinner turns.)
+                if c.teach(std::mem::take(&mut ear.prints), &mut ear.taught, Instant::now()) {
                     continue;
                 }
                 if let Some(call) = call {
@@ -579,16 +617,21 @@ impl WakeListener {
     /// The next [`LESSON`] utterances are "Hey PUNI" for learning.
     pub fn begin_lesson(&self) {
         *self.control.learned.lock().unwrap() = None;
-        self.control.lesson.store(LESSON as u8, Ordering::Relaxed);
+        *self.control.lesson.lock().unwrap() = Some(Class::new());
     }
 
+    /// Breaks off the lesson that runs, if one does: what it has heard is
+    /// dropped, and calls are answered again at once.
     pub fn cancel_lesson(&self) {
-        self.control.lesson.store(0, Ordering::Relaxed);
+        let ran = self.control.lesson.lock().unwrap().take().is_some();
+        if ran {
+            *self.control.learned.lock().unwrap() = Some(Lesson::Stopped);
+        }
     }
 
     /// Calls still to hear in the running lesson (0: none runs).
     pub fn lesson(&self) -> usize {
-        self.control.lesson.load(Ordering::Relaxed) as usize
+        self.control.lesson.lock().unwrap().as_ref().map_or(0, |l| LESSON - l.calls.len().min(LESSON))
     }
 
     pub fn take_learned(&self) -> Option<Lesson> {
@@ -614,32 +657,80 @@ impl Drop for WakeListener {
 mod tests {
     use super::*;
 
+    /// Three tones one after the other stand for the words.
+    fn say(f: [f32; 3], secs: f32) -> Print {
+        let x: Vec<i16> = f.iter().flat_map(|hz| (0..(secs * 16_000.0) as usize).map(move |i| ((i as f32 * hz * std::f32::consts::TAU / 16_000.0).sin() * 5000.0) as i16)).collect();
+        Print::of(&x).unwrap()
+    }
+
+    const CALL: [f32; 3] = [500.0, 900.0, 2400.0];
+
     #[test]
     fn a_lesson_takes_calls_that_are_alike() {
-        // Three tones one after the other stand for the words.
-        let say = |f: [f32; 3], secs: f32| -> Print {
-            let x: Vec<i16> = f.iter().flat_map(|hz| (0..(secs * 16_000.0) as usize).map(move |i| ((i as f32 * hz * std::f32::consts::TAU / 16_000.0).sin() * 5000.0) as i16)).collect();
-            Print::of(&x).unwrap()
-        };
-        let mut t = Taught::default();
-        let mut fresh = Vec::new();
+        let now = Instant::now();
+        let mut l = Class::new();
         for secs in [0.25, 0.27, 0.24] {
-            let p = say([500.0, 900.0, 2400.0], secs);
-            assert!(t.learn(&p, &fresh), "{secs}");
-            fresh.push(p);
+            assert_eq!(l.hear(vec![say(CALL, secs)], now), None, "{secs}");
         }
-        assert!(!t.learn(&say([3000.0, 300.0, 700.0], 0.25), &fresh), "something else");
-        assert!(!t.learn(&say([500.0, 900.0, 2400.0], 0.13), &fresh), "too short");
-        assert!(!t.learn(&say([500.0, 900.0, 2400.0], 0.7), &fresh), "too long");
-        assert_eq!(t.calls.len(), 3);
-        for _ in 0..CALLS_KEPT {
-            t.learn(&say([500.0, 900.0, 2400.0], 0.25), &fresh);
+        // Something else, too short, too long.
+        for p in [say([3000.0, 300.0, 700.0], 0.25), say(CALL, 0.13), say(CALL, 0.7)] {
+            assert_eq!(l.hear(vec![p], now), None);
         }
-        assert_eq!(t.calls.len(), CALLS_KEPT);
+        assert_eq!(l.hear(vec![say(CALL, 0.7)], now), Some(Lesson::Unclear), "several in a row");
+        assert_eq!(l.calls.len(), 3);
+        // "Hey … PUNI" is looked at whole and in part: one of them is the call.
+        assert_eq!(l.hear(vec![say(CALL, 0.7), say(CALL, 0.25)], now), Some(Lesson::Learned));
+        let mut t = Taught::default();
+        t.learn(l.calls);
+        assert_eq!(t.calls.len(), LESSON);
+        t.learn(vec![say(CALL, 0.25); CALLS_KEPT - 2]);
+        assert_eq!((t.calls.len(), &t.calls[0]), (CALLS_KEPT, &say(CALL, 0.24)), "the newest stay");
         let json = serde_json::to_vec(&t).unwrap();
         assert_eq!(serde_json::from_slice::<Taught>(&json).unwrap(), t);
         // The file of an earlier build is no obstacle.
         assert_eq!(serde_json::from_str::<Taught>(r#"{"phrases":["hey puno"],"lessons":2}"#).unwrap(), Taught::default());
+    }
+
+    /// Settings closed after one or two calls: talk in the room was learned as
+    /// "Hey PUNI", and real calls were not answered.
+    #[test]
+    fn a_lesson_that_is_broken_off_teaches_nothing() {
+        let mut known = Taught { calls: vec![say(CALL, 0.26)] };
+        let before = known.clone();
+        let w = WakeListener { control: Arc::new(Control::new(known.clone(), Sensitivity::Normal)), calls: mpsc::channel().1 };
+        let c = w.control.clone();
+        let call = || vec![say(CALL, 0.25)];
+        let at = |secs: u64| Instant::now() + Duration::from_secs(secs);
+        // No lesson: a call is a call, and there is nothing to break off or to tell.
+        assert!(!c.teach(call(), &mut known, at(0)));
+        w.cancel_lesson();
+        assert_eq!((w.lesson(), w.take_learned()), (0, None));
+        // The page is left after two calls.
+        w.begin_lesson();
+        assert!(c.teach(call(), &mut known, at(0)) && c.teach(call(), &mut known, at(2)));
+        assert_eq!((w.lesson(), w.take_learned()), (LESSON - 2, None));
+        w.cancel_lesson();
+        assert_eq!((w.lesson(), w.take_learned()), (0, Some(Lesson::Stopped)));
+        assert!(!c.teach(call(), &mut known, at(3)), "calls are answered again");
+        assert!(known == before && w.taught() == before);
+        // Nobody calls any more, whatever else is said in the room.
+        w.begin_lesson();
+        assert!(c.teach(call(), &mut known, at(30)));
+        assert!(c.teach(vec![say([3000.0, 300.0, 700.0], 0.25)], &mut known, at(80)));
+        assert!(c.teach(Vec::new(), &mut known, at(85)));
+        assert_eq!((w.lesson(), w.take_learned()), (LESSON - 1, None));
+        assert!(c.teach(Vec::new(), &mut known, at(95)));
+        assert_eq!((w.lesson(), w.take_learned()), (0, Some(Lesson::Stopped)));
+        assert!(!c.teach(call(), &mut known, at(96)));
+        assert!(known == before && w.taught() == before);
+        // Taken slowly to its end, it begins anew and is learned.
+        w.begin_lesson();
+        for i in 1..=LESSON as u64 {
+            assert!(c.teach(call(), &mut known, at(i * 40)));
+        }
+        assert_eq!((w.lesson(), w.take_learned()), (0, Some(Lesson::Learned)));
+        assert!(known.calls.len() == 1 + LESSON && w.taught() == known);
+        assert!(!c.teach(call(), &mut known, at(200)));
     }
 
     #[test]

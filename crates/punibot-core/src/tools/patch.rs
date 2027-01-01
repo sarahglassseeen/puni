@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::edit_match::{self, edit_text, Pick};
+use super::edit_match::{self, edit_staged, edit_text, Pick};
 use super::files::{file_edit, shown, FileCtx};
 use super::text_file::{self, Encoding};
 use super::file_state::{self, Known};
@@ -484,17 +484,45 @@ pub fn effects(args: &Value) -> Option<Vec<(String, Effect)>> {
     Some(out)
 }
 
-/// The files a call would change, for checkpoints.
+/// The files a call would change, for checkpoints: of a link that is deleted or
+/// moved the link itself, also in the steps behind that one.
 pub fn touched(args: &Value, scope: &WorkspaceScope) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for n in paths(args) {
-        if let Ok(p) = resolve_file(&n, scope) {
+    // Links a step has taken away: what comes in their stead is written there, and not
+    // into the file they led to (see `Stage::open`).
+    let mut gone: Vec<PathBuf> = Vec::new();
+    let at = |name: &str, goes: bool, gone: &[PathBuf]| {
+        let link = if goes || !gone.is_empty() { link_at(name, scope).filter(|l| goes || gone.contains(l)) } else { None };
+        resolve_file(name, scope).ok().map(|p| link.unwrap_or(p))
+    };
+    for s in steps(args).unwrap_or_default() {
+        let (name, goes, to) = match s {
+            Ok(Step { path, action: Action::Move(to) }) => (path, true, Some(to)),
+            Ok(Step { path, action }) => (path, action == Action::Delete, None),
+            Err(Unread { path, .. }) => (path, false, None),
+        };
+        let from = at(&name, goes, &gone);
+        let to = to.map(|t| at(&t, false, &gone));
+        // (Nothing is moved to where something is: then the link stays, and is written through.)
+        if goes && to.as_ref().is_none_or(|t| t.as_ref().is_some_and(|t| !t.exists() && !out.contains(t))) {
+            gone.extend(from.clone().filter(|p| p.is_symlink()));
+        }
+        for p in from.into_iter().chain(to.flatten()) {
             if !out.contains(&p) {
                 out.push(p);
             }
         }
     }
     out
+}
+
+/// The link to a file that `name` is itself, when it is one: [`resolve_file`] gives
+/// the file it leads to.
+pub fn link_at(name: &str, scope: &WorkspaceScope) -> Option<PathBuf> {
+    let given = Path::new(name.trim());
+    let folder = given.parent().map(Path::to_string_lossy).filter(|f| !f.is_empty()).unwrap_or(".".into());
+    let at = resolve_file(&folder, scope).ok()?.join(given.file_name()?);
+    (at.is_symlink() && at.is_file()).then_some(at)
 }
 
 /// A patch sent through the shell.
@@ -552,6 +580,9 @@ struct Staged {
     /// Content that is not text: it can only be moved or deleted.
     raw: Option<Vec<u8>>,
     moved_from: Option<PathBuf>,
+    /// This is a link that was deleted or moved, and the file it leads to, which
+    /// stays. What comes in its stead is a file of its own.
+    link: Option<PathBuf>,
     /// Files with the same number are written all or none: a move ties two.
     group: usize,
     notes: Vec<String>,
@@ -591,9 +622,9 @@ impl Staged {
     }
 
     /// The bytes the file will have; `None`: it will not be there.
-    fn after(&self) -> Result<Option<Vec<u8>>, String> {
+    fn after(&self, scope: &WorkspaceScope) -> Result<Option<Vec<u8>>, String> {
         match &self.text {
-            Some(t) => text_file::encode(t, text_file::encoding_after(&self.path, &self.old_text, self.encoding, t)).map(Some),
+            Some(t) => text_file::encode(t, text_file::encoding_after(&self.path, &self.old_text, self.encoding, t, scope)).map(Some),
             None => Ok(self.raw.clone()),
         }
     }
@@ -607,6 +638,9 @@ struct Stage<'a> {
 impl Stage<'_> {
     fn open(&mut self, name: &str) -> Result<usize, String> {
         let path = resolve_file(name, self.cx.scope).map_err(|(_, m)| m)?;
+        // (A link that went by an edit before this one leads nowhere any more.)
+        let links = self.files.iter().any(|f| f.link.is_some());
+        let path = if links { link_at(name, self.cx.scope).filter(|l| self.files.iter().any(|f| f.path == *l)).unwrap_or(path) } else { path };
         if let Some(i) = self.files.iter().position(|f| f.path == path) {
             return Ok(i);
         }
@@ -622,8 +656,19 @@ impl Stage<'_> {
             }
         }
         let group = self.files.len();
-        self.files.push(Staged { path, before, old_text: text.clone().unwrap_or_default(), encoding, text, raw, moved_from: None, group, notes: Vec::new(), places: Vec::new(), trail: Trail::default() });
+        self.files.push(Staged { path, before, old_text: text.clone().unwrap_or_default(), encoding, text, raw, moved_from: None, link: None, group, notes: Vec::new(), places: Vec::new(), trail: Trail::default() });
         Ok(group)
+    }
+
+    /// When `name`, which was opened as the file `i`, is a link to it: the link, with
+    /// what the file holds now.
+    fn link(&mut self, name: &str, i: usize) -> Option<usize> {
+        let f = &self.files[i];
+        let path = link_at(name, self.cx.scope).filter(|l| *l != f.path)?;
+        let group = self.files.len();
+        let link = Staged { path, before: f.before.clone(), old_text: f.old_text.clone(), encoding: f.encoding, text: f.text.clone(), raw: f.raw.clone(), moved_from: None, link: Some(f.path.clone()), group, notes: Vec::new(), places: Vec::new(), trail: Trail::default() };
+        self.files.push(link);
+        Some(group)
     }
 
     /// Tries one edit; returns the file it changed. An edit that does not fit
@@ -631,6 +676,14 @@ impl Stage<'_> {
     fn step(&mut self, s: &Step) -> Result<usize, String> {
         let name = s.path.as_str();
         let i = self.open(name)?;
+        // (Also when the file it leads to has gone before it.)
+        if s.action == Action::Delete {
+            if let Some(l) = self.link(name, i) {
+                let f = &mut self.files[l];
+                (f.text, f.raw, f.old_text) = (None, None, String::new());
+                return Ok(l);
+            }
+        }
         if self.files[i].raw.is_some() && !matches!(s.action, Action::Delete | Action::Move(_)) {
             return Err(format!("{name} is a binary file"));
         }
@@ -644,8 +697,7 @@ impl Stage<'_> {
         }
         match &s.action {
             Action::Replace { old, new, all, line } => {
-                let (old, new) = text_file::restored(self.files[i].text.as_deref().unwrap_or(""), old, new);
-                self.change(i, name, (&old, &new), None, &Pick { all: *all, line: *line, ..Pick::default() }, true)?;
+                self.change(i, name, (old.as_str(), new.as_str()), None, &Pick { all: *all, line: *line, ..Pick::default() }, true)?;
             }
             Action::Hunk { hunk, first } => {
                 let f = &mut self.files[i];
@@ -676,6 +728,7 @@ impl Stage<'_> {
                 }
                 let appends = matches!(s.action, Action::Append(_));
                 let f = &mut self.files[i];
+                let new = &text_file::restored(&f.old_text, new);
                 match &mut f.text {
                     Some(t) if !t.trim().is_empty() => {
                         let eol = edit_match::line_break(t);
@@ -696,7 +749,7 @@ impl Stage<'_> {
                     _ => {
                         let text = text_file::breaks_for_new(&f.path, new);
                         if f.before.is_none() {
-                            f.encoding = text_file::encoding_for_new(&f.path, &text);
+                            f.encoding = text_file::encoding_for_new(&f.path, &text, self.cx.scope);
                         }
                         f.text = Some(text);
                     }
@@ -714,6 +767,7 @@ impl Stage<'_> {
                 if !self.files[j].holds_nothing() {
                     return Err(format!("cannot move {name}: {to} exists already"));
                 }
+                let i = self.link(name, i).unwrap_or(i);
                 let (one, other) = (self.files[i].group, self.files[j].group);
                 self.files.iter_mut().filter(|f| f.group == other).for_each(|f| f.group = one);
                 let f = &mut self.files[i];
@@ -740,7 +794,7 @@ impl Stage<'_> {
         }
         let readings = hunk.into_iter().flat_map(|h| std::iter::once(&h.lines).chain(&h.unmarked));
         let exact = readings.into_iter().find_map(|(old, new)| edit_match::edit_lines(&hay, old, new, name, pick));
-        let e = exact.unwrap_or_else(|| edit_text(&hay, old, new, name, pick))?;
+        let e = exact.unwrap_or_else(|| edit_staged(&self.files[i].old_text, &hay, old, new, name, pick))?;
         let f = &mut self.files[i];
         if !sure && !e.others.is_empty() && pick.near != Some(e.first_line) {
             let others: Vec<String> = e.others.iter().take(6).map(usize::to_string).collect();
@@ -866,6 +920,8 @@ fn write_together(files: &[Staged], plan: &[(usize, Option<Vec<u8>>)]) -> Result
     for (n, (i, after)) in plan.iter().enumerate() {
         let f = &files[*i];
         let done = match after {
+            // (In the stead of a link, not through it.)
+            Some(b) if f.link.is_some() => text_file::remove(&f.path).and_then(|()| text_file::write_whole(&f.path, b, None)),
             Some(b) => text_file::write_whole(&f.path, b, f.before.as_deref()),
             None => text_file::remove(&f.path),
         };
@@ -907,6 +963,13 @@ pub fn apply_patch(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
             Err((path, why)) => failed.push(Failed { edits: vec![n], path, why }),
         }
     }
+    // A row that one edit took out and another one put in, or a copy of one: only the
+    // file as it was still tells which byte its `�` stands for.
+    for f in &mut stage.files {
+        if let Some(t) = f.text.as_mut().filter(|t| t.contains('\u{fffd}')) {
+            *t = text_file::restored(&f.old_text, t);
+        }
+    }
     // Later edits moved the lines: say where the closest text is now.
     for f in &mut failed {
         if let Some(Ok(Step { path, action: Action::Replace { old, new, all, line } })) = edits.get(f.edits[0] - 1).filter(|_| f.why.starts_with("old_text ")) {
@@ -925,8 +988,8 @@ pub fn apply_patch(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
         let mut part: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
         let mut why = None;
         for (i, f) in stage.files.iter().enumerate().filter(|(_, f)| f.group == g) {
-            match f.after() {
-                Ok(after) if after != f.before => part.push((i, after)),
+            match f.after(cx.scope) {
+                Ok(after) if after != f.before || f.link.is_some() => part.push((i, after)),
                 Ok(_) => {}
                 Err(e) => why = Some((i, e)),
             }
@@ -948,6 +1011,18 @@ pub fn apply_patch(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
     plan.sort_by_key(|(i, _)| *i);
     failed.sort_by_key(|f| f.edits.first().copied());
 
+    let was_link = |f: &Staged| match &f.link {
+        Some(to) if !plan.iter().any(|(j, after)| after.is_none() && stage.files[*j].path == *to) => format!(" (it was a link; {}, the file it led to, stays)", shown(cx.scope, to)),
+        _ => String::new(),
+    };
+    let source = |f: &Staged| f.moved_from.as_ref().and_then(|from| stage.files.iter().find(|x| x.path == *from));
+    if !dry {
+        // What was moved is known as far as it was in its old place.
+        let moved = plan.iter().filter(|(_, after)| after.is_some()).map(|(i, _)| &stage.files[*i]);
+        let moves: Vec<(&Path, &Path)> = moved.filter_map(|f| source(f).map(|x| (x.link.as_ref().unwrap_or(&x.path).as_path(), f.path.as_path()))).collect();
+        file_state::was_moved(cx.reader, &moves);
+        plan.iter().filter(|(_, after)| after.is_none()).for_each(|(i, _)| file_state::was_removed(cx.reader, &stage.files[*i].path));
+    }
     let mut rows = Vec::new();
     let mut events: Vec<Value> = Vec::new();
     for (i, after) in &plan {
@@ -955,24 +1030,30 @@ pub fn apply_patch(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
         let name = shown(cx.scope, &f.path);
         let new_text = f.text.clone().unwrap_or_default();
         let created = f.before.is_none() && f.moved_from.is_none();
+        let source = source(f);
         let mut ev = file_edit(cx.call_id, "apply_patch", &f.path, &f.old_text, &new_text, created);
         let stats = format!("+{}/-{}", ev["added"], ev["deleted"]);
         match (after, &f.moved_from) {
             (None, _) if plan.iter().any(|(j, _)| stage.files[*j].moved_from.as_ref() == Some(&f.path)) => continue,
             (None, _) => {
                 ev["action"] = json!("delete");
-                rows.push(format!("- deleted {name}"));
+                rows.push(format!("- deleted {name}{}", was_link(f)));
             }
             (Some(_), Some(from)) => {
                 ev["action"] = json!("move");
                 let changed = if f.old_text == new_text { String::new() } else { format!(" ({stats})") };
-                rows.push(format!("- moved {} to {name}{changed}", shown(cx.scope, from)));
+                rows.push(format!("- moved {} to {name}{changed}{}{}", shown(cx.scope, from), source.map(was_link).unwrap_or_default(), was_link(f)));
             }
-            (Some(_), None) => rows.push(format!("- {} {name} ({stats})", if created { "created" } else { "updated" })),
+            (Some(_), None) => rows.push(format!("- {} {name} ({stats}){}", if created { "created" } else { "updated" }, was_link(f))),
         }
         events.push(ev);
         rows.extend(f.notes.iter().map(|n| format!("  ({n})")));
+        // (What was moved has brought its mark along.)
+        if let Some(n) = after.as_deref().filter(|_| f.moved_from.is_none()).and_then(|b| text_file::mark_note(&f.path, f.before.as_deref(), b)) {
+            rows.push(format!("  ({n})"));
+        }
         let (Some(b), Some(_)) = (after, &f.text) else { continue };
+        rows.extend(text_file::signs_note(&f.old_text, &new_text).map(|n| format!("  ({n})")));
         let old_hash = f.before.as_deref().map(file_state::hash);
         let stale = f.moved_from.is_none() && old_hash.is_some_and(|h| file_state::known(cx.reader, &f.path, h) == Known::Stale);
         if stale {
@@ -985,7 +1066,7 @@ pub fn apply_patch(cx: &FileCtx, args: &Value) -> ToolExecutionResult {
             rows.push(format!("  now there:\n{}", edit_match::numbered(&new_text, *from, *to)));
         }
         if !dry {
-            match old_hash.filter(|_| f.moved_from.is_none()) {
+            match source.map_or(old_hash, |x| x.before.as_deref().map(file_state::hash)) {
                 Some(old) => file_state::was_edited(cx.reader, &f.path, (&f.old_text, old), (&new_text, file_state::hash(b))),
                 None => file_state::was_written(cx.reader, &f.path, file_state::hash(b)),
             }
@@ -1210,6 +1291,213 @@ mod tests {
         assert_eq!((fs::read(ws.dir.join("x.bin")).unwrap(), fs::read(ws.dir.join("y.bin")).unwrap()), (vec![0u8, 2], vec![0u8, 1]));
         let r = ws.run(json!({ "edits": [step("x.bin", "z.bin"), { "path": "z.bin", "action": "delete" }] }));
         assert!(!r.is_error && r.output.contains("deleted x.bin") && !ws.dir.join("x.bin").exists(), "{}", r.output);
+    }
+
+    /// `CLAUDE.md` as a link to `AGENTS.md`: what is deleted or moved is the link, and
+    /// the file it leads to stays. What is written into the link goes there.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_goes_without_the_file_it_leads_to() {
+        use crate::coding::checkpoint;
+        use std::os::windows::fs::symlink_file;
+        let ws = Ws::new();
+        let link = ws.dir.join("CLAUDE.md");
+        let is_link = || link.is_symlink() && link.is_file();
+        let run = |edits: Value| {
+            ws.put("AGENTS.md", "rules\n");
+            let _ = fs::remove_file(&link);
+            symlink_file("AGENTS.md", &link).unwrap();
+            let base = ws.dir.join("cp");
+            let _ = fs::remove_dir_all(&base);
+            let args = json!({ "edits": edits });
+            checkpoint::save_in(&base, "t1", "x", &touched(&args, &ws.scope)).unwrap();
+            let r = ws.run(args);
+            assert!(!r.is_error, "{}", r.output);
+            (r, base)
+        };
+        // (Each rewind makes a checkpoint that is named after the millisecond.)
+        let back = |base: &Path| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            checkpoint::rewind_in(base, 0).unwrap();
+        };
+        if symlink_file("AGENTS.md", &link).is_err() {
+            return; // (Only with Windows' developer mode, or as an administrator.)
+        }
+        let (r, base) = run(json!([{ "path": "CLAUDE.md", "action": "delete" }]));
+        assert_eq!(r.output, "Patch applied:\n- deleted CLAUDE.md (it was a link; AGENTS.md, the file it led to, stays)");
+        assert!(!link.is_symlink() && ws.read("AGENTS.md") == "rules\n");
+        // `/rewind` brings the link back, and changes nothing that has been written since.
+        ws.put("AGENTS.md", "newer\n");
+        assert_eq!(checkpoint::rewind_in(&base, 0).unwrap().len(), 1);
+        assert!(is_link() && ws.read("CLAUDE.md") == "newer\n" && ws.read("AGENTS.md") == "newer\n");
+        // Moved: the text stands under the new name, with the link gone.
+        let (r, base) = run(json!([{ "path": "CLAUDE.md", "action": "move", "new_path": "docs/RULES.md" }]));
+        assert!(r.output.contains("- moved CLAUDE.md to docs/RULES.md (it was a link; AGENTS.md, the file it led to, stays)"), "{}", r.output);
+        assert!(!link.is_symlink() && ws.read("AGENTS.md") == "rules\n" && ws.read("docs/RULES.md") == "rules\n" && !ws.dir.join("docs/RULES.md").is_symlink());
+        checkpoint::rewind_in(&base, 0).unwrap();
+        assert!(is_link() && !ws.dir.join("docs/RULES.md").exists());
+        // A file of its own in its stead, also one with the same text: it is said, and
+        // `/rewind` puts the link there again, or that file, without a word in the other,
+        // which its owner has changed since.
+        for text in ["own\n", "rules\n"] {
+            let (r, base) = run(json!([{ "path": "CLAUDE.md", "action": "delete" }, { "path": "CLAUDE.md", "action": "create", "new_text": text }]));
+            assert!(r.output.starts_with("Patch applied:\n- updated CLAUDE.md (+1/-0) (it was a link; AGENTS.md, the file it led to, stays)"), "{}", r.output);
+            assert!(!link.is_symlink() && ws.read("CLAUDE.md") == text && ws.read("AGENTS.md") == "rules\n");
+            ws.put("AGENTS.md", "newer\n");
+            back(&base);
+            assert!(is_link() && ws.read("AGENTS.md") == "newer\n");
+            back(&base);
+            assert!(!link.is_symlink() && ws.read("CLAUDE.md") == text && ws.read("AGENTS.md") == "newer\n");
+        }
+        // The file it led to under its name; another one, with that file left alone.
+        let (r, base) = run(json!([{ "path": "CLAUDE.md", "action": "delete" }, { "path": "AGENTS.md", "action": "move", "new_path": "CLAUDE.md" }]));
+        assert!(!r.output.contains("stays") && !link.is_symlink() && ws.read("CLAUDE.md") == "rules\n" && !ws.dir.join("AGENTS.md").exists(), "{}", r.output);
+        checkpoint::rewind_in(&base, 0).unwrap();
+        assert!(is_link() && ws.read("AGENTS.md") == "rules\n");
+        ws.put("c.md", "c\n");
+        let (r, _) = run(json!([{ "path": "CLAUDE.md", "action": "delete" }, { "path": "c.md", "action": "move", "new_path": "CLAUDE.md" }]));
+        assert!(r.output.contains("- moved c.md to CLAUDE.md (it was a link; AGENTS.md, the file it led to, stays)"), "{}", r.output);
+        assert!(!link.is_symlink() && ws.read("CLAUDE.md") == "c\n" && ws.read("AGENTS.md") == "rules\n");
+        // Both of them, in either order; a move that cannot be done leaves the link alone.
+        for names in [["AGENTS.md", "CLAUDE.md"], ["CLAUDE.md", "AGENTS.md"]] {
+            let (r, base) = run(json!([{ "path": names[0], "action": "delete" }, { "path": names[1], "action": "delete" }]));
+            assert!(!r.output.contains("stays") && !link.is_symlink() && !ws.dir.join("AGENTS.md").exists(), "{}", r.output);
+            // Both come back, and go again: the link also when the file it leads to went first.
+            back(&base);
+            assert!(is_link() && ws.read("AGENTS.md") == "rules\n");
+            back(&base);
+            assert!(!link.is_symlink() && !ws.dir.join("AGENTS.md").exists());
+        }
+        run(json!([{ "path": "CLAUDE.md", "old_text": "rules", "new_text": "written through" }]));
+        assert!(is_link() && ws.read("AGENTS.md") == "written through\n");
+        ws.put("b.md", "b\n");
+        assert!(ws.run(json!({ "edits": [{ "path": "CLAUDE.md", "action": "move", "new_path": "b.md" }] })).is_error);
+        assert!(is_link() && ws.read("b.md") == "b\n");
+        // What is written behind it goes through the link, and the checkpoint has that file;
+        // behind a move that can be done it does not.
+        for (to, through) in [("b.md", true), ("new.md", false)] {
+            let args = json!({ "edits": [{ "path": "CLAUDE.md", "action": "move", "new_path": to }, { "path": "CLAUDE.md", "action": "append", "new_text": "more\n" }] });
+            assert_eq!(touched(&args, &ws.scope).iter().any(|f| f.ends_with("AGENTS.md")), through, "{to}");
+            ws.run(args);
+            assert_eq!((is_link(), ws.read("AGENTS.md").contains("more")), (through, true), "{to}");
+        }
+        assert!(ws.read("CLAUDE.md") == "more\n" && ws.read("AGENTS.md") == "written through\nmore\n");
+    }
+
+    /// Whoever moves a file has not read it by that.
+    #[test]
+    fn a_file_that_was_moved_is_known_as_far_as_before() {
+        let ws = Ws::new();
+        let text: String = (1..=60).map(|i| format!("line {i}\n")).collect();
+        let cx = FileCtx { scope: &ws.scope, reader: &ws.reader, call_id: "c", max_chars: 32_000 };
+        for (from, to, read) in [("a.txt", "b.txt", false), ("c.txt", "d.txt", true)] {
+            ws.put(from, &text);
+            if read {
+                super::super::files::read_file(&cx, &json!({ "path": from }));
+            }
+            assert!(!ws.run(json!({ "edits": [{ "path": from, "action": "move", "new_path": to }] })).is_error);
+            let r = super::super::files::write_file(&cx, &json!({ "path": to, "content": "short\n" }));
+            assert_eq!(r.is_error, !read, "{}", r.output);
+        }
+        // With another file under the old name in the same call: a new one, or one that
+        // is moved there itself. Of each its own lines are known.
+        ws.put("utils.py", &text);
+        ws.put("v1.txt", &text);
+        ws.put("v2.txt", &text.replace("line", "row"));
+        for read in ["utils.py", "v2.txt"] {
+            super::super::files::read_file(&cx, &json!({ "path": read }));
+        }
+        let step = |from: &str, to: &str| json!({ "path": from, "action": "move", "new_path": to });
+        let r = ws.run(json!({ "edits": [
+            step("utils.py", "core/utils.py"),
+            { "path": "utils.py", "action": "create", "new_text": "from core.utils import *\n" },
+            step("v2.txt", "v3.txt"),
+            step("v1.txt", "v2.txt"),
+        ] }));
+        assert!(!r.is_error, "{}", r.output);
+        for (name, known) in [("core/utils.py", true), ("utils.py", true), ("v3.txt", true), ("v2.txt", false)] {
+            let r = super::super::files::write_file(&cx, &json!({ "path": name, "content": "short\n" }));
+            assert_eq!(!r.is_error, known, "{name}: {}", r.output);
+        }
+    }
+
+    /// What the agent itself has deleted or moved away is no news in the next turn;
+    /// what somebody else does to the moved file is.
+    #[test]
+    fn what_a_patch_takes_away_nobody_else_has_changed() {
+        let ws = Ws::new();
+        let cx = FileCtx { scope: &ws.scope, reader: &ws.reader, call_id: "c", max_chars: 32_000 };
+        for f in ["gone.txt", "old.txt", "anew.txt", "other.txt"] {
+            ws.put(f, "one\ntwo\n");
+            super::super::files::read_file(&cx, &json!({ "path": f }));
+        }
+        let r = ws.run(json!({ "edits": [
+            { "path": "gone.txt", "action": "delete" },
+            { "path": "old.txt", "action": "move", "new_path": "new.txt" },
+            { "path": "anew.txt", "action": "move", "new_path": "kept.txt" },
+            { "path": "anew.txt", "action": "create", "new_text": "three\n" },
+        ] }));
+        assert!(!r.is_error, "{}", r.output);
+        assert!(file_state::changed_elsewhere(&ws.reader).is_empty());
+        for f in ["new.txt", "anew.txt"] {
+            ws.put(f, "by hand, and longer\n");
+        }
+        fs::remove_file(ws.dir.join("other.txt")).unwrap();
+        let names: Vec<String> = file_state::changed_elsewhere(&ws.reader).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["anew.txt", "new.txt", "other.txt"]);
+        // A dry run takes nothing away.
+        assert!(!ws.run(json!({ "dry_run": true, "edits": [{ "path": "kept.txt", "action": "delete" }] })).is_error);
+        ws.put("kept.txt", "by hand, and longer\n");
+        assert_eq!(file_state::changed_elsewhere(&ws.reader).len(), 1);
+    }
+
+    /// A row that one edit takes out and another one puts in, or a copy of one: the
+    /// byte that is shown as `�` stays the one it was.
+    #[test]
+    fn a_row_that_moves_keeps_its_broken_byte() {
+        let ws = Ws::new();
+        let (man, gia, buoi) = ("Mận;5\n".as_bytes(), b"gi\xE1;10\n".as_slice(), "Bưởi;9\n".as_bytes());
+        let file = |rows: &[&[u8]]| ["Tên hàng;Đơn giá\n".as_bytes(), rows.concat().as_slice()].concat();
+        let patch = |hunks: &str| json!({ "patch": format!("*** Begin Patch\n*** Update File: so.csv\n{hunks}\n*** End Patch") });
+        let cases: [(Value, Vec<u8>); 6] = [
+            (patch("@@\n-gi\u{fffd};10\n@@\n Bưởi;9\n+gi\u{fffd};10"), file(&[man, buoi, gia])),
+            // Behind the @@ line, with nothing around it.
+            (patch("@@\n-gi\u{fffd};10\n@@ Tên hàng;Đơn giá\n+gi\u{fffd};10"), file(&[gia, man, buoi])),
+            (json!({ "path": "so.csv", "edits": [{ "old_text": "gi\u{fffd};10\n", "new_text": "" }, { "old_text": "Bưởi;9", "new_text": "Bưởi;9\ngi\u{fffd};10" }] }), file(&[man, buoi, gia])),
+            // With another price; a copy, with the row still there.
+            (patch("@@\n-gi\u{fffd};10\n@@\n Bưởi;9\n+gi\u{fffd};12"), file(&[man, buoi, b"gi\xE1;12\n"])),
+            (patch("@@\n Bưởi;9\n+gi\u{fffd};10"), file(&[man, gia, buoi, gia])),
+            // Rows without such a byte move as ever.
+            (patch("@@\n-Mận;5\n@@\n Bưởi;9\n+Mận;5"), file(&[gia, buoi, man])),
+        ];
+        for (args, want) in cases {
+            fs::write(ws.dir.join("so.csv"), file(&[man, gia, buoi])).unwrap();
+            let r = ws.run(args.clone());
+            assert!(!r.is_error && !r.output.contains("could not be matched"), "{args}: {}", r.output);
+            assert_eq!(fs::read(ws.dir.join("so.csv")).unwrap(), want, "{args}");
+        }
+        // Beside a row whose word only looks the same: by `edits`, by a hunk with that row
+        // around it, and in the stead of a third one. And a price that is changed to the
+        // one of another row is no move.
+        let (ban, other) = (b"B\xE1n;10\n".as_slice(), b"B\xE0n;7\n".as_slice());
+        let one = |old: &str, new: &str| json!({ "path": "so.csv", "old_text": old, "new_text": new });
+        let cases: [(Value, Vec<u8>, Vec<u8>); 4] = [
+            (json!({ "edits": [one("B\u{fffd}n;10\n", ""), one("Bưởi;9", "Bưởi;9\nB\u{fffd}n;10")] }), file(&[ban, other, buoi]), file(&[other, buoi, ban])),
+            (patch("@@\n-B\u{fffd}n;10\n@@\n B\u{fffd}n;7\n+B\u{fffd}n;10"), file(&[ban, buoi, other]), file(&[buoi, other, ban])),
+            (patch("@@\n-B\u{fffd}n;10\n@@\n B\u{fffd}n;7\n-gi\u{fffd};10\n+B\u{fffd}n;10"), file(&[ban, other, gia]), file(&[other, ban])),
+            (json!({ "edits": [one("B\u{fffd}n;10", "B\u{fffd}n;7")] }), file(&[ban, other, buoi]), file(&[b"B\xE1n;7\n", other, buoi])),
+        ];
+        for (args, was, want) in cases {
+            fs::write(ws.dir.join("so.csv"), was).unwrap();
+            let r = ws.run(args.clone());
+            assert!(!r.is_error && !r.output.contains("could not be matched"), "{args}: {}", r.output);
+            assert_eq!(fs::read(ws.dir.join("so.csv")).unwrap(), want, "{args}");
+        }
+        // One that no row looks like is said, and the sign written.
+        fs::write(ws.dir.join("so.csv"), file(&[gia, buoi, man])).unwrap();
+        let r = ws.run(patch("@@\n Bưởi;9\n+m\u{fffd}i;1"));
+        assert!(!r.is_error && r.output.contains("1 \u{fffd} in your text could not be matched"), "{}", r.output);
+        assert_eq!(fs::read(ws.dir.join("so.csv")).unwrap(), file(&[gia, buoi, "m\u{fffd}i;1\n".as_bytes(), man]));
     }
 
     /// A file that cannot be written: it stays whole, so does what was to be

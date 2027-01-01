@@ -10,7 +10,7 @@ description: >-
 A skill is a folder with a `SKILL.md`. Only its name and description are always in view; the text is opened when a task fits. It is worth writing for work that comes back and that has steps, traps or house rules a good model would not guess. For one fact or preference use memory instead.
 
 ## Where
-- For every chat: `<agent workspace>\skills\<name>\SKILL.md` (the agent workspace is named in the system prompt).
+- For every chat: `<agent workspace>\skills\<name>\SKILL.md` (the agent workspace is named in the system prompt). A chat that is "Giới hạn" (Restricted) and works in a project cannot write there: write the skill for that project, or ask the user to switch the chat to "Toàn quyền" (Full access) under the message field.
 - For one project: `<project>\.agents\skills\<name>\SKILL.md`, which other CLIs read too.
 - The folder has the skill's name: small letters, digits, hyphens, under 64 characters, best a verb and a thing (`export-invoices`).
 

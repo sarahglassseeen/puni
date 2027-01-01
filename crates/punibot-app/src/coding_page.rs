@@ -241,7 +241,7 @@ impl CodingPage {
                                     }
                                 }
                                 if crate::style::icon_button(ui, Icon::GLOBE, t.coding_website).clicked() {
-                                    crate::platform::open(a.homepage);
+                                    crate::platform::open_url(a.homepage);
                                 }
                             });
                         });

@@ -15,7 +15,7 @@ use tokio::sync::{oneshot, watch, OnceCell};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
-use crate::agent::{admit, Admission, TurnInput, TurnRequest};
+use crate::agent::{admit, unqueue, Admission, TurnInput, TurnRequest};
 use crate::commands::{self, Submitted, UserInput};
 use crate::config::{APP_VERSION, main_model, model_choices, resolve_model_runtime};
 use crate::events::{chat_id_of, local_session_key, LOCAL_SESSION_PREFIX};
@@ -51,6 +51,8 @@ const FOLDER_WAIT: Duration = Duration::from_secs(12);
 
 /// How long the phone waits to hear what a command came to.
 const COMMAND_WAIT: Duration = Duration::from_secs(1);
+/// The most events of a chat that are given out at once.
+const MAX_HISTORY: usize = 2000;
 /// For how long a message that comes in a second time is known.
 const SENT_KEPT: Duration = Duration::from_secs(30 * 60);
 
@@ -445,6 +447,7 @@ fn approval_dto(chat_id: &str, w: crate::coding::approval::Waiting) -> Value {
         "why": w.why,
         "remember": w.remember,
         "detail": w.detail,
+        "folder": w.folder,
     })
 }
 
@@ -597,6 +600,8 @@ fn is_command(text: &str) -> bool {
 /// the socket): the phone would give up and send it once more.
 async fn deliver(state: &Arc<AppState>, input: UserInput) -> Value {
     let command = is_command(&input.text);
+    // One of the owner's own commands may wait for his permission.
+    let may_wait = input.text.trim_start().starts_with('/');
     let state = state.clone();
     let mut work = tokio::spawn(async move {
         // "ok" to a plan that still stands at the end of the chat.
@@ -611,6 +616,11 @@ async fn deliver(state: &Arc<AppState>, input: UserInput) -> Value {
         match tokio::time::timeout(COMMAND_WAIT, &mut work).await {
             Ok(done) => done,
             Err(_) => return json!({ "status": "command" }),
+        }
+    } else if may_wait {
+        match tokio::time::timeout(Duration::from_secs(8), &mut work).await {
+            Ok(done) => done,
+            Err(_) => return json!({ "status": "queued" }),
         }
     } else {
         work.await
@@ -946,28 +956,22 @@ async fn route_session(ctx: &ServerCtx, method: &str, raw_rest: &str, req: &Requ
                 return Reply::json(400, &json!({ "error": "body must be an object" }));
             };
             if let Some(title) = obj.get("title").and_then(Value::as_str) {
-                sessions::rename(&ctx.state, &key, title).await;
+                if let Err(why) = sessions::rename(&ctx.state, &key, title).await {
+                    return Reply::json(500, &json!({ "error": why }));
+                }
             }
             if let Some(pinned) = obj.get("pinned").and_then(Value::as_bool) {
                 sessions::set_pinned(&ctx.state, &key, pinned).await;
             }
             if let Some(archived) = obj.get("archived").and_then(Value::as_bool) {
-                sessions::set_archived(&ctx.state, &key, archived).await;
+                if let Err(why) = sessions::set_archived(&ctx.state, &key, archived).await {
+                    return Reply::json(500, &json!({ "error": why }));
+                }
             }
-            if obj.contains_key("project_path") || obj.contains_key("restrict_to_workspace") {
-                let current = ctx.state.resolve_session_scope(&key, &chat_id).await;
-                let project_path = obj
-                    .get("project_path")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&current.project_path);
-                let restrict = obj
-                    .get("restrict_to_workspace")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(current.restrict_to_workspace);
-                sessions::set_scope(&ctx.state, &chat_id, WorkspaceScope::new(project_path, restrict)).await;
-                ctx.state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
+            let folder = obj.get("project_path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let restrict = obj.get("restrict_to_workspace").and_then(Value::as_bool);
+            if folder.is_some() || restrict.is_some() {
+                sessions::change_scope(&ctx.state, &key, folder, restrict).await;
             }
             if let Some(preset_val) = obj.get("model_preset") {
                 match preset_val {
@@ -1023,38 +1027,52 @@ async fn route_session(ctx: &ServerCtx, method: &str, raw_rest: &str, req: &Requ
             Reply::json(200, &json!({ "ok": true }))
         }
         ("DELETE", None) => {
-            sessions::delete(&ctx.state, &key).await;
-            Reply::json(200, &json!({ "ok": true }))
+            match sessions::delete(&ctx.state, &key).await {
+                Ok(()) => Reply::json(200, &json!({ "ok": true })),
+                Err(why) => Reply::json(500, &json!({ "error": why })),
+            }
         }
         ("GET", Some("history")) => {
             let limit = req
                 .query_param("limit")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(400)
-                .clamp(1, 2000);
+                .clamp(1, MAX_HISTORY);
             // First what is being written, with the number of the event it stands
             // at. Whatever happens while the rest is read has a higher one: the
             // phone lays those events over this answer, also when they are in it.
             let (seq, live_stream) = live_stream_for(&chat_id);
             let turn = ctx.state.active_turns.read().await.get(if external { &key } else { &chat_id }).map(|t| t.turn_id.clone());
-            let mut events = sessions::thread_events(&ctx.state, &key, limit).await;
+            // One more than is asked for tells whether there are older ones. (Of a
+            // temporary chat all of them come, whatever the limit.)
+            let mut events = sessions::thread_events(&ctx.state, &key, limit + 1).await;
+            let temporary = ctx.state.temporary_chats.read().await.contains_key(&chat_id);
+            let left_out = if temporary { 0 } else { events.len().saturating_sub(limit) };
+            events.drain(..left_out);
+            let mut older = left_out > 0;
             // (A turn writes its end down just before it leaves the list.)
             let ended = |turn: &str| events.iter().rev().any(|e| e["event"] == "turn_end" && e["turn_id"] == turn);
             let running = turn.is_some_and(|t| !ended(&t));
             if external && events.is_empty() {
                 let msgs = sessions::messages(&ctx.state, &key).await;
                 let skip = msgs.len().saturating_sub(limit);
+                older = skip > 0;
+                // (Their number names them like the events of other chats: the same
+                // message is known when more of the chat is read.)
                 events = msgs
                     .into_iter()
+                    .enumerate()
                     .skip(skip)
-                    .filter_map(|m| match m.role.as_str() {
+                    .filter_map(|(n, m)| match m.role.as_str() {
                         "user" => Some(json!({
                             "event": "user_message",
+                            "projection_id": format!("msg:{n}"),
                             "text": m.content,
                             "created_at_ms": m.created_at_ms,
                         })),
                         "assistant" if !m.content.trim().is_empty() => Some(json!({
                             "event": "message",
+                            "projection_id": format!("msg:{n}"),
                             "role": "assistant",
                             "text": m.content,
                             "created_at_ms": m.created_at_ms,
@@ -1094,6 +1112,7 @@ async fn route_session(ctx: &ServerCtx, method: &str, raw_rest: &str, req: &Requ
                     "running": running,
                     "external": external,
                     "events": events,
+                    "older": older,
                     "live_stream": live_stream,
                     "queued": queued,
                     "todos": todos,
@@ -1157,16 +1176,7 @@ async fn route_session(ctx: &ServerCtx, method: &str, raw_rest: &str, req: &Requ
             if input_id.is_empty() {
                 return Reply::json(400, &json!({ "error": "missing input_id" }));
             }
-            let mut removed = false;
-            let mut guard = ctx.state.pending.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(list) = guard.get_mut(&chat_id) {
-                let before = list.len();
-                list.retain(|i| i.input_id != input_id);
-                removed = list.len() < before;
-                if list.is_empty() {
-                    guard.remove(&chat_id);
-                }
-            }
+            let removed = unqueue(&ctx.state, &chat_id, input_id).is_some();
             Reply::json(200, &json!({ "ok": removed }))
         }
         _ => Reply::json(404, &json!({ "error": "not_found" })),
@@ -1280,6 +1290,137 @@ mod tests {
         // What comes in one piece with the head counts as well.
         let mut req = Request { headers: vec![("transfer-encoding".into(), "chunked".into())], ..Default::default() };
         assert_eq!(read_body(&mut tokio::io::duplex(64).1, &mut req, vec![b'a'; 4096], MAX_BODY).await, Err(400));
+    }
+
+    /// Older phone apps know the folder only from the end of `summary`.
+    #[test]
+    fn a_permission_names_the_folder_twice() {
+        let w = crate::coding::approval::Waiting { tool: "exec".into(), summary: "cargo test\n(D:/x)".into(), folder: "D:/x".into(), ..Default::default() };
+        let v = approval_dto("c", w);
+        assert_eq!((&v["folder"], &v["summary"]), (&json!("D:/x"), &json!("cargo test\n(D:/x)")));
+    }
+
+    /// The window reads folder and permission anew when it hears this event, and
+    /// changes only what was clicked in it.
+    #[tokio::test]
+    async fn a_folder_chosen_on_the_phone_is_told_and_stays() {
+        let (state, chat, root) = crate::ask_user::tests::state_with_chat();
+        let (_on, ending) = watch::channel(Ending::No);
+        let ctx = ServerCtx {
+            state: state.clone(),
+            auth: Arc::new(AuthStore::new()),
+            conns: Arc::new(Connections::new()),
+            server_id: "s".to_string(),
+            server_name: Arc::new(RwLock::new("pc".to_string())),
+            ending,
+        };
+        let key = local_session_key(&chat);
+        let patch = |body: Value| Request { method: "PATCH".to_string(), body: body.to_string().into_bytes(), ..Default::default() };
+        // What the window has in hand, and what is chosen on the phone.
+        let old = state.resolve_session_scope(&key, &chat).await;
+        let (a, held) = (old.project_path.as_str(), old.restrict_to_workspace);
+        let b = root.join("B").to_string_lossy().to_string();
+        let mut bus = state.subscribe();
+        let reply = route_session(&ctx, "PATCH", &key, &patch(json!({ "project_path": b }))).await;
+        assert!(matches!(reply, Reply::Full { status: 200, .. }));
+        assert_eq!(bus.try_recv().unwrap().payload, json!({ "event": "sessions_changed" }));
+        assert_eq!(state.resolve_session_scope(&key, &chat).await, WorkspaceScope::new(&b, held));
+
+        // The permission menu of the window leaves the folder alone, and the phone hears of it, too.
+        assert_eq!(sessions::change_scope(&state, &key, None, Some(!held)).await, WorkspaceScope::new(&b, !held));
+        assert_eq!(bus.try_recv().unwrap().payload, json!({ "event": "sessions_changed" }));
+        // The other way round: the permission from the phone, then a folder in the window.
+        route_session(&ctx, "PATCH", &key, &patch(json!({ "restrict_to_workspace": held }))).await;
+        assert_eq!(sessions::change_scope(&state, &key, Some(a), None).await, old);
+        route_session(&ctx, "PATCH", &key, &patch(json!({ "title": "Tên", "project_path": null }))).await;
+        assert_eq!(state.resolve_session_scope(&key, &chat).await, old);
+
+        // A temporary chat stays restricted, and the chat of a channel keeps its folder over a restart.
+        let temp = sessions::new_temporary_chat(&state).await;
+        assert_eq!(sessions::change_scope(&state, &local_session_key(&temp), Some(&b), Some(false)).await, WorkspaceScope::new(&b, true));
+        state.db.lock().unwrap().ensure_session("telegram:7", None, None).unwrap();
+        sessions::change_scope(&state, "telegram:7", Some(&b), None).await;
+        state.draft_scopes.write().await.clear();
+        assert_eq!(state.resolve_session_scope("telegram:7", "telegram:7").await.project_path, b);
+        assert_eq!(state.resolve_session_scope(&key, &chat).await, old);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn ctx_of(state: &Arc<AppState>) -> ServerCtx {
+        ServerCtx {
+            state: state.clone(),
+            auth: Arc::new(AuthStore::new()),
+            conns: Arc::new(Connections::new()),
+            server_id: "s".to_string(),
+            server_name: Arc::new(RwLock::new("pc".to_string())),
+            ending: watch::channel(Ending::No).1,
+        }
+    }
+
+    fn said(reply: Reply) -> Value {
+        let Reply::Full { status: 200, body, .. } = reply else { panic!("no whole answer") };
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// The window has a card for it, too: it takes it away when it hears that.
+    #[tokio::test]
+    async fn a_waiting_message_taken_back_on_the_phone_is_told() {
+        let (state, chat, root) = crate::ask_user::tests::state_with_chat();
+        let (ctx, path) = (ctx_of(&state), format!("{}/unqueue", local_session_key(&chat)));
+        let (first, second) = (TurnInput::user("thêm nữa".into(), Vec::new(), Vec::new()), TurnInput::user("và nữa".into(), Vec::new(), Vec::new()));
+        let id = first.input_id.clone();
+        state.pending.lock().unwrap().insert(chat.clone(), vec![first, second]);
+        let mut bus = state.subscribe();
+        let req = Request { method: "POST".to_string(), body: json!({ "input_id": id }).to_string().into_bytes(), ..Default::default() };
+        assert_eq!(said(route_session(&ctx, "POST", &path, &req).await)["ok"], true);
+        assert_eq!(bus.try_recv().unwrap().payload, json!({ "event": "input_unqueued", "chat_id": chat, "input_id": id }));
+        assert_eq!(sessions::queued(&state, &chat).len(), 1);
+        // Read or taken back already: that is no news.
+        assert_eq!(said(route_session(&ctx, "POST", &path, &req).await)["ok"], false);
+        assert!(bus.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The phone shows the end of a long chat, and says that there is more.
+    #[tokio::test]
+    async fn a_long_chat_says_that_there_are_older_events() {
+        let (state, chat, root) = crate::ask_user::tests::state_with_chat();
+        let ctx = ctx_of(&state);
+        let read = |key: String, limit: usize| {
+            let ctx = &ctx;
+            async move {
+                let req = Request { method: "GET".to_string(), query: format!("limit={limit}"), ..Default::default() };
+                let v = said(route_session(ctx, "GET", &format!("{key}/history"), &req).await);
+                let texts: Vec<String> = v["events"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap().to_string()).collect();
+                (texts.join(" "), v["older"].as_bool().unwrap(), v["events"][0]["projection_id"].as_str().unwrap_or("").to_string())
+            }
+        };
+        let (key, channel) = (local_session_key(&chat), "telegram:7".to_string());
+        {
+            let db = state.db.lock().unwrap();
+            db.ensure_session(&channel, None, None).unwrap();
+            for n in 1..=5 {
+                db.append_thread_event(&key, Some("t"), n, &json!({ "event": "user_message", "text": format!("{n}") }), n).unwrap();
+                let m = crate::db::StoredMessage { role: "user".into(), content: format!("{n}"), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: n, unseen: None };
+                db.append_message(&channel, &m).unwrap();
+            }
+        }
+        for key in [key, channel] {
+            let (texts, older, first) = read(key.clone(), 3).await;
+            assert_eq!((texts.as_str(), older), ("3 4 5", true), "{key}");
+            let (texts, older, _) = read(key.clone(), 5).await;
+            assert_eq!((texts.as_str(), older), ("1 2 3 4 5", false), "{key}");
+            // The same event has the same name in both.
+            assert!(!first.is_empty() && read(key.clone(), 3).await.2 == first && read(key.clone(), 5).await.2 != first, "{key}");
+        }
+        // A temporary chat is told whole, whatever was asked for.
+        let temporary = sessions::new_temporary_chat(&state).await;
+        for n in 1..=3 {
+            state.temporary_chats.write().await.get_mut(&temporary).unwrap().thread_events.push(json!({ "event": "user_message", "text": format!("{n}") }));
+        }
+        let (texts, older, _) = read(local_session_key(&temporary), 2).await;
+        assert_eq!((texts.as_str(), older), ("1 2 3", false));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

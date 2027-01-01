@@ -113,7 +113,11 @@ fn main() {
 PUNI is running as administrator. Open it from its icon in the system tray, or quit it there and start it again.");
             return;
         }
-        platform::Acquire::AlreadyRunning => {
+        platform::Acquire::AlreadyRunning => 'held: {
+            // (15 seconds after "Quit" PUNI is gone at the latest, see `runtime::must_end`.)
+            if let Some(guard) = platform::once_it_has_gone(&mutex_name, &event_name, std::time::Duration::from_secs(15), platform::window_is_up) {
+                break 'held guard;
+            }
             // A different build (e.g. an older punibot.exe still starting with
             // Windows) holds the data folder: offer to replace it with this one.
             // Only the copy that holds this data folder counts (other copies
@@ -161,6 +165,8 @@ Could not close the running copy. Quit it from the tray, then start PUNI again."
         }
     };
 
+    // The window lets go of `guard` before the last is put right (`finish`).
+    let until_the_end = guard.twin();
     let (rgba, width, height) = icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -177,6 +183,8 @@ Could not close the running copy. Quit it from the tray, then start PUNI again."
         options,
         Box::new(move |cc| Ok(Box::new(app::PunibotApp::new(cc, runtime, guard, start_hidden)))),
     );
+    punibot_core::runtime::finish();
+    drop(until_the_end);
     if let Err(e) = result {
         platform::fatal(&format!("PUNI could not open its window:\n\n{e}"));
     }

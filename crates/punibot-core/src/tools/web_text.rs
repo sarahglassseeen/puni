@@ -397,6 +397,31 @@ pub fn window(lines: &[&str], from: usize, limit: usize, room: usize) -> (String
     (out.trim_end_matches('\n').to_string(), last)
 }
 
+/// A heading with only the words of its links: `[Setup](#setup) guide` is `Setup
+/// guide`. In one pass: a page may be one heading with a million links.
+fn without_links(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    // Where the brackets stood that begin a link, and how far `out` was looked
+    // through for the next one.
+    let (mut gone, mut seen) = (Vec::new(), 0);
+    loop {
+        // (After a link in brackets the next `](` may already lie across both.)
+        if !(out.ends_with(']') && rest.starts_with('(')) {
+            let Some(m) = rest.find("](") else { break };
+            out.push_str(&rest[..=m]);
+            rest = &rest[m + 1..];
+        }
+        let (Some(a), Some(z)) = (out[seen..].find('['), rest.find(')')) else { break };
+        gone.push(seen + a);
+        seen += a + 1;
+        out.pop();
+        rest = &rest[z + 1..];
+    }
+    out.push_str(rest);
+    let mut gone = gone.into_iter().peekable();
+    out.char_indices().filter(|(i, _)| gone.next_if_eq(i).is_none()).map(|(_, c)| c).collect()
+}
+
 /// `(line number, level, heading)` of all headings outside of code.
 fn headings(lines: &[&str]) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
@@ -410,13 +435,7 @@ fn headings(lines: &[&str]) -> Vec<(usize, usize, String)> {
             None => {
                 let level = l.len() - l.trim_start_matches('#').len();
                 if (1..=6).contains(&level) && l[level..].starts_with(' ') {
-                    // Only the words of a link.
-                    let mut text = l[level..].trim().to_string();
-                    while let (Some(a), Some(m)) = (text.find('['), text.find("](")) {
-                        let Some(z) = text[m..].find(')').filter(|_| a < m) else { break };
-                        text = format!("{}{}{}", &text[..a], &text[a + 1..m], &text[m + z + 1..]);
-                    }
-                    out.push((i + 1, level, short(&text, 80)));
+                    out.push((i + 1, level, short(&without_links(l[level..].trim()), 80)));
                 }
             }
             _ => {}
@@ -732,6 +751,33 @@ mod tests {
         let many: Vec<String> = (0..60).map(|i| format!("{} H{i}", if i % 6 == 0 { "##" } else { "###" })).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert_eq!(outline(&many, 0).matches('·').count(), 9);
+    }
+
+    #[test]
+    fn a_heading_full_of_links() {
+        for (heading, want) in [
+            ("Cài đặt", "Cài đặt"),
+            ("[Docs](https://a.b/c) x", "Docs x"),
+            ("[Một](/1) · [Hai](/2) và [ba](/3)", "Một · Hai và ba"),
+            // A picture in a link, a bracket that is none, and links that do not end.
+            ("[![Logo](/a.png)](/home) PUNI", "!Logo PUNI"),
+            ("Array[0] and more", "Array[0] and more"),
+            ("[a](b) [c](d", "a [c](d"),
+            ("a](b) c", "a](b) c"),
+            ("[[x]](y) z", "[x] z"),
+            ("[](#top)Giá", "Giá"),
+            ("", ""),
+        ] {
+            assert_eq!(without_links(heading), want, "{heading}");
+        }
+        // As many as fit into a page: each one had the whole line written anew.
+        const MANY: usize = 200_000;
+        let from = std::time::Instant::now();
+        let line = format!("# {}", "[a](b)".repeat(MANY));
+        assert_eq!(outline(&[&line], 0), format!("1 {}…", "a".repeat(80)));
+        let open = format!("# {}{}", "[".repeat(MANY), "x](b)".repeat(MANY));
+        assert!(outline(&[&open], 0).starts_with("1 xxx"));
+        assert!(from.elapsed() < std::time::Duration::from_secs(5), "{:?}", from.elapsed());
     }
 
     #[test]

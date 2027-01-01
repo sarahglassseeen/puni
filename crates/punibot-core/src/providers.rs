@@ -235,6 +235,11 @@ pub async fn stream_chat(
         let mut cancel_rx = cancel_rx;
         return crate::gemini_web::stream(http, runtime, system_prompt, messages, tools, chunk_tx, &mut cancel_rx).await;
     }
+    // Nobody has said where this provider is: neither its key nor the chat goes anywhere.
+    // (Nor does a chat for which no model is left.)
+    if let Some(why) = crate::config::cannot_ask(runtime) {
+        return Err(ProviderError::new(ErrorKind::NoApiKey, why));
+    }
     let keyless = spec.is_some_and(|s| s.is_local || s.is_direct || s.is_oauth) || spec.is_none();
     if runtime.api_key.is_empty() && !keyless {
         return Err(ProviderError::new(
@@ -263,13 +268,15 @@ pub async fn stream_chat(
     match runtime.backend.as_str() {
         "bedrock" => return crate::bedrock::stream(&http, runtime, system_prompt, messages, tools, chunk_tx, &mut cancel_rx).await,
         "github_copilot" | "openai_codex" | "xai_grok" | "chatgpt" | "aizen" => {
-            let rt = crate::oauth::prepare_runtime(&http, runtime).await?;
+            let mut rt = crate::oauth::prepare_runtime(&http, runtime).await?;
+            crate::oauth::announce_pictures(&mut rt, messages);
             let first = Box::pin(dispatch(&http, &rt, spec, system_prompt, messages, tools, chunk_tx.clone(), &mut cancel_rx)).await;
             return match first {
                 // A token that expired early or was revoked: refresh once and retry.
                 Err(e) if e.status == Some(401) && runtime.backend != "aizen" => {
                     let _ = chunk_tx.send(StreamChunk::Notice("Sign-in token was refused; refreshing it and retrying".into()));
-                    let rt = crate::oauth::prepare_runtime_with(&http, runtime, true).await?;
+                    let mut rt = crate::oauth::prepare_runtime_with(&http, runtime, true).await?;
+                    crate::oauth::announce_pictures(&mut rt, messages);
                     Box::pin(dispatch(&http, &rt, spec, system_prompt, messages, tools, chunk_tx, &mut cancel_rx)).await.map_err(explain_plan_error)
                 }
                 other => other.map_err(explain_plan_error),
@@ -662,7 +669,8 @@ fn gpt_version(slug: &str) -> Option<(u32, u32)> {
 fn model_effort_levels(rt: &ResolvedModelRuntime) -> &'static [&'static str] {
     const ALWAYS_ON: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
     let slug = model_slug(&rt.model);
-    let lc = rt.model.to_lowercase();
+    let name = crate::bedrock::known_as(rt);
+    let lc = name.to_lowercase();
     let spec = find_provider_spec(&rt.provider_name);
     let is_custom = spec.is_none() || spec.is_some_and(|s| s.name == "custom");
     if rt.backend == "gemini_web" || rt.api == "gemini_web" {
@@ -671,9 +679,9 @@ fn model_effort_levels(rt: &ResolvedModelRuntime) -> &'static [&'static str] {
     let bedrock = rt.backend == "bedrock" || rt.api == "bedrock_converse";
     let gateway = spec.is_some_and(|s| s.is_gateway);
     if lc.contains("claude") && (rt.api == "anthropic_messages" || bedrock || gateway) {
-        return if claude_rule(&rt.model, ALWAYS_THINKS) {
+        return if claude_rule(&name, ALWAYS_THINKS) {
             ALWAYS_ON
-        } else if claude_rule(&rt.model, ADAPTIVE_ONLY) || claude_rule(&rt.model, ADAPTIVE) || claude_budget(&rt.model) {
+        } else if claude_rule(&name, ADAPTIVE_ONLY) || claude_rule(&name, ADAPTIVE) || claude_budget(&name) {
             crate::effort::LEVELS
         } else {
             &[]
@@ -2179,6 +2187,22 @@ mod tests {
         assert_eq!(normalize_finish("STOP"), "stop");
     }
     use crate::config::{resolve_model_runtime, Config, ProviderConfig};
+
+    /// (A key without an address used to go to OpenAI.)
+    #[tokio::test]
+    async fn nothing_is_sent_to_a_provider_without_an_address() {
+        for name in ["azure_openai", "custom", "vllm", "my-gateway"] {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (_keep, cancel) = tokio::sync::watch::channel(false);
+            let e = stream_chat(&reqwest::Client::new(), &runtime(name, "gpt-5", None), "", &[], &[], tx, cancel).await.err().expect(name);
+            assert!(e.kind == ErrorKind::NoApiKey && e.message.contains("https://api.openai.com/v1"), "{name}: {}", e.message);
+        }
+        // Nor without a model.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        let e = stream_chat(&reqwest::Client::new(), &runtime("openai", "", None), "", &[], &[], tx, cancel).await.err().unwrap();
+        assert!(e.kind == ErrorKind::NoApiKey && e.message.contains("model"), "{}", e.message);
+    }
 
     fn runtime(provider: &str, model: &str, effort: Option<&str>) -> ResolvedModelRuntime {
         let mut c = Config::default();

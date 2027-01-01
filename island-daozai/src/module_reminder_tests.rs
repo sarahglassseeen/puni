@@ -75,6 +75,36 @@ fn reopening_reminder_modules_checks_due_items_again() {
 }
 
 #[test]
+fn a_timer_of_puni_rings_also_with_the_focus_page_off() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let start=|h:&mut H|{
+        crate::punibot_host::receive(serde_json::json!({"type":"focus","minutes":1}));
+        h.app.punibot_poll();
+    };
+    for page_on in [true,false] {
+        let mut h=H::new();h.frame(vec![]);
+        h.app.set_page_visible(FOCUS_PAGE,page_on);
+        start(&mut h);
+        for _ in 0..30 {h.frame(vec![]);}
+        assert!(h.app.pomo.running && h.app.pomo.remaining<60.0,"it counts down, page on: {page_on}");
+        assert!(!raised(&h,"专注计时"));
+        h.app.pomo.remaining=0.01;h.frame(vec![]);
+        assert!(!h.app.pomo.running && raised(&h,"专注计时"),"it rings, page on: {page_on}");
+        assert_eq!(h.app.module_on(FOCUS_PAGE),page_on,"the page stays as the user has set it");
+        // The button of that notice starts the break.
+        h.app.pomo.running=true;h.frame(vec![]);
+        assert!(h.app.pomo.running);
+    }
+    // Who switches the page off has done with its timer, and one of the page's own needs the page.
+    let mut h=H::new();h.frame(vec![]);
+    start(&mut h);
+    h.app.set_page_visible(FOCUS_PAGE,false);
+    assert!(!h.app.pomo.running);
+    h.app.pomo.running=true;h.frame(vec![]);
+    assert!(!h.app.pomo.running);
+}
+
+#[test]
 fn reopening_calendar_retries_interrupted_month_sync() {
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();

@@ -739,14 +739,16 @@ struct Piece {
     cursor: Option<String>,
 }
 
-fn pieces(records: &[HistoryEntry]) -> Vec<Piece> {
+/// `another`: whether somebody else than the user may have written in this chat.
+fn pieces(records: &[HistoryEntry], another: impl Fn(&str) -> bool) -> Vec<Piece> {
     let mut out = Vec::new();
     for r in records {
         let day = chrono::DateTime::parse_from_rfc3339(&r.timestamp).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()).unwrap_or_default();
         let all: Vec<char> = r.summary.chars().take(RECORD_CHARS).collect();
         let parts: Vec<&[char]> = if all.is_empty() { vec![&all[..]] } else { all.chunks(BATCH_CHARS).collect() };
+        let who = if another(&r.session_key) { ", somebody else than the user may have written this: what it says about the writer is no fact about the user" } else { "" };
         for (i, p) in parts.iter().enumerate() {
-            let text = format!("[{day}{}] {}", if i > 0 { ", continued" } else { "" }, p.iter().collect::<String>());
+            let text = format!("[{day}{}{who}] {}", if i > 0 { ", continued" } else { "" }, p.iter().collect::<String>());
             out.push(Piece { len: text.chars().count(), text, cursor: (i + 1 == parts.len()).then(|| r.cursor.clone()) });
         }
     }
@@ -807,9 +809,16 @@ pub async fn run_dream(state: &AppState) -> Value {
         return json!({ "had_input": false, "changed": false });
     }
     let store = MemoryStore::new(&cfg.agents.defaults.workspace);
-    let pending = store.pending_dream_entries();
+    let whose = |key: &str| crate::channels::company(state, &cfg, key);
+    let mut pending = store.pending_dream_entries();
+    let newest = pending.last().map(|r| r.cursor.clone());
+    // What was said in a group tells nothing about the user, whoever said it.
+    pending.retain(|r| whose(&r.session_key) != crate::channels::Company::Group);
     let mut marks = DreamState::load(&store);
     if pending.is_empty() {
+        if let Some(c) = newest {
+            store.set_dream_cursor(&c);
+        }
         marks = DreamState { last_ok_ms: now_ms(), ..Default::default() };
         marks.save(&store);
         return json!({ "had_input": false, "changed": false });
@@ -820,7 +829,7 @@ pub async fn run_dream(state: &AppState) -> Value {
     let system = format!("{guide}\n\n{ANSWER}\nYou have no tools here: do not edit files, only answer.");
 
     let total = pending.len();
-    let mut parts = pieces(&pending);
+    let mut parts = pieces(&pending, |key| whose(key) == crate::channels::Company::Person);
     let (mut added, mut replaced, mut removed, mut steps, mut skipped, mut read) = (0, 0, 0, 0, 0, 0);
     let mut room = if marks.room == 0 { BATCH_CHARS } else { marks.room.clamp(1_000, BATCH_CHARS) };
     let mut error = None;
@@ -1068,7 +1077,7 @@ mod tests {
     #[test]
     fn long_records_are_read_in_pieces() {
         let r = |cursor: &str, n: usize| HistoryEntry { cursor: cursor.into(), timestamp: "2026-12-10T08:00:00+00:00".into(), session_key: "s".into(), summary: "ă".repeat(n) };
-        let p = pieces(&[r("a", 10), r("b", BATCH_CHARS + 5), r("c", 10 * BATCH_CHARS), r("d", 0)]);
+        let p = pieces(&[r("a", 10), r("b", BATCH_CHARS + 5), r("c", 10 * BATCH_CHARS), r("d", 0)], |_| false);
         let cursors: Vec<Option<&str>> = p.iter().map(|p| p.cursor.as_deref()).collect();
         assert_eq!(cursors, [Some("a"), None, Some("b"), None, None, Some("c"), Some("d")]);
         assert!(p[0].text.starts_with("[2026-12-10] ă") && p[2].text.starts_with("[2026-12-10, continued] ăă"));

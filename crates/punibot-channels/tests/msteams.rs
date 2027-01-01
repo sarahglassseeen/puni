@@ -275,6 +275,16 @@ async fn signed_dm_gets_a_threaded_reply_and_bad_tokens_are_rejected() {
     assert!(sent.contains("msteams:conv-123"));
     wait_for("proactive", || fake.sent().into_iter().find(|(_, _, b)| b["text"] == "proactive hi")).await;
 
+    // It takes no files: the words go, and whoever sent them hears it.
+    let file = [std::path::PathBuf::from("C:/secret place/report.pdf")];
+    let before = fake.sent().len();
+    let e = punibot_core::channels::send_outbound(&state, "msteams", "conv-123", "the report", &file, &[]).await.unwrap_err();
+    assert_eq!(e, "The message went out, but without report.pdf (PUNI cannot send files to Teams)");
+    let sent = fake.sent();
+    assert_eq!((sent.len() - before, &sent.last().unwrap().2["text"]), (1, &json!("the report")));
+    let e = punibot_core::channels::send_outbound(&state, "msteams", "conv-123", "", &file, &[]).await.unwrap_err();
+    assert!(e.starts_with("Nothing was sent: report.pdf (") && fake.sent().len() == before + 1, "{e}");
+
     // A stranger in a DM gets a pairing code; a group chat is ignored.
     let a = activity(&fake, "aad-stranger", "conv-999", "activity-2", "hi");
     assert_eq!(post(port, &a, Some(sign(&claims(&fake, "app-id")))).await, 200);

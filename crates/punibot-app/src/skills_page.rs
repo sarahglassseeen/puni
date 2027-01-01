@@ -118,7 +118,7 @@ crate::tr_table! {
         cmd_warning: "Lệnh này cài phần mềm cho toàn hệ thống. Chỉ tiếp tục nếu bạn tin nguồn này.", "This installs software system-wide. Only continue if you trust this source.";
         no_cmd_install: "Không có lệnh nào được chạy; PUNI chỉ ghi nhận ứng dụng.", "No command will run; PUNI only registers the app.";
         no_cmd_uninstall: "Không có lệnh gỡ nào được chạy: PUNI chỉ quên ứng dụng và xoá skill cli-{name}. Tự gỡ chương trình nếu không cần nữa.", "No uninstall command will run: PUNI only forgets the app and removes its cli-{name} skill. Remove the program yourself if you no longer need it.";
-        uninstall_note: "PUNI cũng quên ứng dụng và xoá skill cli-{name}.", "PUNI also forgets the app and removes its cli-{name} skill.";
+        uninstall_note: "Gỡ xong, PUNI cũng quên ứng dụng và xoá skill cli-{name}.", "Once it is uninstalled, PUNI also forgets the app and removes its cli-{name} skill.";
         run_cmd: "Chạy lệnh", "Run command";
         continue_: "Tiếp tục", "Continue";
         homepage: "Trang chủ", "Homepage";
@@ -430,7 +430,7 @@ impl SkillsPage {
                                 ui.label(RichText::new(front).monospace().size(12.0));
                             });
                         }
-                        CommonMarkViewer::new().show(ui, &mut tab.md_cache, body);
+                        CommonMarkViewer::new().show(ui, &mut tab.md_cache, &crate::md_links::drawable(body));
                     }
                 });
             });

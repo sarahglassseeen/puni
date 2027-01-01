@@ -202,7 +202,7 @@ async fn napcat_end_to_end() {
     assert_eq!(answer["group_id"], 555);
     assert_eq!(answer["message"], json!([{ "type": "reply", "data": { "id": "4" } }, { "type": "text", "data": { "text": "done" } }]));
     let prompt = llm_log.lock().unwrap().last().unwrap()["messages"].to_string();
-    assert!(prompt.contains("Alice: hello") && !prompt.contains("chatting"), "{prompt}");
+    assert!(prompt.contains("[from Alice] hello") && !prompt.contains("Alice: ") && !prompt.contains("chatting"), "{prompt}");
 
     // Replying to the bot's message counts as addressing it.
     let bot_msg = 902; // ids from the fake: 900 private, 901 pairing, 902 group
@@ -215,7 +215,7 @@ async fn napcat_end_to_end() {
     let log = wait_for(&actions, "welcome", |l| sent(l).len() >= 5).await;
     assert!(log.iter().any(|a| a["action"] == "get_group_member_info"));
     let prompt = llm_log.lock().unwrap().last().unwrap()["messages"].to_string();
-    assert!(prompt.contains("[group event] new member Newbie joined group 555"), "{prompt}");
+    assert!(prompt.contains("[from Newbie] [group event] new member Newbie joined group 555"), "{prompt}");
 
     state.channels.stop_all().await;
     let _ = std::fs::remove_dir_all(root);

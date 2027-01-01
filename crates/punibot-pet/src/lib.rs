@@ -39,12 +39,12 @@ mod win_overlay {
         GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         MDT_EFFECTIVE_DPI,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_RBUTTON};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, SetWindowPos,
-        SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MA_NOACTIVATE, SPI_GETWORKAREA,
-        SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW,
+        SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MA_NOACTIVATE, SPI_GETWORKAREA,
+        SM_SWAPBUTTON, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
         WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCPAINT, WM_SETTINGCHANGE, WS_CAPTION, WS_EX_APPWINDOW,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
@@ -52,6 +52,16 @@ mod win_overlay {
 
     const SUBCLASS_ID: usize = 0x5055_4E49; // "PUNI"
     const BUBBLE_MAX_W: f32 = 196.0;
+
+    /// The button that is the main one, as Windows' key states know it: they go by
+    /// where the buttons are, while egui (and who swapped them) goes by what they do.
+    fn main_button(swapped: bool) -> VIRTUAL_KEY {
+        if swapped {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        }
+    }
 
     /// Gamma-space premultiplication matching `egui-wgpu` (`fs_main_gamma_framebuffer` +
     /// `Blend(One, OneMinusSrcAlpha)` on `Bgra8Unorm`) so semi-transparent feather edges and
@@ -1490,7 +1500,10 @@ mod win_overlay {
 
             // Smooth GPU-only drag update before physics tick
             let mut just_finished_drag = false;
-            let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            let lbutton_down = unsafe {
+                let button = main_button(GetSystemMetrics(SM_SWAPBUTTON) != 0);
+                (GetAsyncKeyState(button.0 as i32) as u16 & 0x8000) != 0
+            };
             if let Some(mut d) = self.drag.take() {
                 if lbutton_down {
                     let cur = cur_px.unwrap_or(d.start_cursor_px);
@@ -1996,6 +2009,18 @@ mod win_overlay {
             });
         }
         options
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Left-handed people swap the buttons: they drag her with the right one.
+        #[test]
+        fn she_is_dragged_with_the_main_button() {
+            assert!(main_button(false) == VK_LBUTTON);
+            assert!(main_button(true) == VK_RBUTTON);
+        }
     }
 }
 

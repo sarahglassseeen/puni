@@ -536,6 +536,9 @@ pub(crate) struct Pomo {
     pub phase: Phase,
     pub remaining: f32,
     pub running: bool,
+    /// Asked for through PUNI: it runs and rings also while the page is switched off.
+    /// (Switching the page off ends it, like any other.)
+    pub by_puni: bool,
     #[cfg(feature="sdk-js")]
     configured_minutes: u32,
 }
@@ -1244,7 +1247,7 @@ impl App {
             sit_start: 0.0,
             sit_t: Spring::new(1.0, 400.0, 0.8),
             pomo: Pomo {
-                phase: Phase::Focus, remaining: focus_seconds, running: false,
+                phase: Phase::Focus, remaining: focus_seconds, running: false, by_puni: false,
                 #[cfg(feature="sdk-js")]
                 configured_minutes: (focus_seconds/60.0).round() as u32,
             }, settings_editing:false,
@@ -2007,7 +2010,7 @@ impl App {
         if page==SHELF_PAGE {self.clipboard.set_enabled(self.clipboard_active());}
         if !visible {
             match page {
-                FOCUS_PAGE=>self.pomo.running=false,
+                FOCUS_PAGE=>{self.pomo.running=false;self.pomo.by_puni=false;}
                 MAIL_PAGE=>self.close_mail_module(),
                 CALENDAR_PAGE=>{
                     self.calendar.view.loading=false;
@@ -2219,6 +2222,16 @@ impl App {
         if ctx.viewport(|viewport|viewport.ime_owns_keys) {return;}
         self.hover_lock=!self.hold_open;
         if self.adding && self.buf.trim().is_empty(){self.cancel_edit();}
+        // egui leaves a plugin's field its focus when the window loses the keyboard, and the
+        // island never folds while one has it. What was typed stays in the plugin's form.
+        // (Answers in the Codex panel are in no form: folding would throw them away.)
+        #[cfg(all(windows, feature="sdk-js"))]
+        if self.plugin_form_focused && !self.codex_panel.opened {
+            ctx.memory_mut(|memory| {
+                if let Some(id)=memory.focused() {memory.surrender_focus(id);}
+            });
+            self.plugin_form_focused=false;
+        }
     }
 
     /// 带过渡地切到某页。`dir` > 0 表示内容从右侧进入。
@@ -3022,7 +3035,7 @@ impl App {
 
         let mut top_bar_notice=None;
         let banner=!self.compact_notices()&&self.notice.is_some()&&!self.open;
-        let restoring_lyrics=!self.open&&self.notice.is_none()&&self.island_lyrics_active()&&self.hud_notice.as_ref().is_some_and(|a|a.meeting.is_some()||a.source!=crate::extras::AlertSource::Internal);
+        let restoring_lyrics=!self.open&&self.notice.is_none()&&self.island_lyrics_active()&&self.hud_notice.as_ref().is_some_and(|a|a.meeting.is_some()||!a.own());
         let fading_hud=!self.compact_notices()&&!self.open&&self.hud_notice.as_ref().is_some_and(|a|a.is_hud())&&(banner||self.hud_alpha>0.003);
         if fading_hud {
             let from=self.resident.target.width;let to=HUD_W+self.pet_space();
@@ -3053,7 +3066,7 @@ impl App {
                 let opacity=self.hud_alpha*smoothstep(0.45,0.95,self.notice_width.pos/44.0);
                 let interactive=self.notice.is_some()&&opacity>=0.85;
                 let c=c.faded(opacity);let c=if interactive {c}else{c.ghost()};
-                if a.source!=crate::extras::AlertSource::Internal {
+                if !a.own() {
                     paint::bell(&c.scaled(18.0,15.0,0.85),18.0,15.0,theme::WHITE,paint::bell_swing(self.t-a.at));
                     c.circle(22.0,10.5,2.0,Color32::from_rgb(255,72,72));
                 }else{crate::extras::notice_badge(&c,18.0,15.0,&a);}
@@ -3240,7 +3253,7 @@ impl App {
             || pet_fading || resident_moving
             || self.toast.is_some()
             || self.notification_bell().is_some_and(|at|self.t-at<0.95)
-            || self.notice.as_ref().is_some_and(|a|a.source!=crate::extras::AlertSource::Internal&&self.t-a.at<0.95)
+            || self.notice.as_ref().is_some_and(|a|!a.own()&&self.t-a.at<0.95)
             || self.hud_alpha > 0.003 && self.hud_alpha < 0.997
             || !self.notice_width.settled(1.0);
         let pet_visible=self.pet_a>0.01 && !self.open && !minimal_pill;
@@ -4842,7 +4855,7 @@ impl App {
         }
         #[cfg(feature="sdk-js")]
         let mut focus_finished=None;
-        if self.pomo.running && !self.module_on(FOCUS_PAGE) {self.pomo.running=false;}
+        if self.pomo.running && !self.pomo.by_puni && !self.module_on(FOCUS_PAGE) {self.pomo.running=false;}
         if self.pomo.running {
             self.pomo.remaining -= elapsed;
             if self.pomo.remaining <= 0.0 {

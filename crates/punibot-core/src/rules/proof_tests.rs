@@ -62,6 +62,11 @@ impl Chatting<'_> {
     async fn exec(&self, command: &str, output: &str) {
         self.call("exec", json!({ "command": command }), output, true, || {}).await;
     }
+    /// Judged right before it runs, as in a turn; `meanwhile` happens while it does.
+    async fn runs(&self, command: &str, output: &str, meanwhile: impl FnOnce()) {
+        assert_eq!(self.judged(command).await, "", "{command}");
+        self.call("exec", json!({ "command": command }), output, true, meanwhile).await;
+    }
     async fn call(&self, name: &str, args: Value, output: &str, acts: bool, work: impl FnOnce()) {
         self.n.set(self.n.get() + 1);
         let id = format!("c{}", self.n.get());
@@ -289,6 +294,172 @@ async fn a_check_may_end_in_the_background() {
     assert!(c.commit().await.starts_with("Not run"));
 }
 
+/// What the owner saves in his editor while a check runs it may have read before.
+#[tokio::test]
+async fn a_file_saved_while_a_check_runs_is_not_checked() {
+    let files = [("a.txt", "one\n"), ("b.txt", "x\n"), ("c.txt", "x\n"), ("d.txt", "x\n"), ("Cargo.lock", "1\n"), ("check.py", "")];
+    let check = "python check.py";
+    let r = Repo::new(&files);
+    let c = r.chat("Trước khi commit: `python check.py`");
+    c.runs(check, OK, || r.put("a.txt", "a mistake\n")).await;
+    let no = c.commit().await;
+    assert!(no.starts_with("Not run") && no.contains("it ran well, but `a.txt` changed while it ran") && no.contains("run it once more"), "{no}");
+    c.runs(check, OK, || {}).await;
+    assert_eq!(c.commit().await, "");
+    // The same words saved again are no change, a report of its own is none either.
+    let report = |n: &str| r.put("report/index.html", n);
+    c.runs(check, OK, || { r.put("a.txt", "a mistake\n"); report("1") }).await;
+    assert_eq!(c.commit().await, "");
+    c.runs(check, OK, || report("2")).await;
+    assert_eq!(c.commit().await, "", "written anew at every run");
+    c.runs(check, OK, || r.put("Cargo.lock", "2\n")).await;
+    assert_eq!(c.commit().await, "", "what a build writes");
+    // Files of the project it writes itself: once more, and no oftener.
+    c.runs(check, OK, || r.put("b.txt", "snapshot 1\n")).await;
+    assert!(c.commit().await.contains("`b.txt` changed while it ran"));
+    for n in ["2", "3"] {
+        c.runs(check, OK, || r.put("b.txt", &format!("snapshot {n}\n"))).await;
+        assert_eq!(c.commit().await, "", "{n}");
+    }
+    // What is saved beside them is seen all the same.
+    c.runs(check, OK, || { r.put("b.txt", "snapshot 4\n"); r.put("c.txt", "one more\n") }).await;
+    let no = c.commit().await;
+    assert!(no.contains("but `c.txt` changed while it ran"), "{no}");
+    // It has failed since: that is what counts now.
+    c.runs(check, "1 error\nExit code: 1\nElapsed: 0.1s", || {}).await;
+    let no = c.commit().await;
+    assert!(no.starts_with("Not run") && !no.contains("while it ran"), "{no}");
+    // The line changes files itself, in front of the check.
+    c.runs("echo ok >> a.txt && python check.py", OK, || r.put("a.txt", "ok\n")).await;
+    assert_eq!(c.commit().await, "");
+    c.runs(check, OK, || {}).await;
+    c.runs("git add -A && python check.py", OK, || r.put("d.txt", "changed\n")).await;
+    assert!(c.commit().await.contains("`d.txt` changed while it ran"), "staging changes none");
+
+    // One that goes on in the background: from its beginning, not from there on.
+    let goes_on = |id: &str| format!("Process running. session_id: {id}\nElapsed: 120.0s\nNot finished after 120 s; it goes on in the background.");
+    let ended = |id: &str| format!("[Background command finished. This is an automatic message, not the user.]\nCommand: python check.py\nsession_id: {id}\nExit code: 0\nElapsed: 140.0s");
+    let r = Repo::new(&files);
+    let c = r.chat("Trước khi commit: `python check.py`");
+    c.runs(check, &goes_on("exec-h"), || r.put("a.txt", "early\n")).await;
+    c.proofs.told(&ended("exec-h")).await;
+    assert!(c.commit().await.contains("`a.txt` changed while it ran"));
+    c.runs(check, &goes_on("exec-i"), || {}).await;
+    c.proofs.told(&ended("exec-i")).await;
+    assert_eq!(c.commit().await, "");
+
+    // A folder that is no repository.
+    let f = Repo::folder(&files);
+    let c = f.chat("Trước khi xong: `python check.py`");
+    let passed = async || c.proofs.has_passed(check, &f.0, &mut Vec::new()).await;
+    c.runs(check, OK, || f.put("a.txt", "a mistake\n")).await;
+    assert!(!passed().await);
+    c.runs(check, OK, || {}).await;
+    assert!(passed().await);
+}
+
+/// A program the owner saves in two runs one after the other has been checked in
+/// neither. One that the check writes itself every time cannot lock the commit out.
+#[tokio::test]
+async fn a_program_saved_in_two_runs_is_not_checked_either() {
+    let r = Repo::new(&[("src/a.rs", "one\n"), ("src/gen.rs", "0\n"), ("check.py", "")]);
+    let check = "python check.py";
+    let c = r.chat("Trước khi commit: `python check.py`");
+    for t in ["two\n", "a mistake\n"] {
+        c.runs(check, OK, || r.put("src/a.rs", t)).await;
+        let no = c.commit().await;
+        assert!(no.contains("`src/a.rs` changed while it ran"), "{t}: {no}");
+    }
+    c.runs(check, OK, || {}).await;
+    assert_eq!(c.commit().await, "");
+    // A new one is no report.
+    c.runs(check, OK, || r.put("src/b.rs", "new\n")).await;
+    assert!(c.commit().await.contains("`src/b.rs` changed while it ran"));
+    c.runs(check, OK, || {}).await;
+    assert_eq!(c.commit().await, "");
+    for (t, free) in [("1\n", false), ("2\n", false), ("3\n", true), ("4\n", true)] {
+        c.runs(check, OK, || r.put("src/gen.rs", t)).await;
+        assert_eq!(c.commit().await.is_empty(), free, "{t}");
+    }
+    // From then on it is its own, also when a run has changed nothing meanwhile.
+    c.runs(check, OK, || {}).await;
+    c.runs(check, OK, || r.put("src/gen.rs", "5\n")).await;
+    assert_eq!(c.commit().await, "");
+}
+
+/// A formatter is there to change files: that takes neither its own pass away nor that
+/// of the tests beside it, and a build whose bundle is committed settles.
+#[tokio::test]
+async fn a_check_that_writes_is_not_run_twice_for_ever() {
+    let scripts = r#"{"scripts":{"format":"prettier --write .","lint":"eslint .","test":"node --test","build":"node build.js"}}"#;
+    let r = Repo::new(&[("package.json", scripts), ("src/a.js", "0\n"), ("app.js", "0\n"), ("api.json", "0\n")]);
+    let n = std::cell::Cell::new(0);
+    let edit = |f: &str| {
+        n.set(n.get() + 1);
+        r.put(f, &format!("{}\n", n.get()));
+    };
+    for (rule, line) in [
+        ("cargo fmt && cargo test", "cargo fmt && cargo test"),
+        ("npm run format && npm test", "npm run format && npm test"),
+        ("npm run format && npm test", "npm test && npm run format"),
+        ("prettier --write . && npm test", "npx prettier --write . && npm test"),
+        ("npm run lint", "npm run lint -- --fix"),
+    ] {
+        let c = r.chat(&format!("Trước khi commit: `{rule}`"));
+        edit("src/a.js");
+        c.runs(line, OK, || edit("src/a.js")).await;
+        assert_eq!(c.commit().await, "", "{line}");
+        edit("src/a.js");
+        assert_ne!(c.commit().await, "", "{line}: changed since");
+    }
+    // It goes on in the background.
+    let c = r.chat("Trước khi commit: `npm run lint`");
+    c.runs("npm run lint -- --fix", "Process running. session_id: exec-w\nElapsed: 120.0s", || {}).await;
+    edit("src/a.js");
+    c.proofs.told("[Background command finished. This is an automatic message, not the user.]\nCommand: npm run lint\nsession_id: exec-w\nExit code: 0\nElapsed: 140.0s").await;
+    assert_eq!(c.commit().await, "");
+    // One that only looks changes nothing: that was somebody else.
+    let c = r.chat("Trước khi commit: `npm run lint && npm test`");
+    c.runs("npm run lint && npm test", OK, || edit("src/a.js")).await;
+    assert!(c.commit().await.contains("`src/a.js` changed while it ran"));
+
+    // Three edits and three commits.
+    let c = r.chat("Trước khi commit: `npm run build`");
+    for (round, not_seen) in ["`api.json`, `app.js`", "`app.js`", ""].into_iter().enumerate() {
+        edit("src/a.js");
+        c.runs("npm run build", OK, || { edit("app.js"); edit("api.json") }).await;
+        if !not_seen.is_empty() {
+            let no = c.commit().await;
+            assert!(no.contains(&format!("but {not_seen} changed while it ran")), "{round}: {no}");
+            c.runs("npm run build", OK, || {}).await;
+        }
+        assert_eq!(c.commit().await, "", "{round}");
+        r.git(&["add", "-A"]);
+        r.git(&["commit", "-qm", "x"]);
+    }
+}
+
+/// Check and commit in one line: the commit takes along what the check wrote, which
+/// counts for the push, and what the owner saved meanwhile, which does not.
+#[tokio::test]
+async fn a_commit_behind_its_check_takes_no_pass_away() {
+    let r = Repo::new(&[("Cargo.toml", "1\n"), ("Cargo.lock", "1\n"), ("a.rs", "one\n"), ("check.py", "")]);
+    let c = r.chat("Trước khi push: `python check.py`");
+    let line = "python check.py && git add -A && git commit -m x";
+    let commits = || {
+        r.git(&["add", "-A"]);
+        r.git(&["commit", "-qm", "x"]);
+    };
+    r.put("Cargo.toml", "2\n");
+    c.runs(line, OK, || { r.put("Cargo.lock", "2\n"); r.put("report/index.html", "1"); commits() }).await;
+    assert_eq!(c.judged("git push").await, "");
+    c.runs(line, OK, || { r.put("a.rs", "a mistake\n"); commits() }).await;
+    let no = c.judged("git push").await;
+    assert!(no.starts_with("Not run") && no.contains("but `a.rs` changed while it ran"), "{no}");
+    c.runs("python check.py", OK, || {}).await;
+    assert_eq!(c.judged("git push").await, "");
+}
+
 #[tokio::test]
 async fn a_project_without_tests_asks_instead_of_refusing() {
     crate::island::set_lang("en");
@@ -337,6 +508,155 @@ async fn open_work_stays_until_its_checks_have_run() {
     // Without such a rule nothing is looked at.
     assert!(!r.chat("Trước khi commit: test").proofs.at_end);
     assert!(Proofs::of(Settings { rules: parse("## A\nCấm lệnh: git push", "f"), ..Default::default() }.guard(true).as_ref(), "k", &r.scope(), "").is_none());
+}
+
+/// Commits that go by another name (review of December 29, 2026).
+#[tokio::test]
+async fn a_commit_by_another_name_waits_too() {
+    let r = Repo::new(&[("a.txt", "one\n"), ("check.py", ""), ("package.json", r#"{"version":"1.0.0"}"#)]);
+    r.git(&["config", "alias.cp", "cherry-pick"]);
+    r.git(&["config", "alias.take", "cherry-pick -n"]);
+    let c = r.chat("Trước khi commit: `python check.py`");
+    let waits = [
+        "git cherry-pick a1b2c3", "git cherry-pick -x -m 1 a1b2c3", "git cherry-pick --continue", "git revert --no-edit HEAD", "git revert -m 1 HEAD", "git am x.patch", "git am -n x.patch", "git rebase --continue", "GIT_EDITOR=true git rebase --continue", "git merge --continue", "git cp a1b2c3", "git -c alias.p=revert p HEAD",
+        "npm version patch", "npm --prefix . version 1.2.3 -m 'Release %s'", "pnpm version minor", "yarn version --minor", "bun pm version patch", "cargo release minor -x", "cargo release commit --execute",
+        "ls | xargs git cherry-pick", "echo 'git revert HEAD' | bash", "bash -c 'git cherry-pick a1b2c3'", "python -c \"import subprocess; subprocess.run(['git', 'cherry-pick', 'a1b2c3'])\"", "node -e \"require('child_process').execSync('git revert --no-edit HEAD')\"",
+    ];
+    for line in waits {
+        assert!(c.judged(line).await.starts_with("Not run"), "{line}");
+    }
+    let no = c.judged("git cherry-pick a1b2c3").await;
+    assert!(no.contains("run `python check.py` first") && no.contains("`python check.py && git cherry-pick …`"), "{no}");
+    assert!(c.judged("npm version patch").await.contains("`python check.py && npm version …`"));
+    // What makes no commit, or only speaks of one.
+    let free = [
+        "git cherry-pick -n a1b2c3", "git cherry-pick -xn a1b2c3", "git take a1b2c3", "git cherry-pick --abort", "git revert --no-commit HEAD", "git revert --quit", "git am --abort", "git rebase --abort", "git merge --abort", "git merge --no-commit x", "git merge --squash x", "git merge --ff-only x", "git cherry -v", "git log --grep revert", "git pull",
+        "npm version", "npm version --json", "npm version patch --no-git-tag-version", "npm install version", "npm view x version", "cargo release minor", "cargo release publish -x", "cargo build --release", "ls | xargs git revert -n", "echo 'git revert HEAD'", "python -c \"print('git revert')\"", "python -c \"import subprocess; subprocess.run(['git', 'revert', '--no-commit', 'HEAD'])\"", "python -c \"import os; os.system('git merge-base a b')\"",
+    ];
+    for line in free {
+        assert_eq!(c.judged(line).await, "", "{line}");
+    }
+    assert_eq!(c.judged("python check.py && git revert --no-edit HEAD").await, "");
+    assert_eq!(c.judged("git cherry-pick -n a1b2c3 && python check.py && git commit -m x").await, "");
+    // A check that has passed counts for the files as they stand.
+    c.exec("python check.py", OK).await;
+    assert_eq!((c.judged("git cherry-pick a1b2c3").await, c.judged("npm version patch").await), (String::new(), String::new()));
+    r.put("a.txt", "two\n");
+    assert!(c.judged("git cherry-pick --continue").await.starts_with("Not run"));
+    // npm runs `preversion` itself, and does not commit when it fails.
+    r.put("package.json", r#"{"version":"1.0.0","scripts":{"preversion":"python check.py"}}"#);
+    assert_eq!(c.judged("npm version patch").await, "");
+    assert!(c.judged("npm version patch --ignore-scripts").await.starts_with("Not run"));
+
+    // Where there is no repository, npm has none to commit to.
+    let f = Repo::folder(&[("check.py", ""), ("package.json", r#"{"version":"1.0.0"}"#)]);
+    assert_eq!(f.chat("Trước khi commit: `python check.py`").judged("npm version patch").await, "");
+}
+
+/// A run that holds for the first commit of a line has not seen what is changed behind it.
+#[tokio::test]
+async fn every_commit_of_a_line_is_judged() {
+    let r = Repo::new(&[("a.txt", "one\n"), ("b.txt", "two\n"), ("check.py", "")]);
+    let c = r.chat("Trước khi commit: `python check.py`");
+    let changed = [
+        "git commit -m a && echo bug >> a.txt && git commit -am b", "git add a.txt; git commit -m a; sed -i s/one/1/ a.txt; git commit -am b", "git commit -m a && bash -c 'echo x > c.txt && git add -A && git commit -m b'",
+        "git commit -m a && python x.py && git add -A && git commit --amend --no-edit",
+    ];
+    let same = [
+        "git add a.txt && git commit -m a && git add b.txt && git commit -m b", "git commit -m a && git log --oneline -3 && git commit --allow-empty -m b && git status", "git commit -m a && echo bug >> a.txt",
+        "git commit -m a && echo bug >> a.txt && python check.py && git commit -am b",
+    ];
+    for line in changed.iter().chain(&same) {
+        assert!(c.judged(line).await.starts_with("Not run"), "nothing has run yet: {line}");
+    }
+    c.exec("python check.py", OK).await;
+    for line in changed {
+        let no = c.judged(line).await;
+        assert!(no.starts_with("Not run") && no.contains("the two commits in two calls"), "{line}: {no}");
+    }
+    for line in same {
+        assert_eq!(c.judged(line).await, "", "{line}");
+    }
+    // The run stands in the line itself, and what is named is what came behind it.
+    let no = c.judged("echo x > c.txt && python check.py && git add -A && git commit -m a && echo bug >> a.txt && git commit -am b").await;
+    assert!(no.contains("two calls") && no.contains("`echo bug >> a.txt`"), "{no}");
+    assert_eq!(c.judged("echo x > c.txt && python check.py && git add -A && git commit -m a && git add -A && git commit -m b").await, "");
+
+    let c = r.chat("Trước khi push: `python check.py`");
+    c.exec("python check.py", OK).await;
+    let no = c.judged("git push && echo bug >> a.txt && git commit -am b && git push").await;
+    assert!(no.contains("the two pushes in two calls"), "{no}");
+    assert_eq!(c.judged("git push && git push --tags").await, "");
+}
+
+/// Programs that commit the new number they have written down.
+#[tokio::test]
+async fn a_new_version_waits_for_its_check() {
+    let r = Repo::new(&[("check.py", ""), ("package.json", r#"{"version":"1.0.0"}"#), ("goi/package.json", r#"{"version":"1.0.0"}"#), ("src/a.js", "")]);
+    let c = r.chat("Trước khi commit: `python check.py`");
+    for line in ["npx standard-version", "lerna version patch --yes", "npx lerna version", "bump2version --commit patch", "bump-my-version bump minor --commit", "cd src && npm version patch", "cd goi && npm --prefix .. version patch"] {
+        assert!(c.judged(line).await.starts_with("Not run"), "{line}");
+    }
+    assert!(c.judged("standard-version").await.contains("`python check.py && standard-version …`"));
+    // (npm looks for the repository beside the package only.)
+    for line in ["npx standard-version --dry-run", "npx standard-version --skip.commit", "lerna version --no-git-tag-version", "lerna run build", "bump2version patch", "bump2version --commit --dry-run patch", "bump-my-version show", "cd goi && npm version patch", "npm version patch -w goi"] {
+        assert_eq!(c.judged(line).await, "", "{line}");
+    }
+    r.put(".bumpversion.cfg", "[bumpversion]\ncurrent_version = 1.0.0\ncommit = True\n\n[bumpversion:file:a.py]\n");
+    assert!(c.judged("bump2version patch").await.starts_with("Not run") && c.judged("bump2version --no-commit patch").await.is_empty());
+}
+
+/// A merge waits when it makes a commit, not when the branch only moves on.
+#[tokio::test]
+async fn a_merge_waits_when_it_commits() {
+    let r = Repo::new(&[("a.txt", "one\n"), ("check.py", "")]);
+    let add = |f: &str| {
+        r.put(f, "x");
+        r.git(&["add", "-A"]);
+        r.git(&["commit", "-qm", f]);
+    };
+    r.git(&["switch", "-q", "-c", "side"]);
+    add("b.txt");
+    let c = r.chat("Trước khi commit: `python check.py`");
+    for line in ["git merge main", "git switch main && git merge side", "git checkout main; git merge side"] {
+        assert_eq!(c.judged(line).await, "", "{line}");
+    }
+    r.git(&["switch", "-q", "main"]);
+    assert_eq!(c.judged("git merge side").await, "");
+    for line in ["git merge --no-ff side", "git merge -m x --no-ff side", "git fetch && git merge side", "git merge khong-co"] {
+        assert!(c.judged(line).await.starts_with("Not run"), "{line}");
+    }
+    add("c.txt");
+    for line in ["git merge side", "git merge -m 'x y' side", "git switch side && git merge main", "git stash && git merge side"] {
+        assert!(c.judged(line).await.starts_with("Not run"), "{line}");
+    }
+    assert_eq!(c.judged("git merge HEAD~1").await, "", "it holds that already");
+    c.exec("python check.py", OK).await;
+    assert_eq!(c.judged("git merge side").await, "");
+}
+
+#[tokio::test]
+async fn a_push_by_another_name_waits_too() {
+    let r = Repo::new(&[("a.txt", "one\n"), ("check.py", "")]);
+    r.git(&["config", "alias.trang", "subtree push --prefix dist origin gh-pages"]);
+    let c = r.chat("Trước khi push: `python check.py`");
+    for line in [
+        "git push", "git subtree push --prefix dist origin gh-pages", "git subtree -P dist push origin gh-pages", "git trang", "git lfs push origin main", "git send-pack origin main", "git -c alias.p=push p", "gh pr create --fill", "gh pr new", "gh repo create a/b --source . --push", "glab mr create --fill", "glab mr create -t x --push", "cargo release minor -x", "cargo release push -x",
+        "echo 'git subtree push -P dist origin x' | bash", "python -c \"import subprocess; subprocess.run(['git', 'subtree', 'push', '-P', 'dist', 'origin', 'x'])\"",
+    ] {
+        assert!(c.judged(line).await.starts_with("Not run"), "{line}");
+    }
+    assert!(c.judged("git subtree push -P dist origin x").await.contains("`python check.py && git subtree push …`"));
+    for line in [
+        "git push --dry-run", "git push -n", "git subtree split --prefix dist", "git subtree add --prefix lib https://a.vn/x.git main", "git lfs pull", "git stash push", "git cherry-pick a1b2c3", "gh repo create a/b --private", "gh pr list", "glab mr create -t x", "glab mr list", "cargo release minor", "cargo release minor -x --no-push", "cargo release commit -x",
+    ] {
+        assert_eq!(c.judged(line).await, "", "{line}");
+    }
+    assert_eq!(c.judged("python check.py && git lfs push origin main").await, "");
+    // npm pushes in `postversion`.
+    r.put("package.json", r#"{"version":"1.0.0","scripts":{"postversion":"git push --follow-tags"}}"#);
+    assert!(c.judged("npm version patch").await.starts_with("Not run"));
+    assert_eq!((c.judged("npm version").await, c.judged("npm version patch --ignore-scripts").await), (String::new(), String::new()));
 }
 
 #[test]

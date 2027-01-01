@@ -299,6 +299,25 @@ fn dot_is_folder(before: &str) -> bool {
     before.ends_with(char::is_whitespace) && matches!((program.as_str(), sub.as_str()), ("git", "add" | "stage" | "restore" | "checkout") | ("docker", "build"))
 }
 
+/// "C:\Program Files (x86)\App": where a path that begins at `from` ends when what
+/// seems to be its first word (up to `to`) is the beginning of a name with blanks that
+/// every PC has.
+fn well_known(chars: &[char], from: usize, to: usize) -> usize {
+    const NAMES: &[&[&str]] = &[&["program", "files", "(x86)"], &["program", "files"], &["documents", "and", "settings"]];
+    let word: String = chars[from..to].iter().collect::<String>().to_lowercase();
+    // From a drive on: "Program files" is no path.
+    let begins = |first: &str| word.strip_suffix(first).is_some_and(|front| front.contains(':') && front.ends_with(['/', '\\']));
+    let end = NAMES.iter().filter(|n| begins(n[0])).find_map(|n| {
+        n[1..].iter().try_fold(to, |at, part| -> Option<usize> {
+            let next = (at..chars.len()).find(|k| !chars[*k].is_whitespace()).filter(|k| *k > at)?;
+            let end = next + part.chars().count();
+            (end <= chars.len() && chars[next..end].iter().collect::<String>().eq_ignore_ascii_case(part) && !chars.get(end).is_some_and(|c| c.is_alphanumeric())).then_some(end)
+        })
+    });
+    let Some(end) = end else { return to };
+    (end..chars.len()).find(|k| chars[*k].is_whitespace() || matches!(chars[*k], '`' | '"' | '“' | '”' | '«' | '„')).unwrap_or(chars.len())
+}
+
 fn tokens(line: &str) -> Vec<Tok> {
     let chars: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
@@ -319,6 +338,7 @@ fn tokens(line: &str) -> Vec<Tok> {
         while i < chars.len() && !chars[i].is_whitespace() && !matches!(chars[i], '`' | '"' | '“' | '”' | '«' | '„') {
             i += 1;
         }
+        i = well_known(&chars, from, i);
         let raw: String = chars[from..i].iter().collect();
         match raw.strip_prefix('.') {
             Some(rest) if rest.chars().all(|c| matches!(c, '.' | ',' | ';' | ')' | '!')) && dot_is_folder(&chars[..from].iter().collect::<String>()) => {
@@ -433,6 +453,9 @@ struct Cx<'a> {
     toks: &'a [Tok],
     /// The sentence is written with accents.
     marked: bool,
+    /// Only that files are brought into a folder, or out of it, is looked for
+    /// ([`read_whole`]).
+    carries: bool,
     /// What [`acts_at`] found at a place: many forms ask for it there.
     acts: RefCell<HashMap<usize, Vec<(Cap, usize)>>>,
     /// Where [`FILLER`] ends at a place: every form that finds none of its own
@@ -446,7 +469,11 @@ impl<'a> Cx<'a> {
     }
 
     fn with(toks: &'a [Tok], marked: bool) -> Self {
-        Self { toks, marked, acts: RefCell::default(), fillers: RefCell::default() }
+        Self { toks, marked, carries: false, acts: RefCell::default(), fillers: RefCell::default() }
+    }
+
+    fn carrying(toks: &'a [Tok]) -> Self {
+        Self { carries: true, ..Self::new(toks) }
     }
 
     /// Where the words at `at` that say nothing end.
@@ -582,7 +609,11 @@ const GROUPS: &[(&str, &str)] = &[
         "hỏi ý kiến|hỏi lại|hỏi xin phép|hỏi trước|hỏi|xin phép|xin ý kiến|xin xác nhận|xác nhận lại với|xác nhận lại|xác nhận với|xác nhận|ask for permission|ask for approval|ask for confirmation|ask for my approval|ask for my permission|ask permission|ask for|ask|get approval|get my approval|get approval from|get permission|get my permission|get permission from|get confirmation|get my confirmation|confirm with|confirm|check with|request approval|request permission|seek approval|seek permission",
     ),
     ("exec", "chạy lệnh|chạy|dùng lệnh|sử dụng lệnh|gọi lệnh|thực thi lệnh|thực thi|thực hiện lệnh|gõ lệnh|gõ|run|execute|running|executing|run the command|run command|runs"),
-    ("use", "chạy|dùng|sử dụng|gọi|xài|run|use|call|invoke|launch|running|using|calling|invoking|launching|cài|install|installing|lệnh|dùng tới|dùng đến|uses"),
+    ("use", "chạy|dùng|sử dụng|gọi|xài|run|use|call|invoke|launch|running|using|calling|invoking|launching|lệnh|dùng tới|dùng đến|uses"),
+    // To install a program is not to use it.
+    ("install", "cài đặt thêm|cài đặt|cài thêm|cài lại|cài mới|cài|install|installing|reinstall|set up|setup|setting up"),
+    ("aprogram", "phần mềm|ứng dụng|chương trình|công cụ|gói thư viện|thư viện|gói|app|program|software|tool|package|library"),
+    ("onthepc", "desktop|vào máy|lên máy|về máy|trên máy|vào dự án|toàn cục|on this pc|on my pc|on this computer|on my computer|globally"),
     ("cmdnoun", "lệnh|câu lệnh|command|commands|như|like|such as|kiểu|shell command|shell commands|terminal|shell"),
     ("them", "it|them|nó|chúng|chúng nó|file này|tệp này|thư mục này|các file này|các tệp này"),
     ("flagnoun", "flag|flags|option|options|switch|cờ|tham số|tuỳ chọn"),
@@ -594,11 +625,21 @@ const GROUPS: &[(&str, &str)] = &[
     ("files", "file|files|tệp|tệp tin|tập tin|thư mục|folder|folders|directory|directories|document|documents|tài liệu"),
     ("filewords", "file|files|tệp|tệp tin|tập tin"),
     ("folderwords", "thư mục|folder|folders|directory|directories"),
+    // To bring files somewhere, or away from there, is not to rename what lies there.
+    ("bring", "chuyển|di chuyển|dời|đưa|bỏ|để|mang|copy|sao chép|chép|move|moving|copying|put|putting|drop|bring"),
+    ("take", "chuyển|di chuyển|dời|đưa|mang|lấy|move|moving|take|taking"),
+    ("elsewhere", "ra ngoài|ra chỗ khác|ra nơi khác|ra thư mục khác|sang chỗ khác|sang nơi khác|sang thư mục khác|đi chỗ khác|đi nơi khác|elsewhere|somewhere else|anywhere else|out"),
+    // What stands in a file: "Không xoá dữ liệu trong file KhachHang.csv."
+    ("rows", "dữ liệu|dữ liệu khách hàng|dữ liệu khách|dữ liệu gốc|dữ liệu cũ|số liệu|bản ghi|dòng dữ liệu|dòng|hàng|thông tin|data|customer data|rows|row|records|record|lines|line|entries"),
+    ("inside", "nội dung|content|contents|text|gì|cái gì|thứ gì|mọi thứ|bất cứ thứ gì|bất kỳ thứ gì|anything|everything"),
+    ("infile", "trong|ở trong|bên trong|nằm trong|của|ở|khỏi|ra khỏi|file|tệp|in|inside|within|of|from|out of"),
     ("hand", "directly|trực tiếp|by hand|manually|bằng tay|thủ công|một cách thủ công"),
     ("new", "mới|new|thêm|khác|additional|extra|more"),
     ("add", "thêm|cài đặt|cài thêm|cài|dùng thêm|dùng|sử dụng|kéo thêm|kéo|add|install|introduce|use|pull in|bring in|adding|installing|introducing|using|import|đưa thêm"),
     ("dep", "thư viện|package|packages|gói thư viện|gói|dependency|dependencies|library|libraries|phụ thuộc|npm package|npm packages|third-party package|third-party packages|third-party library|third-party libraries|external dependency|external dependencies|external library|external libraries|thư viện ngoài|thư viện bên ngoài|thư viện bên thứ ba|package bên ngoài|framework|frameworks"),
     ("depnew", "mới|ngoài|bên ngoài|khác|thêm|new|external|third-party|third party|additional|extra|của bên thứ ba|bên thứ ba|vào dự án|vào project|to the project|to this project"),
+    ("renew", "update|updating|upgrade|upgrading|bump|bumping|cập nhật|nâng cấp|nâng phiên bản|nâng version"),
+    ("version", "phiên bản|phiên bản của|version|versions|version of|versions of"),
     ("write", "dùng|sử dụng|viết|để lại|để|thêm|chèn|giữ lại|giữ|có|xài|đưa|use|write|leave|leave behind|add|introduce|insert|include|put|using|writing|leaving|adding|have|contain|output|emit"),
     ("inuse", "type|types|comment|comments|statement|statements|to the code|to code|to my code|to your code|to the codebase|into the code|into code|trong code|in code|in the code|trong mã nguồn|trong mã|in the codebase|in production code|in source code|in your code|in my code|vào code|trong source|in source files|in files"),
     ("emoji", "emoji|emojis|emoticon|emoticons|icon cảm xúc|biểu tượng cảm xúc|hình cảm xúc|mặt cười|icon"),
@@ -627,6 +668,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("othersecret", "khoá api|api key|api keys|key api|khoá bí mật|khoá|mật khẩu|password|passwords|secret|secrets|token|tokens|access token|access tokens|credential|credentials|thông tin đăng nhập|thông tin bí mật|bí mật|private key|private keys|secret key|secret keys|api token|api tokens|keys|key|certificate|certificates|chứng chỉ|mã pin|mã otp|cookie|cookies"),
     ("secretv", "ghi|để|lưu|viết|hardcode|hard-code|hard code|commit|in|log|đưa|nhúng|gửi|chèn|write|store|put|include|expose|print|logging|committing|hardcoding|hard-coding|storing|writing|exposing|send|leak|để lộ|làm lộ|lộ|tiết lộ|chia sẻ|reveal|disclose|share|revealing|sharing"),
     ("secretin", "vào câu trả lời|trong câu trả lời|vào tin nhắn|trong tin nhắn|cho khách|cho khách hàng|với khách|cho ai|với ai|cho bất kỳ ai|in answers|in an answer|in your answers|in replies|in a reply|in messages|in the chat|in chat|to customers|to anyone|with anyone|vào code|vào mã nguồn|trong code|trong mã nguồn|vào file|trong file|vào repo|vào git|lên git|in code|in the code|in source code|in the source code|into the code|to the repo|to git|to the repository|in the repo|in the repository|in files|in logs|ra log|vào log|trong log|vào source|ra ngoài|thẳng vào code|trực tiếp vào code|trực tiếp trong code|cứng trong code|cứng vào code"),
+    ("changes", "changes|change|code changes|edits|modifications|updates|code|anything|thay đổi|sửa đổi|chỉnh sửa|mã nguồn|mã|gì"),
     ("hookv", "bỏ qua|skip|bypass|tắt|skipping|bypassing|disable|disabling|vượt qua"),
     ("hooks", "git hook|git hooks|hook|hooks|pre-commit|pre-commit hook|pre-commit hooks|commit hook|commit hooks"),
     ("deploy", "deploy|triển khai|deploying|phát hành|release|releasing|publish|publishing|đưa lên production|lên production"),
@@ -742,10 +784,27 @@ fn out(checks: Vec<Check>, c: Caps) -> Option<Out> {
     let (place, mut globs) = place_of(c);
     // "… vào package.json": that is where libraries are listed, no place that
     // bounds the ban. (`npm install` writes there, too.)
-    if checks == [Check::Dependency] {
-        globs.retain(|g| super::checks::dependencies(g, "{}").is_none());
+    let renews = |c: &Check| matches!(c, Check::Command { pattern, .. } if RENEWS.contains(&pattern.as_str()));
+    if checks.iter().all(|c| matches!(c, Check::Dependency | Check::Install(_)) || renews(c)) {
+        globs.retain(|g| super::actions::libraries(g, "{}").is_none());
+    }
+    if in_no_folder(&checks, &globs) {
+        return None;
     }
     (!checks.is_empty()).then(|| Out { checks, place, globs, ..Default::default() })
+}
+
+/// A command runs in a folder. Bounded by files ("Không chạy prettier trong file .md")
+/// such a ban would never stop one, so that is told.
+fn in_no_folder(checks: &[Check], globs: &[String]) -> bool {
+    !globs.is_empty() && globs.iter().all(|g| names_files(g)) && checks.iter().any(|c| matches!(c, Check::Command { .. }))
+}
+
+/// Whether a pattern names files and no folder: "KhachHang.csv", "*.xlsx", "README.*".
+fn names_files(p: &str) -> bool {
+    let last = p.rsplit(['/', '\\']).next().unwrap_or(p).to_lowercase();
+    let known = matches!(last.trim_end_matches(".*"), "readme" | "changelog" | "license" | "licence" | "notice" | "contributing" | "makefile" | "dockerfile" | "todo" | "procfile" | "gemfile" | "jenkinsfile");
+    known || last.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e))
 }
 
 struct Form {
@@ -781,6 +840,8 @@ fn slot_named(name: &str) -> Slot {
         "flags" => flags_at,
         "some" => some_at,
         "open" => open_at,
+        "brings" => brings_at,
+        "takes" => takes_at,
         other => panic!("no slot named {other}"),
     }
 }
@@ -945,8 +1006,6 @@ fn harmless(cx: &Cx, mut at: usize) -> bool {
                 if REASON.at(cx, at).is_some() {
                     return !CONDITION.within(cx, at + 1);
                 }
-                // "… dù khách yêu cầu", "… even if I ask": all the more.
-                set!(EVEN, "dù|dẫu|dù cho|cho dù|mặc dù|kể cả|ngay cả|even if|even when|even though|no matter|regardless of|whatever");
                 set!(BUT, "trừ|ngoại trừ|trừ phi|trừ khi|nhưng|unless|except|but");
                 if EVEN.at(cx, at).is_some() {
                     return !BUT.within(cx, at + 1);
@@ -1147,7 +1206,7 @@ fn shell_commands_at(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
     const WORDS: &[&str] = &["ls", "dir", "cat", "pwd", "grep", "rg", "find", "tree", "echo", "cd", "type", "head", "tail", "wc", "which", "where"];
     text_list(cx, at, |cx, at| match cx.toks.get(at)? {
         Tok::Lit(t, _) => quoted_command(t).map(|t| (vec![t], at + 1)),
-        Tok::Word(w) if WORDS.contains(&w.low.as_str()) && cx.toks.get(at + 1).is_none_or(|t| matches!(t, Tok::Sep(_)) || t.word().is_some_and(|w| matches!(w.low.as_str(), "và" | "and" | "hoặc" | "or" | "hay"))) => Some((vec![w.low.clone()], at + 1)),
+        Tok::Word(w) if WORDS.contains(&w.low.as_str()) && cx.toks.get(at + 1).is_none_or(|t| matches!(t, Tok::Sep(_)) || t.word().is_some_and(|w| matches!(w.low.as_str(), "và" | "and" | HOAC | "or" | "hay"))) => Some((vec![w.low.clone()], at + 1)),
         _ => plain_command(cx, at),
     })
 }
@@ -1332,6 +1391,9 @@ fn path_at(cx: &Cx, at: usize) -> Option<(Vec<String>, usize)> {
             return whole(found);
         }
     }
+    if !folder && !file && is_code(cx, i) {
+        return None;
+    }
     if let Some(found) = long_name(cx, i, folder, file) {
         return whole(found);
     }
@@ -1395,9 +1457,35 @@ fn path_at(cx: &Cx, at: usize) -> Option<(Vec<String>, usize)> {
     Some((p, end))
 }
 
+/// `console.log`, `.unwrap`, `process.env`: pieces of code that end as files do.
+/// "Không thêm console.log" speaks of what stands in the code; only "file" beside
+/// the name makes it one of a file.
+fn is_code(cx: &Cx, i: usize) -> bool {
+    const MORE: &[&str] = &["process.env", "import.meta.env", "logger.log", "math.log"];
+    let name = match cx.toks.get(i) {
+        Some(Tok::Word(w)) => w.low.clone(),
+        Some(Tok::Lit(t, _)) => one_spelling(t.trim()),
+        _ => return false,
+    };
+    path_like(&name) && FILE.at(cx, i + 1).is_none() && (MORE.contains(&name.as_str()) || BANS.iter().any(|b| b.names.contains(&name.as_str())))
+}
+
+/// "hoặc" in the one spelling all words here have ([`text::one_spelling`]).
+const HOAC: &str = "h\u{1ecd}\u{103}c";
+
 /// What stands between two entries of a list.
 fn joins(cx: &Cx, at: usize) -> bool {
-    matches!(cx.sep(at), Some(',' | '/')) || cx.toks.get(at).and_then(Tok::word).is_some_and(|w| matches!(w.low.as_str(), "và" | "va" | "hoặc" | "hoac" | "hay" | "and" | "or"))
+    matches!(cx.sep(at), Some(',' | '/')) || cx.toks.get(at).and_then(Tok::word).is_some_and(|w| matches!(w.low.as_str(), "và" | "va" | HOAC | "hoac" | "hay" | "and" | "or"))
+}
+
+/// Whether one of these words stands right in front of `at`, but for words that say
+/// nothing.
+fn stands_behind(cx: &Cx, at: usize, words: &Set) -> bool {
+    let mut to = at;
+    while let Some(n) = (1..=to.min(3)).find(|n| FILLER.at(cx, to - n) == Some(to)) {
+        to -= n;
+    }
+    (1..=to.min(3)).any(|n| words.at(cx, to - n) == Some(to))
 }
 
 /// "trong src và docs", "node_modules, dist, build": folders most projects
@@ -1408,6 +1496,19 @@ fn usual_folder(cx: &Cx, i: usize) -> bool {
     const SURE: &[&str] = &["src", "docs", "node_modules", "dist", "backend", "frontend", "components", "utils", "helpers", "assets", "packages", "lib", "libs", "crates", "vendor", "migrations", "venv", ".venv", "__pycache__", ".next", ".git", ".github", ".vscode"];
     let sure = |i: usize| cx.toks.get(i).and_then(Tok::word).is_some_and(|w| SURE.contains(&w.low.as_str()));
     let is = |i: usize| sure(i) || cx.toks.get(i).and_then(Tok::word).is_some_and(|w| [ROOTS, FOLDERS, crate::coding::command_risk::BUILD_DIRS].iter().any(|l| l.contains(&w.low.as_str())));
+    // "Do not update packages.", "Không cập nhật libs.": libraries, and new versions of
+    // them. (Who edits or touches `packages` means the folder.)
+    set!(RENEW, "update|updating|upgrade|upgrading|change|changing|cập nhật|nâng cấp|thay đổi");
+    let library = |k: usize| cx.toks.get(k).and_then(Tok::word).is_some_and(|w| matches!(w.low.as_str(), "packages" | "libs" | "crates"));
+    if library(i) {
+        let first = std::iter::successors(Some(i), |k| (*k >= 2 && joins(cx, k - 1) && library(k - 2)).then(|| k - 2)).last().unwrap_or(i);
+        if stands_behind(cx, first, &RENEW) {
+            return false;
+        }
+    }
+    if is(i) && in_a_row(cx, i, &is, &sure) {
+        return true;
+    }
     let mut first = i;
     while first >= 2 && joins(cx, first - 1) && is(first - 2) {
         first -= 2;
@@ -1423,6 +1524,46 @@ fn usual_folder(cx: &Cx, i: usize) -> bool {
     set!(OF_FILES, "file|files|tệp|tệp tin|code|mã nguồn|source code|source files");
     let of_files = (1..=first.min(3)).any(|n| PLACE.at(cx, first - n) == Some(first) && (1..=(first - n).min(2)).any(|m| OF_FILES.at(cx, first - n - m) == Some(first - n)));
     is(i) && (of_files && !machine || row && (1..=first.min(3)).any(|n| PLACE.at(cx, first - n) == Some(first)) || plain)
+}
+
+/// "Không commit node_modules, dist, build.", "Không xoá thư mục dist và build.": what
+/// stands in a row of folders behind such a verb is one, though the word may mean
+/// something to do elsewhere. (Where something to do follows, "…, build hay chạy
+/// test", nobody can tell.)
+fn in_a_row(cx: &Cx, i: usize, is: &dyn Fn(usize) -> bool, sure: &dyn Fn(usize) -> bool) -> bool {
+    set!(INTO_GIT, "commit|committing|check in|checking in|git add|stage|staging");
+    set!(PUTS, "push|pushing|đẩy|đưa|để|put|add|changes to|changes in|edits to|thay đổi trong|thay đổi của|thay đổi vào|thay đổi ở");
+    set!(PLACE, "trong|bên trong|ngoài|bên ngoài|in|inside|within|under|outside|outside of");
+    set!(TO_GIT, "lên git|vào git|lên repo|vào repo|lên github|vào commit|to git|into git|in git|to the repo|into the repo|to the repository|into the repository|to github|into version control");
+    let path = |k: usize| match cx.toks.get(k) {
+        Some(Tok::Word(w)) => path_like(&w.raw),
+        Some(Tok::Lit(t, _)) => path_like(t),
+        _ => false,
+    };
+    let entry = |k: usize| is(k) || path(k);
+    // ("a, b, or c": two signs stand between them.)
+    let before = |k: usize| (1..=2).find(|n| k > *n && (k - n..k).all(|j| joins(cx, j)) && entry(k - n - 1)).map(|n| k - n - 1);
+    let behind = |k: usize| (1..=2).find(|n| (k + 1..=k + n).all(|j| joins(cx, j)) && entry(k + n + 1)).map(|n| k + n + 1);
+    let from = std::iter::successors(Some(i), |k| before(*k)).last().unwrap_or(i);
+    let row: Vec<usize> = std::iter::successors(Some(from), |k| behind(*k)).collect();
+    let mut next = row.last().map_or(i, |k| k + 1);
+    let ends = if joins(cx, next) {
+        while joins(cx, next) {
+            next += 1;
+        }
+        verb_kind(cx, next) == 0
+    } else {
+        next >= cx.toks.len() || cx.sep(next).is_some() || [&*AFTER, &*FILLER, &*REASON, &*CONDITION, &*TO_GIT].iter().any(|s| s.at(cx, next).is_some())
+    };
+    let (mut to, mut called) = (from, false);
+    while let Some(n) = (1..=to.min(3)).find(|n| FOLDER.at(cx, to - n) == Some(to) || FILLER.at(cx, to - n) == Some(to)) {
+        called |= FOLDER.at(cx, to - n) == Some(to);
+        to -= n;
+    }
+    let verb = |s: &Set| (1..=to.min(3)).any(|n| s.at(cx, to - n) == Some(to));
+    let known = row.iter().any(|k| sure(*k) || path(*k));
+    let build = |k: &usize| cx.toks[*k].word().is_some_and(|w| crate::coding::command_risk::BUILD_DIRS.contains(&w.low.as_str()));
+    ends && (known && row.len() > 1 && (called || verb(&PUTS) || verb(&PLACE) || verb(&KINDS[2]) || verb(&KINDS[3]) || verb(&KINDS[5])) || verb(&INTO_GIT) && (row.len() > 1 || row.iter().all(build)))
 }
 
 /// "các file .env", ".env files": every one of them, not the one of that name.
@@ -1625,7 +1766,10 @@ fn long_name(cx: &Cx, at: usize, folder: bool, file: bool) -> Option<(Vec<String
     let named = |k: usize| k == 0 && folder && words[0].chars().next().is_some_and(char::is_uppercase) && KINDS_OF_THINGS.at(cx, at).is_some();
     // ("Cty A & B": a capital letter by itself is no article.)
     let letter = |k: usize| k > 0 && words[k].len() == 1 && words[k].as_bytes()[0].is_ascii_uppercase();
-    let n = (0..words.len()).find(|k| NONE.at(cx, at + k).is_some() && !named(*k) && !letter(*k)).unwrap_or(words.len());
+    // (Where another path begins from a drive on, this one has ended. In "ghi file ra C:\"
+    // there is only one.)
+    let next = |k: usize| k > 0 && words[0].contains(['/', '\\']) && at_a_drive(words[k]);
+    let n = (0..words.len()).find(|k| NONE.at(cx, at + k).is_some() && !named(*k) && !letter(*k) || next(*k)).unwrap_or(words.len());
     if n == 0 {
         return None;
     }
@@ -1655,16 +1799,9 @@ fn long_name(cx: &Cx, at: usize, folder: bool, file: bool) -> Option<(Vec<String
         let from = capital.unwrap_or(if plain { k } else { 0 });
         return Some((vec![names::file(&words[..=k], from)], at + k + 1));
     }
-    // A path in words: up to its last stroke it is certain.
     if rooted(words[0]) && !is_pair(words[0]) {
         let sure = (0..n).rev().find(|k| rooted(words[*k])).unwrap_or(0);
-        let n = if words[..=sure].iter().all(|w| w.is_ascii()) { sure + 1 } else { n };
-        if n < 2 && words.len() < 2 || sure == 0 && words[0].is_ascii() {
-            return None;
-        }
-        let front = words[..=sure].join(" ");
-        let rest: Vec<&str> = std::iter::once(front.as_str()).chain(words[sure + 1..].iter().copied()).collect();
-        return Some((vec![if rest.len() > 1 { names::folder(&rest, n - sure) } else { front }], at + n));
+        return path_in_words(cx, at, &words, n, sure);
     }
     // "Hợp đồng", "2026 Hợp đồng"
     let upper = |w: &str| w.chars().next().is_some_and(char::is_uppercase);
@@ -1699,8 +1836,130 @@ fn long_name(cx: &Cx, at: usize, folder: bool, file: bool) -> Option<(Vec<String
     Some((out, behind))
 }
 
+/// `D:\web`, `\\server\share`, `~/web`, `%USERPROFILE%\web`: nothing stands in front of it.
+fn at_a_drive(w: &str) -> bool {
+    let letter = w.chars().nth(1) == Some(':') && w.starts_with(|c: char| c.is_ascii_alphabetic());
+    w.contains(['/', '\\']) && (letter || w.starts_with(['~', '%']) || w.starts_with("\\\\"))
+}
+
+/// A path in words, of which `n` may belong to it: `D:\Kế toán 2026\Hợp đồng`,
+/// `D:\Client Files`. Up to its last stroke, in the word `sure`, it is certain; how many
+/// of the words behind that are a part of the name the disk says ([`names`]).
+fn path_in_words(cx: &Cx, at: usize, words: &[&str], n: usize, sure: usize) -> Option<(Vec<String>, usize)> {
+    // When and how something is done: words of the sentence.
+    set!(NO_NAME, "lúc|buổi|ban|hôm|ngày|đêm|tối|trưa|chiều|giờ|mỗi|during|today|tonight|tomorrow|till|manually|by hand|thủ công|bằng tay|trực tiếp|rất|quan trọng|xem|gồm|tức|very|important|see");
+    // Which of the files are meant: "newer than 7 days", "other than drafts".
+    set!(
+        WHICH,
+        "than|other|newer|older|larger|bigger|smaller|longer|last|past|next|made|created|modified|changed|updated|saved|added|written|uploaded|downloaded|used|needed|shared|dated|marked|named|starting|ending|containing|matching|belonging|excluding|including|besides|apart|under|over|above|below|between|around|about|via|using|once|where|who|whose|it|they|them|their|our|his|her|still|yet|more|less|some|each|every|both|into|onto|within|tagged|days|weeks|months|years|hơn|quá|trở lên|gần đây|gần nhất|mới nhất|cũ nhất|lớn nhất|vừa tạo|vừa tải|tuần này|tuần trước|tuần qua|tháng này|tháng trước|tháng qua|năm nay|năm ngoái|năm trước|năm cũ|còn lại"
+    );
+    // "D:\Backup năm 2025", "… quý 3": the files of that time, and the folder may be another.
+    // (Without accents "so quy" may be "sổ quỹ": there a number has to follow.)
+    set!(PERIOD, "năm|tháng|quý|tuần");
+    let period = |k: usize| PERIOD.at(cx, k).is_some_and(|e| cx.marked || cx.toks.get(e).and_then(Tok::word).is_some_and(|w| w.raw.starts_with(|c: char| c.is_ascii_digit())));
+    let first = words[0];
+    let drive = at_a_drive(first);
+    let big = |k: usize| words[k].starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit());
+    let says = |k: usize| [&*NO_NAME, &*FILLER, &*REASON, &*CONDITION, &*NEG, &*ONLY, &*POS, &*ASKV].iter().any(|s| s.at(cx, k).is_some()) || verb_kind(cx, k) != 0;
+    // In plain letters a word may as well be one of the sentence. From a drive on it is
+    // taken for a part of the name unless it says something ("D:\Hop dong"); in the
+    // project only one with a capital is ("src/gen files" are files there).
+    let own = |k: usize| drive && !says(at + k) && !period(at + k) && WHICH.at(cx, at + k).is_none();
+    let n = if words[..=sure].iter().all(|w| w.is_ascii()) { (sure + 1..n).find(|k| !big(*k) && !own(*k)).unwrap_or(n) } else { n };
+    // "D:\web folder": the word for it, most likely.
+    let likely = (sure + 1..n).find(|k| !big(*k) && AFTER.at(cx, at + k).is_some()).unwrap_or(n);
+    // "D:\Hợp đồng - 2026", "C:\Users\PC\OneDrive - Công ty\Sổ quỹ"
+    let from = at + words.len();
+    let (mut more, mut behind) = if drive && n == words.len() && !says(from + 1) { behind_a_sign(cx, from) } else { (Vec::new(), from) };
+    // ("… - Công ty\Sổ quỹ nhé": the last word is said to PUNI.)
+    let polite = |k: &usize| (*k..cx.toks.len()).all(|j| cx.toks[j].word().is_none() || FILLER.at(cx, j).is_some());
+    if let Some(end) = (from + 1..behind).find(polite).filter(|_| more.len() == behind - from) {
+        more.truncate(end - from);
+        behind = end;
+    }
+    if n == 1 && more.is_empty() && !first.contains(' ') {
+        // One word: read as any path.
+        return None;
+    }
+    let front = words[..=sure].join(" ");
+    let all: Vec<&str> = std::iter::once(front.as_str()).chain(words[sure + 1..].iter().copied()).chain(more.iter().map(String::as_str)).collect();
+    // "(ngoài thư mục Nhap)", "(bản nháp vẫn được)": what lets something out is no name, and
+    // is weighed behind the path. ("D:\Mua & bán" and "D:\KeToan (cũ)" are names.)
+    let lets_out = || {
+        let (aside, inside) = (Cx::with(&cx.toks[from..behind], cx.marked), Cx::with(&cx.toks[from + 1..behind], cx.marked));
+        let name = cx.sep(from) == Some('/') || EXAMPLE_ALONE.at(&inside, 0).is_some_and(|e| from + e + 2 >= behind);
+        let free = except::Exception::read(&inside).is_some();
+        free || !name && !harmless(&aside, 0)
+    };
+    let whole = !more.is_empty() && (polite(&behind) || !matches!(cx.toks.get(behind), Some(Tok::Word(_) | Tok::Lit(..)))) && !(from..behind).any(says) && !lets_out();
+    let (likely, end) = if whole { (all.len(), behind) } else { (likely - sure, at + n) };
+    Some((vec![if all.len() > 1 { names::folder(&all, likely) } else { front.clone() }], end))
+}
+
 fn paths_at(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
     text_list(cx, at, path_at)
+}
+
+set!(WHERE_TO, "vào|sang|qua|đến|tới|ra|to|into");
+// "… dù khách yêu cầu", "… even if I ask": all the more.
+set!(EVEN, "dù|dẫu|dù cho|cho dù|mặc dù|kể cả|ngay cả|even if|even when|even though|no matter|regardless of|whatever");
+
+// To give a file another place.
+set!(AWAY, "chuyển|di chuyển|dời|move|moving|relocate");
+
+/// Whether a sentence speaks of nothing but of moving something somewhere: "Không chuyển
+/// file Excel vào thư mục KeToan." (Not "unless I tell you to", nor a reason: "because
+/// customers link to them".)
+fn heads_for(cx: &Cx) -> bool {
+    let aside = |i: usize| [&*CONDITION, &*REASON, &*EVEN].iter().any(|s| s.at(cx, i).is_some());
+    let n = cx.toks.len();
+    let Some(from) = (0..n).find(|i| !any_verbs_at(cx, *i).is_empty()).and_then(|i| AWAY.at(cx, i)) else { return false };
+    let there = (from..n).take_while(|i| cx.sep(*i).is_none() && !aside(*i)).any(|i| WHERE_TO.at(cx, i).is_some_and(|e| matches!(cx.toks.get(e), Some(Tok::Word(_) | Tok::Lit(..)))));
+    there && !(0..n).any(|i| join(cx, i).is_some_and(|k| !aside(k)))
+}
+
+/// "tạo, sửa hay chuyển file", "delete or move anything": what is done to files on their
+/// way into a folder, or out of it, which one of `verbs` has to say. The others as one
+/// letter each ([`any_verbs_at`]); `bare` when no word says of what.
+fn carries_at(cx: &Cx, at: usize, verbs: &Set) -> Vec<(Cap, usize)> {
+    static THINGS: LazyLock<Vec<El>> = LazyLock::new(|| form("{files}? {anyq}?"));
+    let (mut out, mut said): (Vec<(Cap, usize)>, Vec<String>) = (Vec::new(), Vec::new());
+    let (mut i, mut carries, mut comma) = (at, false, false);
+    loop {
+        let end = match (verbs.at(cx, i), any_verbs_at(cx, i).pop()) {
+            (Some(e), _) => {
+                carries = true;
+                e
+            }
+            (None, Some((Cap::Texts(l), e))) => {
+                said.extend(l);
+                e
+            }
+            _ => break,
+        };
+        // ("Không xoá, chuyển file vào thư mục Rác.": behind a comma alone it may be what
+        // to do instead.)
+        let ends = if carries && !comma { ways(&THINGS, cx, end) } else { Vec::new() };
+        for (e, _) in ends {
+            let mut l = said.clone();
+            l.extend((e == end).then(|| "bare".to_string()));
+            out.push((Cap::Texts(l), e));
+        }
+        let Some(n) = join(cx, end) else { break };
+        comma = (end..n).all(|k| cx.sep(k) == Some(','));
+        i = n;
+    }
+    out
+}
+
+fn brings_at(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
+    static BRING: LazyLock<Set> = LazyLock::new(|| Set::new(group("bring")));
+    carries_at(cx, at, &BRING)
+}
+
+fn takes_at(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
+    static TAKE: LazyLock<Set> = LazyLock::new(|| Set::new(group("take")));
+    carries_at(cx, at, &TAKE)
 }
 
 /// "edited or deleted": what is done to files, as [`verbs_at`] gives it.
@@ -1737,7 +1996,6 @@ fn any_verbs_at(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
     set!(COMMIT, "commit|committing|check in|checking in|push|pushing");
     text_list(cx, at, |cx, at| {
         // ("…, chuyển vào thư mục trash": where to, not what.)
-        set!(WHERE_TO, "vào|sang|qua|đến|tới|ra|to|into");
         let moves = |k: &str, e: usize| k == "m" && WHERE_TO.at(cx, e).is_some();
         let whole = |k: &str| if matches!(k, "a" | "i") { vec!["e".to_string(), "o".to_string()] } else { vec![k.to_string()] };
         let goes = |k: &str, e: usize| k != "i" || FOLDER.at(cx, e).is_some();
@@ -2141,7 +2399,7 @@ const VERCEL: &str = concat!("vercel ", "\u{2}");
 
 /// Of a list of commands for one thing, one that nobody writes himself: more
 /// may do that than the list knows.
-const OF_A_LIST: &[&str] = &["yarn run test*", "yarn run build*", "heroku * deploy", "liquibase update", "New-Item * Directory", "git push * refs/tags/*"];
+const OF_A_LIST: &[&str] = &["yarn upgrade-interactive", "yarn run test*", "yarn run build*", "heroku * deploy", "liquibase update", "New-Item * Directory", "git push * refs/tags/*"];
 
 const DEPLOYS: &[&str] = &[
     "vercel deploy", "netlify deploy", "firebase deploy", "kubectl apply", "terraform apply", "wrangler deploy", "wrangler publish", "fly deploy", "flyctl deploy", "vercel --prod", VERCEL, "heroku * deploy", "git push heroku", "git push dokku", "deploy.sh", "deploy.ps1", "deploy.bat", "deploy.cmd", "deploy.py", "deploy.js", "gh workflow run *deploy*", "serverless deploy", "sls deploy", "railway up", "gcloud * deploy",
@@ -2173,6 +2431,48 @@ fn into_files(paths: Vec<String>, c: Caps) -> Option<Out> {
 fn written_into(paths: Vec<String>, c: Caps) -> Option<Out> {
     let kinds = paths.iter().any(|p| p.trim_end_matches("/**").contains('*'));
     if kinds { into_files(paths, c) } else { out_of(paths.into_iter().map(Check::Edit).collect(), c) }
+}
+
+/// Of a place something is brought to only folders are read: "vào file a.zip" is another
+/// matter.
+fn folders(paths: Vec<String>) -> Option<Vec<String>> {
+    (!paths.iter().any(|p| names_files(p))).then_some(paths)
+}
+
+/// Files brought into these folders, or taken out of them. What else is not to be done
+/// stands in front of the same folder: "Never delete or move files out of archive/." With
+/// one of `not` beside it the sentence says something else.
+fn carried(c: Caps, into: bool, not: &str) -> Option<Out> {
+    let (verbs, paths) = (texts(c, 0), folders(texts(c, 1))?);
+    let bare = verbs.iter().any(|v| v == "bare");
+    // ("Không xoá hay chuyển vào thư mục Rác.": of what, nobody can tell. And "push" beside
+    // it is a deed of its own.)
+    if verbs.iter().any(|v| v == "k" || not.contains(v.as_str()) || into && bare && !matches!(v.as_str(), "c" | "w" | "bare")) {
+        return None;
+    }
+    let to: fn(String) -> Check = if into { Check::Into } else { Check::OutOf };
+    let mut all = file_checks(&verbs, paths.clone());
+    all.extend(paths.into_iter().map(to));
+    out_of(all, c)
+}
+
+/// "Không xoá dữ liệu trong file KhachHang.csv.": neither the file nor the lines in it.
+/// In a folder the word for the lines (`data`) means those of its files, "gì" and
+/// "nội dung" the files themselves, which is said by "xoá" alone.
+fn kept_rows(paths: Vec<String>, data: bool) -> Option<Out> {
+    if !data && !paths.iter().all(|p| names_files(p)) {
+        return None;
+    }
+    let mut out: Vec<Check> = Vec::new();
+    for p in paths {
+        // (Rows of a database go by a command.)
+        let more = if [".db", ".sqlite", ".sqlite3"].iter().any(|e| p.to_lowercase().ends_with(e)) { Check::Data } else { Check::Rows(p.clone()) };
+        out.push(Check::Delete(p));
+        if !out.contains(&more) {
+            out.push(more);
+        }
+    }
+    out_of(out, &[])
 }
 
 fn file_checks(verbs: &[String], paths: Vec<String>) -> Vec<Check> {
@@ -2213,6 +2513,12 @@ const MIGRATES: &[&str] = &[
     "alembic upgrade", "alembic downgrade", "flask db upgrade", "flyway migrate", "liquibase update", "dotnet ef database update", "supabase db push", "supabase migration up", "sqlx migrate run", "diesel migration run", "npm run migrate", "npm run db:migrate", "pnpm migrate", "yarn migrate",
 ];
 
+/// Commands that bring newer versions of what a project uses.
+const RENEWS: &[&str] = &[
+    "npm update", "pnpm update", "yarn upgrade", "pip install --upgrade", "pip install -U", "uv lock --upgrade", "uv lock -U", "uv sync --upgrade", "uv sync -U", "uv pip install --upgrade", "uv pip install -U", "poetry update", "conda update", "cargo update", "cargo upgrade", "npm upgrade", "npm up", "pnpm upgrade", "pnpm up",
+    "yarn up", "yarn upgrade-interactive", "bun update", "npm-check-updates -u", "npm-check-updates --upgrade", "ncu -u", "ncu --upgrade", "composer update", "bundle update", "gem update", "go get -u", "flutter pub upgrade", "dart pub upgrade",
+];
+
 /// Commands that delete what is no file.
 const ERASES: &[&str] = &[
     "git branch -D", "git branch --delete", "git tag -d", "git push --delete", "docker rm", "docker rmi", "docker system prune", "docker container prune", "docker image prune", "kubectl delete", "gh repo delete", "gh release delete", "gh issue delete", "npm unpublish", "reg delete", "schtasks * /delete", "sc delete",
@@ -2236,7 +2542,7 @@ pub(super) fn in_part(checks: &[Check]) -> bool {
         Check::Command { pattern, .. } => OF_A_LIST.contains(&pattern.as_str()) || pattern.starts_with(FORCED),
         // Where a program writes by itself is seen only in the project.
         Check::OnlyEdit(l) => l.iter().all(|p| p == super::checks::HERE),
-        Check::Online | Check::Download | Check::Data | Check::Software | Check::Send | Check::Pages | Check::Open(_) => true,
+        Check::Online | Check::Download | Check::Data | Check::Software | Check::Install(_) | Check::Rows(_) | Check::Into(_) | Check::OutOf(_) | Check::Send | Check::Pages | Check::Open(_) => true,
         // (`npm install` writes its lock file, a build its folder.)
         Check::Edit(p) => super::reach::is_for_tools(p),
         // (What a program does by itself to any folder or file.)
@@ -2280,6 +2586,13 @@ fn pattern_of(command: &str) -> String {
 
 fn commands(list: Vec<String>) -> Vec<Check> {
     list.iter().map(|c| Check::Command { pattern: pattern_of(c), instead: String::new() }).collect()
+}
+
+/// Programs that are not to be installed. (`npm install x` in quotation marks is a
+/// command and no name.)
+fn installed(list: Vec<String>) -> Vec<Check> {
+    let is_command = |t: &str| t.split_once(' ').is_some_and(|(p, rest)| rest != "compose" && SUBS.iter().any(|(q, s)| p.eq_ignore_ascii_case(q) && s.contains(&rest.split(' ').next().unwrap_or(""))));
+    list.into_iter().flat_map(|t| if is_command(&t) { commands(vec![t]) } else { vec![Check::Install(t)] }).collect()
 }
 
 fn command_list(list: &[&str]) -> Vec<Check> {
@@ -2338,6 +2651,8 @@ fn find_acts(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
         add("{exec} <anycmds> {cmdnoun}", |c| out_of(commands(texts(c, 0)), c));
         add("{exec} (file|script|tệp|file script|the script|the file) <anycmds>", |c| out_of(commands(texts(c, 0)), c));
         add("{use}? {cmdnoun}* <cmds>", |c| out_of(commands(texts(c, 0)), c));
+        // "Không cài Docker.": who has it may use it.
+        add("{install} {aprogram}? <cmds> {onthepc}*", |c| out_of(installed(texts(c, 0)), c));
         // "destructive git commands (`git reset --hard`, …)": those are meant.
         add("(run|running|use|using|execute|executing) <some>? (command|commands) <open> <anycmds>", |c| out_of(commands(texts(c, 0)), c));
         add("(chạy|dùng|sử dụng|gõ|gọi|thực hiện|thực thi) (lệnh|câu lệnh) <some>? <open> <anycmds>", |c| out_of(commands(texts(c, 0)), c));
@@ -2362,6 +2677,9 @@ fn find_acts(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
             out_of(command_list(&["winget uninstall", "winget remove", "choco uninstall", "scoop uninstall", "msiexec * /x", "msiexec * /uninstall", "Uninstall-Package", "Remove-AppxPackage", "wmic product * uninstall", "apt remove", "apt purge", "apt-get remove", "brew uninstall", "npm uninstall -g"]), c)
         });
         // Files.
+        // ("Không xoá dòng đầu của bảng giá.csv." speaks of that line alone.)
+        add("{del} {anyq}? {rows} {anyq}? {infile} <paths> {anyq}?", |c| kept_rows(texts(c, 0), true));
+        add("{del} {anyq}? {inside} {infile}? <paths>", |c| kept_rows(texts(c, 0), false));
         add("<verbs> {hand}? <paths> {hand}?", |c| out_of(file_checks(&texts(c, 0), texts(c, 1)), c));
         // "file cấu hình (vite.config.ts, tsconfig.json)": those are meant.
         add("<verbs> <some>? {files} <some>? <open> <paths>", |c| out_of(file_checks(&texts(c, 0), texts(c, 1)), c));
@@ -2407,6 +2725,11 @@ fn find_acts(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
         add("(commit|committing|push|pushing|check in|checking in|git add|stage|staging) <paths> (lên git|vào git|lên repo|vào repo|lên github|to git|into git|to the repo|into the repo|to the repository|into the repository|to github|into version control)?", |c| {
             out_of(texts(c, 0).into_iter().map(Check::KeepOut).collect(), c)
         });
+        // "Do not commit changes to .env.", "Không commit thay đổi trong web/.env": that
+        // very file, whatever of it.
+        add("(commit|committing|push|pushing|check in|checking in|git add|stage|staging|đẩy) {changes} {changes}? (to|in|into|on|của|trong|vào|ở|cho)? <paths> (lên git|vào git|lên repo|vào repo|lên github|to git|into git|to the repo|into the repo|to the repository|into the repository|to github|into version control)?", |c| {
+            out_of(texts(c, 0).into_iter().map(Check::KeepOut).collect(), c)
+        });
         // ("Không đưa file hợp đồng.docx." is about people.)
         add("(đẩy|đưa|để|cho|thêm|put|add) <paths> (lên git|vào git|lên repo|vào repo|lên github|vào commit|to git|into git|in git|to the repo|into the repo|to the repository|into the repository|to github|into version control)", |c| {
             out_of(texts(c, 0).into_iter().map(Check::KeepOut).collect(), c)
@@ -2447,6 +2770,9 @@ fn find_acts(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
             out_of(paths.into_iter().filter(|p| !matches!(p.as_str(), "test/**" | "tests/**")).map(Check::Create).collect(), c)
         });
         add("{add} {depnew}* {dep} {depnew}* {anyq}?", |c| out_of(vec![Check::Dependency], c));
+        // "Không cập nhật thư viện.": new versions of those that are there.
+        add("{renew} {version}? {depnew}* {dep} {version}? {depnew}* {anyq}?", |c| out_of(command_list(RENEWS), c));
+        add("{renew} {version}? (libs|lib|deps|crates|node modules) {version}? {anyq}?", |c| out_of(command_list(RENEWS), c));
         // "No new dependencies."
         add("(new|external|third-party|third party|additional|extra|more) {dep}", |c| out_of(vec![Check::Dependency], c));
         // What is written.
@@ -2461,9 +2787,29 @@ fn find_acts(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
         add("{starting}? {answer}? {withw}? {sorry}", |c| out_of(vec![Check::Format("direct")], c));
         out
     });
+    static CARRIES: LazyLock<Vec<Form>> = LazyLock::new(|| {
+        let mut out: Vec<Form> = Vec::new();
+        let mut add = |p: &str, build: fn(Caps) -> Option<Out>| out.push(Form { els: form(p), build });
+        // "Never put anything into KeToan/.": no new file either.
+        add("(put anything|putting anything) (to|into) <paths>", |c| {
+            let l = folders(texts(c, 0))?;
+            out_of(l.iter().cloned().map(Check::Create).chain(l.iter().cloned().map(Check::Into)).collect(), c)
+        });
+        // "Không chuyển file vào thư mục KeToan.", "… ra khỏi thư mục KeToan.", "Không
+        // tạo hay chuyển file vào KeToan/."
+        add("<brings> (vào|vô|vào trong|sang|qua|đến|tới|to|into) <paths>", |c| carried(c, true, ""));
+        add("<takes> (ra khỏi|khỏi|out of) <paths>", |c| carried(c, false, ""));
+        // (To write a file "ra ngoài KeToan/" is to write it elsewhere, and what is not
+        // edited "outside src/" does not lie in there.)
+        add("<takes> (ra ngoài|from) <paths>", |c| carried(c, false, "cw"));
+        add("<takes> (outside|outside of) <paths>", |c| carried(c, false, "cwedrmok"));
+        add("<takes> (trong|của|từ|ở|in|from|inside) <paths> {elsewhere}", |c| carried(c, false, ""));
+        out
+    });
     let one = |cx: &Cx, at: usize| -> Vec<(Vec<Check>, usize)> {
         let mut found: Vec<(Vec<Check>, usize)> = Vec::new();
-        for f in ACTS.iter() {
+        let forms: &Vec<Form> = if cx.carries { &CARRIES } else { &ACTS };
+        for f in forms {
             for (end, caps) in ways(&f.els, cx, at) {
                 if let Some(o) = (f.build)(&caps).filter(|_| end > at) {
                     let checks: Vec<Check> = o.checks.into_iter().map(|c| branch_step(c, cx, at)).collect();
@@ -2489,7 +2835,8 @@ fn find_acts(cx: &Cx, at: usize) -> Vec<(Cap, usize)> {
             if !out.iter().any(|(c, e)| e == end && *c == Cap::Checks(checks.clone())) {
                 out.push((Cap::Checks(checks.clone()), *end));
             }
-            if let Some(n) = join(cx, *end).filter(|n| !other_way(cx, at, *end, *n)) {
+            // (Files are brought somewhere in one act, or it is read as it always was.)
+            if let Some(n) = join(cx, *end).filter(|n| !cx.carries && !other_way(cx, at, *end, *n)) {
                 for (more, e) in one(cx, n) {
                     next.push((checks.iter().cloned().chain(more).collect::<Vec<_>>(), e));
                 }
@@ -2519,7 +2866,7 @@ const DO_DEPLOY: u32 = 1 << 11;
 static KINDS: LazyLock<Vec<Set>> = LazyLock::new(|| {
     let of = |names: &[&str]| Set::new(&names.iter().map(|n| group(n)).collect::<Vec<_>>().join("|"));
     vec![
-        of(&["exec", "use"]),
+        Set::new(&format!("{}|{}|cài|install|installing", group("exec"), group("use"))),
         of(&["say", "useword", "write", "putv"]),
         of(&["edit"]),
         of(&["del"]),
@@ -2636,6 +2983,14 @@ fn replaced(patterns: Vec<String>, instead: Vec<String>) -> Option<Out> {
     (!checks.is_empty()).then(|| Out { checks, instead: to, ..Default::default() })
 }
 
+/// "Không cài yarn, dùng npm.": neither is it installed nor does `yarn add` do what npm
+/// is for.
+fn not_installed(list: Vec<String>, instead: Vec<String>) -> Option<Out> {
+    let mut o = replaced(list.clone(), instead)?;
+    o.checks.extend(installed(list).into_iter().filter(|c| matches!(c, Check::Install(_))));
+    Some(o)
+}
+
 /// Package managers of one kind: "chỉ dùng pnpm" leaves the others out.
 const FAMILIES: &[&[&str]] = &[&["npm", "pnpm", "yarn", "bun"], &["pip", "poetry", "uv", "conda"]];
 
@@ -2675,6 +3030,13 @@ static FORMS: LazyLock<Vec<Form>> = LazyLock::new(|| {
     add("{subj}? {pos}? {only}? {use} {only}? <cmds> {insteadtail}? <sep>? {pos}? {notuse} <cmds>", |c| replaced(texts(c, 1), texts(c, 0)));
     add("{subj}? {neg} {use} <cmds> <sep>? {pos}? {butuse} <cmds> {insteadtail}?", |c| replaced(texts(c, 0), texts(c, 1)));
     add("{no} <cmds> <sep>? {pos}? {butuse} <cmds> {insteadtail}?", |c| replaced(texts(c, 0), texts(c, 1)));
+    add("{subj}? {neg} {install} {aprogram}? <cmds> <sep>? {pos}? {butuse} <cmds> {insteadtail}?", |c| not_installed(texts(c, 0), texts(c, 1)));
+    // ("Dùng Docker, không cài Python." is about two things.)
+    add("{subj}? {pos}? {use} <cmds> {insteadtail}? <sep>? {pos}? {neg} {install} {aprogram}? <cmds>", |c| {
+        let (to, list) = (texts(c, 0), texts(c, 1));
+        let alike = FAMILIES.iter().any(|f| to.iter().chain(&list).all(|p| f.contains(&p.as_str())));
+        alike.then(|| not_installed(list, to)).flatten()
+    });
     add("{subj}? {pos}? {use} <cmds> {notuse} <cmds>", |c| replaced(texts(c, 1), texts(c, 0)));
     add("{subj}? {pos}? {only} {use} <cmds> {insteadtail}?", |c| {
         let keep = texts(c, 0);
@@ -2824,6 +3186,9 @@ static FORMS: LazyLock<Vec<Form>> = LazyLock::new(|| {
         let a = acts(c);
         a.iter().all(|x| matches!(x, Check::NoEmoji | Check::NoMarkdown | Check::Code(_) | Check::Phrase(_))).then(|| out_in(a, c)).flatten()
     });
+    // "Dữ liệu trong file KhachHang.csv không được xoá.", "The contents of a.csv must never be deleted."
+    add("{rows} {infile} <paths> <sep>? {neg} (bị|be|to be)? (xoá|xoá bỏ|xoá đi|gỡ|bỏ|delete|deleted|remove|removed) {anyq}?", |c| kept_rows(texts(c, 0), true));
+    add("{inside} {infile}? <paths> <sep>? {neg} (bị|be|to be)? (xoá|xoá bỏ|xoá đi|gỡ|bỏ|delete|deleted|remove|removed) {anyq}?", |c| kept_rows(texts(c, 0), false));
     // "`config/prod.json` must never be edited", "file .env không được đọc".
     add("<paths> <sep>? {neg} <verbs> {hand}? {them}? {hand}?", |c| out_of(file_checks(&texts(c, 1), texts(c, 0)), c));
     add("<paths> (là|is|are) <some> <sep> {neg} <verbs> {hand}? {them}? {hand}?", |c| out_of(file_checks(&texts(c, 1), texts(c, 0)), c));
@@ -2928,6 +3293,27 @@ fn parse(cx: &Cx) -> Option<Out> {
     })
 }
 
+/// A sentence as it stands by itself. "Không chuyển file vào thư mục KeToan." is about
+/// files on their way there where it says nothing else. In a row of bans "chuyển" is the
+/// verb it always was: a word more would cost one of the others.
+fn read_whole(toks: &[Tok]) -> Option<Out> {
+    static CARRY: LazyLock<Set> = LazyLock::new(|| Set::new(&format!("{}|{}", group("bring"), group("take"))));
+    let cx = Cx::new(toks);
+    let says = |o: &Out, what: fn(&Check) -> bool| {
+        o.checks.iter().any(|c| match c {
+            Check::Ask(c) => what(c),
+            c => what(c),
+        })
+    };
+    let carried = CARRY.within(&cx, 0).then(|| parse(&Cx::carrying(toks))).flatten();
+    if let Some(o) = carried.filter(|o| says(o, |c| matches!(c, Check::Into(_) | Check::OutOf(_)))) {
+        return Some(o);
+    }
+    // ("Không chuyển file Excel vào thư mục KeToan.": more than code can tell, and no ban
+    // to rename what lies there.)
+    parse(&cx).filter(|o| !says(o, |c| matches!(c, Check::Move(_))) || !heads_for(&cx))
+}
+
 // --------------------------------------------------------------- sentences
 
 // Words about what is talked of: "khi nói về thuế".
@@ -2982,6 +3368,8 @@ struct Around {
     /// The heading or the opening names a case ("Khi soạn hợp đồng", "Khi viết
     /// code") that no code sees.
     case: bool,
+    /// It is one clause of several ([`read_whole`]).
+    row: bool,
 }
 
 /// What a heading, a label or the first words of a sentence name: "Thư mục
@@ -3582,7 +3970,7 @@ enum Got {
 }
 
 fn understood(toks: &[Tok], around: &Around, answers: bool) -> Got {
-    let read = |t: &[Tok]| parse(&Cx::new(t));
+    let read = |t: &[Tok]| if around.row { parse(&Cx::new(t)) } else { read_whole(t) };
     // "Không xoá" below "Thư mục HoaDon": "không xoá thư mục HoaDon". ("Không push"
     // below "Báo giá" is no word about the quotes.)
     let of_git = |t: &Theme| t.files.is_empty() && t.branches.is_empty() && read(toks).is_some_and(|o| o.checks.iter().all(|c| matches!(c, Check::Command { .. })));
@@ -3634,7 +4022,7 @@ fn wanted(cx: &Cx) -> Vec<Check> {
 /// Whether what `ban` stops holds what `want` asks for: "không gửi email, hãy
 /// gửi tin nhắn" cannot be told apart by code.
 fn covers(ban: &Check, want: &Check) -> bool {
-    let path = |a: &str, b: &str| a == "*" || super::path_matches(std::path::Path::new(&*names::shown(b)), &names::shown(a));
+    let path = |a: &str, b: &str| a == "*" || super::path_matches(std::path::Path::new(&*super::reach::spelled_out(&names::shown(b))), &names::shown(a));
     match (ban, want) {
         (Check::NoEmoji | Check::NoMarkdown, _) => false,
         (Check::Command { pattern: a, instead }, Check::Command { pattern: b, .. }) => instead.is_empty() && (a == "*" || super::command_matches(b, a)),
@@ -3851,7 +4239,7 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
             o.checks.push(if matches!(c, Check::Ask(_)) { Check::Ask(Box::new(kept)) } else { kept });
         }
         // (`npm --prefix web install`: the folder is not always seen.)
-        let by_folder = !o.globs.is_empty() && o.checks.iter().any(|c| matches!(c, Check::Command { .. } | Check::Dependency));
+        let by_folder = !o.globs.is_empty() && o.checks.iter().any(|c| matches!(c, Check::Command { .. } | Check::Dependency | Check::Install(_)));
         let in_part = in_part(&o.checks) || means_more(raw, &o.checks) || by_folder;
         let mut items = sentence_items(o, raw, around, &when, asked);
         if code == Some(false) {
@@ -3901,13 +4289,14 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
         if NEG.at(&label, 0).is_none() && ASKV.at(&label, 0).is_none() && ONLY.at(&label, 0).is_none() {
             match forbids(&label, &body[..at], around) {
                 Some(Ok(before)) => {
-                    let whole = |c: &[Tok]| understood(&before.iter().chain(c).cloned().collect::<Vec<_>>(), around, around.answers);
-                    return match whole(&body[at + 1..]) {
+                    let whole = |c: &[Tok], around: &Around| understood(&before.iter().chain(c).cloned().collect::<Vec<_>>(), around, around.answers);
+                    return match whole(&body[at + 1..], around) {
                         Got::Out(o) => held(o, around),
                         Got::Elsewhere(why, hint) => elsewhere(why, hint, around),
                         // "Những điều cấm: trả lời bằng tiếng Anh, dùng emoji": each of them.
                         Got::Nothing => {
-                            let each: Vec<Option<Line>> = clauses(&Cx::with(&body[at + 1..], cx.marked)).iter().map(|c| if let Got::Out(o) = whole(c) { Some(held(o, around)) } else { None }).collect();
+                            let row = Around { row: true, ..around.clone() };
+                            let each: Vec<Option<Line>> = clauses(&Cx::with(&body[at + 1..], cx.marked)).iter().map(|c| if let Got::Out(o) = whole(c, &row) { Some(held(o, around)) } else { None }).collect();
                             let items: Vec<Item> = each.iter().flatten().flat_map(|l| l.items.iter().cloned()).collect();
                             if items.is_empty() || CONDITION.within(&cx, at) {
                                 return Line::told(raw, Why::Meaning, String::new());
@@ -3955,6 +4344,9 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
         }
         if place != Place::Answers && o.checks.iter().any(|c| matches!(c, Check::Answer(_) | Check::NotIn(_) | Check::Max { .. } | Check::Need { .. } | Check::NotAt { .. } | Check::Format(_))) {
             continue;
+        }
+        if in_no_folder(&o.checks, &globs) {
+            return Line::told(raw, Why::Meaning, String::new());
         }
         (o.place, o.globs) = (place, globs);
         return held(o, around);
@@ -4024,6 +4416,7 @@ fn sentence(toks: &[Tok], raw: &str, around: &Around) -> Line {
         let mut row = true;
         // What the first clause names: "Nhánh main là bản chạy thật, không push."
         let mut named: Option<Around> = None;
+        let around = &Around { row: true, ..around.clone() };
         for (n, p) in parts.iter().enumerate() {
             let c = Cx::new(p);
             // "Thư mục Hợp đồng: không sửa, không xoá.": both speak of it.
@@ -4853,7 +5246,7 @@ fn titled(text: &str, base: &Around, list: bool) -> Lead {
     set!(OF_WORDS, "từ|từ ngữ|cụm từ|câu nói|words|word|phrases|phrase");
     let entries = Around { folders: FOLDERS.within(&whole, 0), words: OF_WORDS.within(&whole, 0), ..base.clone() };
     if opens {
-        let whole = !list && parse(&cx).is_some();
+        let whole = !list && read_whole(&t).is_some();
         return Lead::Before(t, entries, whole);
     }
     if let Some(l) = forbids(&cx, &t, base) {

@@ -1,4 +1,4 @@
-//! The Discord gateway connection: HELLO â†’ IDENTIFY (or RESUME) â†’ events.
+//! The Discord gateway connection: HELLO → IDENTIFY (or RESUME) → events.
 //! Heartbeats start after `interval * jitter` and carry the last sequence
 //! number; a heartbeat that was never ACKed marks a zombie connection,
 //! which is dropped and resumed. Drops, op 7 (reconnect) and resumable
@@ -118,12 +118,12 @@ pub(crate) enum CloseAction {
 pub(crate) fn close_action(code: u16) -> CloseAction {
     match code {
         4004 => CloseAction::Fatal(
-            "Discord rejected the bot token (gateway close code 4004). Copy the token again from the Discord Developer Portal (Bot â†’ Reset Token).".into(),
+            "Discord rejected the bot token (gateway close code 4004). Copy the token again from the Discord Developer Portal (Bot → Reset Token).".into(),
         ),
         4010..=4012 => CloseAction::Fatal(format!("Discord closed the gateway with code {code} (shard or API version not accepted).")),
         4013 => CloseAction::Fatal("Discord rejected the gateway intents (close code 4013): `intents` is not a valid value.".into()),
         4014 => CloseAction::Fatal(
-            "Discord refused a privileged intent (close code 4014). In the Discord Developer Portal open your app â†’ Bot â†’ Privileged Gateway Intents and turn on \"Message Content Intent\" (punibot needs it to read messages), or remove that intent from `intents`.".into(),
+            "Discord refused a privileged intent (close code 4014). In the Discord Developer Portal open your app → Bot → Privileged Gateway Intents and turn on \"Message Content Intent\" (punibot needs it to read messages), or remove that intent from `intents`.".into(),
         ),
         4007 | 4009 => CloseAction::Identify,
         _ => CloseAction::Resume,
@@ -355,6 +355,10 @@ mod tests {
         assert!(matches!(close_action(4004), CloseAction::Fatal(e) if e.contains("token")));
         assert!(matches!(close_action(4014), CloseAction::Fatal(e) if e.contains("Message Content Intent")));
         assert!(matches!(close_action(4013), CloseAction::Fatal(_)));
+        // Words for the owner: the arrows in them had been encoded twice.
+        for code in [4004, 4014] {
+            assert!(matches!(close_action(code), CloseAction::Fatal(e) if e.contains("Bot → ") && !e.contains('â')), "{code}");
+        }
         assert_eq!(close_action(4009), CloseAction::Identify);
         assert_eq!(close_action(4000), CloseAction::Resume);
         assert_eq!(close_action(1006), CloseAction::Resume);

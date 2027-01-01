@@ -94,7 +94,7 @@ fn calendar_connection_with_parse_warning_is_saved_and_sync_keeps_cached_events(
 fn ics_import_retains_good_records_and_distinguishes_duplicates_and_bad_records(){
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     let at=(chrono::Utc::now()+chrono::Duration::days(1)).format("%Y%m%dT%H%M%SZ").to_string();
-    let ics=format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:{at}\nSUMMARY:同一时间的面试甲\nEND:VEVENT\nBEGIN:VEVENT\nDTSTART:{at}\nSUMMARY:同一时间的面试乙\nEND:VEVENT\nBEGIN:VEVENT\nUID:bad\nDTSTART;TZID=Unsupported/Zone:20261112T100000\nEND:VEVENT\nBEGIN:VEVENT\nUID:old\nDTSTART:20000101T000000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:future\nDTSTART:21000101T000000Z\nEND:VEVENT\nBEGIN:VTODO\nSUMMARY:待办\nEND:VTODO\nEND:VCALENDAR");
+    let ics=format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:{at}\nSUMMARY:同一时间的面试甲\nEND:VEVENT\nBEGIN:VEVENT\nDTSTART:{at}\nSUMMARY:同一时间的面试乙\nEND:VEVENT\nBEGIN:VEVENT\nUID:bad\nDTSTART:20261112T250000\nEND:VEVENT\nBEGIN:VEVENT\nUID:old\nDTSTART:20000101T000000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:future\nDTSTART:21000101T000000Z\nEND:VEVENT\nBEGIN:VTODO\nSUMMARY:待办\nEND:VTODO\nEND:VCALENDAR");
     let files=vec![("mock.ics".into(),ics)];let note=h.app.import_ics(&files);
     assert_eq!(h.app.calendar.local.len(),2,"缺少 UID 的同一时刻不同日程不能互相覆盖");
     for phrase in ["已导入 2 个","1 条日程无法解析","2 个超出导入范围","1 条待办"]{assert!(note.contains(phrase),"{note}");}

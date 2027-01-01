@@ -1,8 +1,8 @@
 //! Settings → Channels: per-channel settings from the manifests, status,
 //! credential check, and pairing requests.
 //!
-//! Saving a channel writes `channels.<name>` to the live config and
-//! restarts only that channel.
+//! Saving a channel (its own button, or the Save of the window for all of them)
+//! writes `channels.<name>` to the live config and restarts only that channel.
 
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
 use punibot_core::channels::settings::{self as chs, ChannelManifest};
@@ -11,6 +11,7 @@ use punibot_core::config::{save_config, Config};
 use punibot_core::runtime::Runtime;
 use punibot_core::state::AppState;
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,8 +25,58 @@ use crate::style;
 struct Form {
     values: HashMap<String, String>,
     enabled: bool,
-    /// The settings it was filled from.
+    /// The settings it was filled from, and what they put into it: what differs
+    /// from that was typed here.
     from: Map<String, Value>,
+    filled: HashMap<String, String>,
+    /// The channel's name for people.
+    title: String,
+}
+
+fn is_on(sec: &Map<String, Value>) -> bool {
+    sec.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn texts_of(sec: &Map<String, Value>, m: &ChannelManifest) -> HashMap<String, String> {
+    m.fields.iter().map(|f| (f.field.clone(), chs::field_text(sec, f))).collect()
+}
+
+impl Form {
+    fn is_typed(&self, field: &str) -> bool {
+        self.values.get(field).map_or("", String::as_str) != self.filled.get(field).map_or("", String::as_str)
+    }
+
+    fn typed(&self) -> bool {
+        self.enabled != is_on(&self.from) || self.values.keys().any(|k| self.is_typed(k))
+    }
+
+    /// `sec` with what was typed here, and what is wrong with that.
+    fn section(&self, m: &ChannelManifest, mut sec: Map<String, Value>) -> (Map<String, Value>, Option<String>) {
+        let mut wrong = None;
+        for f in m.fields.iter().filter(|f| self.is_typed(&f.field)) {
+            match chs::parse_field(&f.kind, self.values.get(&f.field).map_or("", String::as_str)) {
+                Ok(v) => chs::set_field(&mut sec, &f.field, v),
+                Err(e) => wrong = Some(format!("{}: {e}", f.field)),
+            }
+        }
+        sec.insert("enabled".into(), json!(self.enabled));
+        (sec, wrong)
+    }
+}
+
+thread_local! {
+    /// The forms that held something unsaved when the page was left (the window
+    /// closes with a click on any chat). They stand there again when it opens.
+    static LEFT: RefCell<HashMap<String, Form>> = RefCell::new(HashMap::new());
+}
+
+impl Drop for ChannelsPage {
+    fn drop(&mut self) {
+        // (Also when there is nothing: what an older page left would come back
+        // over what was saved on this one.)
+        let typed: HashMap<String, Form> = self.forms.drain().filter(|(_, f)| f.typed()).collect();
+        let _ = LEFT.try_with(|l| *l.borrow_mut() = typed);
+    }
 }
 
 #[derive(Default)]
@@ -91,7 +142,7 @@ fn login_view(ui: &mut egui::Ui, t: &Tr, state: &Arc<AppState>, name: &str, step
             LoginStep::OpenUrl { url, hint } => {
                 ui.label(hint);
                 if ui.button(t.ch_open_link).clicked() {
-                    platform::open(url);
+                    platform::open_url(url);
                 }
                 ui.add(egui::Label::new(RichText::new(url).small().weak()).selectable(true));
             }
@@ -167,32 +218,131 @@ impl ChannelsPage {
     fn form_for(&mut self, cfg: &Config, m: &ChannelManifest) -> &mut Form {
         self.forms.entry(m.name.clone()).or_insert_with(|| {
             let sec = section(cfg, &m.name);
-            Form {
-                values: m.fields.iter().map(|f| (f.field.clone(), chs::field_text(&sec, f))).collect(),
-                enabled: sec.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-                from: sec,
-            }
+            let values = texts_of(&sec, m);
+            Form { filled: values.clone(), values, enabled: is_on(&sec), from: sec, title: m.display_name.clone() }
         })
+    }
+
+    /// The page with what was typed and not saved when it was left, but not over
+    /// what was set since, and without what was emptied (a token): "Close" gives
+    /// that up, and the next Save of something else would carry it out.
+    pub fn open(cfg: &Config) -> Self {
+        let mut page = Self::default();
+        page.forms = LEFT.try_with(|l| std::mem::take(&mut *l.borrow_mut())).unwrap_or_default();
+        page.go_by(cfg, false);
+        for Form { values, filled, .. } in page.forms.values_mut() {
+            for (field, text) in values.iter_mut().filter(|(_, text)| text.trim().is_empty()) {
+                if let Some(was) = filled.get(field) {
+                    text.clone_from(was);
+                }
+            }
+        }
+        page
+    }
+
+    /// The channels whose form holds something that is not saved.
+    pub fn unsaved(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.forms.values().filter(|f| f.typed()).map(|f| f.title.clone()).collect();
+        out.sort();
+        out
+    }
+
+    /// Forgets what was typed and not saved.
+    pub fn discard(&mut self) {
+        self.forms.clear();
+    }
+
+    /// Types `text` into a field, as the tests of the window do (`enabled` is the switch).
+    #[cfg(test)]
+    pub fn type_into(&mut self, cfg: &Config, channel: &str, field: &str, text: &str) {
+        let form = self.form_for(cfg, &chs::manifest(channel).expect("a channel"));
+        if field == "enabled" {
+            form.enabled = text == "true";
+        } else {
+            form.values.insert(field.into(), text.into());
+        }
+    }
+
+    /// `cfg` was changed elsewhere (an import, another page): the forms show it,
+    /// with what was typed here.
+    pub fn follow(&mut self, cfg: &Config) {
+        self.go_by(cfg, true);
+    }
+
+    /// `typed_stays`: as in [`Self::renew`].
+    fn go_by(&mut self, cfg: &Config, typed_stays: bool) {
+        let names: Vec<String> = self.forms.keys().cloned().collect();
+        for m in names.iter().filter_map(|n| chs::manifest(n)) {
+            self.renew(&m, section(cfg, &m.name), typed_stays);
+        }
+    }
+
+    /// Saves every form that holds something unsaved, as its own button does.
+    /// Returns what could not be saved, and why.
+    pub fn save_all(&mut self, t: &Tr, rt: &Runtime, state: &Arc<AppState>, cfg: &mut Config) -> Vec<String> {
+        let mut names: Vec<String> = self.forms.iter().filter(|(_, f)| f.typed()).map(|(n, _)| n.clone()).collect();
+        names.sort();
+        let mut left = Vec::new();
+        for m in names.iter().filter_map(|n| chs::manifest(n)) {
+            if let Err(why) = self.save_form(t, rt, state, cfg, &m) {
+                left.push(format!("{}: {why}", m.display_name));
+            }
+        }
+        left
+    }
+
+    /// Saves one channel's form and has the channel go by it. `Err`: why not.
+    fn save_form(&mut self, t: &Tr, rt: &Runtime, state: &Arc<AppState>, cfg: &mut Config, m: &ChannelManifest) -> Result<(), String> {
+        let Some(form) = self.forms.get(&m.name) else { return Ok(()) };
+        let (sec, wrong) = form.section(m, section(cfg, &m.name));
+        let missing = chs::missing_requirements(m, &sec);
+        let why = wrong.or_else(|| (form.enabled && !missing.is_empty()).then(|| t.ch_missing.replace("{x}", &missing.join(", "))));
+        let saved = match why {
+            Some(why) => Err(why),
+            None => rt.block_on(async {
+                let mut live = state.config.write().await;
+                let mut next = live.clone();
+                next.channels.insert(m.name.clone(), Value::Object(sec));
+                save_config(&next).map_err(|e| e.to_string())?;
+                *live = next.clone();
+                Ok::<_, String>(next)
+            }),
+        };
+        let note = saved.as_ref().map_or_else(|e| format!("{}: {e}", t.error), |_| t.saved.to_string());
+        self.notes.lock().unwrap().insert(m.name.clone(), note);
+        let live = saved?;
+        cfg.channels = live.channels.clone();
+        // From now on it is filled from what was saved.
+        self.forms.remove(&m.name);
+        self.statuses_at = None;
+        let (st, n) = (state.clone(), m.name.clone());
+        rt.spawn(async move { st.channels.sync_channel(&st, &live, &n).await });
+        Ok(())
+    }
+
+    /// The settings of a channel are `live` now: its form shows what is new in
+    /// them, over a field that was typed into as well unless `typed_stays`.
+    fn renew(&mut self, m: &ChannelManifest, live: Map<String, Value>, typed_stays: bool) {
+        // (Not what `cfg` says: another save may have taken them in already.)
+        let Some(form) = self.forms.get_mut(&m.name).filter(|f| f.from != live) else { return };
+        let filled = texts_of(&live, m);
+        for (field, now) in &filled {
+            if form.filled.get(field) != Some(now) && !(typed_stays && form.is_typed(field)) {
+                form.values.insert(field.clone(), now.clone());
+            }
+        }
+        let before = is_on(&form.from);
+        if is_on(&live) != before && !(typed_stays && form.enabled != before) {
+            form.enabled = is_on(&live);
+        }
+        (form.filled, form.from) = (filled, live);
     }
 
     /// A sign-in has stored the keys it was given (`live`): they go into the open
     /// form too, or "Save and apply" would write its empty fields over them. What
     /// the user has typed into the other fields stays.
     fn take_signed_in(&mut self, cfg: &mut Config, m: &ChannelManifest, live: Map<String, Value>) {
-        // (Not what `cfg` says: another save may have taken them in already.)
-        if let Some(form) = self.forms.get_mut(&m.name).filter(|f| f.from != live) {
-            let before = std::mem::replace(&mut form.from, live.clone());
-            for f in &m.fields {
-                let now = chs::field_text(&live, f);
-                if now != chs::field_text(&before, f) {
-                    form.values.insert(f.field.clone(), now);
-                }
-            }
-            let on = |sec: &Map<String, Value>| sec.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-            if on(&live) != on(&before) {
-                form.enabled = on(&live);
-            }
-        }
+        self.renew(m, live.clone(), false);
         if section(cfg, &m.name) != live {
             cfg.channels.insert(m.name.clone(), Value::Object(live));
         }
@@ -308,7 +458,7 @@ impl ChannelsPage {
             }
         }
         let notes = self.notes.clone();
-        let mut refresh = false;
+        let mut save = false;
         let mut code_input = std::mem::take(self.codes.entry(name.clone()).or_default());
         crate::style::card(ui, |ui| crate::style::collapsing(job).id_salt(("channel", &name)).show(ui, |ui| {
             if let Some(err) = status.error.as_ref().filter(|_| matches!(status.state, ChannelState::Failed | ChannelState::Starting | ChannelState::Unsupported)) {
@@ -348,16 +498,7 @@ impl ChannelsPage {
                 }
             });
             // Values the form would save.
-            let mut sec = section(cfg, &name);
-            let mut parse_error = None;
-            for f in &m.fields {
-                let text = form.values.get(&f.field).cloned().unwrap_or_default();
-                match chs::parse_field(&f.kind, &text) {
-                    Ok(v) => chs::set_field(&mut sec, &f.field, v),
-                    Err(e) => parse_error = Some(format!("{}: {e}", f.field)),
-                }
-            }
-            sec.insert("enabled".into(), json!(form.enabled));
+            let (sec, parse_error) = form.section(m, section(cfg, &name));
             let sec_for_login = sec.clone();
             let missing = chs::missing_requirements(m, &sec);
             if !missing.is_empty() {
@@ -369,25 +510,7 @@ impl ChannelsPage {
             ui.horizontal(|ui| {
                 let can_save = parse_error.is_none() && (missing.is_empty() || !form.enabled);
                 if ui.add_enabled(can_save, egui::Button::new(RichText::new(t.save_apply).family(crate::style::sb()).color(p.primary_fg)).fill(p.primary).stroke(egui::Stroke::NONE).corner_radius(8)).clicked() {
-                    let sec2 = sec.clone();
-                    let n = name.clone();
-                    let res = rt.block_on(async {
-                        let mut c = state.config.write().await;
-                        c.channels.insert(n.clone(), Value::Object(sec2));
-                        save_config(&c).map(|_| c.clone()).map_err(|e| e.to_string())
-                    });
-                    match res {
-                        Ok(live) => {
-                            cfg.channels = live.channels.clone();
-                            let st = state.clone();
-                            rt.spawn(async move { st.channels.sync_channel(&st, &live, &n).await });
-                            notes.lock().unwrap().insert(name.clone(), t.saved.to_string());
-                            refresh = true;
-                        }
-                        Err(e) => {
-                            notes.lock().unwrap().insert(name.clone(), format!("{}: {e}", t.error));
-                        }
-                    }
+                    save = true;
                 }
                 if ui.add_enabled(parse_error.is_none() && missing.is_empty(), egui::Button::new(t.check)).clicked() {
                     notes.lock().unwrap().insert(name.clone(), t.checking.to_string());
@@ -410,7 +533,7 @@ impl ChannelsPage {
                     }
                 }
                 if !m.official_url.is_empty() && ui.link(t.docs).clicked() {
-                    platform::open(&m.official_url);
+                    platform::open_url(&m.official_url);
                 }
             });
             if let Some(n) = notes.lock().unwrap().get(&name) {
@@ -422,8 +545,9 @@ impl ChannelsPage {
             ui.add_space(4.0);
         }));
         self.codes.insert(name.clone(), code_input);
-        if refresh {
-            self.statuses_at = None;
+        if save {
+            // (A failure stands in the channel's note.)
+            let _ = self.save_form(t, rt, state, cfg, m);
         }
     }
 }
@@ -458,5 +582,69 @@ mod tests {
         page.form_for(&cfg, &m).values.insert(other.field.clone(), "typed later".into());
         page.take_signed_in(&mut cfg, &m, live);
         assert_eq!(page.form_for(&cfg, &m).values[&other.field], "typed later");
+    }
+
+    /// The page closes with a click on any chat: what was typed is there again.
+    #[test]
+    fn what_was_typed_is_there_again() {
+        let m = chs::manifest("telegram").expect("telegram");
+        let mut cfg = Config::default();
+        let mut page = ChannelsPage::open(&cfg);
+        page.form_for(&cfg, &m);
+        assert!(page.unsaved().is_empty(), "opened is not typed");
+        page.form_for(&cfg, &m).values.insert("token".into(), "bot-typed".into());
+        assert_eq!(page.unsaved(), ["Telegram"]);
+        drop(page);
+        // Its settings have changed meanwhile, on the phone or by an import.
+        cfg.channels.insert("telegram".into(), json!({ "enabled": true, "proxy": "http://127.0.0.1:1" }));
+        let mut page = ChannelsPage::open(&cfg);
+        let form = page.form_for(&cfg, &m);
+        assert_eq!((form.values["token"].as_str(), form.enabled), ("bot-typed", true));
+        // Only what was typed is laid over them.
+        let (sec, wrong) = form.section(&m, section(&cfg, "telegram"));
+        assert_eq!((Value::Object(sec), wrong), (json!({ "enabled": true, "token": "bot-typed", "proxy": "http://127.0.0.1:1" }), None));
+        // Left once more, and then the token was set otherwise: that is newer.
+        drop(page);
+        cfg.channels.insert("telegram".into(), json!({ "enabled": true, "token": "bot-newer" }));
+        let mut page = ChannelsPage::open(&cfg);
+        assert_eq!(page.form_for(&cfg, &m).values["token"], "bot-newer");
+        assert!(page.unsaved().is_empty());
+        // A token that was emptied is given up with the page, a switch is not.
+        page.type_into(&cfg, "telegram", "token", "");
+        page.type_into(&cfg, "telegram", "enabled", "false");
+        drop(page);
+        let mut page = ChannelsPage::open(&cfg);
+        let form = page.form_for(&cfg, &m);
+        assert_eq!((form.values["token"].as_str(), form.enabled), ("bot-newer", false));
+        page.discard();
+        drop(page);
+        assert!(ChannelsPage::open(&cfg).unsaved().is_empty(), "once, and not after it was given up");
+    }
+
+    /// What config.json holds beside the fields of the form (an older version, or
+    /// nanobot, wrote it) stays when the form is saved.
+    #[test]
+    fn a_setting_that_is_not_offered_stays() {
+        let m = chs::manifest("telegram").expect("telegram");
+        assert!(m.fields.iter().all(|f| f.field != "richMessages"));
+        let mut cfg = Config::default();
+        cfg.channels.insert("telegram".into(), json!({ "enabled": true, "token": "a", "richMessages": true }));
+        let mut page = ChannelsPage::default();
+        page.type_into(&cfg, "telegram", "token", "b");
+        let (sec, wrong) = page.form_for(&cfg, &m).section(&m, section(&cfg, "telegram"));
+        assert_eq!((Value::Object(sec), wrong), (json!({ "enabled": true, "token": "b", "richMessages": true }), None));
+        page.discard();
+    }
+
+    /// Two pages for a moment, and the older one goes last: what it leaves counts
+    /// only until the newer one is closed.
+    #[test]
+    fn an_older_page_brings_nothing_back() {
+        let cfg = Config::default();
+        let (mut older, newer) = (ChannelsPage::open(&cfg), ChannelsPage::open(&cfg));
+        older.type_into(&cfg, "telegram", "token", "bot-wrong");
+        drop(older);
+        drop(newer);
+        assert!(ChannelsPage::open(&cfg).unsaved().is_empty());
     }
 }

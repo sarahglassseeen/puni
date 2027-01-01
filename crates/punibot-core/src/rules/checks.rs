@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::text;
+use crate::coding::command_risk::Run;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum At {
@@ -51,12 +52,19 @@ pub enum Check {
     Edit(String),
     /// Files that are never deleted (`*`: none is; `*/`: no folder is).
     Delete(String),
+    /// Files that keep the lines they have: one may change, and more may come.
+    Rows(String),
     /// Files that are never created (`*`: none is).
     Create(String),
     /// Files that are never read.
     Read(String),
     /// Files that keep their name and their place (`*`: all do).
     Move(String),
+    /// A folder nothing from elsewhere is moved or copied into. (What lies in it may
+    /// get another name there.)
+    Into(String),
+    /// A folder nothing is moved out of.
+    OutOf(String),
     /// Files that are not handed to their program and, when they are one, not
     /// run.
     Open(String),
@@ -79,6 +87,9 @@ pub enum Check {
     Data,
     /// No program is set up on this PC.
     Software,
+    /// A program or a library that is never installed, by its name. Using it is
+    /// something else.
+    Install(String),
     /// Files that never go into Git: `.env`, `node_modules`.
     KeepOut(String),
     /// Branches nothing is committed, pushed or merged to directly.
@@ -209,13 +220,14 @@ impl Check {
 
     /// It keeps commands from running or files from being touched: work handed
     /// to a program that acts by itself (a coding CLI) would escape it. How
-    /// code is written is not worth refusing such work for.
+    /// code is written is not worth refusing such work for. (A check before a commit
+    /// binds it otherwise: the CLI commits nothing by itself, `process::unchecked`.)
     pub fn binds_work(&self) -> bool {
         match self {
             Check::Ask(c) => c.binds_work(),
             // ("Không chạy lệnh nào.": a coding CLI would run its own.)
             Check::Tool(t) => t.trim_end_matches('*') == "exec",
-            Check::Command { .. } | Check::Edit(_) | Check::Delete(_) | Check::Create(_) | Check::Read(_) | Check::Move(_) | Check::Open(_) | Check::Pages | Check::Dependency | Check::Branch { .. } | Check::OnlyCommands(_) | Check::OnlyEdit(_) | Check::Online | Check::Download | Check::Data | Check::Software | Check::KeepOut(_) => true,
+            Check::Command { .. } | Check::Edit(_) | Check::Delete(_) | Check::Rows(_) | Check::Create(_) | Check::Read(_) | Check::Move(_) | Check::Into(_) | Check::OutOf(_) | Check::Open(_) | Check::Pages | Check::Dependency | Check::Branch { .. } | Check::OnlyCommands(_) | Check::OnlyEdit(_) | Check::Online | Check::Download | Check::Data | Check::Software | Check::Install(_) | Check::KeepOut(_) => true,
             _ => false,
         }
     }
@@ -255,9 +267,17 @@ impl Check {
             Check::Delete(p) if p == DATA => pick("chặn xoá tệp, trừ thứ do build và công cụ tạo ra và script tạo chưa đầy một giờ".into(), "stops deleting files, but for what builds and tools make and scripts less than an hour old".into()),
             Check::Move(p) if any(p) => pick("chặn đổi tên, chuyển chỗ tệp".into(), "stops renaming and moving files".into()),
             Check::Move(p) => pick(format!("chặn đổi tên, chuyển, xoá `{p}`"), format!("stops renaming, moving or deleting `{p}`")),
+            Check::Into(p) => pick(format!("chặn chuyển, chép tệp từ nơi khác vào `{p}`; đổi tên bên trong thì vẫn được"), format!("stops moving or copying files from elsewhere into `{p}`; renaming inside it stays allowed")),
+            Check::OutOf(p) => pick(format!("chặn chuyển tệp ra khỏi `{p}`; đổi tên bên trong thì vẫn được"), format!("stops moving files out of `{p}`; renaming inside it stays allowed")),
             Check::Open(p) => pick(format!("chặn mở hay chạy `{p}`"), format!("stops opening or running `{p}`")),
             Check::Pages => pick("chặn lệnh tải trang web (curl, trình duyệt…)".into(), "stops commands that fetch pages (curl, a browser …)".into()),
             Check::Delete(p) => pick(format!("chặn xoá `{p}`"), format!("stops deleting `{p}`")),
+            Check::Rows(p) if of_an_office(p) => pick(format!("việc xoá dòng trong `{p}` thì chỉ nhắc AI (PUNI không đếm được dòng của loại tệp này)"), format!("only reminds the AI not to take lines out of `{p}` (PUNI cannot count the lines of such a file)")),
+            Check::Rows(p) => {
+                let folder = !p.rsplit(['/', '\\']).next().unwrap_or(p).contains('.');
+                let (v, e) = if folder { (" (tệp Excel, Word thì chỉ nhắc AI)", " (of Excel and Word files the AI is only reminded)") } else { ("", "") };
+                pick(format!("chặn sửa làm mất dòng trong `{p}`{v}; sửa và thêm dòng thì vẫn được"), format!("stops edits that take lines out of `{p}`{e}; changing and adding lines stays allowed"))
+            }
             Check::Create(p) if any(p) => pick("chặn tạo tệp mới".into(), "stops creating files".into()),
             Check::Create(p) => pick(format!("chặn tạo `{p}`"), format!("stops creating `{p}`")),
             Check::Read(p) => pick(format!("chặn đọc `{p}`"), format!("stops reading `{p}`")),
@@ -270,6 +290,7 @@ impl Check {
             Check::Download => pick("chặn lệnh tải tệp từ mạng về máy (curl -o, wget…); tìm và đọc trang web vẫn được".into(), "stops commands that download a file (curl -o, wget …); searching and reading the web still works".into()),
             Check::Data => pick("chặn lệnh xoá dữ liệu trong cơ sở dữ liệu".into(), "stops commands that delete data in databases".into()),
             Check::Software => pick("chặn tệp cài đặt (setup.exe, .msi)".into(), "stops setup files (setup.exe, .msi)".into()),
+            Check::Install(p) => pick(format!("chặn cài `{p}` (winget, choco, npm, pip…, tệp cài đặt); dùng thì vẫn được"), format!("stops installing `{p}` (winget, choco, npm, pip …, setup files); using it stays allowed")),
             Check::KeepOut(p) if p == SECRETS => pick("chặn đưa vào Git tệp có khoá, mật khẩu".into(), "keeps files with keys and passwords out of Git".into()),
             Check::KeepOut(p) => pick(format!("chặn đưa `{p}` vào Git"), format!("keeps `{p}` out of Git")),
             Check::OnlyEdit(l) if l.iter().all(|p| p == HERE) => pick("chỉ cho sửa tệp trong thư mục làm việc".into(), "changes only what lies in the working folder".into()),
@@ -283,6 +304,7 @@ impl Check {
             }
             Check::OnlyCommands(l) => pick(format!("chỉ cho chạy {}", list(l)), format!("runs only {}", list(l))),
             Check::OnlyEdit(l) => pick(format!("chỉ cho sửa {}", list(l)), format!("changes only {}", list(l))),
+            Check::Ask(c) if matches!(&**c, Check::Rows(p) if of_an_office(p)) => c.describe(vi),
             Check::Ask(c) => {
                 let what = match &**c {
                     Check::Command { pattern, .. } if any(pattern) => pick("chạy lệnh làm thay đổi gì đó".into(), "running a command that changes something".into()),
@@ -291,6 +313,7 @@ impl Check {
                     Check::Download => pick("chạy lệnh tải tệp từ mạng về máy (curl -o, wget…)".into(), "running commands that download a file (curl -o, wget …)".into()),
                     Check::Data => pick("xoá dữ liệu trong cơ sở dữ liệu".into(), "deleting data in databases".into()),
                     Check::Software => pick("chạy tệp cài đặt (setup.exe, .msi)".into(), "running setup files (setup.exe, .msi)".into()),
+                    Check::Install(p) => pick(format!("cài `{p}`"), format!("installing `{p}`")),
                     Check::KeepOut(p) if p == SECRETS => pick("đưa vào Git tệp có khoá, mật khẩu".into(), "putting files with keys and passwords into Git".into()),
                     Check::KeepOut(p) => pick(format!("đưa `{p}` vào Git"), format!("putting `{p}` into Git")),
                     Check::Command { pattern, .. } => pick(format!("chạy `{pattern}`"), format!("running `{pattern}`")),
@@ -301,9 +324,12 @@ impl Check {
                     Check::Delete(p) if p == DATA => pick("xoá tệp, trừ thứ do build và công cụ tạo ra và script tạo chưa đầy một giờ".into(), "deleting files, but for what builds and tools make and scripts less than an hour old".into()),
                     Check::Move(p) if any(p) => pick("đổi tên, chuyển chỗ tệp".into(), "renaming or moving files".into()),
                     Check::Move(p) => pick(format!("đổi tên, chuyển, xoá `{p}`"), format!("renaming, moving or deleting `{p}`")),
+                    Check::Into(p) => pick(format!("chuyển, chép tệp từ nơi khác vào `{p}`"), format!("moving or copying files into `{p}`")),
+                    Check::OutOf(p) => pick(format!("chuyển tệp ra khỏi `{p}`"), format!("moving files out of `{p}`")),
                     Check::Open(p) => pick(format!("mở hay chạy `{p}`"), format!("opening or running `{p}`")),
                     Check::Pages => pick("chạy lệnh tải trang web (curl, trình duyệt…)".into(), "running commands that fetch pages (curl, a browser …)".into()),
                     Check::Delete(p) => pick(format!("xoá `{p}`"), format!("deleting `{p}`")),
+                    Check::Rows(p) => pick(format!("xoá dòng trong `{p}`"), format!("taking lines out of `{p}`")),
                     Check::Create(p) if any(p) => pick("tạo tệp".into(), "creating files".into()),
                     Check::Create(p) => pick(format!("tạo `{p}`"), format!("creating `{p}`")),
                     Check::Read(p) => pick(format!("đọc `{p}`"), format!("reading `{p}`")),
@@ -324,9 +350,10 @@ impl Check {
                 };
                 pick(format!("hỏi bạn trước khi {what}"), format!("asks you before {what}"))
             }
-            Check::FileLines(n) => pick(format!("chặn tệp mã dài quá {n} dòng"), format!("stops code files longer than {n} lines")),
+            // (What a generator or a script makes when it runs nobody has read.)
+            Check::FileLines(n) => pick(format!("chặn viết tệp mã dài quá {n} dòng (tệp do chương trình tự sinh ra thì không)"), format!("stops writing code files longer than {n} lines (not those a program makes by itself)")),
             Check::ConventionalCommits => pick("chặn commit không theo mẫu `loại: nội dung`".into(), "stops commits that are not `type: subject`".into()),
-            Check::EnglishComments => pick("chặn chú thích tiếng Việt trong mã".into(), "stops comments in Vietnamese".into()),
+            Check::EnglishComments => pick("chặn viết chú thích tiếng Việt trong mã (mã do chương trình tự sinh ra thì không)".into(), "stops writing comments in Vietnamese (not in code a program makes by itself)".into()),
             Check::EnglishCommits => pick("chặn nội dung commit tiếng Việt".into(), "stops commit messages in Vietnamese".into()),
             Check::NotAt { text, at: At::End } => pick(format!("câu trả lời không bao giờ kết thúc bằng “{text}”"), format!("no answer ends with “{text}”")),
             Check::NotAt { text, .. } => pick(format!("câu trả lời không bao giờ mở đầu bằng “{text}”"), format!("no answer begins with “{text}”")),
@@ -734,6 +761,59 @@ fn scan<'t>(text: &'t str, ext: &str) -> (Vec<Remark<'t>>, String) {
         at += c.len_utf8();
     }
     (out, code)
+}
+
+/// Files their own program writes: neither an edit nor a command shows which lines go.
+pub(super) fn of_an_office(path: &str) -> bool {
+    matches!(ext_of(path).as_str(), "xlsx" | "xlsm" | "xls" | "ods" | "docx" | "doc" | "odt" | "pptx" | "ppt" | "odp" | "pdf")
+}
+
+/// Whether a command installs `what`, a program or a library: `winget install
+/// Docker.DockerDesktop`, `npm i -D eslint`, `python-3.13-amd64.exe /quiet`.
+pub(super) fn installs(r: &Run, what: &str) -> bool {
+    // Here a program goes by the name of its maker, too: `Python.Python.3.12`.
+    const OF_THE_PC: &[&str] = &["winget", "choco", "cinst", "scoop", "brew", "apt", "apt-get", "dnf", "yum", "zypper", "pacman", "apk", "snap", "flatpak"];
+    const CMDLETS: &[&str] = &["install-package", "install-module", "install-script", "add-appxpackage"];
+    const OF_A_PROJECT: &[&str] = &["npm", "pnpm", "yarn", "bun", "pip", "pipx", "uv", "poetry", "pdm", "rye", "conda", "mamba", "cargo", "gem", "go", "dotnet", "composer", "corepack", "volta"];
+    const VERBS: &[&str] = &["install", "i", "in", "ins", "add", "require", "get", "create", "enable", "prepare", "-s", "-sy", "-syu"];
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let want = plain(what);
+    let want = if matches!(want.as_str(), "python3" | "pip3") { want.trim_end_matches('3') } else { want.as_str() };
+    if want.is_empty() {
+        return false;
+    }
+    // (`Git.Git`, not `GitHub.cli`: a short name has to stand by itself.)
+    let named = |t: &str| {
+        let whole = |p: &str| p == want || p.trim_end_matches(|c: char| c.is_ascii_digit()) == want;
+        want.len() > 4 && plain(t).contains(want) || t.split(|c: char| !c.is_alphanumeric()).any(|p| whole(&p.to_lowercase()))
+    };
+    // `eslint@9` and `python=3.11`, not `eslint-plugin-vue` and `@types/eslint`.
+    let library = |t: &str| {
+        let low = t.to_lowercase();
+        let name = low.char_indices().skip(1).find(|(_, c)| matches!(c, '@' | '=' | '<' | '>' | '~' | '!' | '[' | ';' | ' ')).map_or(low.as_str(), |(i, _)| &low[..i]);
+        !name.starts_with("@types/") && plain(name.rsplit('/').next().unwrap_or(name)) == want
+    };
+    let words: Vec<&str> = r.args.iter().map(|a| a.text.as_str()).collect();
+    let program = crate::coding::launchers::program(&r.head.text);
+    let program = program.trim_end_matches('3');
+    // `wsl --install`, and a system in it: `wsl --install -d Ubuntu`
+    if program == "wsl" && words.iter().any(|w| w.eq_ignore_ascii_case("--install")) {
+        return want == "wsl" || words.iter().any(|w| named(w));
+    }
+    let verb = words.iter().take(3).position(|w| VERBS.contains(&w.to_lowercase().as_str()));
+    // (`--id=Docker.DockerDesktop`)
+    let value = |w: &str| if w.starts_with('-') { w.split_once('=').map(|(_, v)| v.to_string()) } else { Some(w.to_string()) };
+    let given = |from: usize, is: &dyn Fn(&str) -> bool| words[from..].iter().filter_map(|w| value(*w)).any(|w| is(&w));
+    let by_manager = match verb {
+        _ if CMDLETS.contains(&program) => given(0, &named),
+        // `uv python install 3.12`, `pyenv install 3.12`
+        Some(k) if want == "python" && (program == "pyenv" || matches!(program, "uv" | "py") && (k == 0 || words[0] == "python")) && words[k] == "install" => true,
+        Some(k) if OF_THE_PC.contains(&program) => given(k + 1, &named),
+        Some(k) if OF_A_PROJECT.contains(&program) => given(k + 1, &library),
+        _ => false,
+    };
+    let last = |t: &str| t.trim_matches(['"', '\'']).rsplit(['/', '\\']).next().unwrap_or("").to_string();
+    by_manager || super::beyond::sets_up(r) && std::iter::once(r.head.text.as_str()).chain(words.iter().copied()).any(|t| named(&last(t)))
 }
 
 /// The names of libraries a manifest lists; `None` for other files.

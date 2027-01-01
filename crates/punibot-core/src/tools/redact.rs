@@ -217,12 +217,23 @@ fn known_name(v: &str) -> bool {
     KNOWN.is_match(v)
 }
 
+/// What a cell of a table says of the ones below or beside it: 0 for passwords, 1 for
+/// keys.
+fn named(cell: &str) -> Option<usize> {
+    static NAME: LazyLock<[Regex; 2]> = LazyLock::new(|| [PASS_NAMES, KEY_NAMES].map(|n| Regex::new(&format!(r"(?i)^(?:{n})(?:\s+[\w/-]+){{0,2}}$")).unwrap()));
+    let bare = cell.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`' | '"'));
+    NAME.iter().position(|n| n.is_match(bare))
+}
+
+/// Whether a line of a table has a cell that says so: whoever looks at a text line by
+/// line has to remember it as long as the table goes on.
+pub(crate) fn names_column(row: &str) -> bool {
+    row.matches('|').count() > 1 && row.split('|').any(|c| named(c).is_some())
+}
+
 /// Passwords and keys in tables of Markdown: below a column that is called so,
 /// or beside a cell that is.
 fn in_tables(text: &str, out: &mut Vec<(usize, usize, &'static str)>) {
-    static NAME: LazyLock<[Regex; 2]> = LazyLock::new(|| [PASS_NAMES, KEY_NAMES].map(|n| Regex::new(&format!(r"(?i)^(?:{n})(?:\s+[\w/-]+){{0,2}}$")).unwrap()));
-    let bare = |c: &str| c.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`' | '"')).to_string();
-    let named = |c: &str| NAME.iter().position(|n| n.is_match(&bare(c)));
     // The columns of the table we are in that hold one.
     let mut columns: Vec<(usize, usize)> = Vec::new();
     let mut at = 0;
@@ -264,24 +275,187 @@ fn in_tables(text: &str, out: &mut Vec<(usize, usize, &'static str)>) {
     }
 }
 
+static KEY_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----").unwrap());
+
+fn is_base64(l: &str) -> bool {
+    l.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=\\".contains(&b))
+}
+
+/// What a line holds besides what code, a diff or a quotation puts around it: marks,
+/// joins, a written line break.
+fn bare(l: &str) -> &str {
+    let l = l.trim_matches(|c: char| c.is_whitespace() || "\"'+-,;()[]{}>".contains(c));
+    l.trim_end_matches('\\').trim_end_matches("\\n").trim_end_matches("\\r")
+}
+
+/// A line of a private key, or one of those above it (`Proc-Type: 4,ENCRYPTED`).
+fn fits_key(l: &str) -> bool {
+    const ABOVE: &[&str] = &["Proc-Type: ", "DEK-Info: ", "Version: ", "Comment: ", "Hash: ", "Charset: ", "MessageID: "];
+    let b = bare(l);
+    b.is_empty() || ABOVE.iter().any(|h| l.contains(h)) || b.len() >= 16 && is_base64(b) || key_text(l)
+}
+
+/// (Code between the two markers that makes the text of a key has long words, too:
+/// `process.env.KEY.match(/.{1,64}/g).join(…)`.)
+fn holds_key(body: &str) -> bool {
+    body.split([' ', '\n', '\r', '\\']).any(|w| w.len() >= 40 && varied(w, 12) && !w.contains('('))
+}
+
+/// `text` without what is called a checksum in it: the fingerprint of a server
+/// (`SHA256:+DiY…`), the `integrity` of a package (`sha512-…`).
+fn without_checksums(text: &str) -> std::borrow::Cow<'_, str> {
+    static SUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bsha-?\d{1,3}[ \t*`"']{0,4}[:/|=-][ \t*`"']{0,4}[a-z0-9+/]{20,}=*"#).unwrap());
+    SUM.replace_all(text, " ")
+}
+
+/// What a private key consists of: a long run of small and capital letters and digits.
+fn is_key_run(r: &str) -> bool {
+    let has = |f: fn(&u8) -> bool| r.as_bytes().iter().any(f);
+    r.len() >= 40 && !r.starts_with("AAAA") && varied(r, 12) && has(u8::is_ascii_digit) && has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase)
+}
+
+/// Whether such a run stands in `text`, whatever is put around it. An address holds one,
+/// too, and so do a checksum and the public half of a key (`ssh-ed25519 AAAA…`).
+pub(crate) fn key_text(text: &str) -> bool {
+    let runs = |w: &str| w.split(|c: char| !c.is_ascii_alphanumeric() && !"+/=".contains(c)).any(is_key_run);
+    without_checksums(text).split_whitespace().any(|w| !w.contains("://") && runs(w))
+}
+
+/// The strings of a line that code can put a key together from, each too short to be known
+/// alone, one behind the other, and how long the words and names among them are (`users`,
+/// `createdAt`, `RS256`, `image/png`): few pieces of a key are one. `inside`: the line begins
+/// in a string. `None`: it is an ordinary line, which a key ends at. That is a sentence, a
+/// field (`"userId": 12`), a list with a name of its own (`const IDS = ["a1", "b2"]`), and
+/// other code than what stood around the pieces above (`frame`: `k +=`, `echo >> k.pem`).
+fn pieces(l: &str, inside: bool, frame: &mut String) -> Option<(String, usize)> {
+    static STRING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/]+={0,2}$").unwrap());
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[a-z]+|[A-Z]+)?(?:[A-Z][a-z]+)*[0-9]*$").unwrap());
+    if speaks(l) {
+        return None;
+    }
+    let l = without_checksums(l);
+    let quoted = l.contains(['"', '\'']);
+    let (mut found, mut names, mut strings, mut around) = (String::new(), 0, 0, String::new());
+    for (i, part) in l.split(['"', '\'']).enumerate() {
+        if quoted && (i % 2 == 1) == inside {
+            around.push_str(part);
+            continue;
+        }
+        let before = found.len() + names;
+        for (k, p) in part.split('\\').enumerate() {
+            // (Behind a backslash stands the letter of a written line break.)
+            let p = if k > 0 { p.strip_prefix(['n', 'r']).unwrap_or(p) } else { p };
+            let string = p.trim_matches(|c: char| c.is_whitespace() || "+-,;()[]{}>#".contains(c));
+            if !STRING.is_match(string) {
+                around.push_str(p);
+            } else if !quoted && string.len() < 4 || string.len() > 2 && string.split(['/', '+']).all(|w| NAME.is_match(w)) {
+                names += string.len();
+            } else {
+                found.push_str(string);
+            }
+        }
+        strings += usize::from(found.len() + names > before);
+    }
+    if strings == 0 || around.contains(':') {
+        return None;
+    }
+    let code: String = around.chars().filter(|c| c.is_alphanumeric()).collect();
+    if !code.is_empty() {
+        if strings > 1 && !around.contains('+') || !frame.is_empty() && *frame != code {
+            return None;
+        }
+        *frame = code;
+    }
+    Some((found, names))
+}
+
+/// Two words of a sentence side by side: the code around the lines of a key has them apart
+/// (`key = key + "abcd12"`). What is in quotes, or an option (`-Value "abcdef"`), is none.
+fn speaks(l: &str) -> bool {
+    let word = |w: &str| {
+        let mut c = w.trim_matches(|c: char| !c.is_alphanumeric()).chars();
+        !w.starts_with(['-', '"', '\'']) && c.next().is_some_and(char::is_alphabetic) && c.next().is_some_and(char::is_lowercase) && c.all(char::is_lowercase)
+    };
+    let words: Vec<bool> = l.split_whitespace().map(word).collect();
+    words.windows(2).any(|w| w[0] && w[1])
+}
+
+/// A comment of code. (Two signs are a heading.)
+fn is_comment(l: &str) -> bool {
+    let l = l.trim_start();
+    l.starts_with("# ") || l.starts_with("//")
+}
+
+/// A sentence of an answer: with it ends what may be a key.
+fn is_sentence(l: &str) -> bool {
+    speaks(l) && !is_comment(l) && !without_checksums(l).split(|c: char| !c.is_ascii_alphanumeric() && !"+/=".contains(c)).any(|r| r.len() >= 8 && letter_and_digit(r))
+}
+
+/// Whether what the marker of a private key has begun ends here: its own end has come, or
+/// something else begins (the public half, a certificate).
+pub(crate) fn ends_key(line: &str) -> bool {
+    line.contains("-----END") || line.contains("-----BEGIN")
+}
+
+/// What stands behind the marker of a private key whose end has not come.
+pub(crate) fn open_key(text: &str) -> Option<&str> {
+    let m = KEY_HEAD.find_iter(text).last()?;
+    Some(&text[m.end()..]).filter(|b| !ends_key(b))
+}
+
+/// Whether the last lines of `text`, which comes line by line, may be the beginning of
+/// a private key whose end is still to come: until a sentence stands behind the marker, or
+/// any ordinary line when no line of a key has come. Whether what came before that is one,
+/// [`private_keys`] can tell then.
+pub(crate) fn may_be_key(text: &str) -> bool {
+    open_key(text).is_some_and(|body| !body.split('\n').any(is_sentence) && (key_text(body) || reach(body).2))
+}
+
+/// How far a key goes whose end is missing: over the lines that look like one, and over
+/// the strings that code puts it together from. With it whether these make a key, and
+/// whether it can still go on. A string that could be a word (`"MIIE" +`) or a comment may
+/// stand between them; behind words that only name the marker, strings are no part of it.
+fn reach(body: &str) -> (usize, bool, bool) {
+    // `" > k.pem`, `" | Out-File k.pem`, `" -Encoding ascii`: what writes the marker to a file.
+    static WRITES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^["'][\s;)]*[|>-]"#).unwrap());
+    let (mut at, mut end, mut begun, mut goes_on) = (0, 0, true, true);
+    let (mut found, mut names, mut frame) = (String::new(), 0, String::new());
+    for (i, l) in body.split_inclusive('\n').enumerate() {
+        let (from, blank, had) = (at, bare(l).is_empty(), found.len());
+        at += l.len();
+        let more = if begun { pieces(l, i == 0, &mut frame) } else { None };
+        if i == 0 {
+            begun = blank || more.is_some() || WRITES.is_match(l);
+            frame.clear();
+        }
+        let ordinary = more.is_none();
+        if let Some((p, n)) = more {
+            found.push_str(&p);
+            names += n;
+        }
+        if i == 0 && !speaks(l) || fits_key(l) && (!blank || end == from) || found.len() > had {
+            end = at;
+        } else if ordinary && !(begun && is_comment(l)) {
+            goes_on = false;
+            break;
+        }
+    }
+    (end, is_key_run(&found) && found.len() * 2 >= names, goes_on)
+}
+
 /// PEM blocks with a private key; a block without its end counts as far as its
 /// lines look like one.
 fn private_keys(text: &str, out: &mut Vec<(usize, usize, &'static str)>) {
-    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----").unwrap());
-    for m in HEAD.find_iter(text) {
+    for m in KEY_HEAD.find_iter(text) {
         let body = &text[m.end()..];
-        let end = match body.find("-----END ") {
-            Some(e) => e + 9 + body[e + 9..].find("-----").map_or(0, |c| c + 5),
-            None => {
-                let line_fits = |l: &str| {
-                    let l = l.trim();
-                    l.is_empty() || l.contains(": ") && l.len() < 80 || l.len() >= 16 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=\\".contains(&b))
-                };
-                body.split_inclusive('\n').take_while(|l| line_fits(l)).map(str::len).sum()
-            }
-        };
+        // (What else begins there is not its own: the public half, a certificate.)
+        let body = &body[..body.find("-----BEGIN").unwrap_or(body.len())];
+        let whole = body.find("-----END ");
+        let (upto, made, _) = reach(&body[..whole.unwrap_or(body.len())]);
+        let end = whole.map_or(upto, |e| e + 9 + body[e + 9..].find("-----").map_or(0, |c| c + 5));
+        let key = &body[..end];
         // A sentence that only names the two markers has no such line.
-        if body[..end].split([' ', '\n', '\r', '\\']).any(|w| w.len() >= 40 && varied(w, 12)) {
+        if whole.is_some() && holds_key(key) || key_text(key) || made {
             out.push((m.start(), m.end() + end, "private key"));
         }
     }
@@ -424,7 +598,37 @@ mod tests {
         // Cut off in the middle, and with escaped line breaks as in a JSON key file.
         let cut = format!("-----BEGIN PRIVATE KEY-----\n{}\n{}", fake("MIIE", 64), fake("", 64));
         assert_eq!(redact(&format!("{cut}\n\nThanks for looking, it works.")), "[removed: private key]Thanks for looking, it works.");
+        // An apostrophe and a word in quotes are no strings of code: the sentence stays.
+        for s in ["It's cut off here, please send me the rest.", "I'm missing the last lines, so I can't use it.", "Khoá bị thiếu đoạn cuối, trường \"id\" cũng trống.", "Mình chưa thấy mã \"a8K2\" đâu cả."] {
+            for gap in ["\n", "\n\n"] {
+                assert_eq!(redact(&format!("{cut}{gap}{s}\nThen run the script again.")), format!("[removed: private key]{s}\nThen run the script again."));
+            }
+            assert!(may_be_key(&cut) && !may_be_key(&format!("{cut}\n{s}")), "{s}");
+        }
         assert!(redact(&pem.replace('\n', "\\n")).starts_with("[removed: private key]"));
+        // Written by code, and not to its end.
+        let js = format!("const key = \"-----BEGIN PRIVATE KEY-----\\n\" +\n  \"{}\\n\" +\n  \"{}", fake("MIIE", 64), fake("", 20));
+        assert_eq!(redact(&js), "const key = \"[removed: private key]");
+        let sh = format!("echo \"-----BEGIN PRIVATE KEY-----\" > k.pem\necho \"{}\" >> k.pem\nls", fake("MIIE", 64));
+        assert_eq!(redact(&sh), "echo \"[removed: private key]ls");
+        // The public half and an address below a sentence that names the marker.
+        for below in [format!("ssh-ed25519 {} may@nha", fake("AAAAC3NzaC1lZDI1", 52)), format!("https://docs.google.com/spreadsheets/d/{}/edit", fake("1B", 42))] {
+            let t = format!("It starts with `-----BEGIN OPENSSH PRIVATE KEY-----`.\n{below}");
+            assert_eq!(redact(&t), t);
+        }
+        // Checksums are none either, and without its end a key begins at a line that is one.
+        let sum = fake("", 43);
+        for t in [format!("SHA256:{sum}"), format!("**SHA-256:** `{sum}`"), format!("| SHA256 | {sum} |"), format!("\"integrity\": \"sha512-{}==\"", fake("", 86)), format!("'sha384-{}'", fake("", 64))] {
+            assert!(!key_text(&t), "{t}");
+        }
+        assert!(key_text(&fake("MIIE", 64)) && key_text(&format!("ssl_key: \"{}\"", fake("", 44))));
+        let list = format!("- Key: `-----BEGIN PRIVATE KEY-----`\n- Host: github.com\n- Its print: SHA256:{sum}\n\nI look at it now.");
+        assert_eq!(redact(&list), list);
+        let head = format!("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,8A2F\n\n{}\nHost: a.vn", fake("MIIE", 64));
+        assert_eq!(redact(&head), "[removed: private key]Host: a.vn");
+        // Another block is not what the marker has begun.
+        let public = format!("`-----BEGIN PRIVATE KEY-----` is secret.\n-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----", fake("MIIB", 64));
+        assert_eq!(redact(&public), public);
 
         assert_eq!(redact("postgres://app:Tr0ub4dor@db.local:5432/x"), "postgres://app:[removed: password]@db.local:5432/x");
         assert_eq!(redact("mongodb+srv://u:m%40tKhau9@c0.mongodb.net"), "mongodb+srv://u:[removed: password]@c0.mongodb.net");
@@ -433,6 +637,67 @@ mod tests {
         assert_eq!(redact(&format!("curl -H 'Authorization: Bearer {t}' https://x")), "curl -H 'Authorization: Bearer [removed: sign-in header]' https://x");
         assert!(redact(&format!("https://hooks.slack.com/services/T0{}/B0{}/{t}", &t[..8], &t[..8])).ends_with("/services/[removed: webhook address]"));
         assert!(redact(&format!("Cookie: __Secure-1PSID=g.a000{t}; OTHER=1")).contains("__Secure-1PSID=[removed: cookie]; OTHER=1"));
+    }
+
+    /// Code that puts a key together from strings, each too short to be known alone.
+    #[test]
+    fn a_private_key_in_short_pieces() {
+        let (begin, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+        let key = fake("MIIE", 124);
+        for n in [6, 8, 13, 30] {
+            let all: Vec<&str> = key.as_bytes().chunks(n).map(|c| std::str::from_utf8(c).unwrap()).collect();
+            let each = |before: &str, behind: &str| all.iter().map(|p| format!("{before}{p}{behind}")).collect::<String>();
+            for (t, want) in [
+                (format!("const key = \"{begin}\\n\" +\n{}  \"{end}\";\nrun(key);", each("  \"", "\" +\n")), "const key = \"[removed: private key]\";\nrun(key);"),
+                (format!("k = [\"{begin}\", {}\"{end}\"]\nprint(k)", each("\"", "\", ")), "k = [\"[removed: private key]\"]\nprint(k)"),
+                (format!("k = ('{begin}\\n'\n{} '{end}')\nx = 1", each(" '", "\\n'\n")), "k = ('[removed: private key]')\nx = 1"),
+                (format!("k += \"{begin}\";\n{}k += \"{end}\";\nrun(k);", each("k += \"", "\";\n")), "k += \"[removed: private key]\";\nrun(k);"),
+                (format!("{{\"key\": \"{begin}\\n{}{end}\\n\", \"id\": 7}}", each("", "\\n")), "{\"key\": \"[removed: private key]\\n\", \"id\": 7}"),
+                (format!("{begin}\n{}{end}\nXong.", each("", "\n")), "[removed: private key]\nXong."),
+                // Its end is missing.
+                (format!("const key = \"{begin}\\n\"\n{}const app = express();\n\napp.listen(3000);", each("  + \"", "\"\n")), "const key = \"[removed: private key]const app = express();\n\napp.listen(3000);"),
+            ] {
+                assert_eq!(redact(&t), want, "{n}: {t}");
+            }
+            // While it comes, all of it waits for the end, also below a comment.
+            for (head, before, behind) in [("k += \"", "Add-Content -Path k.pem -Value \"", "\"\n"), ("k = [\n  \"", "  \"", "\",\n"), ("echo \"", "echo \"", "\" >> k.pem\n"), ("key = \"", "key = key + \"", "\"\n")] {
+                for between in ["", "# phần thân của khoá\n"] {
+                    let t = format!("{head}{begin}\"\n{between}{}", each(before, behind));
+                    assert!(may_be_key(&t) && !redact(&t).contains(all[1]), "{t}");
+                }
+            }
+        }
+        // Code and words between the two markers, or below one, are no pieces of it.
+        for t in [
+            format!("const pem = \"{begin}\\n\" + process.env.PRIVATE_KEY_BASE64.match(/.{{1,64}}/g).join(\"\\n\") + \"\\n{end}\";"),
+            format!("const pem = `{begin}\n${{arrayBufferToBase64(exportedPrivateKey)}}\n{end}`;"),
+            format!("pem = \"{begin}\\n\" + textwrap.fill(base64.b64encode(der).decode(), 64) + \"\\n{end}\\n\""),
+            format!("PRIVATE_KEY=\"{begin}\"\nPORT=3000\nHOST=localhost\nDEBUG=true\nREGION=apSoutheast1\nAPP=ShopHoaMai2026"),
+            format!("Khoá nằm giữa \"{begin}\" và \"{end}\"; thuật toán \"RS256\", \"ES384\", kiểu \"pkcs8\", hàm \"createPrivateKey\", biến \"privateKeyBase64\"."),
+            format!("const HEADER = \"{begin}\";\nconst names = [\"users\", \"orders2026\", \"ShopHoaMai\", \"sha256\", \"base64\", \"RS256\", \"image/png\", \"api/v1/users\"];"),
+            format!("fn head() -> &str {{ \"{begin}\" }}\nconst ID: &str = \"a8Kd93Lm\";\nlet salt = \"Zx81Qw92Er73\";\nfn foot() -> &str {{ \"{end}\" }}"),
+            format!("{begin}\nMIIEvQIBADANBgkq...\n(các dòng base64, mỗi dòng 64 ký tự)\n{end}"),
+        ] {
+            assert_eq!(redact(&t), t);
+        }
+        // Nor is what stands below a line that names the marker, in words or in code.
+        let codes = "\"SP01A\", \"SP02B\", \"ao3XL\", \"Quan7M\", \"Giay9T\", \"SP10Cx\", \"Mu2Den\", \"Vay4Hong\"";
+        let fields = "\"id\",\n  \"userId\",\n  \"orderId\",\n  \"createdAt\",\n  \"updatedAt\",\n  \"paidAt\",\n  \"address1Id\",\n  \"vatId\",\n  \"expiresIn\",\n  \"s3Bucket\"";
+        for head in [format!("Dòng đầu phải là `{begin}`.\n"), format!("Dòng đầu là:\n{begin}\n\n"), format!("The file begins with {begin}.\n"), format!("const HEADER = \"{begin}\";\n"), format!("MARKS = [\"{begin}\"]\n"), format!("expect(pem).toContain(\"{begin}\");\n")] {
+            for below in [
+                "{\n  \"userId\": 12,\n  \"orderId\": \"DH26X0412\",\n  \"createdAt\": \"2026-12-31\",\n  \"paidAt\": null,\n  \"ref\": \"Zx81Qw92Er73\",\n  \"sessionId\": \"s8Kd93LmQ1\",\n  \"keyId\": \"K1dAb23C\"\n}".to_string(),
+                format!("[\n  {fields}\n]"),
+                format!("const CODES = [{codes}];"),
+                format!("INSERT INTO sp VALUES ({codes});"),
+                "expect(id).toBe(\"a8Kd93Lm\");\nexpect(orderId).toBe(\"DH26X0412x\");\nexpect(salt).toBe(\"Zx81Qw92Er73\");\nexpect(ref).toBe(\"KH2026A15bC\");".to_string(),
+                "Mã hàng:\n- SP01A\n- SP02B\n- ao3XL\n- Quan7M\n- Giay9T\n- SP10Cx\n- Mu2Den\n- Vay4Hong".to_string(),
+                "\"550e8400-e29b-41d4-a716-446655440000\",\n\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\"".to_string(),
+            ] {
+                for t in [format!("{head}{below}"), format!("{head}{below}\nDòng cuối là `{end}`.")] {
+                    assert_eq!(redact(&t), t);
+                }
+            }
+        }
     }
 
     #[test]

@@ -730,7 +730,14 @@ impl App {
     pub(crate) fn add_weather_city(&mut self) -> bool {
         if !self.module_on(WEATHER_PAGE) {return false;}
         let Some(position)=self.weather.picked_city().cloned() else {return false;};
-        if self.settings.weather_saved.contains(&position) || !self.remember_weather_city(position) {return false;}
+        if self.settings.weather_saved.contains(&position) {return false;}
+        // The same place is in the list under another name (earlier versions knew only the Chinese
+        // ones): it takes this one, instead of standing there twice.
+        if let Some(at)=self.settings.weather_saved.iter().position(|p|p.same_place(&position)) {
+            let old=std::mem::replace(&mut self.settings.weather_saved[at],position.clone());
+            self.weather.rename_city(&old,&position);
+            if self.settings.weather_position.as_ref()==Some(&old) {self.switch_weather_city(Some(position));}
+        } else if !self.remember_weather_city(position) {return false;}
         // 只加入列表，不切换当前城市；想看它的天气时在列表或岛上下拉框里点它。
         self.settings.save();
         self.weather.city_input.clear();self.weather.selected_city=None;
@@ -791,7 +798,7 @@ impl App {
             ui.memory_mut(|m|m.close_popup());
         }
         if let Some(position)=self.weather.picked_city(){settings_hint(ui,&crate::tr!("已选择：{} · {}", "Selected: {} · {}", "Đã chọn: {} · {}";position.label,position.region));}
-        else {settings_hint(ui,crate::tr!("输入中英文城市名，从下拉列表选择具体地区，再点「添加」。", "Enter a city name in Chinese or English, choose an area, then click Add.", "Nhập tên thành phố bằng tiếng Trung hoặc tiếng Anh, chọn khu vực, rồi nhấp Thêm."));}
+        else {settings_hint(ui,crate::tr!("输入中英文城市名，从下拉列表选择具体地区，再点「添加」。", "Enter a city name, choose an area, then click Add.", "Nhập tên thành phố bằng tiếng Việt hoặc tiếng Anh, chọn khu vực, rồi nhấp Thêm."));}
         enter && self.weather.picked_city().is_some()
     }
 
@@ -1344,4 +1351,75 @@ pub(crate) fn city_option(ui: &mut egui::Ui, position: &weather::Position, chose
     text_painter.text(rect.min + egui::vec2(32.0, 15.0), egui::Align2::LEFT_CENTER, &position.label, egui::FontId::proportional(13.5), if chosen { accent } else { text });
     text_painter.text(rect.min + egui::vec2(32.0, 31.0), egui::Align2::LEFT_CENTER, &position.region, egui::FontId::proportional(11.0), weak);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locale::{set, Language};
+
+    fn island(name: &str) -> (egui::Context, App) {
+        let dir = std::env::temp_dir().join(format!("daozai-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("DAOZAI_DATA_DIR", &dir);
+        let ctx = egui::Context::default();
+        let app = App::new(&ctx, Default::default());
+        (ctx, app)
+    }
+
+    fn city(label: &str, lat: f64, lon: f64) -> weather::Position {
+        weather::Position { lat, lon, label: label.into(), region: String::new() }
+    }
+
+    fn add(app: &mut App, city: &weather::Position) -> bool {
+        app.weather.city_input = city.label.clone();
+        app.weather.selected_city = Some(city.clone());
+        app.add_weather_city()
+    }
+
+    #[test]
+    fn the_hint_says_how_a_city_is_found() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let (ctx, mut app) = island("city-hint");
+        for (language, says) in [(Language::Vietnamese, "bằng tiếng Việt hoặc tiếng Anh"), (Language::English, "Enter a city name, choose"), (Language::Chinese, "输入中英文城市名")] {
+            set(language);
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.weather_city_picker(ui);
+                });
+            });
+            let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            }).collect();
+            assert!(texts.iter().any(|text| text.contains(says)), "{texts:?}");
+        }
+    }
+
+    /// Cities picked in an earlier version have Chinese names, also in Vietnamese.
+    #[test]
+    fn a_city_added_again_takes_its_new_name() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let (_ctx, mut app) = island("city-names");
+        let (hanoi, hue) = (city("河內市", 21.0245, 105.84117), city("順化", 16.4619, 107.59546));
+        app.settings.weather_saved = vec![hanoi.clone(), hue.clone()];
+        app.switch_weather_city(Some(hanoi.clone()));
+
+        // The one that is shown, and one that is only in the list.
+        let (new_hanoi, new_hue) = (city("Hà Nội", 21.0245, 105.84117), city("Huế", 16.4619, 107.59546));
+        assert!(add(&mut app, &new_hanoi) && add(&mut app, &new_hue));
+        for settings in [app.settings.clone(), crate::model::Settings::load()] {
+            assert_eq!(settings.weather_saved, [new_hanoi.clone(), new_hue.clone()]);
+            assert_eq!((settings.weather_city.as_str(), settings.weather_position), ("Hà Nội", Some(new_hanoi.clone())));
+        }
+        assert_eq!(app.weather.active_position, Some(new_hanoi.clone()));
+        assert!(app.weather.city_input.is_empty());
+
+        // The same once more changes nothing; another place of that name is another city.
+        assert!(!add(&mut app, &new_hanoi));
+        let village = city("Hà Nội", 20.3, 105.9);
+        assert!(add(&mut app, &village));
+        assert_eq!(app.settings.weather_saved, [new_hanoi, new_hue, village]);
+        assert_eq!(app.settings.weather_city, "Hà Nội");
+    }
 }

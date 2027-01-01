@@ -41,6 +41,10 @@ pub struct ProviderSpec {
     /// | "xai_grok" | "github_copilot"
     pub backend: &'static str,
     pub default_api_base: &'static str,
+    /// The variable of the environment that holds the provider's key. Only ever
+    /// its own: what stands in it is sent to this provider. (nanobot names
+    /// OPENAI_API_KEY for six gateways, which is no more than where it hands
+    /// their key to a library.)
     pub env_key: &'static str,
     /// Extra env vars some tools expect, set to the provider's key.
     pub env_extras: &'static [&'static str],
@@ -255,8 +259,9 @@ pub const PROVIDER_SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "skywork",
         label: "Skywork",
-        env_key: "SKYWORK_API_KEY",
-        env_extras: &["APIFREE_API_KEY"],
+        // A key of apifree.ai, which serves the models. SKYWORK_API_KEY is what
+        // Skywork's own skills use for skywork.ai: nothing for this address.
+        env_key: "APIFREE_API_KEY",
         keywords: &["skywork", "skyclaw", "apifree"],
         is_gateway: true,
         base_keyword: "apifree.ai",
@@ -266,7 +271,7 @@ pub const PROVIDER_SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "aihubmix",
         label: "AiHubMix",
-        env_key: "OPENAI_API_KEY",
+        env_key: "AIHUBMIX_API_KEY",
         keywords: &["aihubmix"],
         is_gateway: true,
         base_keyword: "aihubmix",
@@ -277,7 +282,7 @@ pub const PROVIDER_SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "siliconflow",
         label: "SiliconFlow",
-        env_key: "OPENAI_API_KEY",
+        env_key: "SILICONFLOW_API_KEY",
         keywords: &["siliconflow"],
         is_gateway: true,
         base_keyword: "siliconflow",
@@ -297,7 +302,9 @@ pub const PROVIDER_SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "volcengine",
         label: "VolcEngine",
-        env_key: "OPENAI_API_KEY",
+        // Not ARK_API_KEY: the guides of BytePlus call their key that, too, and
+        // a key of the one is nothing for the other.
+        env_key: "VOLCENGINE_API_KEY",
         keywords: &["volcengine", "volces", "ark"],
         is_gateway: true,
         base_keyword: "volces",
@@ -309,7 +316,7 @@ pub const PROVIDER_SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "volcengine_coding_plan",
         label: "VolcEngine Coding Plan",
-        env_key: "OPENAI_API_KEY",
+        env_key: "VOLCENGINE_API_KEY",
         keywords: &["volcengine-plan"],
         is_gateway: true,
         default_api_base: "https://ark.cn-beijing.volces.com/api/coding/v3",
@@ -321,7 +328,7 @@ pub const PROVIDER_SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "byteplus",
         label: "BytePlus",
-        env_key: "OPENAI_API_KEY",
+        env_key: "BYTEPLUS_API_KEY",
         keywords: &["byteplus"],
         is_gateway: true,
         base_keyword: "bytepluses",
@@ -333,7 +340,7 @@ pub const PROVIDER_SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "byteplus_coding_plan",
         label: "BytePlus Coding Plan",
-        env_key: "OPENAI_API_KEY",
+        env_key: "BYTEPLUS_API_KEY",
         keywords: &["byteplus-plan"],
         is_gateway: true,
         default_api_base: "https://ark.ap-southeast.bytepluses.com/api/coding/v3",
@@ -749,6 +756,31 @@ mod tests {
         let names: std::collections::HashSet<_> = PROVIDER_SPECS.iter().map(|s| s.name).collect();
         assert_eq!(names.len(), PROVIDER_SPECS.len());
         assert_eq!(find_provider_spec("GitHub-Copilot").unwrap().label, "GitHub Copilot");
+    }
+
+    #[test]
+    fn a_key_variable_belongs_to_one_company() {
+        // What it holds is sent to the provider's address, so two providers share
+        // one only at the same host (OpenCode, MiniMax, the coding plans). Two
+        // hosts of one company would be let through here by name, with the reason.
+        let mut seen = std::collections::HashMap::new();
+        for s in PROVIDER_SPECS.iter().filter(|s| !s.env_key.is_empty()) {
+            let host = s.default_api_base.split("//").nth(1).and_then(|r| r.split('/').next()).unwrap_or("");
+            let (first, its_host) = *seen.entry(s.env_key).or_insert((s.name, host));
+            assert_eq!(its_host, host, "{} is sent to {first} and to {}", s.env_key, s.name);
+        }
+        for (name, key) in [
+            ("openai", "OPENAI_API_KEY"),
+            ("aihubmix", "AIHUBMIX_API_KEY"),
+            ("siliconflow", "SILICONFLOW_API_KEY"),
+            ("volcengine", "VOLCENGINE_API_KEY"),
+            ("volcengine_coding_plan", "VOLCENGINE_API_KEY"),
+            ("byteplus", "BYTEPLUS_API_KEY"),
+            ("byteplus_coding_plan", "BYTEPLUS_API_KEY"),
+            ("skywork", "APIFREE_API_KEY"),
+        ] {
+            assert_eq!(find_provider_spec(name).unwrap().env_key, key, "{name}");
+        }
     }
 
     #[test]

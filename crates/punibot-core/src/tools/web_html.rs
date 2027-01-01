@@ -12,6 +12,7 @@ use reqwest::Url;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use super::words::words;
@@ -220,28 +221,29 @@ fn is_block(name: &str) -> bool {
         )
 }
 
-/// Where the inside of a raw element ends and what follows its end tag begins.
-fn raw_end(rest: &str, name: &str) -> Option<(usize, usize)> {
-    let mut from = 0;
-    let mut depth = 0;
-    while let Some(i) = rest[from..].find('<').map(|i| from + i) {
-        let b = &rest.as_bytes()[i + 1..];
+/// Where the end tag of a raw element stands whose inside begins at `from`. When it
+/// has none: which tags of its kind further on have one (an `<svg>` may hold others),
+/// by where they begin, and where that stands.
+fn raw_end(html: &str, mut from: usize, name: &str) -> Result<usize, HashMap<usize, usize>> {
+    let (mut open, mut ended) = (Vec::new(), HashMap::new());
+    while let Some(i) = html[from..].find('<').map(|i| from + i) {
+        let b = &html.as_bytes()[i + 1..];
         let (close, word) = match b.strip_prefix(b"/") {
             Some(w) => (true, w),
             None => (false, b),
         };
         let hit = word.len() >= name.len() && word[..name.len()].eq_ignore_ascii_case(name.as_bytes()) && word.get(name.len()).is_none_or(|c| matches!(c, b'>' | b'/') || c.is_ascii_whitespace());
         if hit && close {
-            if depth == 0 {
-                return Some((i, i + tag_len(&rest[i..])));
-            }
-            depth -= 1;
+            match open.pop() {
+                Some(at) => ended.insert(at, i),
+                None => return Ok(i),
+            };
         } else if hit && matches!(name, "svg" | "math") {
-            depth += 1;
+            open.push(i);
         }
         from = i + 1;
     }
-    None
+    Err(ended)
 }
 
 impl<'a> Tree<'a> {
@@ -299,6 +301,9 @@ impl<'a> Tree<'a> {
         let mut open = vec![0usize];
         // Elements that are not opened because they stand too deep.
         let mut over = 0usize;
+        // What `raw_end` has found for a name once one had no end. The page is not
+        // searched for that name again: a million of them would take hours.
+        let mut searched: HashMap<String, HashMap<usize, usize>> = HashMap::new();
         let mut at = 0;
         while at < html.len() {
             let rest = &html[at..];
@@ -359,8 +364,13 @@ impl<'a> Tree<'a> {
                     let node = t.add(top, What::Tag { name: name.clone(), attrs });
                     if raw {
                         let inside = &html[at..];
-                        let (end, next) = match raw_end(inside, &name) {
-                            Some(e) => e,
+                        let end = match searched.get(&*name) {
+                            Some(ends) => ends.get(&(at - len)).copied(),
+                            None => raw_end(html, at, &name).map_err(|ends| searched.insert(name.to_string(), ends)).ok(),
+                        };
+                        // (In front of `at`: it stands in a value of the tag itself.)
+                        let (end, next) = match end.and_then(|e| e.checked_sub(at)) {
+                            Some(e) => (e, e + tag_len(&inside[e..])),
                             // A script that never ends takes the rest with it, as in a browser; nothing else does.
                             None if name == "script" || name == "style" => (inside.len(), inside.len()),
                             None => (0, 0),
@@ -1927,6 +1937,42 @@ mod tests {
                 md(&broken.iter().collect::<String>());
             }
         }
+    }
+
+    /// Tags of raw elements without an end: each kind is searched for once. Twice as
+    /// many took four times as long, a page of the largest size hours.
+    #[test]
+    fn many_tags_without_an_end_cost_little() {
+        const MANY: usize = 12_000;
+        let took = |html: &str| {
+            let from = std::time::Instant::now();
+            assert!(Tree::parse(html).nodes.len() > MANY);
+            from.elapsed()
+        };
+        let plain = took(&"<sup>".repeat(MANY));
+        let tags = |name: &str| format!("<{name}>").repeat(MANY);
+        let mut pages: Vec<String> = ["svg", "math", "title", "textarea", "iframe", "noembed", "noframes", "xmp"].into_iter().map(tags).collect();
+        // Only the last of them has an end.
+        pages.push(format!("{}</svg>", tags("svg")));
+        for html in pages {
+            let raw = took(&html);
+            assert!(raw < plain * 20 + std::time::Duration::from_millis(500), "{}: {raw:?}, <sup>: {plain:?}", &html[..10]);
+        }
+    }
+
+    /// ... and what stands behind one without an end is read as it always was.
+    #[test]
+    fn what_follows_a_tag_without_an_end_is_read() {
+        // The first has no end, the others have: their drawings are not the page's text.
+        check(&md("<p>one</p><svg><p>two</p><svg><text>drawn</text></svg><p>three</p><svg><svg></svg><text>drawn, too</text></svg><p>four</p>"), &["one", "two", "three", "four"], &["drawn"]);
+        check(&md("<p>one</p><math><p>two</p><math alttext=\"x^2\"><mi>x</mi></math><p>three</p>"), &["one", "two", "$x^2$", "three"], &[]);
+        check(&md("<p>one</p><textarea>typed</textarea><p>two</p><textarea><p>three</p><textarea><p>four</p>"), &["one", "two", "three", "four"], &["typed"]);
+        check(&md("<iframe src=a><p>one</p><iframe src=b></iframe><p>two</p>"), &["two"], &[]);
+        assert_eq!(page("<title>Name</title><p>one</p><title><p>two</p>").title, "Name");
+        // An end in a value of the tag itself is none.
+        check(&md("<svg><p>one</p><svg a='</svg>'><p>two</p>"), &["one", "two"], &[]);
+        // Nothing of the page is shown that a script holds.
+        check(&md("<p>one</p><script>two()</script><p>three</p><script>four()"), &["one", "three"], &["two", "four"]);
     }
 
     #[test]

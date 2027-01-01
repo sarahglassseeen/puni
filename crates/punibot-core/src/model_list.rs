@@ -8,7 +8,7 @@
 //! `/openai/v1/models`. Bedrock, Copilot, Codex and Grok sign-ins are not
 //! listed.
 
-use crate::config::{resolve_model_runtime, Config};
+use crate::config::{no_address, resolve_model_runtime, Config};
 use crate::providers::client_for;
 use serde_json::Value;
 use std::time::Duration;
@@ -70,6 +70,9 @@ pub async fn list_models(http: &reqwest::Client, cfg: &Config, provider: &str) -
 
 /// The provider's `/models` answer as it is.
 pub async fn fetch(http: &reqwest::Client, rt: &crate::config::ResolvedModelRuntime) -> Result<Value, String> {
+    if let Some(why) = no_address(rt) {
+        return Err(why);
+    }
     let base = rt.api_base.trim_end_matches('/').to_string();
     let url = match rt.backend.as_str() {
         "anthropic" if base.ends_with("/v1") => format!("{base}/models?limit=1000"),
@@ -181,6 +184,22 @@ mod tests {
         let head = task.await.unwrap().to_lowercase();
         assert!(head.starts_with("get /v1/models "), "{head}");
         assert!(head.contains("authorization: bearer sk-test"), "{head}");
+    }
+
+    /// A key is there and no address yet: nothing goes out, not even to OpenAI.
+    /// (A listener as the proxy stands in for the network.)
+    #[tokio::test]
+    async fn a_key_without_an_address_is_sent_to_nobody() {
+        let net = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        net.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.network.proxy = Some(format!("http://{}", net.local_addr().unwrap()));
+        for name in ["my_gateway", "custom", "azure_openai", "vllm"] {
+            cfg.providers.insert(name.into(), ProviderConfig { api_key: Some("typed".into()), use_proxy: true, ..Default::default() });
+            let why = list_models(&reqwest::Client::new(), &cfg, name).await.unwrap_err();
+            assert!(why.contains("https://api.openai.com/v1"), "{name} is told what to enter: {why}");
+        }
+        assert!(net.accept().is_err(), "somebody was asked");
     }
 
     #[tokio::test]

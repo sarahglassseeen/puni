@@ -1776,3 +1776,79 @@ fn guide_opens_from_the_market_copies_a_prompt_and_stacks_the_template_form() {
     ));
     let _ = fs::remove_dir_all(dir);
 }
+
+/// The guide with all it holds, and the form and the tools it leads to.
+#[test]
+fn the_guide_speaks_the_language_of_the_interface() {
+    use crate::locale::{set, Language};
+    // (High enough for all of it: what is scrolled away is not drawn.)
+    const TALL: egui::Vec2 = egui::vec2(940., 3200.);
+    for (language, banner, title, [abilities, steps, existing, tip, template, back, log]) in [
+        (Language::Vietnamese, "Biến tính năng của bạn thành plugin và chia sẻ", "Làm một plugin",
+            ["Plugin làm được gì ở phiên bản này", "Tự làm, xem từng bước", "Đã có sẵn", "Làm xong thì cài thử", "Tạo từ mẫu", "Quay lại", "Nhật ký script"]),
+        (Language::English, "Turn your feature into a plugin and share it", "Make a plugin",
+            ["What plugins can do in this version", "Do it yourself, step by step", "Existing code", "Then try it", "Create from template", "Back", "Script log"]),
+    ] {
+        set(language);
+        let dir = std::env::temp_dir().join(format!("daozai-guide-{}-{}", language.key(), std::process::id()));
+        let mut host = LocalPlugins::open(dir.join("installed"));
+        let ctx = egui::Context::default();
+        crate::theme::load_fonts(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut draw = |ui: &mut egui::Ui| {
+            host.header_tabs(ui);
+            host.manage(
+                ui,
+                true,
+                true,
+                true,
+                #[cfg(feature = "sdk-material")]
+                None,
+            );
+        };
+        // What the guide and the windows over it say: they are drawn last.
+        let seen = |out: egui::FullOutput| -> Vec<(String, egui::Rect)> {
+            let texts: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .skip_while(|(text, _)| text != title)
+                .collect();
+            assert!(!texts.is_empty(), "the guide is open");
+            for (text, _) in &texts {
+                let chinese = |c: char| ('\u{3000}'..='\u{9fff}').contains(&c) || c > '\u{ff00}';
+                assert!(!text.contains(chinese), "{language:?}: {text}");
+            }
+            texts
+        };
+        click_in(&ctx, TALL, banner, &mut draw);
+        // (It slides in.)
+        for _ in 0..15 {
+            let _ = frame_in(&ctx, TALL, vec![], &mut draw);
+        }
+        click_in(&ctx, TALL, abilities, &mut draw);
+        for already_made in [false, true] {
+            if already_made {
+                click_in(&ctx, TALL, existing, &mut draw);
+            }
+            click_in(&ctx, TALL, steps, &mut draw);
+            let texts = seen(frame_in(&ctx, TALL, vec![], &mut draw));
+            assert!(texts.len() > 60, "all is open: {}", texts.len());
+            let place = |fits: &dyn Fn(&str) -> bool| texts.iter().find(|(text, _)| fits(text)).unwrap().1;
+            let (tip, button) = (place(&|text| text.starts_with(tip)), place(&|text| text == template));
+            assert!(tip.right() + 12. <= button.left(), "{tip:?} {button:?}");
+        }
+        click_in(&ctx, TALL, template, &mut draw);
+        assert!(seen(frame_in(&ctx, TALL, vec![], &mut draw)).iter().any(|(text, _)| text == back));
+        click_in(&ctx, TALL, back, &mut draw);
+        click_in(&ctx, TALL, log, &mut draw);
+        assert!(seen(frame_in(&ctx, TALL, vec![], &mut draw)).iter().any(|(text, _)| text == log));
+        let _ = fs::remove_dir_all(dir);
+    }
+    set(Language::Chinese);
+}

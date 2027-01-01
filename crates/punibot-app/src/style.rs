@@ -156,7 +156,9 @@ fn from_theme_palette(tp: &punibot_core::theme::ThemePalette) -> Palette {
         warn: rgb(tp.warn),
         danger: rgb(tp.danger),
         danger_bg: rgb(tp.danger_bg),
-        shadow: Color32::from_rgba_premultiplied(sr, sg, sb, sa),
+        // (A theme gives plain RGBA. Taken as premultiplied, a light colour would
+        // shine around dialogs and cards instead of darkening what is below.)
+        shadow: Color32::from_rgba_unmultiplied(sr, sg, sb, sa),
     }
 }
 
@@ -864,7 +866,8 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 
 /// A slider: a 4 px rail, the travelled part in orange, a small white knob.
 /// `step` snaps the value; `decimals` formats the figure shown after it
-/// (`None`: no figure). The response is the rail's (`drag_stopped`, `changed`).
+/// (`None`: no figure). The response is the rail's (`changed`, and `released` for
+/// when the value is to be saved).
 pub fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, range: std::ops::RangeInclusive<N>, step: f64, decimals: Option<usize>) -> egui::Response {
     let p = palette(ui);
     let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
@@ -904,6 +907,12 @@ pub fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, range: 
         painter.text(egui::pos2(whole.right(), y), egui::Align2::RIGHT_CENTER, format!("{v:.d$}"), FontId::proportional(13.0), p.muted_fg);
     }
     resp
+}
+
+/// Whether the owner has let go of a [`slider`]: after a drag, or after a click
+/// on the rail, which sets the value just as well.
+pub fn released(slider: &egui::Response) -> bool {
+    slider.drag_stopped() || slider.clicked()
 }
 
 /// A settings row with a switch: the text on the left (it wraps), the
@@ -1056,7 +1065,61 @@ pub fn humanize_key(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::humanize_key;
+    use super::*;
+
+    /// A shadow darkens the page, whatever its colour.
+    #[test]
+    fn the_shadow_of_a_theme_does_not_shine() {
+        let mut theme = punibot_core::theme::resolved_active().light;
+        // The page behind a dialog, and how egui lays a colour over it.
+        let page = [170.0f32, 171.0, 175.0];
+        let lit = |c: Color32| -> f32 {
+            let [r, g, b, a] = c.to_array();
+            [r, g, b].iter().zip(page).map(|(over, under)| (*over as f32 + under * (1.0 - a as f32 / 255.0)).min(255.0)).sum()
+        };
+        // Tokyo Night in light mode, a white one, PUNI's own.
+        for shadow in [[55, 96, 191, 20], [255, 255, 255, 0], [0, 0, 0, 16]] {
+            theme.shadow = shadow;
+            // (`dialog_frame` doubles it.)
+            let drawn = lit(from_theme_palette(&theme).shadow.gamma_multiply(2.0));
+            assert!(drawn <= page.iter().sum::<f32>(), "{shadow:?}: {drawn}");
+        }
+        assert_eq!(from_theme_palette(&theme).shadow, LIGHT.shadow);
+    }
+
+    /// Whether the value is to be saved after each of these frames, and the value.
+    fn slid(frames: Vec<Vec<egui::Event>>) -> (Vec<bool>, f32) {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        install(&ctx);
+        let mut value = 1.0f32;
+        let mut done = Vec::new();
+        for events in frames {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))), events, ..Default::default() };
+            let mut drawn = ctx.run_ui(input, |ui| {
+                let resp = slider(ui, &mut value, 0.8..=1.6, 0.05, None);
+                done.push(released(&resp));
+            });
+            drawn.textures_delta.clear();
+        }
+        (done, value)
+    }
+
+    #[test]
+    fn a_click_on_a_slider_counts_like_a_drag() {
+        let at = |x: f32| egui::pos2(x, 12.0);
+        let button = |x: f32, pressed: bool| egui::Event::PointerButton { pos: at(x), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let to = |x: f32| egui::Event::PointerMoved(at(x));
+        let (done, value) = slid(vec![vec![], vec![to(110.0)], vec![button(110.0, true)], vec![button(110.0, false)], vec![]]);
+        assert_eq!(done, [false, false, false, true, false]);
+        assert!(value > 1.3, "{value}");
+        // While it is dragged nothing is saved yet.
+        let (done, value) = slid(vec![vec![], vec![to(30.0)], vec![button(30.0, true)], vec![to(60.0)], vec![to(120.0)], vec![button(120.0, false)], vec![]]);
+        assert_eq!(done, [false, false, false, false, false, true, false]);
+        assert!(value > 1.3, "{value}");
+        let (done, value) = slid(vec![vec![], vec![to(110.0)], vec![to(300.0)], vec![button(300.0, true)], vec![button(300.0, false)]]);
+        assert!(!done.contains(&true) && value == 1.0, "a click beside it");
+    }
 
     #[test]
     fn keys_read_as_words() {

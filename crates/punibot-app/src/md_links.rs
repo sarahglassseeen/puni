@@ -1,13 +1,146 @@
-//! Addresses written bare (`https://…`) as links. The markdown viewer knows only
-//! `[name](address)` and `<address>`, so a bare one is put into `<…>` before it
-//! is drawn. Code, links and HTML stay as they are.
+//! What the markdown viewer cannot draw as it stands, put right before it is
+//! drawn (what is stored and copied stays as it was written).
+//!
+//! Addresses written bare (`https://…`) as links: the viewer knows only
+//! `[name](address)` and `<address>`, so a bare one is put into `<…>`. Code,
+//! links and HTML stay as they are. And tables out of quotes ([`tables_out`]).
 
 use std::borrow::Cow;
 
-use crate::md_tail::{autolink_end, bare_url_end, closes_fence, dest_end, is_rule_line, lines, list_marker, opens_fence, run_len, Fence};
+use crate::md_tail::{autolink_end, bare_url_end, cells, closes_fence, dest_end, is_delimiter_row, is_rule_line, lines, list_marker, opens_fence, run_len, Fence, Line};
 
+/// An answer or a plan as the viewer can draw it.
 #[must_use]
-pub fn with_links(text: &str) -> Cow<'_, str> {
+pub fn drawable(text: &str) -> Cow<'_, str> {
+    match tables_out(text) {
+        Cow::Borrowed(t) => with_links(t),
+        Cow::Owned(t) => Cow::Owned(with_links(&t).into_owned()),
+    }
+}
+
+/// A line of a quote.
+#[derive(Clone, Copy)]
+struct Quoted<'a> {
+    /// What stands in front of its marks: blanks, or the marks of list items.
+    lead: &'a str,
+    /// How many quotes deep it is.
+    deep: usize,
+    /// What it says.
+    words: &'a str,
+}
+
+/// `column`: where the text of the list item begins that the line may be in.
+/// Four blanks more than that are code.
+fn quoted(line: &str, column: usize) -> Option<Quoted<'_>> {
+    let mut at = line.len() - line.trim_start().len();
+    let wide: usize = line[..at].chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+    if wide > column + 3 {
+        return None;
+    }
+    at += items(&line[at..]);
+    let n = quote_len(&line[at..]);
+    let (lead, rest) = line.split_at(at);
+    (n > 0).then(|| Quoted { lead, deep: rest[..n].matches('>').count(), words: rest[n..].trim() })
+}
+
+/// How much of a line the marks of the list items take that begin with it.
+fn items(line: &str) -> usize {
+    let mut n = 0;
+    while let Some(m) = list_marker(&line[n..]).filter(|_| !is_rule_line(&line[n..])) {
+        n += m;
+    }
+    n
+}
+
+/// Takes tables out of the quotes they stand in; in front of one and behind it
+/// the quote goes on. The viewer (egui_commonmark 0.27) draws the cells of such a
+/// table as running text, and then nothing of all that follows the quote.
+fn tables_out(s: &str) -> Cow<'_, str> {
+    if !s.contains('>') || !s.contains('|') {
+        return Cow::Borrowed(s);
+    }
+    let all: Vec<Line> = lines(s).collect();
+    let empty = |i: usize| all.get(i).is_none_or(|l| l.text.trim().is_empty());
+    let (mut out, mut from) = (String::new(), 0);
+    // The open block of code, and whether it stands in a quote.
+    let mut fence: Option<(Fence, bool)> = None;
+    let mut column = 0;
+    let mut i = 0;
+    while i < all.len() {
+        let line = &all[i];
+        let quote = quoted(line.text, column);
+        if let Some((open, in_quote)) = &fence {
+            // (With the quote its block ends too.)
+            let text = if *in_quote { quote.map(|q| q.words) } else { Some(line.text) };
+            if text.is_none_or(|t| closes_fence(t, open)) {
+                fence = None;
+            }
+            if text.is_some() {
+                i += 1;
+                continue;
+            }
+        }
+        let words = quote.map_or(line.text.trim(), |q| q.words);
+        let words = &words[items(words)..];
+        if let Some((ch, len)) = opens_fence(words) {
+            fence = Some((Fence { ch, len, start: line.start, alone: false }, quote.is_some()));
+            i += 1;
+            continue;
+        }
+        let Some(first) = quote else {
+            let blanks = line.text.len() - line.text.trim_start().len();
+            let marks = items(&line.text[blanks..]);
+            if marks > 0 {
+                column = blanks + marks;
+            } else if blanks == 0 && !words.is_empty() && (i == 0 || empty(i - 1)) {
+                column = 0;
+            }
+            i += 1;
+            continue;
+        };
+        if !first.lead.trim().is_empty() {
+            column = first.lead.len();
+        }
+        // The next lines of the same quote.
+        let next = |k: usize| all.get(k).and_then(|l| quoted(l.text, column)).filter(|q| q.deep == first.deep && q.lead.trim().is_empty());
+        let rule = next(i + 1).filter(|r| r.words.contains('|') && is_delimiter_row(r.words) && cells(r.words) == cells(words));
+        if rule.is_none() || !words.contains('|') || words.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        out.push_str(&s[from..line.start]);
+        if i > 0 && !empty(i - 1) && first.lead.trim().is_empty() {
+            // Else it would go on with the words of the quote.
+            out.push('\n');
+        }
+        for text in [first.lead, words, "\n"] {
+            out.push_str(text);
+        }
+        i += 1;
+        while let Some(row) = next(i).filter(|r| !r.words.is_empty() && !r.words.starts_with('#') && items(r.words) == 0 && !is_rule_line(r.words) && opens_fence(r.words).is_none()) {
+            for text in [row.lead, row.words, "\n"] {
+                out.push_str(text);
+            }
+            i += 1;
+        }
+        // (A quote with nothing in it would be drawn as an empty frame.)
+        while next(i).is_some_and(|r| r.words.is_empty()) {
+            i += 1;
+        }
+        if !empty(i) {
+            out.push('\n');
+        }
+        from = all.get(i).map_or(s.len(), |l| l.start);
+    }
+    if from == 0 {
+        return Cow::Borrowed(s);
+    }
+    out.push_str(&s[from..]);
+    Cow::Owned(out)
+}
+
+/// The text with its bare addresses as links.
+fn with_links(text: &str) -> Cow<'_, str> {
     if !text.contains("://") {
         return Cow::Borrowed(text);
     }
@@ -244,7 +377,89 @@ fn link_end(b: &[u8], p: usize, end: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::with_links;
+    use super::{drawable, with_links};
+    use eframe::egui;
+    use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+
+    /// The words the viewer paints for `md`, drawn as an answer is.
+    fn painted(md: &str) -> String {
+        fn words(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| words(s, out)),
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let mut cache = CommonMarkCache::default();
+        let mut out = String::new();
+        // (A table is laid out unseen in its first frame.)
+        for _ in 0..4 {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 2000.0));
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut drawn = ctx.run_ui(input, |ui| {
+                CommonMarkViewer::new().show(ui, &mut cache, &drawable(md));
+            });
+            drawn.textures_delta.clear();
+            out.clear();
+            drawn.shapes.iter().for_each(|s| words(&s.shape, &mut out));
+        }
+        out
+    }
+
+    #[test]
+    fn what_follows_a_table_in_a_quote_is_drawn() {
+        for md in [
+            "MODAU\n\n> | Hang | Gia |\n> |---|---|\n> | Ao | 150.000 |\n\nPHANSAU1\n\nPHANSAU2\n",
+            "MODAU\n\n> Bao gia:\n>\n> - Loai\n>\n>   | Hang | Gia |\n>   |---|---|\n>   | Ao | 150.000 |\n> - PHANSAU1\n\nPHANSAU2",
+            "MODAU\n\n1. Muc\n\n   > | Hang | Gia |\n   > |---|---|\n   > | Ao | 150.000 |\n\n   PHANSAU1\n2. PHANSAU2",
+        ] {
+            let seen = painted(md);
+            for part in ["MODAU", "Hang", "150.000", "PHANSAU1", "PHANSAU2"] {
+                assert!(seen.contains(part), "{part} of {md:?}: {seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn tables_come_out_of_quotes() {
+        for (text, want) in [
+            ("> | a | b |\n> |---|---|\n> | 1 | 2 |", "| a | b |\n|---|---|\n| 1 | 2 |\n"),
+            // The quote goes on in front of it and behind it.
+            ("> Giá:\n> | a | b |\n> |---|:-:|\n> | 1 | 2 |\n>\n> Hết.\n\nSau", "> Giá:\n\n| a | b |\n|---|:-:|\n| 1 | 2 |\n\n> Hết.\n\nSau"),
+            ("> a | b\n> ---|---\n> 1 | 2\nSau", "a | b\n---|---\n1 | 2\n\nSau"),
+            (">> | a |\n>> |---|\n>> | 1 |\n> x", "| a |\n|---|\n| 1 |\n\n> x"),
+            ("> [!NOTE]\n> | a |\n> |---|\n> | https://a.vn |\n", "> [!NOTE]\n\n| a |\n|---|\n| <https://a.vn> |\n"),
+            // In a list it stays in its item.
+            ("- mục\n  > | a |\n  > |---|\n  > | 1 |\n\n  tiếp", "- mục\n\n  | a |\n  |---|\n  | 1 |\n\n  tiếp"),
+            ("- > | a |\n  > |---|\n  > | 1 |\n- hai", "- | a |\n  |---|\n  | 1 |\n\n- hai"),
+            ("> - m\n>   | a |\n>   |---|\n>   | 1 |\n> - n", "> - m\n\n| a |\n|---|\n| 1 |\n\n> - n"),
+            ("```\n> x\n```\n> | a |\n> |---|\n", "```\n> x\n```\n\n| a |\n|---|\n"),
+        ] {
+            assert_eq!(drawable(text), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn everything_else_stays_as_it_is() {
+        for text in [
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\n> trích dẫn\n\nSau",
+            "> Chọn a | b\n> rồi xong",
+            "> tiêu đề\n> ---\n> a | b",
+            "> | a | b |\n> |---|\n",
+            "```md\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n```",
+            "> ```\n> | a | b |\n> |---|---|\n> ```\n\nSau",
+            "Mã:\n\n    > | a |\n    > |---|",
+            "if a > b || c > d { }",
+            "> đang viết | a",
+        ] {
+            assert_eq!(drawable(text), text);
+        }
+    }
 
     #[test]
     fn bare_addresses_become_links() {

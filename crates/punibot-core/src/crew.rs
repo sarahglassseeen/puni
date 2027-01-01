@@ -1829,13 +1829,12 @@ fn is_git_repo(workdir: &Path) -> bool {
     if workdir.join(".git").exists() {
         return true;
     }
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = crate::coding::git::command(workdir);
     cmd.args(["rev-parse", "--git-dir"])
         .current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    crate::proc::hide_std(&mut cmd);
     cmd.status().is_ok_and(|s| s.success())
 }
 

@@ -86,9 +86,47 @@ impl Settings {
 
     /// The address clients use.
     pub fn base_url(&self) -> String {
-        let host = if self.host == "0.0.0.0" || self.host == "::" { "127.0.0.1" } else { self.host.as_str() };
-        format!("http://{host}:{}", self.port)
+        address(&self.host, self.port)
     }
+
+    /// The address in links for whoever sent `req`. Of a server that is open to
+    /// the network the settings do not know how others reach this PC; the client
+    /// does, and says so.
+    fn address_for(&self, req: &Request) -> String {
+        let host = self.host.trim_matches(['[', ']']);
+        let open = !host.eq_ignore_ascii_case("localhost") && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        match req.header("host").map(str::trim).filter(|h| open && plain_host(h)) {
+            Some(asked) => format!("http://{asked}"),
+            None => self.base_url(),
+        }
+    }
+}
+
+/// `http://host:port` for a client on this PC, also where `host` stands for all
+/// of its addresses.
+pub fn address(host: &str, port: impl std::fmt::Display) -> String {
+    let host = host.trim().trim_matches(['[', ']']);
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) if ip.is_unspecified() => format!("http://127.0.0.1:{port}"),
+        // (Windows takes no IPv4 calls there.)
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => format!("http://[::1]:{port}"),
+        Ok(IpAddr::V6(_)) => format!("http://[{host}]:{port}"),
+        _ => format!("http://{host}:{port}"),
+    }
+}
+
+/// A name or an address, with a port or without, and nothing else: it becomes a
+/// part of links.
+fn plain_host(asked: &str) -> bool {
+    let (good, port) = match asked.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or((false, ""), |(ip, port)| (ip.parse::<std::net::Ipv6Addr>().is_ok(), port)),
+        None => {
+            let (name, port) = asked.split_at(asked.find(':').unwrap_or(asked.len()));
+            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)), port)
+        }
+    };
+    let number = |p: &str| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok();
+    good && (port.is_empty() || port.strip_prefix(':').is_some_and(number))
 }
 
 /// A random key for the API or admin routes.
@@ -321,7 +359,7 @@ impl Api {
                 (Proto::OpenAi, r)
             }
         } else if path == "/" {
-            return self.index();
+            return self.index(&req);
         } else {
             return Reply::json(404, &json!({ "status": 404, "error": "Not Found", "message": format!("Cannot {} {}", req.method, req.path) }));
         };
@@ -340,8 +378,8 @@ impl Api {
         reply.unwrap_or_else(|| error(proto, 404, if proto == Proto::Claude { "not_found_error" } else { "not_found" }, &format!("Cannot {} {}", req.method, req.path)))
     }
 
-    fn index(&self) -> Reply {
-        let base = self.settings.base_url();
+    fn index(&self, req: &Request) -> Reply {
+        let base = self.settings.address_for(req);
         Reply::json(
             200,
             &json!({
@@ -424,6 +462,31 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_can_be_opened() {
+        for (host, url) in [
+            ("127.0.0.1", "http://127.0.0.1:4981"),
+            ("localhost", "http://localhost:4981"),
+            ("192.168.1.7", "http://192.168.1.7:4981"),
+            ("0.0.0.0", "http://127.0.0.1:4981"),
+            ("::1", "http://[::1]:4981"),
+            ("[::1]", "http://[::1]:4981"),
+            ("::", "http://[::1]:4981"),
+            ("fd00::7", "http://[fd00::7]:4981"),
+        ] {
+            let made = Settings { host: host.into(), ..Settings::default() }.base_url();
+            assert_eq!(made, url);
+            assert!(reqwest::Url::parse(&made).is_ok(), "{made}");
+        }
+        assert_eq!(address(" ::1 ", "80"), "http://[::1]:80");
+        for good in ["192.168.1.7:4981", "my-pc", "my_pc.local:80", "[fe80::1]:4981", "[::1]"] {
+            assert!(plain_host(good), "{good}");
+        }
+        for bad in ["", ":80", "a/b", "a@b", "a b", "a:", "a:x", "a:+80", "a:99999", "a:80/x", "[::1", "[x]:80", "[::1]x", "a\"b", "::1"] {
+            assert!(!plain_host(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn only_pages_of_the_web_are_foreign() {

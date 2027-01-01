@@ -22,7 +22,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use super::{clip, count_turns, first_subject, modified_ms, read_json, read_lines, strip_envelopes, subject, ForeignSession, Msg};
+use super::{clip, count_turns, first_subject, modified_ms, opens, read_json, read_lines, strip_envelopes, subject, without_blocks, ForeignSession, Msg};
 
 /// A rollout up to this size is read whole to list it.
 const WHOLE_BYTES: u64 = 8 * 1024 * 1024;
@@ -48,7 +48,8 @@ const ITEM_TYPES: &[&str] = &[
 
 /// Codex's own envelopes in user messages: a command run with `!`, the text
 /// of a skill, the result of a review, a helper's report.
-const OWN_TAGS: &[&str] = &["user_shell_command", "skill", "user_action", "subagent_notification"];
+/// (`user_instructions` is how earlier versions wrapped the project's AGENTS.md.)
+const OWN_TAGS: &[&str] = &["user_shell_command", "skill", "user_action", "subagent_notification", "user_instructions"];
 
 /// User messages Codex writes itself: the project's AGENTS.md (its
 /// `<INSTRUCTIONS>` are in capitals) and the bridge after a compaction (new
@@ -115,26 +116,6 @@ fn parts_text(content: &Value) -> String {
     }
 }
 
-/// `text` without `<tag>…</tag>` blocks (`<tag attr=…>` too, never
-/// `<tagged>`); one left open runs to the end.
-fn strip_tag(text: &str, tag: &str) -> String {
-    let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
-    let mut s = text.to_string();
-    let mut from = 0;
-    while let Some(i) = s[from..].find(&open).map(|i| i + from) {
-        let next = s[i + open.len()..].chars().next();
-        if !matches!(next, Some('>' | ' ' | '\n' | '\r' | '\t')) {
-            from = i + open.len();
-            continue;
-        }
-        match s[i..].find(&close) {
-            Some(end) => s.replace_range(i..i + end + close.len(), ""),
-            None => s.truncate(i),
-        }
-    }
-    s
-}
-
 /// What a person typed in a user message; "" for one Codex wrote itself
 /// (instructions, the environment, a `!` command, a skill's text, a review's
 /// result, the bridge after a compaction).
@@ -143,11 +124,7 @@ fn typed(text: &str) -> String {
     if HARNESS_STARTS.iter().any(|p| t.starts_with(p)) {
         return String::new();
     }
-    let mut s = text.to_string();
-    for tag in OWN_TAGS {
-        s = strip_tag(&s, tag);
-    }
-    strip_envelopes(&s)
+    strip_envelopes(&without_blocks(text, |at| opens(at, OWN_TAGS, true)))
 }
 
 /// The exit code a newer shell tool writes above its output ("Exit code: 1",
@@ -568,6 +545,12 @@ mod tests {
         let m = repair(parse(&lines));
         assert_eq!(texts(&m), [("user", "fix the parser\n[image]"), ("assistant", "Fixed."), ("user", "now add a test"), ("assistant", "Added.\n\nAll done.")]);
         assert_eq!(typed("<skills>are listed</skills> go"), "<skills>are listed</skills> go");
+        // Spoken of, not written by Codex.
+        for t in ["Why is <skill> in my rollout?", "<skill> without an end", "Is <skill>x</skill> mine?", "<instructions>be quick</instructions>"] {
+            assert_eq!(typed(t), t);
+        }
+        assert_eq!(typed("<skill name=\"a\">\nsteps\n</skill>\nnow go"), "now go");
+        assert_eq!(typed("<user_instructions>\nthe project's AGENTS.md\n</user_instructions>"), "");
     }
 
     #[test]

@@ -232,7 +232,7 @@ enum Wire {
     Stdio {
         out: mpsc::UnboundedSender<String>,
         child: Mutex<Option<tokio::process::Child>>,
-        _job: Option<crate::proc::Job>,
+        job: Option<crate::proc::Job>,
         stderr: Arc<Mutex<VecDeque<String>>>,
     },
     Http {
@@ -256,11 +256,7 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.shared.close("client closed");
         match &self.wire {
-            Wire::Stdio { child, .. } => {
-                if let Some(mut c) = child.lock().unwrap().take() {
-                    let _ = c.start_kill();
-                }
-            }
+            Wire::Stdio { .. } => self.kill(),
             Wire::Sse { reader, .. } => reader.abort(),
             Wire::Http { opts, session } => {
                 // Tell the server the session is over (best effort).
@@ -372,9 +368,26 @@ impl Client {
 
         Ok(Client {
             shared,
-            wire: Wire::Stdio { out: out_tx, child: Mutex::new(Some(child)), _job: job, stderr },
+            wire: Wire::Stdio { out: out_tx, child: Mutex::new(Some(child)), job, stderr },
             protocol: Mutex::new(None),
         })
+    }
+
+    /// Whether the process of a stdio server still runs.
+    pub fn runs(&self) -> bool {
+        let Wire::Stdio { child, .. } = &self.wire else { return false };
+        child.lock().unwrap_or_else(|p| p.into_inner()).as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
+    /// Ends the process of a stdio server, and all it has started.
+    pub fn kill(&self) {
+        let Wire::Stdio { child, job, .. } = &self.wire else { return };
+        if let Some(job) = job {
+            job.terminate();
+        }
+        if let Some(mut c) = child.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = c.start_kill();
+        }
     }
 
     pub fn http(opts: HttpOptions, events: mpsc::UnboundedSender<Notification>) -> Client {
@@ -388,16 +401,20 @@ impl Client {
 
     async fn open_sse(opts: HttpOptions, events: mpsc::UnboundedSender<Notification>, silence: Duration) -> Result<Client, RpcError> {
         let shared = Shared::new(events);
-        let mut req = opts.client.get(&opts.url).header("Accept", "text/event-stream").timeout(NO_END);
-        req = with_headers(req, &opts).await;
-        let resp = match tokio::time::timeout(Duration::from_secs(60), req.send()).await {
-            Ok(r) => r.map_err(|e| send_error(&e))?,
-            Err(_) => return Err(RpcError::closed(false, "MCP SSE server did not answer")),
+        let mut renewed = false;
+        let resp = loop {
+            let req = opts.client.get(&opts.url).header("Accept", "text/event-stream").timeout(NO_END);
+            let req = with_headers(req, &opts).await;
+            let resp = match tokio::time::timeout(Duration::from_secs(60), req.send()).await {
+                Ok(r) => r.map_err(|e| send_error(&e))?,
+                Err(_) => return Err(RpcError::closed(false, "MCP SSE server did not answer")),
+            };
+            if resp.status().as_u16() != 401 {
+                break resp;
+            }
+            renew(&opts, &mut renewed).await?;
         };
         let status = resp.status().as_u16();
-        if status == 401 {
-            return Err(RpcError::new(ErrKind::AuthRequired, "MCP server requires authorization (HTTP 401)"));
-        }
         if !(200..300).contains(&status) {
             let body = tokio::time::timeout(Duration::from_secs(10), resp.text()).await.ok().and_then(Result::ok).unwrap_or_default();
             return Err(RpcError::new(ErrKind::Http(status), format!("HTTP {status}: {}", first_chars(&body, 300))));
@@ -567,13 +584,17 @@ impl Client {
         match &self.wire {
             Wire::Stdio { out, .. } => out.send(msg.to_string()).map_err(|_| RpcError::closed(false, "MCP server process is not running")),
             Wire::Sse { opts, post_url, .. } => {
-                let req = opts.client.post(post_url).header("Content-Type", "application/json").timeout(limit);
-                let req = self.http_headers(with_headers(req, opts).await);
-                let resp = req.body(msg.to_string()).send().await.map_err(|e| send_error(&e))?;
+                let mut renewed = false;
+                let resp = loop {
+                    let req = opts.client.post(post_url).header("Content-Type", "application/json").timeout(limit);
+                    let req = self.http_headers(with_headers(req, opts).await);
+                    let resp = req.body(msg.to_string()).send().await.map_err(|e| send_error(&e))?;
+                    if resp.status().as_u16() != 401 {
+                        break resp;
+                    }
+                    renew(opts, &mut renewed).await?;
+                };
                 let status = resp.status().as_u16();
-                if status == 401 {
-                    return Err(RpcError::new(ErrKind::AuthRequired, "MCP server requires authorization (HTTP 401)"));
-                }
                 if !(200..300).contains(&status) {
                     let body = resp.text().await.unwrap_or_default();
                     return Err(RpcError::new(ErrKind::Http(status), format!("HTTP {status}: {}", first_chars(&body, 300))));
@@ -581,7 +602,7 @@ impl Client {
                 Ok(())
             }
             Wire::Http { opts, session } => {
-                let mut refreshed = false;
+                let mut renewed = false;
                 loop {
                     let mut req = opts
                         .client
@@ -600,15 +621,8 @@ impl Client {
                     }
                     let status = resp.status().as_u16();
                     if status == 401 {
-                        if !refreshed {
-                            if let Some(name) = &opts.oauth {
-                                if crate::mcp_oauth::refresh_now(&opts.client, name, &opts.url).await.is_ok() {
-                                    refreshed = true;
-                                    continue;
-                                }
-                            }
-                        }
-                        return Err(RpcError::new(ErrKind::AuthRequired, "MCP server requires authorization (HTTP 401)"));
+                        renew(opts, &mut renewed).await?;
+                        continue;
                     }
                     if status == 404 && sid.is_some() {
                         *session.lock().unwrap() = None;
@@ -725,6 +739,28 @@ async fn with_headers(mut req: reqwest::RequestBuilder, opts: &HttpOptions) -> r
     req
 }
 
+/// A request was answered with 401: gets a new token, so that it can be sent again
+/// (once: `renewed`). Where only the sign-in service is out for a moment nobody has
+/// to sign in: that is a broken connection, and those are tried again.
+async fn renew(opts: &HttpOptions, renewed: &mut bool) -> Result<(), RpcError> {
+    if let Some(name) = opts.oauth.as_ref().filter(|_| !*renewed) {
+        *renewed = true;
+        match crate::mcp_oauth::refresh_now(&opts.client, name, &opts.url).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.passing => {
+                let why = say!(
+                    "The sign-in service of this server is not working just now ({}). You are still signed in, and PUNI will try again by itself. If this goes on for long, sign out and in again.",
+                    "Dịch vụ đăng nhập của máy chủ này đang trục trặc ({}). Bạn vẫn đang đăng nhập, PUNI sẽ tự thử lại. Nếu mãi không được, hãy đăng xuất rồi đăng nhập lại.",
+                    e.why
+                );
+                return Err(RpcError::closed(false, why));
+            }
+            Err(_) => {}
+        }
+    }
+    Err(RpcError::new(ErrKind::AuthRequired, "MCP server requires authorization (HTTP 401)"))
+}
+
 fn send_error(e: &reqwest::Error) -> RpcError {
     // A failed connect never reached the server; anything later might have.
     RpcError::closed(!e.is_connect(), format!("MCP HTTP error: {e}"))
@@ -770,6 +806,59 @@ mod tests {
         shared.dispatch(json!({"jsonrpc": "2.0", "id": 8, "error": {"code": -32602, "message": "bad"}}));
         let e = erx.try_recv().unwrap().unwrap_err();
         assert_eq!(e.kind, ErrKind::Rpc(-32602));
+    }
+
+    /// The token has run out, and the service that renews it answers like this: the
+    /// owner has to sign in again only when it was refused.
+    #[tokio::test]
+    async fn only_a_refused_sign_in_asks_for_another() {
+        use crate::gemini_api::http::{bind, serve, Reply, Request};
+        use crate::mcp_oauth::{has_credentials, logout, sign_in_of_yesterday};
+        use std::sync::atomic::AtomicU16;
+        let (listener, mute) = (bind("127.0.0.1", 0).await.unwrap(), bind("127.0.0.1", 0).await.unwrap());
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // (A service that is asked and hangs up.)
+        let hangs_up = format!("http://{}/token", mute.local_addr().unwrap());
+        tokio::spawn(async move { while mute.accept().await.is_ok() {} });
+        let status = Arc::new(AtomicU16::new(0));
+        let (says, held) = (status.clone(), Arc::new(Mutex::new(Vec::new())));
+        let server = move |req: Request| {
+            let (says, held) = (says.load(Ordering::SeqCst), held.clone());
+            async move {
+                match req.path.as_str() {
+                    "/token" if says == 200 => Reply::json(200, &json!({ "access_token": "new", "expires_in": 3600 })),
+                    "/token" => Reply::text(says, ""),
+                    // An event stream anybody may read, but not write to.
+                    "/open" => {
+                        let (reply, tx) = Reply::sse();
+                        let _ = tx.send(b"event: endpoint\ndata: /messages\n\n".to_vec()).await;
+                        held.lock().unwrap().push(tx);
+                        reply
+                    }
+                    _ => Reply::text(401, ""),
+                }
+            }
+        };
+        tokio::spawn(serve(listener, 1 << 20, false, server, std::future::pending::<()>()));
+
+        for (answer, passing) in [(503, true), (500, true), (429, true), (0, true), (400, false), (401, false), (403, false), (200, false)] {
+            status.store(answer, Ordering::SeqCst);
+            for path in ["/mcp", "/sse", "/open"] {
+                let (name, url) = (format!("renew-{answer}{path}"), format!("{base}{path}"));
+                sign_in_of_yesterday(&name, &url, &if answer == 0 { hangs_up.clone() } else { format!("{base}/token") });
+                let opts = HttpOptions { url: url.clone(), headers: Vec::new(), client: reqwest::Client::new(), oauth: Some(name.clone()) };
+                let (events, _heard) = mpsc::unbounded_channel();
+                let client = if path == "/mcp" { Ok(Client::http(opts, events)) } else { Client::open_sse(opts, events, SSE_SILENCE).await };
+                let e = match client {
+                    Ok(c) => c.request("ping", json!({}), Duration::from_secs(60)).await.expect_err(&name),
+                    Err(e) => e,
+                };
+                let ends = if passing { ErrKind::Transport { sent: false } } else { ErrKind::AuthRequired };
+                assert_eq!((&e.kind, e.message.contains("PUNI")), (&ends, passing), "{name}: {e}");
+                assert_eq!(has_credentials(&name, &url), !matches!(answer, 400 | 401), "{name}");
+                logout(&name);
+            }
+        }
     }
 
     #[tokio::test]

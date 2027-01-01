@@ -22,12 +22,13 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use punibot_core::channels::text::split_message;
 use punibot_core::channels::{async_trait, Channel, ChannelContext, ChannelFactory, Inbound, OutKind, Outbound, SendError, Stop, Target};
+use punibot_core::say;
 use regex::Regex;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::util;
+use crate::util::{self, beside::{about_a_topic, Beside}};
 
 const API_BASE: &str = "https://slack.com/api";
 /// Slack accepts ~40k characters per message; leave a margin.
@@ -268,7 +269,7 @@ pub(crate) fn format_thread_context(messages: &[Value], current_ts: Option<&str>
         if text.is_empty() {
             continue;
         }
-        let mut text = strip_mention(text, bot_id);
+        let mut text = mrkdwn::unescape(&strip_mention(text, bot_id));
         if text.chars().count() > 500 {
             text = text.chars().take(500).collect::<String>() + "…";
         }
@@ -277,8 +278,13 @@ pub(crate) fn format_thread_context(messages: &[Value], current_ts: Option<&str>
     lines
 }
 
+/// How the id of a row of buttons begins. The thread it was offered in stands
+/// behind it, or nothing: a click says only on which message it was, and in a
+/// direct message that is no thread and no conversation.
+const BUTTONS: &str = "puni:";
+
 /// Block Kit: the text in sections (3000 characters each) plus one row of buttons.
-pub(crate) fn button_blocks(text: &str, buttons: &[Vec<String>]) -> Value {
+pub(crate) fn button_blocks(text: &str, buttons: &[Vec<String>], thread_ts: Option<&str>) -> Value {
     let mut blocks: Vec<Value> = split_message(text, SECTION_TEXT_MAX_LEN, false)
         .into_iter()
         .filter(|p| !p.is_empty())
@@ -295,9 +301,15 @@ pub(crate) fn button_blocks(text: &str, buttons: &[Vec<String>]) -> Value {
         })
         .collect();
     if !elements.is_empty() {
-        blocks.push(json!({ "type": "actions", "elements": elements }));
+        blocks.push(json!({ "type": "actions", "block_id": format!("{BUTTONS}{}", thread_ts.unwrap_or("")), "elements": elements }));
     }
     Value::Array(blocks)
+}
+
+/// The conversation of a target: each thread of a channel is one of its own.
+/// (Not the message: while a turn runs, the target moves on to newer ones.)
+fn conversation(target: &Target) -> String {
+    format!("{}:{}", target.chat_id, target.meta_str("thread_ts").unwrap_or(""))
 }
 
 /// The channel type from an id (for button clicks, which carry none).
@@ -346,9 +358,12 @@ pub struct Slack {
     /// Resolved targets (`#name`, `@user`) → conversation id.
     targets: Mutex<HashMap<String, String>>,
     /// `channel:ts` of messages accepted since their turn started, and per
-    /// channel the message carrying our reaction.
+    /// `conversation` the message carrying our reaction.
     fresh: Mutex<HashSet<String>>,
     reacted: Mutex<HashMap<String, String>>,
+    /// What people are called, by id (`None`: Slack does not tell).
+    names: Mutex<HashMap<String, Option<String>>>,
+    chats: util::InOrder,
 }
 
 enum End {
@@ -374,6 +389,8 @@ impl Slack {
             targets: Mutex::new(HashMap::new()),
             fresh: Mutex::new(HashSet::new()),
             reacted: Mutex::new(HashMap::new()),
+            names: Mutex::new(HashMap::new()),
+            chats: util::InOrder::default(),
         }
     }
 
@@ -476,8 +493,7 @@ impl Slack {
                             return End::Retry { error: format!("Slack asked to reconnect ({reason})"), delay: Some(Duration::ZERO) };
                         }
                         "events_api" => {
-                            let event = payload.get("event").cloned().unwrap_or(Value::Null);
-                            tokio::spawn(self.clone().on_event(event));
+                            self.dispatch(payload.get("event").cloned().unwrap_or(Value::Null));
                         }
                         "interactive" => {
                             tokio::spawn(self.clone().on_interactive(payload));
@@ -491,7 +507,16 @@ impl Slack {
 
     // -- Inbound ----------------------------------------------------------
 
-    async fn on_event(self: Arc<Self>, event: Value) {
+    /// Each conversation gets its events in the order they come in.
+    fn dispatch(self: &Arc<Self>, event: Value) {
+        let s = |k: &str| event.get(k).and_then(Value::as_str);
+        let thread = reply_thread(&self.cfg, s("channel_type").unwrap_or(""), s("ts"), s("thread_ts"));
+        let chat = format!("{}:{}", s("channel").unwrap_or(""), thread.unwrap_or_default());
+        let words = strip_mention(s("text").unwrap_or(""), self.bot_id().as_deref());
+        self.chats.run(&chat, &words, |place| self.clone().on_event(event, place));
+    }
+
+    async fn on_event(self: Arc<Self>, event: Value, place: util::Place) {
         let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
         if event_type != "message" && event_type != "app_mention" {
             return;
@@ -535,7 +560,8 @@ impl Slack {
             return;
         }
 
-        let text = strip_mention(text, bot_id.as_deref());
+        // (Only now: `<@U1>` that somebody has typed himself is no mention.)
+        let text = mrkdwn::unescape(&strip_mention(text, bot_id.as_deref()));
         let raw_thread_ts = event.get("thread_ts").and_then(Value::as_str);
         let thread_ts = reply_thread(&self.cfg, &channel_type, event_ts.as_deref(), raw_thread_ts);
         let session_key = thread_ts.as_ref().map(|t| format!("slack:{chat}:{t}"));
@@ -558,25 +584,79 @@ impl Slack {
         if content.is_empty() && media.is_empty() {
             return;
         }
-        if let Some(ts) = &event_ts {
-            self.fresh.lock().unwrap().insert(format!("{chat}:{ts}"));
-        }
+        let mark = event_ts.as_ref().map(|ts| format!("{chat}:{ts}"));
+        let sender_name = if is_dm { None } else { self.name_of(&sender).await };
         let msg = Inbound {
             authorized: None,
-            sender_id: sender,
-            sender_name: None,
+            sender_id: sender.clone(),
+            sender_name,
             chat_id: chat,
             text: content,
             media,
             is_dm,
             authorization_id: None,
             session_key,
-            meta: json!({ "thread_ts": thread_ts, "ts": event_ts, "channel_type": channel_type }),
+            meta: json!({ "thread_ts": thread_ts, "ts": event_ts, "channel_type": channel_type, "sender_id": sender }),
         };
+        if util::calls_off(&self.ctx, &*self, &msg, &place).await || self.command_beside(&msg, raw_thread_ts.is_some()).await || !place.goes_on() {
+            return;
+        }
+        self.fresh.lock().unwrap().extend(mark);
         self.deliver(allow, msg).await;
     }
 
-    /// A button click (Block Kit `block_actions`): its value is the message.
+    /// Does what a command says that stands at the top of a channel: a message there
+    /// begins a thread, which is a conversation of its own, so it is about the work
+    /// that runs beside it (`util::beside`). The reply stands in a thread below it, and
+    /// whoever answers there (`in_thread`) means that work as well.
+    /// False: this is a message like any other.
+    async fn command_beside(&self, msg: &Inbound, in_thread: bool) -> bool {
+        let (Some(command), Some(own)) = (about_a_topic(&msg.text), msg.session_key.clone()) else { return false };
+        let bot = Some(self.me.lock().unwrap().name.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "PUNI".into());
+        let choose = say!(
+            "To choose one, write in its thread: @{bot} {command}",
+            "Muốn chọn việc nào, bạn viết vào đúng luồng (thread) của việc đó: @{bot} {command}"
+        );
+        let beside = Beside {
+            command,
+            text: &msg.text,
+            who: &msg.sender_id,
+            group: format!("slack:{}", msg.chat_id),
+            own,
+            pointed: None,
+            below: in_thread,
+            names: self.names.lock().unwrap().iter().filter_map(|(id, name)| Some((id.clone(), name.clone()?))).collect(),
+            choose,
+        };
+        beside.run(&self.ctx, self, Target { chat_id: msg.chat_id.clone(), meta: msg.meta.clone() }).await
+    }
+
+    /// What the others in a channel call somebody. The events carry only his id;
+    /// Slack is asked once for each person (permission `users:read`).
+    async fn name_of(&self, user: &str) -> Option<String> {
+        if let Some(known) = self.names.lock().unwrap().get(user) {
+            return known.clone();
+        }
+        // (A message does not wait long for a name.)
+        let asked = tokio::time::timeout(Duration::from_secs(5), self.bot_call("users.info", json!({ "user": user }), false)).await;
+        let name = match asked {
+            Ok(Ok(v)) => ["/user/profile/display_name", "/user/profile/real_name", "/user/real_name", "/user/name"]
+                .iter()
+                .find_map(|p| v.pointer(p).and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()))
+                .map(str::to_string),
+            Ok(Err(e)) if !e.retryable => {
+                eprintln!("slack: the name of {user} cannot be read: {e}");
+                None
+            }
+            // Another time perhaps.
+            _ => return None,
+        };
+        self.names.lock().unwrap().insert(user.to_string(), name.clone());
+        name
+    }
+
+    /// A button click (Block Kit `block_actions`): its value is the message, for
+    /// the conversation that has offered it.
     async fn on_interactive(self: Arc<Self>, payload: Value) {
         let value = payload.pointer("/actions/0/value").and_then(Value::as_str).unwrap_or("").to_string();
         let sender = payload.pointer("/user/id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -584,19 +664,28 @@ impl Slack {
         if value.is_empty() || sender.is_empty() || chat.is_empty() {
             return;
         }
-        let thread_ts = ["/message/thread_ts", "/message/ts"].iter().find_map(|p| payload.pointer(p).and_then(Value::as_str)).map(str::to_string);
+        let offered = payload.pointer("/actions/0/block_id").and_then(Value::as_str).and_then(|id| id.strip_prefix(BUTTONS));
+        let thread_ts = match offered {
+            Some(thread) => Some(thread).filter(|t| !t.is_empty()),
+            // (A message of an older PUNI.)
+            None => ["/message/thread_ts", "/message/ts"].iter().find_map(|p| payload.pointer(p).and_then(Value::as_str)),
+        };
+        let thread_ts = thread_ts.map(str::to_string);
         let channel_type = infer_channel_type(&chat);
         let Some(allow) = allow_list(&self.cfg, channel_type, &chat) else { return };
         if !(allow.iter().any(|a| a == "*" || *a == sender) || punibot_core::pairing::is_approved("slack", &sender)) {
             return;
         }
+        // (As when he writes: the payload has only the name of his account.)
+        let sender_name = if channel_type == "im" { None } else { self.name_of(&sender).await };
         let msg = Inbound {
-            sender_id: sender,
+            sender_id: sender.clone(),
+            sender_name,
             chat_id: chat.clone(),
             text: value,
             is_dm: channel_type == "im",
             session_key: thread_ts.as_ref().map(|t| format!("slack:{chat}:{t}")),
-            meta: json!({ "thread_ts": thread_ts, "channel_type": channel_type }),
+            meta: json!({ "thread_ts": thread_ts, "channel_type": channel_type, "sender_id": sender }),
             ..Default::default()
         };
         self.deliver(allow, msg).await;
@@ -867,28 +956,43 @@ impl Channel for Slack {
         // The thread only makes sense in the conversation it belongs to.
         let thread_ts = target.meta_str("thread_ts").filter(|_| channel == target.chat_id);
         let skip_text = msg.kind == OutKind::Progress && msg.text.trim().is_empty();
-        if !skip_text && (!msg.text.trim().is_empty() || msg.media.is_empty()) {
+        let said = !skip_text && (!msg.text.trim().is_empty() || msg.media.is_empty());
+        let mut parts = util::Parts::new();
+        if said {
             let converted = mrkdwn::to_mrkdwn(&msg.text);
             let body = if converted.trim().is_empty() { " ".to_string() } else { converted };
-            let parts = split_message(&body, MAX_MESSAGE_LEN, false);
-            let last = parts.len().saturating_sub(1);
-            for (i, part) in parts.iter().enumerate() {
-                let mut params = json!({ "channel": channel, "text": part });
+            let pieces = split_message(&body, MAX_MESSAGE_LEN, false);
+            let last = pieces.len().saturating_sub(1);
+            for (i, piece) in pieces.iter().enumerate() {
+                let mut params = json!({ "channel": channel, "text": piece });
                 if let Some(t) = thread_ts {
                     params["thread_ts"] = json!(t);
                 }
                 if i == last && !msg.buttons.is_empty() {
-                    params["blocks"] = button_blocks(part, &msg.buttons);
+                    params["blocks"] = button_blocks(piece, &msg.buttons, thread_ts);
                 }
-                self.bot_call("chat.postMessage", params, true).await?;
+                while parts.piece(piece, self.bot_call("chat.postMessage", params.clone(), true).await.map(|_| ())).await? {}
             }
         }
         for path in &msg.media {
-            if let Err(e) = self.upload_file(&channel, path, thread_ts).await {
-                eprintln!("slack: file {} not uploaded: {e}", path.display());
+            // (Tried once: Slack cannot tell a file that comes a second time.)
+            match self.upload_file(&channel, path, thread_ts).await {
+                Ok(()) => parts.brought(),
+                Err(e) => {
+                    let hint = if e.message.ends_with("missing_scope") { ": the Slack app has no permission files:write" } else { "" };
+                    parts.leave_out(path, format!("{e}{hint}"));
+                }
             }
         }
-        Ok(())
+        parts.end()
+    }
+
+    /// `@lan` and `U0123` answer in the direct chat with that person. In a channel
+    /// an answer stands in a thread, which brings along what it answers
+    /// (`with_thread_context`), and only a click comes back to the channel itself.
+    async fn chat_of(&self, to: &str, buttons: bool) -> Option<String> {
+        let chat = util::patiently(|| self.resolve_target(to)).await.ok()?;
+        (buttons || !self.cfg.reply_in_thread || infer_channel_type(&chat) == "im").then_some(chat)
     }
 
     async fn turn_started(&self, target: &Target) {
@@ -900,11 +1004,11 @@ impl Channel for Slack {
         if let Err(e) = self.bot_call("reactions.add", params, true).await {
             eprintln!("slack: reaction failed: {e}");
         }
-        self.reacted.lock().unwrap().insert(target.chat_id.clone(), ts.to_string());
+        self.reacted.lock().unwrap().insert(conversation(target), ts.to_string());
     }
 
     async fn turn_finished(&self, target: &Target) {
-        let Some(ts) = self.reacted.lock().unwrap().remove(&target.chat_id) else { return };
+        let Some(ts) = self.reacted.lock().unwrap().remove(&conversation(target)) else { return };
         let params = |name: &str| json!({ "channel": target.chat_id, "name": name, "timestamp": ts });
         let _ = self.bot_call("reactions.remove", params(&self.cfg.react_emoji), true).await;
         if !self.cfg.done_emoji.is_empty() {
@@ -1011,16 +1115,21 @@ mod tests {
         assert_eq!(lines, vec!["- <@UROOT>: drink water", "- <@U2>: good idea", "- bot: I'll remind you."]);
         let long = vec![json!({ "ts": "1", "user": "U1", "text": "x".repeat(600) })];
         assert!(format_thread_context(&long, None, None)[0].ends_with('…'));
+        let code = vec![json!({ "ts": "1", "user": "U1", "text": "a &lt; b &amp;&amp; c" })];
+        assert_eq!(format_thread_context(&code, None, None), ["- <@U1>: a < b && c"]);
     }
 
     #[test]
     fn buttons_go_on_the_last_section() {
-        let blocks = button_blocks(&"a".repeat(3500), &[vec!["Yes".into(), "No".into()]]);
+        let rows: [Vec<String>; 1] = [vec!["Yes".into(), "No".into()]];
+        let blocks = button_blocks(&"a".repeat(3500), &rows, Some("1700.1"));
         let blocks = blocks.as_array().unwrap();
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[2]["type"], "actions");
         assert_eq!(blocks[2]["elements"][1]["value"], "No");
         assert_eq!(blocks[2]["elements"][0]["action_id"], "btn_Yes");
+        assert_eq!(blocks[2]["block_id"], "puni:1700.1");
+        assert_eq!(button_blocks("Now?", &rows, None)[1]["block_id"], "puni:");
     }
 
     #[test]

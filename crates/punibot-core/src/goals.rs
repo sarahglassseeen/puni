@@ -84,15 +84,21 @@ pub fn write_goal(state: &AppState, session_key: &str, goal: Option<&Goal>) {
     });
 }
 
+/// What the model reads of a goal it had called complete when the turn ended
+/// before anybody looked at that.
+const NOT_REVIEWED: &str = "The turn ended before this completion was reviewed. When the user goes on, do not begin again: look with your tools at what is there (the review goes by what they return in that turn), do what is missing, and call update_goal with action='complete' once more.";
+
 /// The user pressed Stop while his goal was worked on: it waits until he takes
-/// it up again. In one step with the look at it, so that one that is cancelled
-/// or cleared at the same moment does not come back.
-pub async fn pause(state: &AppState, chat_id: &str, session_key: &str) {
+/// it up again. So does one the agent has called complete, when the turn ended
+/// before the review (`unreviewed`): a goal is complete only after that. In one
+/// step with the look at it, so that one that is cancelled or cleared at the same
+/// moment does not come back. Returns whether there was one.
+pub async fn pause(state: &AppState, chat_id: &str, session_key: &str, unreviewed: bool) -> bool {
     let mut paused: Option<Goal> = None;
     let _ = state.db.lock().unwrap().update_metadata(session_key, |m| {
-        let Some(mut g) = m.get("goal").and_then(|g| serde_json::from_value::<Goal>(g.clone()).ok()).filter(Goal::is_active) else { return };
+        let Some(mut g) = m.get("goal").and_then(|g| serde_json::from_value::<Goal>(g.clone()).ok()).filter(|g| if unreviewed { g.status == "complete" } else { g.is_active() }) else { return };
         g.status = "blocked".into();
-        g.recap = "The user pressed Stop while this was being worked on.".into();
+        g.recap = if unreviewed { format!("{}\n{NOT_REVIEWED}", g.recap.trim()).trim_start().to_string() } else { "The user pressed Stop while this was being worked on.".into() };
         g.updated_at_ms = Utc::now().timestamp_millis();
         m.insert("goal".into(), serde_json::to_value(&g).unwrap_or(Value::Null));
         paused = Some(g);
@@ -100,6 +106,7 @@ pub async fn pause(state: &AppState, chat_id: &str, session_key: &str) {
     if paused.is_some() {
         publish(state, chat_id, paused.as_ref()).await;
     }
+    paused.is_some()
 }
 
 /// Tells the GUI the goal of a chat changed (`goal` is null when there is none).
@@ -422,7 +429,7 @@ impl WorkLog {
 fn subject(name: &str, args: &Value) -> String {
     let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
     let text = match name {
-        "exec" => s("command").or_else(|| s("cmd")),
+        "exec" => crate::tools::shell::command_of(args).map(str::to_string),
         "read_file" | "write_file" | "edit_file" | "list_dir" => s("path"),
         // Its result names every file.
         "apply_patch" => Some(String::new()),

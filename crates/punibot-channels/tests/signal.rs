@@ -211,8 +211,8 @@ async fn signal_end_to_end() {
     assert_eq!(group_sends.len(), 1, "{log:#?}");
     assert_eq!(group_sends[0]["message"], "done");
     let prompt = llm_log.lock().unwrap().last().unwrap()["messages"].to_string();
-    assert!(prompt.contains("[Recent group messages for context:]"), "{prompt}");
-    assert!(prompt.contains("Alice: just chatting") && prompt.contains("[Alice]: what's up"), "{prompt}");
+    // Who writes stands in front of it all, once.
+    assert!(prompt.contains(r"[from Alice] [Recent group messages for context:]\nAlice: just chatting\n---\nCurrent message:\nwhat's up"), "{prompt}");
     assert!(!prompt.contains('\u{fffc}'), "{prompt}");
 
     // The message tool reaches the group through the stored target.

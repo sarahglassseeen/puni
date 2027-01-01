@@ -24,7 +24,7 @@ pub use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -86,11 +86,15 @@ pub struct Outbound {
     /// Sent on our own initiative (`message` tool, cron, heartbeat), not
     /// as a reply to something the user just wrote.
     pub proactive: bool,
+    /// Ordered with the `message` tool, or for the owner himself. Answers and
+    /// notices to others are not: a channel that is only to be read (e-mail
+    /// without replies) keeps them.
+    pub ordered: bool,
 }
 
 impl Outbound {
     pub fn text(target: Target, text: impl Into<String>, kind: OutKind) -> Self {
-        Self { target, text: text.into(), kind, media: Vec::new(), buttons: Vec::new(), proactive: false }
+        Self { target, text: text.into(), kind, media: Vec::new(), buttons: Vec::new(), proactive: false, ordered: false }
     }
 }
 
@@ -103,6 +107,9 @@ pub struct SendError {
     pub retry_after: Option<Duration>,
 }
 
+/// How the error of a message begins that has gone out, but for files of it.
+const WITHOUT: &str = "The message went out, but without ";
+
 impl SendError {
     pub fn retry(message: impl Into<String>) -> Self {
         Self { message: message.into(), retryable: true, retry_after: None }
@@ -114,11 +121,45 @@ impl SendError {
     pub fn from_status(status: u16, message: impl Into<String>) -> Self {
         Self { message: message.into(), retryable: status == 429 || status >= 500, retry_after: None }
     }
+    /// Files that could not go along: which, and why, in words the model can
+    /// pass on. `went`: everything else is there by now. Never tried again as a
+    /// whole: the words would come a second time for the sake of a file.
+    pub fn without_files(files: &[(&Path, String)], went: bool) -> Self {
+        let list: Vec<String> = files.iter().map(|(p, why)| format!("{} ({why})", p.file_name().unwrap_or(p.as_os_str()).to_string_lossy())).collect();
+        Self::fatal(format!("{}{}", if went { WITHOUT } else { "Nothing was sent: " }, list.join(", ")))
+    }
+    /// The message is there all the same, only without some of its files.
+    pub fn went_out(&self) -> bool {
+        self.message.starts_with(WITHOUT)
+    }
+    /// Its beginning is there already: sent again as a whole it would come twice.
+    pub fn begun(&self) -> bool {
+        let begins = ["Only the beginning of this message has arrived", "Only the beginning of this message went out", "Mới tới phần đầu của tin này", "Mới gửi đi phần đầu của tin này"];
+        begins.iter().any(|b| self.message.starts_with(b))
+    }
+    /// It went out, but of a part of its words, or of all, nobody knows whether it
+    /// has arrived: that it was not sent would be wrong as well.
+    pub fn may_be_there(&self) -> bool {
+        // (The drivers' `util::Parts` for one of several pieces, `util::unknown` for
+        // the only one. In front of that stands a name and nothing else: where a file
+        // may be there, more does, and the words are another matter.)
+        let some = ["This message went out, but it is not known", "Tin này đã gửi đi, nhưng chưa biết"];
+        let all = [" has got it, but never answered", " đã nhận nhưng không trả lời"];
+        some.iter().any(|b| self.message.starts_with(b)) || all.iter().any(|b| self.message.split_once(b).is_some_and(|(who, _)| !who.contains([':', '('])))
+    }
+}
+
+/// Why a file is not sent: it has more than the `most` bytes `place` takes.
+pub fn too_large(most: u64, place: &str) -> String {
+    let (n, unit) = if most < 1024 * 1024 { (most / 1024, "KB") } else { (most / 1024 / 1024, "MB") };
+    format!("larger than {n} {unit}, the most {place} takes")
 }
 
 impl From<reqwest::Error> for SendError {
     fn from(e: reqwest::Error) -> Self {
-        SendError::retry(e.to_string())
+        // Without the address: a token may stand in it, and this text is told
+        // to the model.
+        SendError::retry(e.without_url().to_string())
     }
 }
 
@@ -134,7 +175,8 @@ pub struct Inbound {
     /// The platform user who wrote it (checked against `allowFrom` and
     /// pairing unless `authorization_id` is set).
     pub sender_id: String,
-    /// Display name, if known (shown to the model).
+    /// Display name, if known. In a group the model reads it in front of the
+    /// message, else the id.
     pub sender_name: Option<String>,
     /// Where to reply.
     pub chat_id: String,
@@ -197,8 +239,19 @@ pub trait Channel: Send + Sync + 'static {
     /// permission): the channel is then shown as failed.
     async fn run(self: Arc<Self>, stop: Stop) -> Result<(), String>;
 
-    /// Deliver one message. Long text must be split by the driver.
+    /// Deliver one message. Long text must be split by the driver. A file that
+    /// could not go along is an error ([`SendError::without_files`]): whoever
+    /// sent it would else be told that it is there.
     async fn send(&self, msg: &Outbound) -> Result<(), SendError>;
+
+    /// The chat in which the answer to a message for `to` comes. A name or the id
+    /// of a person may lead to one with an id of its own. `None`: into none that
+    /// is there yet (each thread of a channel is one of its own), or it cannot be
+    /// told. `buttons`: the message has some, and a click comes back from the
+    /// place they stand in.
+    async fn chat_of(&self, to: &str, _buttons: bool) -> Option<String> {
+        Some(to.to_string())
+    }
 
     /// Whether answers are streamed by editing a message (`streaming` config).
     fn streaming(&self) -> bool {
@@ -220,7 +273,8 @@ pub trait Channel: Send + Sync + 'static {
     /// The model call is being retried: drop what was shown for this stream.
     async fn stream_discard(&self, _target: &Target, _stream_id: &str) {}
 
-    /// A turn started for this chat (typing indicator, "👀" reaction, …).
+    /// A turn started for this chat (typing indicator, "👀" reaction, …). `target`
+    /// is the message that began it, here and at its end, whatever came between.
     async fn turn_started(&self, _target: &Target) {}
 
     /// The turn finished (remove the reaction, add a "done" one, …).
@@ -341,6 +395,23 @@ fn lookup<'a>(section: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+/// See [`ChannelContext::list`].
+fn list_in(section: &Map<String, Value>, key: &str) -> Vec<String> {
+    match lookup(section, key) {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(Value::String(s)) => s.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl ChannelContext {
     pub fn new(state: Arc<AppState>, name: &str, section: Map<String, Value>, cfg: &Config) -> Self {
         let proxy = if section.get("useProxy").and_then(Value::as_bool) == Some(true) { crate::config::network_proxy(cfg) } else { None };
@@ -408,19 +479,7 @@ impl ChannelContext {
 
     /// A list setting: JSON array, or a comma/newline separated string.
     pub fn list(&self, key: &str) -> Vec<String> {
-        match self.value(key) {
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(|v| match v {
-                    Value::String(s) => Some(s.trim().to_string()),
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                })
-                .filter(|s| !s.is_empty())
-                .collect(),
-            Some(Value::String(s)) => s.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
-            _ => Vec::new(),
-        }
+        list_in(&self.section, key)
     }
 
     /// `allowFrom`: `*` allows everyone; ids match exactly. Senders approved
@@ -482,6 +541,8 @@ pub struct ChannelManager {
     running: tokio::sync::RwLock<HashMap<String, Running>>,
     /// Status of channels that are not running (stopped, failed, unsupported).
     idle: Mutex<HashMap<String, ChannelStatus>>,
+    /// By channel: held while it is brought in line with the config.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) relays: relay::Relays,
     logins: login::Logins,
 }
@@ -535,10 +596,15 @@ impl ChannelManager {
 
     /// Bring one channel in line with the config.
     pub async fn sync_channel(&self, state: &Arc<AppState>, cfg: &Config, name: &str) {
+        // One after the other: of two saves in a row the later one has to stand.
+        let turn = self.turns.lock().unwrap().entry(name.to_string()).or_default().clone();
+        let _turn = turn.lock().await;
         let section = section_of(cfg, name);
         let enabled = is_enabled(section.as_ref());
+        // (One without the proxy goes on when that is another.)
+        let proxied = section.as_ref().and_then(|s| s.get("useProxy")).and_then(Value::as_bool) == Some(true);
         let sig = section.as_ref().map(|s| Value::Object(s.clone()).to_string()).unwrap_or_default()
-            + &crate::config::network_proxy(cfg).unwrap_or_default();
+            + &crate::config::network_proxy(cfg).filter(|_| proxied).unwrap_or_default();
         {
             let running = self.running.read().await;
             if let Some(r) = running.get(name) {
@@ -547,14 +613,16 @@ impl ChannelManager {
                 }
             }
         }
-        let stopped = self.stop_channel(name).await;
+        if let Some(stop) = self.stop_channel(name).await {
+            let now = if enabled { ChannelState::Starting } else { ChannelState::Stopped };
+            self.idle.lock().unwrap().insert(name.to_string(), ChannelStatus { state: now, ..Default::default() });
+            // The driver may still be writing down how far it has read, and the next
+            // one needs its port. (A listener in a task of its own holds a `Stop` too.)
+            let _ = tokio::time::timeout(Duration::from_secs(5), stop.closed()).await;
+        }
         if !enabled {
             self.idle.lock().unwrap().insert(name.to_string(), ChannelStatus::default());
             if let Some(factory) = driver(name) {
-                if let Some(stop) = stopped {
-                    // The driver may still be writing down how far it has read.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), stop.closed()).await;
-                }
                 factory.switched_off();
             }
             return;
@@ -606,7 +674,7 @@ impl ChannelManager {
     }
 
     /// Tells a running driver to stop. What it returns is `closed()` once the
-    /// driver has ended.
+    /// driver has ended, with every task of it that waits for the same `Stop`.
     async fn stop_channel(&self, name: &str) -> Option<watch::Sender<bool>> {
         let stop = self.running.write().await.remove(name)?.stop;
         let _ = stop.send(true);
@@ -636,7 +704,18 @@ impl ChannelManager {
         Some(self.idle.lock().unwrap().get(name).cloned().unwrap_or_default())
     }
 
+    /// The running driver. While it is being started anew this waits for the next
+    /// one: an answer that is ready just then would else be lost.
     pub async fn get(&self, name: &str) -> Option<(Arc<dyn Channel>, ChannelContext)> {
+        if let Some(found) = self.running_now(name).await {
+            return Some(found);
+        }
+        let turn = self.turns.lock().unwrap().get(name).cloned()?;
+        let _turn = turn.lock().await;
+        self.running_now(name).await
+    }
+
+    async fn running_now(&self, name: &str) -> Option<(Arc<dyn Channel>, ChannelContext)> {
         self.running.read().await.get(name).map(|r| (r.channel.clone(), r.ctx.clone()))
     }
 }
@@ -685,9 +764,32 @@ pub fn local_message(text: &str, media: &[PathBuf], buttons: &[Vec<String>]) -> 
     json!({ "event": "message", "role": "assistant", "text": body, "created_at_ms": chrono::Utc::now().timestamp_millis() })
 }
 
-/// Send a message to a chat on a channel (the `message` tool, cron and
-/// heartbeat results). Uses the stored reply target of the session
-/// `<channel>:<chat_id>` when there is one, so threads are kept.
+/// Which session a chat belongs to, and the way to it. What stands behind the
+/// channel in the key of a session is its chat (`100:thread:555`,
+/// `<workspace>:<session>`): the target stored there is its own, whatever the
+/// platform calls it. Else `chat_id` is an id of the platform, and the session
+/// whose key says more than that id is found by it (thread 555). Every other id
+/// is another chat, which gets nothing of a way that is not its own: `None`.
+fn addressed(state: &AppState, channel: &str, chat_id: &str) -> Option<(String, Target)> {
+    // (While PUNI answers there, the way of its answer: a file that goes with it
+    // belongs into the same mail thread, also when another mail has come since.)
+    let way = |key: &str| stored_target(state, key).map(|t| relay::answering(state, channel, key).unwrap_or(t));
+    let key = key_of(channel, chat_id);
+    if let Some(target) = way(&key) {
+        return Some((key, target));
+    }
+    let longer = state.db.lock().unwrap().session_of_chat(channel, chat_id)?;
+    way(&longer).map(|t| (longer, t))
+}
+
+fn key_of(channel: &str, chat_id: &str) -> String {
+    // (Addresses are compared in lower case, and stored so.)
+    format!("{channel}:{}", if channel == "email" { chat_id.to_lowercase() } else { chat_id.to_string() })
+}
+
+/// Send a message to a chat on a channel (cron and heartbeat results). Uses
+/// the stored reply target of the session `<channel>:<chat_id>` when there is
+/// one, so threads are kept.
 pub async fn send_outbound(
     state: &AppState,
     channel: &str,
@@ -696,33 +798,97 @@ pub async fn send_outbound(
     media: &[PathBuf],
     buttons: &[Vec<String>],
 ) -> Result<String, String> {
-    let ch = channel.trim().to_lowercase();
+    // (A report to the owner himself is as good as ordered.)
+    let cfg = state.config.read().await.clone();
+    let own = matches!(company(state, &cfg, &key_of(&channel.trim().to_lowercase(), chat_id.trim())), Company::Owner);
+    let (key, sent) = bring(state, channel, chat_id, text, media, buttons, own).await;
+    sent.map_err(|e| e.message)?;
+    Ok(if key.starts_with(crate::events::LOCAL_SESSION_PREFIX) { "Sent to the chat".into() } else { format!("Sent to {}:{chat_id}", channel.trim().to_lowercase()) })
+}
+
+/// The same for the `message` tool, and the session the message belongs to: that
+/// in which its answer comes (`""`: in none that is there yet).
+pub(crate) async fn deliver(
+    state: &AppState,
+    channel: &str,
+    chat_id: &str,
+    text: &str,
+    media: &[PathBuf],
+    buttons: &[Vec<String>],
+) -> (String, Result<(), SendError>) {
+    bring(state, channel, chat_id, text, media, buttons, true).await
+}
+
+async fn bring(
+    state: &AppState,
+    channel: &str,
+    chat_id: &str,
+    text: &str,
+    media: &[PathBuf],
+    buttons: &[Vec<String>],
+    ordered: bool,
+) -> (String, Result<(), SendError>) {
+    let (ch, chat_id) = (channel.trim().to_lowercase(), chat_id.trim());
     if ch == "websocket" || ch == "webui" {
         state.send_to_chat(chat_id, &local_message(text, media, buttons)).await;
-        return Ok("Sent to the chat".into());
+        return (crate::events::local_session_key(chat_id), Ok(()));
     }
-    let (driver, _) = state.channels.get(&ch).await.ok_or_else(|| format!("Channel '{ch}' is not running"))?;
-    // (A thread has a session of its own, `<chat>:<thread>`, whose target is in the chat.)
-    let is_there = |t: &Target| chat_id.strip_prefix(&t.chat_id).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
-    let target = stored_target(state, &format!("{ch}:{chat_id}")).filter(is_there).unwrap_or_else(|| Target::new(chat_id));
-    let msg = Outbound { target, text: text.to_string(), kind: OutKind::Answer, media: media.to_vec(), buttons: buttons.to_vec(), proactive: true };
+    let found = addressed(state, &ch, chat_id);
+    let Some((driver, _)) = state.channels.get(&ch).await else {
+        return (found.map_or_else(|| key_of(&ch, chat_id), |(key, _)| key), Err(SendError::fatal(format!("Channel '{ch}' is not running"))));
+    };
+    let (key, target) = match found {
+        Some(known) => known,
+        None => match driver.chat_of(chat_id, !buttons.is_empty()).await {
+            Some(chat) => addressed(state, &ch, &chat).unwrap_or_else(|| (key_of(&ch, &chat), Target::new(chat))),
+            None => (String::new(), Target::new(chat_id)),
+        },
+    };
+    let msg = Outbound { target, text: text.to_string(), kind: OutKind::Answer, media: media.to_vec(), buttons: buttons.to_vec(), proactive: true, ordered };
     let cfg = state.config.read().await.clone();
-    send_with_retry(&cfg, driver.as_ref(), &msg).await.map_err(|e| e.message)?;
-    Ok(format!("Sent to {ch}:{chat_id}"))
+    let sent = send_with_retry(&cfg, driver.as_ref(), &msg).await;
+    (key, sent)
 }
 
-/// Older entry point: plain text only.
-pub async fn send_outbound_message(state: &AppState, _cfg: &Config, channel: &str, chat_id: &str, text: &str) -> Result<String, String> {
-    send_outbound(state, channel, chat_id, text, &[], &[]).await
+/// Writes into the history of a chat what PUNI has said there outside its
+/// turns, once that has gone out: the next turn there has to know what an answer
+/// is about. Nothing but the words that were sent, not why or for whom: somebody
+/// else may read that chat.
+pub(crate) async fn keep_said(state: &AppState, session_key: &str, text: &str) {
+    // (No chat for it, or a name only the platform knows, `@news`: none is stored
+    // under that.)
+    if session_key.split_once(':').is_none_or(|(_, id)| id.starts_with(['#', '@', '<'])) {
+        return;
+    }
+    let scope = state.resolve_session_scope(session_key, session_key).await;
+    let now = chrono::Utc::now().timestamp_millis();
+    let preview: String = text.chars().take(120).collect();
+    let said = crate::db::StoredMessage { role: "assistant".into(), content: text.to_string(), tool_calls: None, tool_call_id: None, name: None, media: None, created_at_ms: now, unseen: None };
+    {
+        let db = state.db.lock().unwrap();
+        let _ = db.ensure_session(session_key, Some(&scope), None);
+        let _ = db.append_message(session_key, &said);
+        let _ = db.set_title_and_preview(session_key, None, Some(&preview), now);
+    }
+    state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
 }
 
-/// A message that did not reach its chat is shown on this PC instead: nobody
-/// would know that there was one.
-pub(crate) async fn undelivered(state: &AppState, session_key: &str, text: &str) {
+/// A message that did not reach its chat, or of which nobody knows whether it did,
+/// is shown on this PC as well, with the reason as far as it is known: nobody would
+/// know that there was one.
+pub(crate) async fn not_delivered(state: &AppState, session_key: &str, text: &str, why: &str) {
     let channel = session_key.split(':').next().unwrap_or_default();
     let preview: String = text.chars().take(120).collect();
     let _ = state.db.lock().unwrap().set_title_and_preview(session_key, None, Some(&preview), chrono::Utc::now().timestamp_millis());
-    let text = say!("This could not be sent to {channel}: {text}", "Chưa gửi được tin này tới {channel}: {text}");
+    // (Told that it was not sent, the owner would send all of it again.)
+    let unsure = SendError::fatal(why).may_be_there();
+    let why: String = why.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+    let why = if why.is_empty() { why } else { format!(" ({why})") };
+    let text = if unsure {
+        say!("It is not certain that all of this has arrived in {channel}{why}: {text}", "Chưa chắc tin này đã tới {channel} trọn vẹn{why}: {text}")
+    } else {
+        say!("This could not be sent to {channel}{why}: {text}", "Chưa gửi được tin này tới {channel}{why}: {text}")
+    };
     state.broadcast_all(&json!({ "event": "notification", "session_key": session_key, "text": text })).await;
     state.broadcast_all(&json!({ "event": "sessions_changed" })).await;
 }
@@ -733,19 +899,89 @@ pub fn stored_target(state: &AppState, session_key: &str) -> Option<Target> {
     serde_json::from_value(meta.get("channel_target")?.clone()).ok()
 }
 
-/// `direct`: the message came from a chat with one person. A chat stays what it
-/// is, so one that is known to be direct is not made a group by a driver that
-/// cannot tell (a button that was pressed).
-pub(crate) fn remember_target(state: &AppState, session_key: &str, channel: &str, target: &Target, scope: &crate::state::WorkspaceScope, direct: bool) {
+/// Channels whose drivers call a chat direct, so that a stranger gets his code
+/// there, although others read along: a Linear session stands under an issue.
+const READ_BY_OTHERS: &[&str] = &["linear"];
+
+/// Every chat of this channel is a group, also one that was stored as a direct
+/// one before this was known.
+pub(crate) fn read_by_others(channel: &str) -> bool {
+    READ_BY_OTHERS.contains(&channel)
+}
+
+/// Channels where a private chat becomes a group and keeps its id: others are
+/// invited into the very same room. Their drivers look at each message whether it
+/// is one by now.
+const ROOMS_THAT_GROW: &[&str] = &["matrix", "mochat"];
+
+/// Who is at the other end of a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Company {
+    /// The owner: a chat of the app, or the private chat of a channel with the
+    /// only person who is let in there.
+    Owner,
+    /// One person, who may be somebody else.
+    Person,
+    /// Several people.
+    Group,
+}
+
+/// The people who are let in to a channel, by the entries that do it:
+/// `allowFrom`, and who was approved by pairing.
+fn let_in(cfg: &Config, channel: &str) -> Vec<String> {
+    let section = cfg.channels.get(channel).and_then(Value::as_object);
+    let listed = section.into_iter().flat_map(|s| ["allowFrom", "dm.allowFrom"].into_iter().flat_map(move |k| list_in(s, k)));
+    // (Groups may stand in the same list: Telegram's begin like this, WeChat's end so.)
+    let people = listed.filter(|id| !id.starts_with('-') && !id.ends_with("@chatroom"));
+    people.chain(crate::pairing::approved_list().into_iter().filter(|(c, _)| c == channel).map(|(_, id)| id)).collect()
+}
+
+/// Whose chat this is, as far as PUNI can be sure of it. Not to be called while
+/// the database is locked.
+pub fn company(state: &AppState, cfg: &Config, session_key: &str) -> Company {
+    let Some((channel, _)) = session_key.split_once(':').filter(|_| !crate::rules::in_app(session_key)) else { return Company::Owner };
+    let meta = state.db.lock().unwrap().get_metadata(session_key);
+    if meta["channel_group"] == true || read_by_others(channel) {
+        return Company::Group;
+    }
+    // (`cli:direct` in a journal nanobot began, a helper's `sub:…`.)
+    if meta["channel"] != channel && !cfg.channels.get(channel).is_some_and(Value::is_object) {
+        return Company::Owner;
+    }
+    // In many private chats the chat has the id of the person: that tells for
+    // those stored before `channel_person` was.
+    let ids: Vec<&str> = std::iter::once(&meta["channel_target"]["chat_id"]).chain(meta["channel_person"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
+    let people = let_in(cfg, channel);
+    let only = !people.is_empty() && people.iter().all(|p| p != "*" && ids.iter().any(|id| id.eq_ignore_ascii_case(p)));
+    if only && meta["channel_group"] == false { Company::Owner } else { Company::Person }
+}
+
+/// `person`: the message came from a chat with one person, known by these ids. A
+/// chat stays what it is, so one that is known to be direct is not made a group
+/// by a driver that cannot tell (a button that was pressed), but where a room can
+/// grow (`ROOMS_THAT_GROW`).
+pub(crate) fn remember_target(state: &AppState, session_key: &str, channel: &str, target: &Target, scope: &crate::state::WorkspaceScope, person: Option<Vec<&str>>) {
     let db = state.db.lock().unwrap();
     let _ = db.ensure_session(session_key, Some(scope), None);
+    let grows = ROOMS_THAT_GROW.contains(&channel);
     let _ = db.update_metadata(session_key, |m| {
         m.insert("channel".into(), json!(channel));
         m.insert("channel_target".into(), serde_json::to_value(target).unwrap_or(Value::Null));
-        if direct || !m.contains_key("channel_group") {
-            m.insert("channel_group".into(), json!(!direct));
+        if person.is_some() || grows || read_by_others(channel) || !m.contains_key("channel_group") {
+            m.insert("channel_group".into(), json!(person.is_none()));
+        }
+        if let Some(ids) = &person {
+            m.insert("channel_person".into(), json!(ids));
         }
     });
+    // The same people read the threads of the room, and the room around a thread.
+    if grows && person.is_none() {
+        for key in db.group_chats(session_key).unwrap_or_default() {
+            if db.get_metadata(&key)["channel_group"] != true {
+                let _ = db.update_metadata(&key, |m| drop(m.insert("channel_group".into(), json!(true))));
+            }
+        }
+    }
 }
 
 /// The pairing message sent to unknown senders in a DM. It names no command:
@@ -760,6 +996,41 @@ pub fn pairing_reply(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_without_its_file_says_so() {
+        let (a, b) = (Path::new("C:/x/ảnh.jpg"), Path::new("C:/x/b.webp"));
+        let files = [(a, too_large(5 * 1024 * 1024, "WhatsApp")), (b, too_large(500 * 1024, "WhatsApp"))];
+        let went = SendError::without_files(&files, true);
+        assert_eq!(went.message, "The message went out, but without ảnh.jpg (larger than 5 MB, the most WhatsApp takes), b.webp (larger than 500 KB, the most WhatsApp takes)");
+        assert!(went.went_out() && !went.retryable, "the words must not come twice");
+        let nothing = SendError::without_files(&files[..1], false);
+        assert!(nothing.message.starts_with("Nothing was sent: ảnh.jpg (") && !nothing.went_out() && !nothing.retryable);
+        assert!(!SendError::fatal("HTTP 403").went_out());
+    }
+
+    /// (The drivers' tests hold these words against what the drivers really say.)
+    #[test]
+    fn a_message_that_may_be_there_says_so() {
+        for (said, may_be, begun) in [
+            ("This message went out, but it is not known whether the part that ends with \"mai nhé\" arrived", true, false),
+            ("Tin này đã gửi đi, nhưng chưa biết phần kết thúc bằng \"mai nhé\" có tới nơi không", true, false),
+            ("signal-cli has got it, but never answered: it is not known whether it arrived", true, false),
+            ("Máy chủ gửi thư đã nhận nhưng không trả lời: chưa biết có tới nơi không", true, false),
+            ("Only the beginning of this message went out, up to \"mai nhé\": no net", false, true),
+            ("Mới gửi đi phần đầu của tin này, đến chỗ \"mai nhé\": no net", false, true),
+            ("Only the beginning of this message has arrived, up to \"mai nhé\": no net", false, true),
+            // A file may be there, the words are not, or they are for certain.
+            ("The words of this message were not sent: no net; without a.mp4 (NapCat has got it, but never answered: it is not known whether it arrived)", false, false),
+            ("Phần chữ của tin này chưa được gửi: no net; thiếu a.mp4 (NapCat đã nhận nhưng không trả lời: chưa biết có tới nơi không)", false, false),
+            ("The message went out, but without a.pdf (Telegram has got it, but never answered: it is not known whether it arrived)", false, false),
+            ("cannot be reached", false, false),
+            ("", false, false),
+        ] {
+            let e = SendError::fatal(said);
+            assert_eq!((e.may_be_there(), e.begun()), (may_be, begun), "{said}");
+        }
+    }
 
     #[test]
     fn dotted_lookup() {

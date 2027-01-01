@@ -14,7 +14,7 @@ use regex::Regex;
 use super::actions::{git_words, run_matches};
 use super::reach::git_dir;
 use crate::coding::command_files::{effects, Role};
-use crate::coding::command_risk::Run;
+use crate::coding::command_risk::{Run, DATABASES, WIPES};
 use crate::coding::launchers;
 
 fn re(pattern: &str) -> Regex {
@@ -357,22 +357,14 @@ pub(super) fn text_sends_message(text: &str) -> bool {
 
 // --------------------------------------------------------------------- data
 
-/// Clients that take SQL, or what MongoDB, Redis and others have for it.
-const CLIENTS: &[&str] = &[
-    "psql", "pgcli", "mysql", "mycli", "mariadb", "sqlite3", "litecli", "sqlcmd", "sqlplus", "usql", "isql", "duckdb", "mongosh", "mongo", "redis-cli", "valkey-cli", "clickhouse-client", "cockroach", "cqlsh", "influx", "cypher-shell", "surreal",
-];
-/// Commands that clear a database, a volume or a store, as patterns.
-const CLEARS: &[&str] = &[
-    "dropdb", "mysqladmin * drop", "prisma migrate reset", "prisma db push --force-reset", "prisma db push --accept-data-loss", "rails db:drop", "rails db:reset", "rails db:schema:load", "rails db:truncate_all", "rake db:drop", "rake db:reset", "php artisan migrate:fresh", "php artisan migrate:reset", "php artisan migrate:refresh",
-    "php artisan db:wipe", "python manage.py flush", "python3 manage.py flush", "py manage.py flush", "python manage.py reset_db", "sequelize db:drop", "sequelize-cli db:drop", "sequelize-cli db:migrate:undo:all", "sequelize db:migrate:undo:all", "knex migrate:rollback", "typeorm schema:drop", "supabase db reset", "firebase firestore:delete", "firebase database:remove", "docker volume rm",
-    "docker volume prune", "docker compose down -v", "docker compose down --volumes", "docker system prune --volumes", "podman volume rm", "podman volume prune", "wp db reset", "wp db drop", "bq rm", "aws s3 rm", "aws s3 rb", "gsutil rm", "aws dynamodb delete-table", "aws rds delete-db-instance", "gcloud sql databases delete",
-    "gcloud sql instances delete", "kubectl delete pvc", "kubectl delete pv", "heroku pg:reset",
-];
+/// Commands that delete data although that is not all they are there for, as
+/// patterns: more than [`WIPES`], which are asked about without any rule, too.
+const CLEARS: &[&str] = &["knex migrate:rollback", "aws s3 rm", "gsutil rm", "rclone purge", "rclone delete", "kubectl delete pvc", "kubectl delete pv"];
 
 /// Whether this command line opens such a client: what is typed into it later
 /// is held to the same ban.
 pub(super) fn is_client(runs: &[Run]) -> bool {
-    runs.iter().any(|r| CLIENTS.contains(&r.program.as_str()))
+    runs.iter().any(|r| DATABASES.contains(&r.program.as_str()))
 }
 
 /// What deletes rows, tables and keys, as it is typed into a client.
@@ -437,14 +429,14 @@ pub(super) fn text_clears_data(text: &str) -> bool {
 /// Whether a command deletes data in a database. `text`: all of the line it
 /// stands in, for `echo "…" | sqlite3 a.db`.
 pub(super) fn clears_data(r: &Run, text: &str) -> bool {
-    if CLIENTS.contains(&r.program.as_str()) {
+    if DATABASES.contains(&r.program.as_str()) {
         // `sqlite3 a.db < drop.sql`, `psql -f drop.sql`, `.read drop.sql`
         let named = r.args.iter().flat_map(|a| a.text.split_whitespace()).filter(|w| w.to_lowercase().ends_with(".sql"));
         let folder = r.cwd.clone().unwrap_or_default();
         let mut files = named.chain(r.reads.iter().map(String::as_str)).chain(r.feeds.iter().map(String::as_str)).map(|f| folder.join(crate::workspaces::native_path(f)));
         return clears_in_client(text) || r.stdin.as_deref().is_some_and(clears_in_client) || files.any(|f| read_small(&f).is_some_and(|t| clears_in_client(&t)));
     }
-    CLEARS.iter().any(|p| run_matches(r, p))
+    WIPES.iter().chain(CLEARS).any(|p| run_matches(r, p))
 }
 
 fn read_small(path: &std::path::Path) -> Option<String> {

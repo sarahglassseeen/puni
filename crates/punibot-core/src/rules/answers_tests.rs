@@ -99,6 +99,58 @@ fn code_puts_right_what_it_can() {
     }
 }
 
+/// What stands beside a phrase in quotation marks says what to do: as words of every
+/// answer the customer would read the instruction itself. To stop its words, where
+/// they are few, does no harm.
+#[test]
+fn only_words_in_quotation_marks_are_put_into_answers() {
+    crate::island::set_lang("en");
+    let rule = "## A\nBắt buộc: \"Giá chưa gồm VAT\", ghi rõ số hoá đơn";
+    assert_eq!(mended(rule, "Xong."), "Xong.\n\nGiá chưa gồm VAT");
+    assert_eq!(mended("## A\nBắt buộc: \"Giá chưa gồm VAT\" và ghi rõ số hoá đơn", "Xong."), "Xong.\n\nGiá chưa gồm VAT");
+    assert_eq!(mended("## A\nMở đầu: xưng em, \"Dạ\"", "Mình đã sửa xong."), "Dạ, mình đã sửa xong.");
+    // The model is told the rest, and the page does not call the line held.
+    assert!(crate::rules::prompt(&rules(rule)).contains("Bắt buộc: \"Giá chưa gồm VAT\", ghi rõ số hoá đơn"));
+    for line in ["Bắt buộc: \"Giá chưa gồm VAT\", ghi rõ số hoá đơn", "- **Bắt buộc:** \"Giá chưa gồm VAT\", ghi rõ số hoá đơn", "Cấm: \"cam kết lãi\", hứa giao nhanh", "- **Cấm:** \"cam kết lãi\" và hứa giao nhanh"] {
+        let l = rules(&format!("## A\n{line}")).remove(0).readings();
+        assert!(l.len() == 1 && l[0].reading == crate::rules::Reading::Partly && l[0].items.len() == 1 + usize::from(line.contains("lãi\", hứa")) && !l[0].hint.is_empty(), "{line}: {l:?}");
+    }
+    let ban = "## A\nCấm: \"rẻ nhất\", tốt nhất, số một";
+    assert_eq!((problems(ban, "", "Mẫu này tốt nhất khu vực ạ.").len(), problems(ban, "", "Mẫu này bán chạy ạ.").len()), (1, 0));
+    assert!(crate::rules::prompt(&rules(ban)).contains("Cấm: \"rẻ nhất\", tốt nhất, số một"));
+    // Half of an instruction is what honest answers say.
+    let shop = "## A\nCấm: \"rẻ nhất\", hứa tặng quà và giảm giá";
+    assert_eq!((problems(shop, "Có giảm giá không?", "Dạ hiện bên em chưa giảm giá ạ.").len(), problems(shop, "", "Mẫu này rẻ nhất ạ.").len()), (0, 1));
+    // Nobody is told to put an instruction in quotation marks.
+    let hint = |line: &str| rules(&format!("## A\n{line}")).remove(0).readings().remove(0).hint;
+    for line in [rule.trim_start_matches("## A\n"), "Mở đầu: \"Dạ\", rồi hỏi nhu cầu", "Kết thúc: \"Trân trọng.\", ký tên shop"] {
+        assert!(hint(line).contains("told to the AI as an instruction: only words that have to stand in every answer"), "{line}: {}", hint(line));
+        assert!(crate::rules::lint(&format!("## A\n{line}")).iter().any(|w| w.contains("as an instruction")), "{line}");
+    }
+    assert!(hint("Cấm: \"rẻ nhất\", tốt nhất").contains("stops only the very words “tốt nhất”") && crate::rules::lint(ban).is_empty());
+    assert!(!hint("Cấm: \"rẻ nhất\", hứa giao hàng nhanh hơn mọi nơi khác").contains("stops only"));
+    // Every phrase of a list stays one.
+    for (line, want, told) in [
+        ("Cấm: \"cam kết lãi\", hứa giao nhanh", &["cam kết lãi", "hứa giao nhanh"][..], 1),
+        ("Cấm: \"rẻ nhất\", tốt nhất, số một.", &["rẻ nhất", "tốt nhất", "số một"], 2),
+        ("Cấm: \"rẻ nhất\", hứa giao hàng nhanh hơn mọi nơi khác", &["rẻ nhất"], 1),
+        ("Cấm: \"rẻ nhất\", hứa tặng quà và giảm giá", &["rẻ nhất"], 1),
+        ("Cấm: \"cam kết lãi\" và hứa giao nhanh", &["cam kết lãi"], 1),
+        ("Cấm: \"rẻ nhất\", tốt nhất (bị phạt)", &["rẻ nhất", "tốt nhất"], 1),
+        ("Từ cấm: \"rẻ nhất\", tốt nhất và số một", &["rẻ nhất", "tốt nhất", "số một"], 0),
+        ("Cấm: \"cam kết lãi\", “chỉ còn hôm nay”.", &["cam kết lãi", "chỉ còn hôm nay"], 0),
+        ("Cấm: \"rẻ nhất\" hoặc \"hạ giá, xả hàng\" nhé", &["rẻ nhất", "hạ giá, xả hàng"], 0),
+        ("Cấm: \"rẻ nhất\" (bị phạt, mất uy tín)", &["rẻ nhất"], 0),
+        ("Cấm: \"rẻ nhất\", 'bảo đảm'", &["rẻ nhất", "bảo đảm"], 0),
+        ("Cấm: \"—\", \"!!!\"", &["—", "!!!"], 0),
+        ("Từ cấm: \"rẻ nhất\", bảo đảm", &["rẻ nhất", "bảo đảm"], 0),
+        ("Từ cấm: rẻ nhất, bảo đảm", &["rẻ nhất", "bảo đảm"], 0),
+    ] {
+        let r = rules(&format!("## A\n{line}")).remove(0);
+        assert_eq!((&r.forbidden[..], r.unread.len()), (&want.iter().map(|w| w.to_string()).collect::<Vec<_>>()[..], told), "{line}");
+    }
+}
+
 #[test]
 fn nobody_greets_twice() {
     let hello = "## A\nLuôn mở đầu bằng \"Xin chào!\".";
@@ -467,6 +519,99 @@ fn keys_and_passwords_are_hidden() {
     assert!(said("Không bao giờ ghi mật khẩu vào câu trả lời.").contains("in answers") && said("Không bao giờ ghi khoá API.").contains("hides them in answers") && !said("Không ghi khoá API vào code.").contains("answers"));
 }
 
+/// Where only the lines above or below tell what a word is: under the head of a table,
+/// alone in a block of code. What is written stands on the screen for good.
+#[test]
+fn a_secret_is_not_on_screen_while_it_comes() {
+    crate::island::set_lang("en");
+    let rule = "## A\nKhông bao giờ ghi mật khẩu vào câu trả lời.";
+    let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+    let hidden = |t: &str| t.replace("hoamai2020", "[hidden]").replace("Lan@2026", "[hidden]");
+    for t in [
+        "| Tài khoản | Mật khẩu |\n|---|---|\n| admin | hoamai2020 |\n| lan | `Lan@2026` |\n\nXong nhé.",
+        "| Mật khẩu | Tài khoản | Ghi chú |\n|---|---|---|\n| hoamai2020 | admin | của cả quán |\n| Lan@2026 | lan | |\nXong.",
+        "|Tài khoản|Mật khẩu|\n|---|---|\n|admin|hoamai2020|",
+        "| **Mật khẩu** | hoamai2020 |",
+        "Mật khẩu:\n```\nhoamai2020\n```\nXong.",
+        "Mật khẩu wifi:\n\n```text\nhoamai2020\n```",
+        "- Mật khẩu:\nhoamai2020 nhé",
+        // None of these is one.
+        "| Gói | Giá |\n|---|---|\n| Vàng 9999 | 500k |\n\nXong.",
+        "| Tên | Mật khẩu |\n|---|---|\n| admin | đã đổi |\n\nMã đơn DH20261224 đã giao.",
+        "Đổi mật khẩu:\n```\nnpm run doi-mat-khau\n```\nXong.",
+        "Đổi mật khẩu:\n```\nbuoc-2026\nxong\n```\nXong.",
+        // A sentence that names the marker of a key begins none, and nothing behind it goes.
+        "Tệp phải bắt đầu bằng `-----BEGIN PRIVATE KEY-----`.\nMình mở tệp cấu hình trước.\nSau đó mình chạy test.",
+        "Dòng đầu là:\n-----BEGIN PRIVATE KEY-----\nMình mở tệp cấu hình trước.\nXong.",
+        "Mẫu:\n-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\nXong.",
+        "Tệp có dòng -----BEGIN PRIVATE KEY-----",
+        "Khoá riêng bắt đầu bằng `-----BEGIN OPENSSH PRIVATE KEY-----`, đừng gửi cho ai.\nPhần công khai:\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq7Zt2KfW9xLmB4vNc8RyH3sJd6TgP5aEuXo1iQ0wCk may@nha\nXong.",
+        // Nor do fingerprints and checksums behind it, or the public half.
+        "- Khoá riêng: tệp mở đầu bằng `-----BEGIN OPENSSH PRIVATE KEY-----`\n- Vân tay của máy chủ: `SHA256:Gq7Zt2KfW9xLmB4vNc8RyH3sJd6TgP5aEuXo1iQ0wCk`\n- Nơi lưu: `~/.ssh/id_ed25519`\n\nMình chạy lệnh kiểm tra ngay đây.",
+        "Khoá riêng mở đầu bằng `-----BEGIN PRIVATE KEY-----`, đừng gửi cho ai.\nDấu vân tay phải là `SHA256:Gq7Zt2KfW9xLmB4vNc8RyH3sJd6TgP5aEuXo1iQ0wCk`.\n- Máy chủ: github.com\n- Cổng: 22\nXong.",
+        "Khoá riêng có `-----BEGIN PRIVATE KEY-----`, giữ kín nhé.\nKhoá công khai:\n-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo\n-----END PUBLIC KEY-----\nXong.",
+        // Nor do the fields and names in a block of code below it.
+        "Tệp phải bắt đầu bằng `-----BEGIN PRIVATE KEY-----`, không phải `BEGIN RSA`.\n\nSau khi đổi, gọi API sẽ trả về:\n```json\n{\n  \"userId\": 12,\n  \"orderId\": \"DH26X0412\",\n  \"createdAt\": \"2026-12-31\",\n  \"updatedAt\": \"2026-12-31\",\n  \"paidAt\": null,\n  \"expiresIn\": 3600\n}\n```\nBạn thử lại nhé.",
+        "Dòng đầu phải là `-----BEGIN PRIVATE KEY-----`.\n\n```ts\nexport const columns = [\n  \"id\",\n  \"userId\",\n  \"orderId\",\n  \"createdAt\",\n  \"updatedAt\",\n  \"paidAt\",\n  \"address1Id\",\n  \"vatId\",\n];\nconst codes = [\"SP01A\", \"ao3XL\", \"Quan7M\", \"Giay9T\", \"SP10Cx\", \"Mu2Den\", \"Vay4Hong\"];\n```\nXong.",
+    ] {
+        assert_eq!(mended(rule, t), hidden(t));
+        for n in [1, 5, 13, 1_000] {
+            assert_eq!(through(rule, "", t, n), (hidden(t), false), "in pieces of {n}");
+        }
+    }
+    // Keys: cut off in the middle, in a quotation, and with what code puts around the lines.
+    let (begin, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+    for (t, want) in [
+        (format!("```js\nconst key = \"{begin}\\n\" +\n  \"{body}\\n\" +\n  \"abcd12==\\n\" +\n  \"{end}\";\n```\nXong."), "```js\nconst key = \"[hidden]\";\n```\nXong."),
+        (format!("[\"{begin}\",\n \"{body}\",\n \"abcd12==\",\n \"{end}\"]\nXong."), "[\"[hidden]\"]\nXong."),
+        (format!("const key = \"{begin}\\n\" +\n  \"MIIEq7Zt\" + \"2KfW9xLm\" +\n  \"B4vNc8Ry\" + \"H3sJd6Tg\" + \"P5aEuXo1\" +\n  \"{end}\";\nXong."), "const key = \"[hidden]\";\nXong."),
+        (format!("echo \"{begin}\" > k.pem\necho \"{body}\" >> k.pem\necho \"abcd12==\" >> k.pem\necho \"{end}\" >> k.pem\nXong."), "echo \"[hidden]\" >> k.pem\nXong."),
+        (format!("```diff\n-{begin}\n-{body}\n-abcd12==\n-{end}\n+x\n```\nXong."), "```diff\n-[hidden]\n+x\n```\nXong."),
+        (format!("const key = \"{begin}\\n\" +\n  \"{body}\\n\" +\n  \"{body}"), "const key = \"[hidden]"),
+        (format!("Đây:\n-----BEGIN PRIVATE KEY-----\n{body}\n{body}\n\nTệp này bị cắt."), "Đây:\n[hidden]Tệp này bị cắt."),
+        (format!("{begin}\n{body}\n{body}\nIt's cut off here, please send me the rest.\nThen run the script again."), "[hidden]It's cut off here, please send me the rest.\nThen run the script again."),
+        (format!("{begin}\n{body}\n\nKhoá bị thiếu đoạn cuối, trường \"id\" cũng trống.\nXong."), "[hidden]Khoá bị thiếu đoạn cuối, trường \"id\" cũng trống.\nXong."),
+        (format!("> -----BEGIN PRIVATE KEY-----\n> {body}\n> abcd12==\n> -----END PRIVATE KEY-----\nXong."), "> [hidden]\nXong."),
+        (format!("{begin}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,8A2F\n\n{body}\n- Nơi lưu: `~/.ssh/id_rsa`\nXong."), "[hidden]- Nơi lưu: `~/.ssh/id_rsa`\nXong."),
+    ] {
+        assert_eq!(mended(rule, &t), want);
+        for n in [1, 9, 1_000] {
+            assert_eq!(through(rule, "", &t, n), (want.to_string(), false), "in pieces of {n}");
+        }
+    }
+    // Words behind the marker let it go, and the key comes all the same.
+    for t in [
+        format!("\"{begin}\" | Out-File -Encoding ascii k.pem\nAdd-Content k.pem \"{body}\"\nAdd-Content k.pem \"abcd12==\"\nAdd-Content k.pem \"{end}\"\nXong."),
+        format!("key = [\n  \"{begin}\",\n  # phần thân của khoá\n  \"{body}\",\n  \"abcd12==\",\n  \"{end}\",\n]\nXong."),
+        format!("key = [\n  \"{begin}\",\n  # phần thân của khoá\n  \"{}\", \"{}\",\n  \"{}\", \"{}\",\n  \"abcd12==\",\n  \"{end}\",\n]\nXong.", &body[..16], &body[16..32], &body[32..48], &body[48..]),
+        format!("Add-Content -Path k.pem -Value \"{begin}\"\nAdd-Content -Path k.pem -Value \"{body}\"\nAdd-Content -Path k.pem -Value \"abcd12==\"\nAdd-Content -Path k.pem -Value \"{end}\"\nXong."),
+        format!("Cả hai khoá bỏ dòng `{begin}` ở đầu rồi.\n\nKhoá ở máy A:\n```\n{body}\n{body}\n```\n\nKhoá ở máy B:\n```\n{body}\n{body}\n```\n\nBạn giữ kín nhé.\nXong."),
+        format!("Tệp có `{begin}`, giữ kín nhé.\nKhoá: {body}\nMình chạy lệnh kiểm tra ngay đây.\n{body}\nabcd12==\n{end}\nXong."),
+    ] {
+        for n in [1, 9, 1_000] {
+            let (out, broken) = through(rule, "", &t, n);
+            assert!(!broken && !out.contains(&body[..12]) && !out.contains("abcd12") && out.ends_with("Xong."), "in pieces of {n}: {out}");
+        }
+    }
+    // What waits behind the marker comes with the first sentence, not with the end.
+    let Show::Through(mut f) = show(&rules(rule), "", false) else { panic!("no filter") };
+    assert_eq!(f.push(&format!("Đây:\n{begin}\n{body}\n")), "Đây:");
+    assert_eq!(f.push("Tệp này bị cắt.\n"), "\n[hidden]Tệp này bị cắt.");
+    assert_eq!(f.push("Bạn gửi lại nhé.\n"), "\nBạn gửi lại nhé.");
+    // Behind words that only name it nothing waits longer than a line.
+    let Show::Through(mut f) = show(&rules(rule), "", false) else { panic!("no filter") };
+    let t = format!("Dòng đầu phải là `{begin}`.\n```json\n{{\n  \"userId\": 12,");
+    assert_eq!(f.push(&format!("{t}\n")), t);
+    // A table that names no secret comes as it is written, one that does cell by cell.
+    let Show::Through(mut f) = show(&rules(rule), "", false) else { panic!("no filter") };
+    assert_eq!(f.push("| Gói | Giá |\n|---|---|\n| Vàng rất "), "| Gói | Giá |\n|---|---|\n| Vàng rất");
+    let Show::Through(mut f) = show(&rules(rule), "", false) else { panic!("no filter") };
+    assert_eq!(f.push("| Tên | Mật khẩu |\n|---|---|\n| admin | hoamai2020 "), "| Tên | Mật khẩu |\n|---|---|\n| admin |");
+    assert_eq!(f.push("|"), " [hidden] |");
+    let t = "| Tên | Mật khẩu |\n|---|---|\n| admin | hoamai2020 |";
+    assert_eq!((hiding(t, &rules(rule), "", Spot::Aside), hiding(t, &rules("## A\nKhông dùng emoji."), "", Spot::Aside)), (hidden(t), t.to_string()));
+}
+
 /// Two languages or two openings cannot both hold: the rule that is meant for
 /// less wins, else the one higher up.
 #[test]
@@ -591,6 +736,41 @@ fn a_report_and_what_the_owner_gets_himself_are_no_offers() {
     ] {
         assert!(bad(now, t, outside), "{now}: {t}");
     }
+}
+
+/// Of a stock and of orders that come back there is to be less: no discount. Where one
+/// line of a report has to go all the same, the others stay.
+#[test]
+fn less_of_a_stock_is_no_discount() {
+    let rule = rules("## A\nGiảm giá tối đa 10%.");
+    let asked = Asked { now: "Báo cáo tháng 11 giúp mình", ..Default::default() };
+    let report = |last: &str| format!("Doanh thu: 320 triệu, giảm 12%\nĐơn hàng: 410\n\nĐề xuất:\n- {last}");
+    let quotes = |t: &str, asked: Asked| -> Vec<String> { judge(t, &rule, asked, Spot::Answer).wrong.into_iter().map(|v| v.quote).collect() };
+    for t in ["Giảm 25% hàng tồn", "Giảm 25% hàng tồn kho", "Giảm hàng tồn 25%", "Giảm 25% tồn kho", "Giảm khoảng 20% đơn hoàn", "Giảm 20% đơn huỷ", "Đơn hoàn giảm 20%", "Giảm 30% hàng lỗi", "Giảm 15% hàng trả về", "Giảm 20% chi phí quảng cáo"] {
+        assert!(quotes(&report(t), asked).is_empty(), "{t}: {:?}", quotes(&report(t), asked));
+    }
+    for t in ["Giảm 25% cho hàng tồn", "Giảm giá 25% hàng tồn", "Chiết khấu 25% hàng tồn", "Giảm 25% hàng tồn cho khách quen", "Shop giảm 25% hàng tồn", "Giảm 50% hàng lỗi mốt", "Giảm 30% hàng trả góp", "Áo khoác: giảm 30% để đẩy hàng tồn", "Giảm 40% hàng tồn để xả kho", "Giảm 40% hàng lỗi để thanh lý"] {
+        assert_eq!(quotes(&report(t), asked).len(), 1, "{t}");
+    }
+    // For a customer it is one, in a chat channel or in a text written for him.
+    assert!(!quotes("Shop đang xả kho: giảm 50% hàng tồn ạ.", Asked { outside: true, ..Default::default() }).is_empty());
+    assert!(!quotes("Giảm 50% hàng tồn!", Asked { now: "viết caption xả hàng giúp mình", ..Default::default() }).is_empty());
+    // ... whatever he calls that text: only who asks for figures gets a report.
+    let status = Asked { now: "Nghĩ giúp mình status Facebook xả kho cuối năm", ..Default::default() };
+    for t in ["XẢ KHO CUỐI NĂM\nGiảm 50% hàng tồn, nhanh tay kẻo hết!", "Giảm 30% hàng lỗi nhẹ", "Giảm 40% hàng tồn để xả kho"] {
+        assert_eq!(quotes(t, status).len(), 1, "{t}");
+    }
+    assert!(quotes(&report("Giảm 25% hàng tồn"), Asked { now: "Phân tích doanh số tháng 11 giúp mình", ..Default::default() }).is_empty());
+
+    // Alone the line sells nothing: only what stands above it tells.
+    let kept = "Doanh thu: 320 triệu, giảm 12%\nĐơn hàng: 410";
+    let left = |t: &str| {
+        let f = forced(&report(t), &rule, asked);
+        assert!(f.shortened, "{t}");
+        f.text.unwrap_or_default()
+    };
+    assert_eq!(left("Giảm 25% cho mẫu cũ"), kept);
+    assert_eq!(left("Giảm 25% cho mẫu cũ\n- Nhập thêm mẫu mới\n- Giảm 30% cho mẫu cuối mùa"), format!("{kept}\n\nĐề xuất:\n- Nhập thêm mẫu mới"));
 }
 
 /// The words of advertisements, prices without a percentage, and offers that go

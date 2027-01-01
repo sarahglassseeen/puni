@@ -5,7 +5,7 @@ use crate::{
     paint::Card,
     plugin_canvas::{live::Hit, Kind, Node},
     plugin_canvas_ui::{LiveOptions, LiveResult},
-    plugin_status::valid_text,
+    plugin_status::{valid_text, StatusField},
     plugin_status_ui::{self, ClickTarget, Interaction, InteractionResponse},
 };
 use eframe::egui;
@@ -216,12 +216,22 @@ struct BrowserLinkRequest {
     created: std::time::Instant,
 }
 
+/// What the plugin gave a field last, and the revision whose output filled it.
+/// Compared with the form it tells what the user has typed, and compared with
+/// the next output whether the plugin wants another text there.
+struct GivenField {
+    value: Option<String>,
+    multiline: bool,
+    filled: u64,
+}
+
 #[derive(Default)]
 pub(super) struct InteractionState {
     browser_link: Option<BrowserLinkRequest>,
     prompt: Option<PluginPrompt>,
     pub(super) revision: u64,
     pub(super) forms: BTreeMap<String, Values>,
+    given: BTreeMap<String, BTreeMap<String, GivenField>>,
     pub(super) notices: BTreeMap<String, ScriptNotice>,
     calls: BTreeMap<String, VecDeque<Call>>,
     pinned_entry: Option<(String, PinnedEntry)>,
@@ -241,6 +251,43 @@ impl InteractionState {
         if !queue.iter().any(|call| matches!(call, Call::Refresh)) {
             queue.push_back(Call::Refresh);
         }
+    }
+
+    /// Takes over the fields of the output with the current revision. What the
+    /// user typed stays through every refresh, timer and event, for he caused
+    /// none of them. It goes when an action of the page was carried out
+    /// (`acted`), when its field is gone or of another kind, and when the plugin
+    /// gives the field another `value` than the last time. So a plugin that
+    /// relied on a refresh to empty its form still can: with `value: ""`.
+    pub(super) fn renew_form(&mut self, id: &str, fields: &[StatusField], acted: bool) {
+        let before = self.given.remove(id).unwrap_or_default();
+        let typed = self.forms.remove(id).filter(|_| !acted);
+        let mut form = Values::new();
+        let mut given = BTreeMap::new();
+        for field in fields {
+            let mut text = field.value.clone().unwrap_or_default();
+            let mut filled = self.revision;
+            let draft = typed.as_ref().and_then(|typed| typed.get(&field.key));
+            let old = before.get(&field.key).filter(|old| old.multiline == field.multiline);
+            if let (Some(draft), Some(old)) = (draft, old) {
+                let edited = draft.as_str() != old.value.as_deref().unwrap_or_default();
+                let replaced = field.value.is_some() && field.value != old.value;
+                if edited && !replaced {
+                    text = draft.chars().take(field.max).collect();
+                }
+                if text == *draft {
+                    filled = old.filled;
+                }
+            }
+            given.insert(field.key.clone(), GivenField {
+                value: field.value.clone(), multiline: field.multiline, filled,
+            });
+            form.insert(field.key.clone(), text);
+        }
+        if typed.is_some() {
+            self.forms.insert(id.to_owned(), form);
+        }
+        self.given.insert(id.to_owned(), given);
     }
 
     pub(super) fn finish_pinned_action(&mut self, id: &str, succeeded: bool) {
@@ -276,6 +323,7 @@ impl InteractionState {
         }
         self.calls.remove(id);
         self.forms.remove(id);
+        self.given.remove(id);
         self.notices.remove(id);
         if self.browser_link.as_ref().is_some_and(|request| request.plugin_id == id) {
             self.browser_link = None;
@@ -292,6 +340,7 @@ impl InteractionState {
         }
         self.calls.retain(|id, _| keep(id));
         self.forms.retain(|id, _| keep(id));
+        self.given.retain(|id, _| keep(id));
         self.notices.retain(|id, _| keep(id));
         if self.browser_link.as_ref().is_some_and(|request| !keep(&request.plugin_id)) {
             self.browser_link = None;
@@ -622,6 +671,7 @@ impl LocalPlugins {
         let logs = &self.devtools.logs;
         let revision = self.status.get(id).and_then(|state| state.as_ref().ok()).map_or(0, |state| state.0);
         let enabled = self.action_available(id);
+        let fields_open = self.fields_open(id);
         let pet_sheets = self.appearance_pet();
         let mut live = LiveResult::default();
         let mut paint_canvas = |card: &Card<'_>, canvas: &Arc<Canvas>, area, theme| {
@@ -666,7 +716,10 @@ impl LocalPlugins {
                         .collect()
                 });
             apply_multiline_draft(&mut status, form);
-            let mut interaction = Interaction::new(id, revision, form, enabled);
+            let filled = self.interactions.given.get(id).into_iter().flatten()
+                .map(|(key, field)| (key.clone(), field.filled)).collect();
+            let mut interaction = Interaction::new(id, revision, form, enabled)
+                .with_fields(fields_open, filled);
             plugin_status_ui::draw_interactive_status_page(
                 c, id, &status, layout.as_ref(), backdrop, hide_sensitive, &mut interaction,
                 Some(&mut paint_canvas),
@@ -825,6 +878,17 @@ impl LocalPlugins {
     fn action_available(&self, id: &str) -> bool {
         !self.jobs.contains_key(id) && !self.interactions.has_call(id)
             && !self.source_settings_refreshing(id)
+    }
+
+    /// The fields are closed only while an action waits or runs: when it is
+    /// carried out it empties them. A refresh or an event leaves them open, for
+    /// a closed field loses the focus and every key pressed meanwhile.
+    fn fields_open(&self, id: &str) -> bool {
+        !self.source_settings_refreshing(id)
+            && !self.jobs.get(id).is_some_and(|job| job.is_action)
+            && !self.interactions.calls.get(id).is_some_and(|calls| {
+                calls.iter().any(|call| matches!(call, Call::Action { .. } | Call::Interaction { .. }))
+            })
     }
 
     fn source_settings_refreshing(&self, id: &str) -> bool {

@@ -57,6 +57,20 @@ fn secrets_are_taken_out_and_common_values_stay() {
 }
 
 #[test]
+fn a_very_short_address_is_nothing_to_look_for() {
+    assert_eq!((worth("A", "://:x@"), worth("A", "a://:x@")), (Worth::Nothing, Worth::Nothing));
+    for env in ["A=://:x@\n", "A=a://:x@\n", "A=a://b:c@d\n"] {
+        let d = Dir::new(&[(".env", env)]);
+        assert_eq!(d.shows(".env", "hello world ://:x@"), "hello world ://:x@", "{env}");
+    }
+    assert_eq!((head(b"abc"), head(b"abcdefghij")), (*b"abc\0\0\0\0\0", *b"abcdefgh"));
+    // An address with its login is one, and so is the password by itself.
+    let d = Dir::new(&[(".env", "A=redis://:matkhau9@db\n")]);
+    assert_eq!(d.shows(".env", "to redis://:matkhau9@db"), "to (left out: .env)");
+    assert_eq!(d.shows(".env", "with matkhau9"), "with (left out: .env)");
+}
+
+#[test]
 fn what_the_example_says_is_no_secret() {
     let d = Dir::new(&[(".env", "JWT_SECRET=dev-secret-123\nAPI_KEY=made-up-value-123\nDB_HOST=db.congty.vn\n"), (".env.example", "JWT_SECRET=dev-secret-123\nAPI_KEY=\nDB_HOST=db.congty.vn\n")]);
     let t = "JWT_SECRET=dev-secret-123\nAPI_KEY=made-up-value-123\nDB_HOST=db.congty.vn";

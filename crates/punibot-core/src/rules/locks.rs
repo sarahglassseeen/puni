@@ -8,15 +8,19 @@
 //! What does not exist yet cannot be held: new files in a closed place are
 //! put aside afterwards, never deleted. And where "nothing is deleted" the
 //! files are not held at all, or they could not be renamed or replaced by
-//! those who may: what is gone afterwards comes back.
+//! those who may: what is gone afterwards comes back. It does so as well when
+//! PUNI ends before the command does, at the next start ([`Copies`]).
 
 use std::cell::LazyCell;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{json, Value};
 
 use super::checks::{Check, Item};
 use super::reach::{norm_path, Home, Meets, Target};
@@ -30,6 +34,9 @@ use crate::workspaces::clean_win_path_str;
 
 /// Files held or remembered for one command at most.
 const MOST: usize = 3_000;
+/// ... and those of which only the size and the time are noted: so what became
+/// of them is told at least.
+const MOST_NOTED: usize = 2 * MOST;
 /// How long looking for them may take, and how long opening them: a virus
 /// scanner takes its time over every file it has not seen yet.
 const LONGEST: Duration = Duration::from_millis(300);
@@ -396,6 +403,12 @@ impl Seen {
         (self.at > 0).then(|| &self.key[self.at..])
     }
 
+    /// Of more files than can be held the ones first that a command is most likely
+    /// to touch: in the project, kept by Git, small, changed last.
+    fn rank(&self) -> (bool, bool, bool, Reverse<Option<SystemTime>>) {
+        (self.at == 0, self.ignored, self.size > MOST_OF_ONE, Reverse(self.time))
+    }
+
     fn name(&self) -> String {
         clean_win_path_str(&self.path.to_string_lossy()).chars().skip(self.key[..self.at].chars().count()).collect::<String>().replace('\\', "/")
     }
@@ -514,8 +527,8 @@ pub(super) fn is_left_behind(path: &Path) -> bool {
         })
 }
 
-/// The rules of which more files are closed than can be held: there only what
-/// is read in a command protects them.
+/// The rules of which more files are closed than can be held: the others are only
+/// protected by what is read in a command.
 static TOO_MANY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// `said`: the owner's line.
@@ -551,6 +564,10 @@ fn is_keepsake(name: &str, ending: &str) -> bool {
 struct Look {
     /// To be held, each with the number of what closes it.
     held: Vec<(Seen, usize)>,
+    /// What has found no place among them, see [`Look::share_places`],
+    rest: Vec<(Seen, usize)>,
+    /// ... and how many files that are of each of the closed places.
+    left: Vec<usize>,
     /// To be compared afterwards.
     files: HashMap<String, Seen>,
     folders: HashSet<String>,
@@ -577,6 +594,45 @@ impl Look {
         if let Some(g) = gone.filter(|_| self.files.len() > MOST && self.files.values().any(|f| f.ignored)) {
             self.files.retain(|_, f| !f.ignored);
             self.partly.push(g);
+        }
+    }
+
+    /// Where more is closed than can be held, the places go round by the rules: a
+    /// folder with thousands of pictures takes none from the forty contracts of
+    /// another line. Each rule gives its own to what is most likely to be touched.
+    /// Those are the first to be opened as well, for the time may be up, too.
+    fn share_places(&mut self, closed: &[Closed], targets: &[Vec<Target>]) {
+        self.left = vec![0; closed.len()];
+        if self.held.len() < SMALL / 4 {
+            return;
+        }
+        let all = std::mem::take(&mut self.held);
+        let too_many = all.len() > MOST;
+        // (A contract may be one of the pictures, too: then it counts for the line
+        // that closes fewer.)
+        let covers = |i: usize, f: &Seen| closed[i].covers(&targets[i], f);
+        let by: Vec<Vec<usize>> = all.iter().map(|(f, by)| if too_many { (0..closed.len()).filter(|i| covers(*i, f)).collect() } else { vec![*by] }).collect();
+        let mut count = vec![0usize; closed.len()];
+        by.iter().flatten().for_each(|i| count[*i] += 1);
+        let mut its: Vec<Vec<usize>> = vec![Vec::new(); closed.len()];
+        for (n, by) in by.iter().enumerate() {
+            its[by.iter().copied().min_by_key(|i| count[*i]).unwrap_or(all[n].1)].push(n);
+        }
+        // Whoever needs fewer than his share leaves the others more.
+        its.sort_by_key(Vec::len);
+        let (mut free, mut rules) = (MOST, its.len());
+        for mut its in its {
+            its.sort_by_key(|n| all[*n].0.rank());
+            let rest = its.split_off((free / rules).min(its.len()));
+            free -= its.len();
+            rules -= 1;
+            rest.iter().flat_map(|n| &by[*n]).for_each(|i| self.left[*i] += 1);
+            self.held.extend(its.into_iter().map(|n| all[n].clone()));
+            self.rest.extend(rest.into_iter().map(|n| all[n].clone()));
+        }
+        if self.rest.len() > MOST_NOTED {
+            self.rest.sort_by_key(|(f, _)| f.rank());
+            self.rest.truncate(MOST_NOTED);
         }
     }
 }
@@ -682,10 +738,7 @@ impl Looker<'_> {
         // The strictest one counts.
         let by = |how: How| self.closed.iter().enumerate().find(|(i, c)| c.how == how && c.covers(&self.targets[*i], &f)).map(|(i, _)| i);
         if let Some(i) = by(How::Write).or_else(|| by(How::Outside)).or_else(|| by(How::Delete)) {
-            // (Enough to know that there are too many.)
-            if self.found.held.len() < 2 * MOST {
-                self.found.held.push((f.clone(), i));
-            }
+            self.found.held.push((f.clone(), i));
         }
         if self.gone && f.is_of_worth() || self.new && self.closed.iter().enumerate().any(|(i, c)| c.closes_new(&self.targets[i], &f)) {
             self.found.files.insert(f.key.clone(), f);
@@ -748,14 +801,15 @@ fn look_in(closed: &[Closed], home: &Home, folder: &Path, workspace: &Path, mann
     }
     let mut out = l.found;
     out.leave_out_ignored(closed);
-    // One that closes more than can be held holds none of them: half of them
-    // would only confuse.
-    let mut count = vec![0usize; closed.len()];
-    out.held.iter().for_each(|(_, i)| count[*i] += 1);
-    let full: Vec<usize> = (0..closed.len()).filter(|i| count[*i] > MOST || !whole && matches!(closed[*i].how, How::Outside | How::Gone) || closed[*i].how == How::Gone && out.files.len() > MOST).collect();
-    out.held.retain(|(_, i)| !full.contains(i));
-    out.held.truncate(MOST);
-    out.more = if whole { full.into_iter().chain(out_of_reach).collect() } else { (0..closed.len()).collect() };
+    // (Of a project nobody could look at to its end `Chỉ sửa` holds nothing: what
+    // was found by then are just any files.)
+    out.held.retain(|(_, i)| whole || closed[*i].how != How::Outside);
+    out.share_places(closed, &l.targets);
+    if !whole {
+        // (What came since the look nobody could tell from what was there.)
+        out.rest.clear();
+    }
+    out.more = if whole { out_of_reach } else { (0..closed.len()).collect() };
     out.complete = whole;
     out
 }
@@ -839,6 +893,11 @@ impl Stand {
         Self { log, head, laid, halfway, put_off, stash }
     }
 
+    /// What of it changes when Git brings files, lays them there or puts them away.
+    fn mark(&self) -> String {
+        format!("{:?}", (&self.head, &self.laid, self.halfway, self.stash.last()))
+    }
+
     /// The entry with this number. (The newest one is 0.)
     fn entry(&self, n: usize) -> Option<&String> {
         self.stash.iter().rev().nth(n)
@@ -852,8 +911,8 @@ fn stands_on(log: &[u8]) -> Option<String> {
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
-    let mut cmd = std::process::Command::new("git");
-    crate::proc::hide_std(&mut cmd).arg("-C").arg(root).args(["-c", "core.fsmonitor=false"]).args(args).stdin(std::process::Stdio::null());
+    let mut cmd = crate::coding::git::command(root);
+    cmd.arg("-C").arg(root).args(args).stdin(std::process::Stdio::null());
     cmd.output().ok()
 }
 
@@ -870,7 +929,8 @@ fn listed_by_git(root: &Path, args: &[&str]) -> HashSet<String> {
 
 /// The files that are not as the tree `rev` has them.
 fn other_than(root: &Path, rev: &str) -> HashSet<String> {
-    listed_by_git(root, &["diff", "--name-only", "-z", "--no-renames", rev])
+    // (Files in a submodule belong to that repository.)
+    listed_by_git(root, &["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=dirty", rev])
 }
 
 /// Which of `names` lie here as Git makes them out of HEAD and an entry of the
@@ -1154,9 +1214,14 @@ impl<'a> Git<'a> {
     /// that again.
     fn put_right(&mut self, f: &Seen) -> bool {
         let Some((root, inner)) = Self::place(f) else { return false };
+        // Without the program the project has for it, it would come out in the
+        // form Git keeps it in (encrypted, say). What was there before is better.
+        if crate::coding::git::needs_own_program(&root, &inner) {
+            return false;
+        }
         let tree = self.tree(f);
-        let mut cmd = std::process::Command::new("git");
-        crate::proc::hide_std(&mut cmd).arg("-C").arg(&root).args(["--literal-pathspecs", "-c", "core.fsmonitor=false"]);
+        let mut cmd = crate::coding::git::command(&root);
+        cmd.arg("-C").arg(&root).arg("--literal-pathspecs");
         if tree == "HEAD" {
             cmd.args(["checkout", "HEAD"]);
         } else {
@@ -1417,6 +1482,9 @@ enum Way {
     Open(File),
     /// Not at all: when something becomes of it, that can only be told.
     Not,
+    /// Nor that: only its size and its time are known, for there was no room to
+    /// look at more of it.
+    Noted,
 }
 
 impl Way {
@@ -1439,7 +1507,7 @@ impl Way {
                 }
                 done
             }
-            Way::Not => false,
+            Way::Not | Way::Noted => false,
         }
     }
 }
@@ -1497,7 +1565,7 @@ impl Kept {
             Way::Text(t) => fs::read(path).is_ok_and(|now| now == **t),
             Way::Open(f) => hold_the_same(f, path),
             // (Then it can only be the file itself.)
-            Way::Not => self.id.is_some() && sight_of(path).as_ref().and_then(id_of) == self.id,
+            Way::Not | Way::Noted => self.id.is_some() && sight_of(path).as_ref().and_then(id_of) == self.id,
         }
     }
 
@@ -1518,6 +1586,14 @@ struct Text {
 
 /// The text of the project's files, so that not every command reads them anew.
 static TEXTS: Mutex<Option<HashMap<String, Text>>> = Mutex::new(None);
+
+/// ... and the number of the file, if it was read before and has not changed since.
+fn known_text(f: &Seen) -> Option<(Arc<Vec<u8>>, Option<u64>)> {
+    let mut texts = lock(&TEXTS);
+    let t = texts.as_mut()?.get_mut(&f.key).filter(|t| t.size == f.size && t.time == f.time)?;
+    t.used = Instant::now();
+    Some((t.text.clone(), t.id))
+}
 
 /// `large`: it is only held open, which outlives its name; `near`: folders of
 /// its drive, see [`aloof`]; `free`: a build or Git is at work and must not find
@@ -1551,9 +1627,8 @@ fn keep(f: &Seen, by: usize, large: bool, old: bool, free: bool, near: &[PathBuf
         }
         return kept(Way::Open(file), id).map(|k| Kept { in_the_way: true, ..k });
     }
-    if let Some(t) = lock(&TEXTS).as_mut().and_then(|t| t.get_mut(&f.key)).filter(|t| t.size == f.size && t.time == f.time) {
-        t.used = Instant::now();
-        return kept(Way::Text(t.text.clone()), t.id);
+    if let Some((text, id)) = known_text(&f) {
+        return kept(Way::Text(text), id);
     }
     let mut file = open(&f.path, 7, 0)?;
     let mut text = Vec::with_capacity(f.size as usize);
@@ -1561,6 +1636,13 @@ fn keep(f: &Seen, by: usize, large: bool, old: bool, free: bool, near: &[PathBuf
     let (text, id) = (Arc::new(text), id_of(&file));
     lock(&TEXTS).get_or_insert_with(HashMap::new).insert(f.key.clone(), Text { size: f.size, time: f.time, text: text.clone(), id, used: Instant::now() });
     kept(Way::Text(text), id)
+}
+
+/// What is known of a file nobody has the time or the room to look at: from the
+/// look, or because it was read a while ago.
+fn noted(f: &Seen, by: usize) -> Kept {
+    let (how, id) = known_text(f).map_or((Way::Noted, None), |(text, id)| (Way::Text(text), id));
+    Kept { file: f.clone(), how, id, by, in_the_way: false, last: None }
 }
 
 /// Does `f` for every one of `items`, several at a time: `each` of them are
@@ -1857,7 +1939,11 @@ pub(super) struct Files {
     pub(super) diary: Option<Diary>,
     /// What other commands let go of for this one.
     lent: Option<Lent>,
-    pub(super) more: Vec<String>,
+    /// The owner's lines of which not every file could be held, and how many that
+    /// are, if anybody could count them.
+    pub(super) more: Vec<(String, Option<usize>)>,
+    /// It has `kept` since [`Files::save_copies`].
+    journal: Option<Journal>,
 }
 
 /// The folder a file is missing from, and what is missing there: the file, or
@@ -2055,7 +2141,11 @@ impl Files {
     pub(super) fn same_again(&self) -> Option<impl FnOnce() -> Self + Send + 'static> {
         let (closed, project, elsewhere, workspace) = (self.closed.clone(), self.project.clone(), self.elsewhere.clone(), self.workspace.clone());
         let manner = Manner { own: self.manner.own, ..Manner::default() };
-        (!closed.is_empty()).then_some(move || Self::hold(closed, &[], &project, &elsewhere, &workspace, manner))
+        (!closed.is_empty()).then_some(move || {
+            let mut files = Self::hold(closed, &[], &project, &elsewhere, &workspace, manner);
+            files.save_copies();
+            files
+        })
     }
 
     fn take_hold(closed: Vec<Closed>, rules: &[PathBuf], project: &Path, elsewhere: &[PathBuf], workspace: &Path, manner: Manner) -> Self {
@@ -2076,7 +2166,7 @@ impl Files {
         }
         // (As Windows names it: patterns are compared with that.)
         let project = &super::real_path(project);
-        let mut files = Self { project: project.clone(), elsewhere: elsewhere.to_vec(), workspace: workspace.to_path_buf(), manner, command: String::new(), held, names: Vec::new(), before: None, stands: HashMap::new(), compares: false, kept: Vec::new(), unsaved: HashSet::new(), began: SystemTime::now(), diary: None, lent: None, more: Vec::new(), closed };
+        let mut files = Self { project: project.clone(), elsewhere: elsewhere.to_vec(), workspace: workspace.to_path_buf(), manner, command: String::new(), held, names: Vec::new(), before: None, stands: HashMap::new(), compares: false, kept: Vec::new(), unsaved: HashSet::new(), began: SystemTime::now(), diary: None, lent: None, more: Vec::new(), journal: None, closed };
         if files.closed.is_empty() {
             return files;
         }
@@ -2086,7 +2176,7 @@ impl Files {
         // What is compared afterwards has to be seen as it is now.
         let fresh = files.compares || manner.git || manner.free;
         let same = format!("{}\n{:?}", key(project), files.closed.iter().map(|c| (c.how, &c.said, &c.patterns)).collect::<Vec<_>>());
-        let last = lock(&LAST).as_ref().filter(|(k, at, l)| *k == same && if l.complete { !fresh && at.elapsed() < FRESH } else { at.elapsed() < if l.all.len() < SMALL { FRESH } else { LARGE } }).map(|(_, _, l)| l.clone());
+        let last = lock(&LAST).as_ref().filter(|(k, at, l)| *k == same && if l.complete { !fresh && l.rest.is_empty() && at.elapsed() < FRESH } else { at.elapsed() < if l.all.len() < SMALL { FRESH } else { LARGE } }).map(|(_, _, l)| l.clone());
         let old = last.is_some();
         let found = last.unwrap_or_else(|| {
             let l = Arc::new(look_in(&files.closed, &home, project, workspace, manner, LONGEST, true));
@@ -2108,14 +2198,21 @@ impl Files {
         // Which are held, and which remembered (or only kept open).
         let (mut to_hold, mut to_keep): (Vec<(&Seen, usize)>, Vec<(&Seen, usize, bool)>) = Default::default();
         let mut had: HashSet<&str> = HashSet::new();
-        for (f, i) in found.held.iter().chain(others.iter().flat_map(|l| &l.held)) {
+        let looks = || std::iter::once(&*found).chain(&others);
+        let mut left: Vec<usize> = (0..files.closed.len()).map(|i| looks().filter_map(|l| l.left.get(i)).sum::<usize>()).collect();
+        let placed = looks().flat_map(|l| &l.held).map(|f| (f, true));
+        for ((f, i), place) in placed.chain(looks().flat_map(|l| &l.rest).map(|f| (f, false))) {
             let c = &files.closed[*i];
             // (What SQLite keeps beside a database it takes away by itself.)
             let beside = || c.leaves_written(&f.key) && database_of(f.short().0).is_some();
             if manner.free && files.is_theirs(f, c) && !c.names(f) || manner.own && c.how == How::Write && f.is_made() || !had.insert(&f.key) {
                 continue;
             }
-            if (manner.free || manner.git) && fits(f, if c.how == How::Outside { MOST_OF_ONE } else { MOST_OF_NAMED }) {
+            if !place {
+                if !beside() {
+                    files.kept.push(noted(f, *i));
+                }
+            } else if (manner.free || manner.git) && fits(f, if c.how == How::Outside { MOST_OF_ONE } else { MOST_OF_NAMED }) {
                 to_keep.push((f, *i, false));
             } else if manner.free {
                 to_keep.push((f, *i, true));
@@ -2124,7 +2221,13 @@ impl Files {
             }
         }
         if let Some(g) = gone.filter(|g| !found.more.contains(g)) {
-            for f in found.files.values().chain(others.iter().flat_map(|l| l.files.values())).filter(|f| f.is_of_worth() && !(files.closed[g].data && is_left_behind(&f.path))) {
+            let mut its: Vec<&Seen> = looks().flat_map(|l| l.files.values()).filter(|f| f.is_of_worth() && !(files.closed[g].data && is_left_behind(&f.path))).collect();
+            if its.len() >= SMALL / 4 {
+                its.sort_by_key(|f| f.rank());
+                left[g] += its.len().saturating_sub(MOST);
+                its.truncate(MOST);
+            }
+            for f in its {
                 let small = fits(f, MOST_OF_ONE);
                 to_keep.push((f, g, !small));
             }
@@ -2132,14 +2235,16 @@ impl Files {
         // (In the folder for temporary files and in ".git" nobody watches.)
         let near: Vec<PathBuf> = if to_keep.iter().any(|k| k.2) { std::iter::once(std::env::temp_dir()).chain(git_root(project).map(|r| own_dir(&r))).collect() } else { Vec::new() };
         let until = Instant::now() + LONGEST_OPENING * if to_hold.len() + to_keep.len() < SMALL / 4 { 3 } else { 1 };
-        let mut late: HashSet<usize> = found.more.iter().chain(&found.partly).chain(others.iter().flat_map(|l| &l.more)).copied().collect();
+        let late: HashSet<usize> = found.more.iter().chain(&found.partly).chain(others.iter().flat_map(|l| &l.more)).copied().collect();
         let held = side_by_side(&to_hold, 16, until, |(f, i)| files.held.add(&files.held.slots, &f.path, files.closed[*i].how_for(&f.key) == How::Delete, &said[*i]));
         for ((f, i), done) in to_hold.iter().zip(held) {
             match done {
                 Some(true) => files.names.push((f.inner().unwrap_or(&f.key).to_string(), f.name(), *i)),
                 Some(false) => {}
                 None => {
-                    late.insert(*i);
+                    left[*i] += 1;
+                    // (What an older look says of it may be the owner's last version.)
+                    files.kept.extend(Some(noted(f, *i)).filter(|_| !old));
                 }
             }
         }
@@ -2152,16 +2257,14 @@ impl Files {
                     }
                     files.kept.extend(k);
                 }
-                None => {
-                    late.insert(*i);
-                }
+                None => left[*i] += 1,
             }
         }
-        files.more = (0..files.closed.len()).filter(|i| late.contains(i)).map(|i| files.closed[i].says()).collect();
+        files.more = (0..files.closed.len()).filter(|i| late.contains(i) || left[*i] > 0).map(|i| (files.closed[i].says(), Some(left[i]).filter(|_| !late.contains(&i)))).collect();
         {
             let mut many = lock(&TOO_MANY);
             for (i, c) in files.closed.iter().enumerate() {
-                if late.contains(&i) { many.insert(c.said.clone()) } else { many.remove(&c.said) };
+                if late.contains(&i) || left[i] > 0 { many.insert(c.said.clone()) } else { many.remove(&c.said) };
             }
         }
         if fresh {
@@ -2176,7 +2279,7 @@ impl Files {
             });
             files.unsaved = unsaved.into_iter().flatten().flatten().collect();
         }
-        if fresh {
+        if fresh || !files.kept.is_empty() {
             files.before = Some(found);
         }
         files
@@ -2228,7 +2331,9 @@ impl Files {
         // (Beside this command others ran that nothing kept from these files.)
         let lent = self.lent.take();
         let code = code || lent.is_some();
-        let kept = std::mem::take(&mut self.kept);
+        // (The copies on the disk go when this is through.)
+        let mut journal = self.journal.take();
+        let kept = journal.as_mut().map_or_else(|| std::mem::take(&mut self.kept), Journal::stop);
         let Some(before) = self.before.take() else { return Vec::new() };
         let mut kept: Vec<Kept> = kept.into_iter().filter(|k| k.became(self.closed[k.by].how_for(&k.file.key)) != Became::Same).collect();
         // (Before anything is undone, for that touches folders as well.)
@@ -2506,7 +2611,7 @@ impl Files {
             // Git has what it brought itself; of all else the old state is here,
             // unless the file could only be looked at or was written into.
             let has = did && !mine;
-            let whole = !matches!(k.how, Way::Not) && (gone || !k.is_written_over());
+            let whole = !matches!(k.how, Way::Not | Way::Noted) && (gone || !k.is_written_over());
             stash |= !has && git.stashed(f);
             // What stands there now may be somebody's work: it is kept.
             let safe = (has || whole) && (gone || copy_to(&f.path, &m.aside.join(inside(f))).is_some());
@@ -2632,6 +2737,589 @@ impl Files {
         let v = failed.then(|| c.violation(format!("the command tried to change {name}"), ""));
         Some((format!("({name}: kept closed by the owner's rule \"{}\"; {how}. {last}{build})", c.says()), v))
     }
+}
+
+// ----------------------------------------- what PUNI's end must not take along
+
+/// How much the copies of one command may take on the disk. What does not fit is
+/// told, like all that cannot be saved.
+const MOST_SAVED: u64 = 500_000_000;
+/// How often everything is looked at when Windows cannot tell what was touched.
+const LOOK_AGAIN: Duration = Duration::from_secs(3);
+
+/// The folder for them, with one of its own for each command.
+fn saved_folder() -> PathBuf {
+    crate::config::data_dir().join("put-back")
+}
+
+/// This run of PUNI: what another one has left there is gone through at the start.
+static RUN: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().simple().to_string());
+
+fn nanos(t: Option<SystemTime>) -> u64 {
+    t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// The size of a file and when it was changed, as they are written down.
+fn stamp(m: &fs::Metadata) -> (u64, u64) {
+    (m.len(), nanos(m.modified().ok()))
+}
+
+/// Something to wait for besides the disk. Once set it stays so.
+#[cfg(windows)]
+struct Event(windows_sys::Win32::Foundation::HANDLE);
+
+// (Any thread may use a handle.)
+#[cfg(windows)]
+unsafe impl Send for Event {}
+#[cfg(windows)]
+unsafe impl Sync for Event {}
+
+#[cfg(windows)]
+impl Event {
+    fn new() -> Option<Self> {
+        let h = unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        (!h.is_null()).then_some(Self(h))
+    }
+
+    fn set(&self) {
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.0) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+#[cfg(not(windows))]
+struct Event;
+
+#[cfg(not(windows))]
+impl Event {
+    fn new() -> Option<Self> {
+        None
+    }
+
+    fn set(&self) {}
+}
+
+/// What a file held, to be written down.
+enum Was {
+    Text(Arc<Vec<u8>>),
+    File(File),
+}
+
+/// The file the copies of one command go into, one behind the other: so a disk
+/// that is slow has to be waited for once, not for each of a thousand files. It
+/// is made with the first copy.
+struct Out {
+    dir: PathBuf,
+    file: Option<File>,
+    bytes: u64,
+    /// Which are in it, by their number, and how the file was then: gone, or its
+    /// size and time.
+    had: HashMap<usize, Option<(u64, u64)>>,
+    /// Something was written that may not be on the disk yet.
+    fresh: bool,
+}
+
+impl Out {
+    /// Writes one more down: a line that says what it is, what it held, and a sum
+    /// over that, for the power may go at any moment.
+    fn put(&mut self, mut head: Value, was: Option<Was>, over: &AtomicBool) -> std::io::Result<()> {
+        use std::io::{Error, Read, Seek, SeekFrom, Write};
+        if self.file.is_none() {
+            fs::create_dir_all(&self.dir)?;
+            self.file = Some(File::create(self.dir.join("copies"))?);
+        }
+        self.fresh = true;
+        let Some(file) = self.file.as_mut() else { return Ok(()) };
+        let size = match &was {
+            Some(Was::Text(t)) => t.len() as u64,
+            Some(Was::File(f)) => f.metadata()?.len(),
+            None => 0,
+        };
+        let Some(was) = was.filter(|_| self.bytes + size <= MOST_SAVED) else {
+            return file.write_all(format!("{head}\n").as_bytes());
+        };
+        let begin = file.stream_position()?;
+        let copy = || -> std::io::Result<()> {
+            head["bytes"] = size.into();
+            file.write_all(format!("{head}\n").as_bytes())?;
+            let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
+            match was {
+                Was::Text(t) => {
+                    file.write_all(&t)?;
+                    sum.update(&t);
+                }
+                Was::File(mut f) => {
+                    let (mut piece, mut left) = (vec![0u8; 1 << 20], size);
+                    while left > 0 {
+                        // (The command is over: what it did is undone right now.)
+                        if over.load(Ordering::SeqCst) {
+                            return Err(Error::other("over"));
+                        }
+                        let n = (f.read(&mut piece)? as u64).min(left);
+                        if n == 0 {
+                            return Err(Error::other("shorter than it was"));
+                        }
+                        file.write_all(&piece[..n as usize])?;
+                        sum.update(&piece[..n as usize]);
+                        left -= n;
+                    }
+                }
+            }
+            file.write_all(format!("\n{}\n", hex(sum)).as_bytes())
+        };
+        let done = copy();
+        if done.is_err() {
+            // The disk is full: what stands there already must stay readable.
+            file.set_len(begin)?;
+            file.seek(SeekFrom::Start(begin))?;
+            head["bytes"] = Value::Null;
+            return file.write_all(format!("{head}\n").as_bytes());
+        }
+        self.bytes += size;
+        done
+    }
+}
+
+fn hex(sum: ring::digest::Context) -> String {
+    sum.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Copies of what a command deletes or changes against a rule while it runs. To
+/// put it back afterwards PUNI's memory will do, but that goes with PUNI: when it
+/// is closed, breaks down or the power goes. So as soon as Windows tells that
+/// such a file is gone or another one, what it held goes to the disk. As long as
+/// a command touches none of them nothing is written.
+struct Copies {
+    kept: Mutex<Vec<Kept>>,
+    /// Which of them bear a name, and the folders they lie in.
+    names: HashMap<String, Vec<usize>>,
+    folders: HashSet<String>,
+    /// What closes them, and what is known of the command.
+    files: Files,
+    held: Weak<Held>,
+    over: AtomicBool,
+    stop: Event,
+    out: Mutex<Out>,
+}
+
+impl Copies {
+    /// Looks what became of these, and saves what they held.
+    fn look(&self, which: impl Iterator<Item = usize>) {
+        for i in which {
+            if self.over.load(Ordering::SeqCst) {
+                return;
+            }
+            self.save(i);
+        }
+        let mut out = lock(&self.out);
+        if std::mem::take(&mut out.fresh) {
+            let _ = out.file.as_ref().map(File::sync_data);
+        }
+    }
+
+    fn save(&self, i: usize) {
+        // (Whoever ends this waits for the first lock.)
+        let mut out = lock(&self.out);
+        let kept = lock(&self.kept);
+        let Some(k) = kept.get(i).filter(|_| !self.over.load(Ordering::SeqCst)) else { return };
+        let (f, c) = (&k.file, &self.files.closed[k.by]);
+        let became = k.became(c.how_for(&f.key));
+        let gone = became == Became::Gone;
+        let seen = if gone { None } else { fs::metadata(&f.path).ok().as_ref().map(stamp) };
+        let allowed = || self.held.upgrade().is_some_and(|h| lock(&h.by_right).contains(&f.key) || lock(&h.waived).contains(c));
+        if became == Became::Same || out.had.get(&i) == Some(&seen) || allowed() || gone && k.lives() {
+            return;
+        }
+        let Some(path) = f.path.to_str() else { return };
+        // What Git or a tool does for its own work is not put in its place again
+        // without anybody who knows what they did.
+        let manner = self.files.manner;
+        let place = !manner.git && !(manner.free && self.files.is_left_to_tools(f, c, gone, &mut HashMap::new()));
+        // (It may also be the owner's Git, or another command's: `git switch` beside a
+        // server. That shows once it is through, so at the start it is looked at.)
+        let stood = Git::root(f).and_then(|r| Some((r.to_str()?.to_string(), self.files.stands.get(&key(&r))?.mark())));
+        let again = out.had.insert(i, seen).is_some();
+        let was = match &k.how {
+            _ if again => None,
+            Way::Text(t) => Some(Was::Text(t.clone())),
+            Way::Open(held) if gone || !k.is_written_over() => content_of(held).map(Was::File),
+            _ => None,
+        };
+        let head = json!({ "path": path, "name": f.name(), "said": c.says(), "size": f.size, "time": nanos(f.time), "id": k.id, "gone": !matches!(c.how_for(&f.key), How::Write | How::Outside), "place": place, "stood": stood, "seen": seen, "again": again });
+        drop(kept);
+        let _ = out.put(head, was, &self.over);
+    }
+
+    /// Waits for what Windows tells of a folder and all below it, until the command
+    /// is over. `ready` goes as soon as nothing can be missed any more.
+    #[cfg(windows)]
+    fn watch(&self, root: &Path, ready: std::sync::mpsc::Sender<()>) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::Storage::FileSystem::{
+            ReadDirectoryChangesW, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        };
+        use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject, INFINITE};
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+        // (Open like that it is in nobody's way, and no folder below it is open.)
+        const WHAT: u32 = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        let dir = fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED).open(root);
+        let (Ok(dir), Some(news)) = (dir, Event::new()) else { return };
+        let (base, handle) = (key(root), dir.as_raw_handle() as HANDLE);
+        // (Windows wants it to begin where a number of four bytes may.)
+        let mut told = vec![0u32; 16 * 1024];
+        let (mut ready, mut moved, mut looked) = (Some(ready), false, None::<Instant>);
+        loop {
+            let mut wait = OVERLAPPED { hEvent: news.0, ..Default::default() };
+            let asked = unsafe { ReadDirectoryChangesW(handle, told.as_mut_ptr().cast(), (told.len() * 4) as u32, 1, WHAT, std::ptr::null_mut(), &mut wait, None) } != 0;
+            drop(ready.take());
+            if !asked {
+                return;
+            }
+            let mut n = 0u32;
+            if unsafe { WaitForMultipleObjects(2, [news.0, self.stop.0].as_ptr(), 0, INFINITE) } != WAIT_OBJECT_0 {
+                // (It must not write into `told` once that is gone.)
+                unsafe {
+                    CancelIoEx(handle, &wait);
+                    GetOverlappedResult(handle, &wait, &mut n, 1);
+                }
+                return;
+            }
+            // (The folder itself is gone.)
+            if unsafe { GetOverlappedResult(handle, &wait, &mut n, 0) } == 0 {
+                return;
+            }
+            // Nothing: it was too much to be told.
+            let (mut all, mut gone, mut names) = (n == 0, false, HashSet::new());
+            for (what, name) in changes(&told[..(n as usize).div_ceil(4).min(told.len())]) {
+                let k = format!("{base}/{name}");
+                gone |= what == FILE_ACTION_REMOVED;
+                if self.names.contains_key(&k) {
+                    names.insert(k);
+                } else if self.folders.contains(&k) {
+                    // From now on what lies in it goes by another name.
+                    moved |= matches!(what, FILE_ACTION_RENAMED_OLD_NAME | FILE_ACTION_REMOVED);
+                } else {
+                    all |= moved && what == FILE_ACTION_REMOVED;
+                }
+            }
+            if all {
+                let rest = looked.map_or(Duration::ZERO, |t| LOOK_AGAIN.saturating_sub(t.elapsed()));
+                if unsafe { WaitForSingleObject(self.stop.0, rest.as_millis() as u32) } == WAIT_OBJECT_0 {
+                    return;
+                }
+                self.look(self.names.values().flatten().copied());
+                looked = Some(Instant::now());
+            } else if !names.is_empty() {
+                let its = || names.iter().filter_map(|k| self.names.get(k)).flatten().copied();
+                self.look(its());
+                // (Windows may tell of it a moment before the name is gone.)
+                if gone {
+                    std::thread::sleep(Duration::from_millis(20));
+                    self.look(its());
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn watch(&self, _root: &Path, _ready: std::sync::mpsc::Sender<()>) {}
+
+    fn end(&self) {
+        self.over.store(true, Ordering::SeqCst);
+        self.stop.set();
+    }
+}
+
+/// What Windows tells of a folder (FILE_NOTIFY_INFORMATION): what was done, and to
+/// what, in small letters.
+fn changes(words: &[u32]) -> Vec<(u32, String)> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    while let Some(&[next, what, bytes]) = words.get(at..at + 3) {
+        let name: Vec<u16> = (0..bytes as usize / 2).filter_map(|i| words.get(at + 3 + i / 2).map(|w| (w >> (16 * (i % 2))) as u16)).collect();
+        out.push((what, String::from_utf16_lossy(&name).replace('\\', "/").to_lowercase()));
+        if next == 0 {
+            break;
+        }
+        at += next as usize / 4;
+    }
+    out
+}
+
+/// The command's hold on its [`Copies`]. They go once its files have been put
+/// right; when it goes without that they stay for the next start.
+struct Journal {
+    copies: Arc<Copies>,
+    done: bool,
+}
+
+impl Journal {
+    /// The command is over. What was remembered comes back, and nobody else has any
+    /// of it open.
+    fn stop(&mut self) -> Vec<Kept> {
+        self.done = true;
+        self.copies.end();
+        let _out = lock(&self.copies.out);
+        std::mem::take(&mut *lock(&self.copies.kept))
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        self.copies.end();
+        let mut out = lock(&self.copies.out);
+        if self.done && out.file.take().is_some() {
+            let _ = fs::remove_dir_all(&out.dir);
+        }
+    }
+}
+
+impl Files {
+    /// From now on what could only be put back from memory outlives PUNI's end, see
+    /// [`Copies`].
+    pub(super) fn save_copies(&mut self) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // (Of what lies on a server nobody can tell.)
+        let own = self.closed.iter().flat_map(|c| &c.patterns).filter_map(Pattern::root).filter(|r| !is_remote(r)).map(|r| super::real_path(&r));
+        let mut roots: Vec<(PathBuf, String)> = Vec::new();
+        for r in std::iter::once(self.project.clone()).chain(self.elsewhere.iter().cloned()).chain(own) {
+            let r = if r.is_file() { r.parent().map(Path::to_path_buf).unwrap_or(r) } else { r };
+            let k = key(&r);
+            let known = roots.iter().any(|(_, o)| k == *o || lies_in(&k, o));
+            if roots.len() < 4 && !known && !is_remote(&r) && r.components().count() > 2 && r.is_dir() && self.kept.iter().any(|f| lies_in(&f.file.key, &k)) {
+                roots.push((r, k));
+            }
+        }
+        let Some(stop) = (if roots.is_empty() { None } else { Event::new() }) else { return };
+        let mut stands = self.stands.clone();
+        for r in self.before.iter().flat_map(|l| &l.repos) {
+            stands.entry(key(r)).or_insert_with(|| Stand::of(r));
+        }
+        let kept = std::mem::take(&mut self.kept);
+        let (mut names, mut folders): (HashMap<String, Vec<usize>>, HashSet<String>) = Default::default();
+        for (i, k) in kept.iter().enumerate() {
+            names.entry(k.file.key.clone()).or_default().push(i);
+            for (at, _) in k.file.key.match_indices('/').rev() {
+                if !folders.insert(k.file.key[..at].to_string()) {
+                    break;
+                }
+            }
+        }
+        // (As much of the command as [`Copies::save`] asks for.)
+        let files = Self { closed: self.closed.clone(), project: self.project.clone(), elsewhere: Vec::new(), workspace: self.workspace.clone(), manner: self.manner, command: self.command.clone(), held: Arc::default(), names: Vec::new(), before: None, stands, compares: false, kept: Vec::new(), unsaved: HashSet::new(), began: self.began, diary: None, lent: None, more: Vec::new(), journal: None };
+        let out = Out { dir: saved_folder().join(format!("{}-{}", *RUN, NEXT.fetch_add(1, Ordering::Relaxed))), file: None, bytes: 0, had: HashMap::new(), fresh: false };
+        let copies = Arc::new(Copies { kept: Mutex::new(kept), names, folders, files, held: Arc::downgrade(&self.held), over: AtomicBool::new(false), stop, out: Mutex::new(out) });
+        for (root, _) in roots {
+            let (its, (ready, begun)) = (copies.clone(), std::sync::mpsc::channel());
+            let at_it = std::thread::Builder::new().name("punibot-copies".into()).spawn(move || its.watch(&root, ready));
+            if at_it.is_ok() {
+                // (It tells by going away, which takes no time.)
+                let _ = begun.recv_timeout(Duration::from_millis(300));
+            }
+        }
+        self.journal = Some(Journal { copies, done: false });
+    }
+}
+
+/// A file out of [`Copies`] of an earlier run.
+struct Saved {
+    path: PathBuf,
+    name: String,
+    said: String,
+    was: (u64, u64),
+    id: Option<u64>,
+    /// Only that it is gone breaks the rule.
+    gone: bool,
+    /// It may be put in its place again.
+    place: bool,
+    /// ... as long as its repository stands as it did when the command began: that,
+    /// and how it stood ([`Stand::mark`]).
+    stood: Option<(PathBuf, String)>,
+    /// How it was when it was looked at last; `None`: gone.
+    seen: Option<(u64, u64)>,
+    /// Where what it held stands, how long that is, and the sum over it. Nothing: it
+    /// could not be saved.
+    copy: Option<(u64, u64, String)>,
+}
+
+/// What stands in such a file, as far as it was written to its end.
+fn read_saved(file: &mut std::io::BufReader<File>) -> Vec<Saved> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let mut out: Vec<Saved> = Vec::new();
+    loop {
+        let mut line = String::new();
+        let Some(v) = file.read_line(&mut line).ok().filter(|n| *n > 0).and_then(|_| serde_json::from_str::<Value>(&line).ok()) else { return out };
+        let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        let number = |v: &Value| v.as_u64().unwrap_or_default();
+        let (path, place) = (PathBuf::from(text("path")), v["place"] == true);
+        let seen = v["seen"].as_array().map(|a| (a.first().map_or(0, number), a.get(1).map_or(0, number)));
+        let stood = v["stood"].as_array().and_then(|a| Some((PathBuf::from(a.first()?.as_str()?), a.get(1)?.as_str()?.to_string())));
+        if v["again"] == true {
+            out.iter_mut().filter(|s| s.path == path).for_each(|s| (s.seen, s.place) = (seen, place));
+            continue;
+        }
+        let copy = v["bytes"].as_u64().and_then(|n| {
+            let at = file.stream_position().ok()?;
+            file.seek(SeekFrom::Start(at.checked_add(n)?)).ok()?;
+            let mut sum = String::new();
+            file.read_line(&mut sum).ok()?;
+            file.read_line(&mut sum).ok()?;
+            Some((at, n, sum.trim().to_string()))
+        });
+        out.push(Saved { path, name: text("name"), said: text("said"), was: (number(&v["size"]), number(&v["time"])), id: v["id"].as_u64(), gone: v["gone"] == true, place, stood, seen, copy });
+    }
+}
+
+/// Writes a copy to `to`, whole or not at all. `Some(false)`: there is no whole one.
+/// `None`: it could not be written there.
+fn unpack(file: &mut std::io::BufReader<File>, s: &Saved, to: &Path) -> Option<bool> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let Some((at, len, wanted)) = &s.copy else { return Some(false) };
+    let beside = to.with_file_name(format!("{}.puni", to.file_name().unwrap_or_default().to_string_lossy()));
+    let mut write = || -> std::io::Result<bool> {
+        fs::create_dir_all(to.parent().unwrap_or(to))?;
+        file.seek(SeekFrom::Start(*at))?;
+        let mut out = File::create(&beside)?;
+        let (mut sum, mut piece, mut left) = (ring::digest::Context::new(&ring::digest::SHA256), vec![0u8; 1 << 20], *len);
+        while left > 0 {
+            let n = (file.read(&mut piece)? as u64).min(left);
+            if n == 0 {
+                return Ok(false);
+            }
+            out.write_all(&piece[..n as usize])?;
+            sum.update(&piece[..n as usize]);
+            left -= n;
+        }
+        if hex(sum) != *wanted {
+            return Ok(false);
+        }
+        out.set_modified(SystemTime::UNIX_EPOCH + Duration::from_nanos(s.was.1))?;
+        drop(out);
+        fs::rename(&beside, to)?;
+        Ok(true)
+    };
+    let done = write().ok();
+    if done != Some(true) {
+        let _ = fs::remove_file(&beside);
+    }
+    done
+}
+
+/// Puts back what one command had deleted or changed when PUNI ended, and says so
+/// to the owner. Nothing he has done since is lost: where that is not certain both
+/// versions stay. The second: some copies could be written nowhere (the disk is
+/// full), so they must be there at the next start as well.
+fn put_back_from(dir: &Path, aside: &LazyCell<PathBuf>) -> (Vec<String>, bool) {
+    let file = match File::open(dir.join("copies")) {
+        Ok(f) => f,
+        Err(e) => return (Vec::new(), e.kind() != std::io::ErrorKind::NotFound),
+    };
+    let mut file = std::io::BufReader::new(file);
+    // What an earlier start was through with, while others had to wait.
+    let list = dir.join("done");
+    let earlier = fs::read_to_string(&list).unwrap_or_default();
+    let mut done: Vec<String> = earlier.lines().map(str::to_string).collect();
+    let mut stands: HashMap<PathBuf, Option<String>> = HashMap::new();
+    // By the owner's line: gone and put back, changed and put back, only laid aside,
+    // lost, still here.
+    let mut by: BTreeMap<String, [Vec<String>; 5]> = BTreeMap::new();
+    for s in read_saved(&mut file) {
+        let path = s.path.to_string_lossy().into_owned();
+        if earlier.lines().any(|l| l == path) {
+            continue;
+        }
+        let now = fs::symlink_metadata(&s.path).ok().as_ref().map(stamp);
+        // It only has another name, or lies in the recycle bin.
+        let moved = || s.id.is_some_and(|id| lives_on(&s.path, id));
+        // (SQLite would play it into a newer database.)
+        let outlived = || s.path.to_str().and_then(database_of).is_some_and(|d| Path::new(d).exists());
+        if now == Some(s.was) || now.is_some() && s.gone || now.is_none() && (moved() || outlived()) {
+            done.push(path);
+            continue;
+        }
+        // Another branch has files of its own: one of the old branch in it would be in
+        // Git's way. (Where no repository is left it was not Git.)
+        let as_then = s.stood.as_ref().is_none_or(|(root, then)| {
+            let is = stands.entry(root.clone()).or_insert_with(|| root.join(".git").exists().then(|| Stand::of(root).mark()));
+            is.as_ref().is_none_or(|is| is == then)
+        });
+        // The owner may have worked on it since; and PUNI's own files hold the rules.
+        let place = s.place && as_then && (now.is_none() || now == s.seen) && !crate::workspaces::path_is_within(&crate::config::data_dir(), &s.path);
+        let there = || aside.join(s.name.replace(':', "").trim_start_matches('/'));
+        let safe = place && s.copy.is_some() && (now.is_none() || copy_to(&s.path, &there()).is_some());
+        let _open = let_go(&s.path);
+        let back = if safe || s.copy.is_none() { unpack(&mut file, &s, &s.path) } else { None };
+        let what = match back {
+            Some(true) => usize::from(now.is_some()),
+            Some(false) => 3,
+            None => match free_place(&there()).and_then(|p| unpack(&mut file, &s, &p)) {
+                Some(true) => 2,
+                Some(false) => 3,
+                None => 4,
+            },
+        };
+        if what < 4 {
+            done.push(path);
+        }
+        by.entry(s.said.clone()).or_default()[what].push(s.name);
+    }
+    let waits = by.values().any(|n| !n[4].is_empty());
+    if waits {
+        // (Else what is put back now would come once more, also when the owner has
+        // deleted it since.)
+        let _ = fs::write(&list, done.join("\n"));
+    }
+    let mut out = Vec::new();
+    for (said, names) in by {
+        let [gone, changed, laid, lost, here] = names.map(|mut n| {
+            n.sort();
+            (!n.is_empty()).then(|| listed(&n))
+        });
+        out.extend(gone.map(|names| say!("PUNI was closed while a command was still running, and by then files under the rule “{said}” had been deleted, by the command or by you. PUNI has put them back, as the rule wants it; if it was you, delete them once more: {names}", "PUNI bị tắt giữa lúc một lệnh còn chạy, và lúc đó có tệp thuộc quy tắc “{said}” đã bị xoá, không rõ là do lệnh hay do bạn. PUNI đã trả lại theo đúng quy tắc; nếu chính bạn xoá thì bạn cứ xoá lại: {names}")));
+        let place = if changed.is_some() || laid.is_some() { shown(aside) } else { String::new() };
+        out.extend(changed.map(|names| say!("PUNI was closed while a command was still running, and by then files under the rule “{said}” had been changed, by the command or by you. PUNI has put them back as they were; if it was you, your version is in {place}: {names}", "PUNI bị tắt giữa lúc một lệnh còn chạy, và lúc đó có tệp thuộc quy tắc “{said}” đã bị sửa, không rõ là do lệnh hay do bạn. PUNI đã trả lại như cũ; nếu chính bạn sửa thì bản của bạn nằm ở {place}: {names}")));
+        out.extend(laid.map(|names| say!("PUNI was closed while a command was still running, and by then files under the rule “{said}” had been deleted or changed. It may have been Git, a build or you, so PUNI left them as they are now; what they held before is in {place}: {names}", "PUNI bị tắt giữa lúc một lệnh còn chạy, và lúc đó có tệp thuộc quy tắc “{said}” đã bị xoá hoặc bị sửa. Có thể là do Git, do build hoặc do chính bạn, nên PUNI để nguyên như hiện tại; bản trước đó nằm ở {place}: {names}")));
+        out.extend(lost.map(|names| say!("PUNI was closed while a command was still running, and by then files under the rule “{said}” had been deleted or changed. PUNI has no copy of them: {names}", "PUNI bị tắt giữa lúc một lệnh còn chạy, và lúc đó có tệp thuộc quy tắc “{said}” đã bị xoá hoặc bị sửa. PUNI không giữ được bản sao của các tệp này: {names}")));
+        out.extend(here.map(|names| say!("PUNI was closed while a command was still running, and by then files under the rule “{said}” had been deleted or changed. PUNI still has a copy of them, but could not write it anywhere this time; the disk may be full. Free some space, then quit PUNI and start it again: it will try once more. {names}", "PUNI bị tắt giữa lúc một lệnh còn chạy, và lúc đó có tệp thuộc quy tắc “{said}” đã bị xoá hoặc bị sửa. PUNI vẫn còn giữ bản sao của các tệp này, nhưng lần này chưa ghi ra đâu được, có thể vì ổ đĩa đã đầy. Bạn giải phóng bớt dung lượng rồi thoát hẳn PUNI và mở lại, PUNI sẽ thử trả lại lần nữa: {names}")));
+    }
+    (out, waits)
+}
+
+/// Goes through what earlier runs of PUNI have left, once at the start, and tells
+/// what the owner has to know.
+pub(super) fn put_back_left() -> Vec<String> {
+    let (all, aside): (PathBuf, LazyCell<PathBuf>) = (saved_folder(), LazyCell::new(aside_folder));
+    let mut out = Vec::new();
+    // (No links: nobody but PUNI makes folders there.)
+    for d in fs::read_dir(&all).into_iter().flatten().flatten().filter(|d| d.file_type().is_ok_and(|t| t.is_dir()) && !d.file_name().to_string_lossy().starts_with(RUN.as_str())) {
+        let (told, waits) = put_back_from(&d.path(), &aside);
+        out.extend(told);
+        if !waits {
+            let _ = fs::remove_dir_all(d.path());
+        }
+    }
+    let told = all.join("told.txt");
+    if let Ok(text) = fs::read_to_string(&told) {
+        let _ = fs::remove_file(&told);
+        out.extend(Some(text.trim().to_string()).filter(|t| !t.is_empty()));
+    }
+    let _ = fs::remove_dir(&all);
+    out
+}
+
+/// Keeps for the next start what the owner is to hear: PUNI is ending.
+pub(super) fn tell_later(notice: &str) {
+    use std::io::Write;
+    let all = saved_folder();
+    let file = fs::create_dir_all(&all).and_then(|_| fs::OpenOptions::new().create(true).append(true).open(all.join("told.txt")));
+    let _ = file.and_then(|mut f| f.write_all(format!("{notice}\n\n").as_bytes()));
 }
 
 /// A folder of this command's own for files that must not be where they are: what

@@ -281,7 +281,7 @@ impl MarketTab {
             if self.provider != "all" {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.link(RichText::new(format!("{} ↗", provider_home(&self.provider))).small()).clicked() {
-                        platform::open(provider_home(&self.provider));
+                        platform::open_url(provider_home(&self.provider));
                     }
                 });
             }
@@ -370,7 +370,7 @@ impl MarketTab {
                 }
                 ui.label(RichText::new(parts.join("  ·  ")).size(12.5).color(p.muted_fg));
                 if !skill.url.is_empty() && ui.link(RichText::new(format!("{} ↗", t.open_page)).size(12.5)).clicked() {
-                    platform::open(&skill.url);
+                    platform::open_url(&skill.url);
                 }
             });
             if let Some((ok, m)) = note {
@@ -402,7 +402,7 @@ impl MarketTab {
                 }
             }
             if !skill.url.is_empty() && ui.link(RichText::new(format!("{} ↗", t.open_page)).small()).clicked() {
-                platform::open(&skill.url);
+                platform::open_url(&skill.url);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {

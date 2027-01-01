@@ -118,19 +118,23 @@ impl Check {
         match self {
             Check::Edit(p) => f(p).into_iter().map(Check::Edit).collect(),
             Check::Delete(p) => f(p).into_iter().map(Check::Delete).collect(),
+            Check::Rows(p) => f(p).into_iter().map(Check::Rows).collect(),
             Check::Create(p) => f(p).into_iter().map(Check::Create).collect(),
             Check::Read(p) => f(p).into_iter().map(Check::Read).collect(),
             Check::Move(p) => f(p).into_iter().map(Check::Move).collect(),
+            Check::Into(p) => f(p).into_iter().map(Check::Into).collect(),
+            Check::OutOf(p) => f(p).into_iter().map(Check::OutOf).collect(),
             Check::Open(p) => f(p).into_iter().map(Check::Open).collect(),
             Check::KeepOut(p) => f(p).into_iter().map(Check::KeepOut).collect(),
+            Check::Install(p) => f(p).into_iter().map(Check::Install).collect(),
             Check::OnlyEdit(l) => vec![Check::OnlyEdit(l.iter().flat_map(|p| f(p)).collect())],
             Check::Ask(c) => c.of_paths(f).into_iter().map(|c| Check::Ask(Box::new(c))).collect(),
             _ => vec![self.clone()],
         }
     }
 
-    /// The files it is about, when it is about files by their name: whether it
-    /// asks first, what is done to them, and which.
+    /// The files it is about, when it is about files by their name (or programs, by
+    /// theirs): whether it asks first, what is done to them, and which.
     pub(super) fn files(&self) -> Option<(bool, u8, &str)> {
         Some(match self {
             Check::Edit(p) => (false, 0, p),
@@ -140,6 +144,11 @@ impl Check {
             Check::KeepOut(p) if p != super::checks::SECRETS => (false, 4, p),
             Check::Move(p) => (false, 5, p),
             Check::Open(p) => (false, 6, p),
+            Check::Install(p) => (false, 7, p),
+            // (What is held of one and only told of the other is not said in one breath.)
+            Check::Rows(p) => (false, if super::checks::of_an_office(p) { 11 } else { 8 }, p),
+            Check::Into(p) => (false, 9, p),
+            Check::OutOf(p) => (false, 10, p),
             Check::Ask(c) => c.files().map(|(_, k, p)| (true, k, p))?,
             _ => return None,
         })
@@ -160,7 +169,7 @@ impl Check {
     /// Its paths hold a name nobody knows the end of.
     fn is_open(&self) -> bool {
         match self {
-            Check::Edit(p) | Check::Delete(p) | Check::Create(p) | Check::Read(p) | Check::KeepOut(p) | Check::Move(p) | Check::Open(p) => p.contains(MARKS),
+            Check::Edit(p) | Check::Delete(p) | Check::Rows(p) | Check::Create(p) | Check::Read(p) | Check::KeepOut(p) | Check::Move(p) | Check::Into(p) | Check::OutOf(p) | Check::Open(p) => p.contains(MARKS),
             Check::OnlyEdit(l) => l.iter().any(|p| p.contains(MARKS)),
             Check::Ask(c) => c.is_open(),
             _ => false,
@@ -173,12 +182,27 @@ impl Check {
     }
 }
 
+/// `../shared/**` with the folder of the chat in front, `D:/web/../shared/**`: what is read
+/// is known by its whole path, and `reach::spelled_out` takes the `..` out. (What changes
+/// files asks [`super::reach::Target`], which knows the folder.)
+fn beside(pattern: &str, project: &Path) -> String {
+    let t = pattern.trim().replace('\\', "/");
+    if !t.starts_with("../") {
+        return pattern.to_string();
+    }
+    format!("{}/{t}", crate::workspaces::clean_win_path(&super::real_path(project)).replace('\\', "/").trim_end_matches('/'))
+}
+
 /// `items` with every name they may stand for.
 pub(super) fn settle(items: Vec<Item>, project: Option<&Path>) -> Vec<Item> {
     let mut out = Vec::with_capacity(items.len());
     for mut it in items {
         if it.globs.iter().any(|g| g.contains(MARKS)) {
             it.globs = it.globs.iter().flat_map(|g| readings(g, project)).collect();
+        }
+        let reads = |c: &Check| matches!(c, Check::Read(_));
+        if let Some(at) = project.filter(|_| reads(&it.check) || matches!(&it.check, Check::Ask(c) if reads(c))) {
+            it.check = it.check.of_paths(&|p| vec![beside(p, at)]).swap_remove(0);
         }
         if !it.check.is_open() {
             out.push(it);

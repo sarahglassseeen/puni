@@ -22,16 +22,18 @@ The `cron` tool does this. Saying that you will remind somebody, or noting it do
 | every day at 8 | `cron_expr`: `0 8 * * *` |
 | weekdays at 17:30 | `cron_expr`: `30 17 * * MON-FRI` |
 | on the first of the month at 9 | `cron_expr`: `0 9 1 * *` |
+| on the 1st, the 15th and every Monday at 9 | `cron_expr`: `0 9 1,15 * MON` (with both a day and a weekday it runs on every day that fits either) |
+| on the first Monday of the month at 9 | `cron_expr`: `0 9 1-7 * MON`, `both_days`: true (only days that fit both) |
 
-The five fields: minute, hour, day of the month, month, weekday. `tz` takes UTC or an offset such as `+09:00`, only together with `cron_expr`. Names of other zones are not known: look up the offset, and mind summer time.
+The five fields: minute, hour, day of the month, month, weekday. `tz` takes UTC or an offset such as `+09:00`, only for a job with a `cron_expr`. Names of other zones are not known: look up the offset, and mind summer time.
 
 ## Changing one
 - `list` first: it gives the `job_id`.
-- `update` changes only what you give. `disable` pauses, `enable` goes on, `remove` deletes, `history` shows the last runs with their errors.
+- `update` changes only what you give: with another `cron_expr` a job keeps its time zone (`tz`: `local` puts it back to the PC's). `disable` pauses, `enable` goes on, `remove` deletes, `history` shows the last runs with their errors.
 
 ## Is it the right way?
 - A clock time or an interval: `cron`, also when it repeats.
-- "Keep an eye on it and tell me only if something happens": a line under "Active Tasks" in `HEARTBEAT.md` of the agent workspace, which is looked at about every half hour.
+- "Keep an eye on it and tell me only if something happens": a line under "Active Tasks" in `HEARTBEAT.md` of the agent workspace, which is looked at about every half hour. A chat that is "Giới hạn" (Restricted) and works in a project cannot write there: use `cron` with a `check`, or ask the user to switch the chat to "Toàn quyền" (Full access) under the message field.
 - "Tell me when the build is done": neither. Start it with `exec` in the background; its end reports by itself.
 - When a script or another program should start it: the user types `/trigger <name>`.
 
