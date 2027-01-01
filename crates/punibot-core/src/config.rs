@@ -37,14 +37,22 @@ pub struct ModelPresetConfig {
     pub extra_headers: Option<HashMap<String, String>>,
     pub extra_query: Option<HashMap<String, String>>,
     pub extra_body: Option<Value>,
+    /// This is no model but a combo: the presets that stand in for one another, the
+    /// first one first ([`combo_models`]). Its provider is [`COMBO`], its model empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub combo: Vec<String>,
     /// Keys punibot does not know (kept so saving never drops them).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
 
+/// The "provider" of a combo ([`ModelPresetConfig::combo`]).
+pub const COMBO: &str = "combo";
+
 impl Default for ModelPresetConfig {
     fn default() -> Self {
         Self {
+            combo: Vec::new(),
             extra: Default::default(),
             model: "gpt-4o-mini".to_string(),
             provider: "openai".to_string(),
@@ -1701,6 +1709,8 @@ pub fn mask_secret_hint(secret: Option<&str>) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct ResolvedModelRuntime {
     pub preset_name: String,
+    /// The combo this model was picked from, "" for none ([`combo_models`]).
+    pub combo: String,
     pub provider_name: String,
     /// Provider family: "openai_compat" | "anthropic" | "azure_openai" | "bedrock"
     /// | "github_copilot" | "openai_codex" | "xai_grok".
@@ -2025,6 +2035,7 @@ pub fn gemini_web_runtime(cfg: &Config) -> ResolvedModelRuntime {
         reasoning_effort: None,
         preset_effort: None,
         chat_effort: false,
+        combo: String::new(),
         extra_headers: HashMap::new(),
         extra_query: HashMap::new(),
         extra_body: None,
@@ -2054,11 +2065,20 @@ pub fn resolve_model_runtime(cfg: &Config, preset_override: Option<&str>) -> Res
 /// for a chat's choice, which fits it to the model first.
 pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, effort: Option<&str>) -> ResolvedModelRuntime {
     let defaults = &cfg.agents.defaults;
-    let named = |name: Option<&str>| name.map(str::trim).filter(|s| !s.is_empty()).and_then(|name| defaults.model_presets.get_key_value(name));
+    // (Of a combo the first of its models; one whose models are all gone is as good as removed.)
+    let named = |name: Option<&str>| {
+        let (name, p) = name.map(str::trim).filter(|s| !s.is_empty()).and_then(|name| defaults.model_presets.get_key_value(name))?;
+        if p.combo.is_empty() {
+            return Some((name, p, ""));
+        }
+        let (first, p) = defaults.model_presets.get_key_value(combo_models(cfg, name).first()?)?;
+        Some((first, p, name.as_str()))
+    };
     // A chat whose model was removed goes on with the main one.
     let chosen = named(preset_override).or_else(|| named(defaults.model_preset.as_deref()));
+    let combo = chosen.map(|(.., combo)| combo.to_string()).unwrap_or_default();
     let (preset_name, mut p) = match chosen {
-        Some((name, p)) => (name.to_string(), p.clone()),
+        Some((name, p, _)) => (name.to_string(), p.clone()),
         None => (
             "default".to_string(),
             ModelPresetConfig {
@@ -2073,6 +2093,7 @@ pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, e
                 extra_headers: None,
                 extra_query: None,
                 extra_body: None,
+                combo: Vec::new(),
                 extra: Default::default(),
             },
         ),
@@ -2166,6 +2187,7 @@ pub fn resolve_model_runtime_with(cfg: &Config, preset_override: Option<&str>, e
 
     let mut rt = ResolvedModelRuntime {
         preset_name,
+        combo,
         thinking_style: pcfg
             .thinking_style
             .clone()
@@ -2295,7 +2317,7 @@ pub fn preset_has_own_name(name: &str, model: &str) -> bool {
 
 /// The name of a provider for people: the registry's label, or the name of a custom endpoint.
 pub fn provider_label(name: &str) -> String {
-    find_provider_spec(name).map(|s| s.label.to_string()).unwrap_or_else(|| name.to_string())
+    find_provider_spec(name).map(|s| s.label.to_string()).unwrap_or_else(|| if name == COMBO { "Combo".into() } else { name.to_string() })
 }
 
 /// A server on this PC that is asked where it always is (Ollama, LM Studio …) and
@@ -2321,21 +2343,64 @@ pub fn provider_ready(cfg: &Config, name: &str) -> bool {
         Some(s) if s.is_oauth => crate::oauth::signed_in(name),
         // An address in the settings has counted above.
         Some(s) => key_in_env(s, None).is_some() || local_in_use(cfg, s),
-        None => false,
+        None => name == COMBO,
     }
 }
 
-/// Every preset with its provider, by provider and then by name.
+/// The models of the combo `name` that are there, in their order. Empty: it is none.
+pub fn combo_models(cfg: &Config, name: &str) -> Vec<String> {
+    let presets = &cfg.agents.defaults.model_presets;
+    let mut out: Vec<String> = Vec::new();
+    for m in presets.get(name.trim()).into_iter().flat_map(|p| &p.combo) {
+        if presets.get(m).is_some_and(|p| p.combo.is_empty() && !p.model.trim().is_empty()) && !out.contains(m) {
+            out.push(m.clone());
+        }
+    }
+    out
+}
+
+/// `rt`, and behind it the other models of the combo it was picked from.
+pub fn stand_ins(cfg: &Config, rt: &ResolvedModelRuntime) -> Vec<ResolvedModelRuntime> {
+    let others = combo_models(cfg, &rt.combo).into_iter().filter(|name| *name != rt.preset_name);
+    let others = others.map(|name| ResolvedModelRuntime { combo: rt.combo.clone(), ..resolve_model_runtime(cfg, Some(&name)) });
+    std::iter::once(rt.clone()).chain(others).collect()
+}
+
+/// Makes a combo of `models` and returns its name: `wanted`, or "Combo 1" when that is
+/// empty, with a number behind it while it is taken. `None`: no such model is there.
+pub fn add_combo(cfg: &mut Config, wanted: &str, models: &[String]) -> Option<String> {
+    let presets = &mut cfg.agents.defaults.model_presets;
+    let there = |m: &&String| presets.get(*m).is_some_and(|p| p.combo.is_empty());
+    let combo: Vec<String> = models.iter().filter(there).cloned().collect();
+    if combo.is_empty() {
+        return None;
+    }
+    let wanted = wanted.trim().replace('/', "-");
+    let taken = |n: &str| n == "default" || presets.contains_key(n);
+    let name = match wanted.as_str() {
+        "" => (1..).map(|n| format!("Combo {n}")).find(|n| !taken(n)),
+        w if !taken(w) => Some(w.to_string()),
+        w => (2..).map(|n| format!("{w} {n}")).find(|n| !taken(n)),
+    }?;
+    presets.insert(name.clone(), ModelPresetConfig { model: String::new(), provider: COMBO.into(), combo, ..Default::default() });
+    Some(name)
+}
+
+/// Every combo and every preset with its provider: the combos first, then by provider
+/// and name.
 pub fn model_choices(cfg: &Config) -> Vec<ModelChoice> {
     let mut out: Vec<ModelChoice> = cfg
         .agents
         .defaults
         .model_presets
         .iter()
-        .filter(|(_, p)| !p.model.trim().is_empty())
-        .map(|(name, p)| ModelChoice { name: name.clone(), provider: resolve_provider_name(cfg, &p.provider, &p.model), model: p.model.trim().to_string() })
+        .filter(|(name, p)| !p.model.trim().is_empty() || !combo_models(cfg, name).is_empty())
+        .map(|(name, p)| match p.combo.is_empty() {
+            true => ModelChoice { name: name.clone(), provider: resolve_provider_name(cfg, &p.provider, &p.model), model: p.model.trim().to_string() },
+            false => ModelChoice { name: name.clone(), provider: COMBO.into(), model: name.clone() },
+        })
         .collect();
-    out.sort_by(|a, b| provider_label(&a.provider).to_lowercase().cmp(&provider_label(&b.provider).to_lowercase()).then_with(|| a.short().to_lowercase().cmp(&b.short().to_lowercase())));
+    out.sort_by(|a, b| (b.provider == COMBO).cmp(&(a.provider == COMBO)).then_with(|| provider_label(&a.provider).to_lowercase().cmp(&provider_label(&b.provider).to_lowercase())).then_with(|| a.short().to_lowercase().cmp(&b.short().to_lowercase())));
     out
 }
 
@@ -2363,8 +2428,10 @@ pub fn main_model(cfg: &Config) -> Option<String> {
 /// limits copied to `agents.defaults` too (for what reads only those, nanobot
 /// among them). `false` when there is no such preset.
 pub fn set_main_model(cfg: &mut Config, name: &str) -> bool {
+    // (Of a combo the first model.)
+    let first = combo_models(cfg, name).into_iter().next();
     let d = &mut cfg.agents.defaults;
-    let Some(p) = d.model_presets.get(name).cloned() else { return false };
+    let Some(p) = d.model_presets.get(first.as_deref().unwrap_or(name)).filter(|p| p.combo.is_empty()).cloned() else { return false };
     d.model_preset = Some(name.to_string());
     d.model = p.model;
     d.provider = p.provider;
@@ -2404,8 +2471,18 @@ pub fn add_model(cfg: &mut Config, provider: &str, model: &str) -> String {
 /// Removes a preset and every mention of it. The main model moves to another
 /// preset when it was this one; after the last one there is none.
 pub fn remove_model(cfg: &mut Config, name: &str) {
+    // A combo is only taken apart: who was on it goes on with its first model.
+    let first = combo_models(cfg, name).into_iter().next();
     let d = &mut cfg.agents.defaults;
     d.model_presets.remove(name);
+    // A combo goes on with the others; one without any goes too.
+    let mut empty = Vec::new();
+    for (combo, p) in d.model_presets.iter_mut().filter(|(_, p)| p.combo.iter().any(|m| m == name)) {
+        p.combo.retain(|m| m != name);
+        if p.combo.is_empty() {
+            empty.push(combo.clone());
+        }
+    }
     if d.utility_model == name {
         d.utility_model.clear();
     }
@@ -2414,14 +2491,18 @@ pub fn remove_model(cfg: &mut Config, name: &str) {
     if d.model_preset.as_deref() == Some(name) {
         d.model_preset = None;
         // One that answers goes before one whose provider is not set up.
-        let all = model_choices(cfg);
-        if let Some(next) = all.iter().find(|c| provider_ready(cfg, &c.provider)).or(all.first()) {
-            set_main_model(cfg, &next.name);
+        let all: Vec<ModelChoice> = model_choices(cfg).into_iter().filter(|c| c.provider != COMBO).collect();
+        if let Some(next) = first.or_else(|| Some(all.iter().find(|c| provider_ready(cfg, &c.provider)).or(all.first())?.name.clone())) {
+            set_main_model(cfg, &next);
         } else {
             // The copy goes too: `adopt_main_model` would bring it back at the next start.
             cfg.agents.defaults.model.clear();
         }
+    } else if let Some(main) = main_model(cfg).filter(|m| !combo_models(cfg, m).is_empty()) {
+        // (It may have been the first one of the main combo, whose copy stands there.)
+        set_main_model(cfg, &main);
     }
+    empty.iter().for_each(|combo| remove_model(cfg, combo));
 }
 
 /// The models that belong to `provider`: their preset names it, or their id

@@ -36,6 +36,9 @@ const MAX_LOST_CALLS: u32 = 2;
 const TOOL_REFUSALS: u32 = 2;
 const FAILURES_BEFORE_REST: u32 = 3;
 const REST: Duration = Duration::from_secs(60);
+/// A key that is refused or a model that is gone stays so until the settings change,
+/// which wakes them all ([`ModelHealth::clear`]).
+const LONG_REST: Duration = Duration::from_secs(600);
 /// A pause longer than this goes to the next model, if there is one.
 const LONG_WAIT: Duration = Duration::from_secs(20);
 /// And longer than this is not worth waiting for at all.
@@ -62,29 +65,35 @@ fn model_key(rt: &ResolvedModelRuntime) -> String {
 }
 
 impl ModelHealth {
-    fn resting(&self, rt: &ResolvedModelRuntime) -> bool {
+    pub(crate) fn resting(&self, rt: &ResolvedModelRuntime) -> bool {
         let map = self.inner.lock().unwrap();
         map.get(&model_key(rt)).and_then(|(_, until)| *until).is_some_and(|u| Instant::now() < u)
     }
 
-    fn record_failure(&self, rt: &ResolvedModelRuntime, err: &ProviderError) {
+    /// (A rest only counts where another model can stand in: [`call_for_turn`].)
+    pub(crate) fn record_failure(&self, rt: &ResolvedModelRuntime, err: &ProviderError) {
+        let mut map = self.inner.lock().unwrap();
+        let entry = map.entry(model_key(rt)).or_insert((0, None));
+        entry.0 += 1;
         let rest = match err.kind {
             // As long as the provider says; the chat stays with the other
             // model meanwhile, which also keeps that model's prompt cache.
             ErrorKind::RateLimited => Some(err.retry_after.unwrap_or(REST).clamp(Duration::from_secs(5), Duration::from_secs(3600))),
-            ErrorKind::Quota => Some(err.retry_after.unwrap_or(Duration::from_secs(600)).clamp(REST, Duration::from_secs(6 * 3600))),
-            _ => None,
+            ErrorKind::Quota => Some(err.retry_after.unwrap_or(LONG_REST).clamp(REST, Duration::from_secs(6 * 3600))),
+            ErrorKind::Auth | ErrorKind::NoApiKey | ErrorKind::NoModel => Some(LONG_REST),
+            // (Nothing answers at that address.)
+            _ if err.status == Some(404) => Some(LONG_REST),
+            // It has been asked several times already. Longer each time, so that a
+            // server that is down does not hold up every step of a turn.
+            ErrorKind::Server | ErrorKind::Network | ErrorKind::Timeout => Some((REST * (1 << (entry.0 - 1).min(4))).min(LONG_REST)),
+            _ => (entry.0 >= FAILURES_BEFORE_REST).then_some(REST),
         };
-        let mut map = self.inner.lock().unwrap();
-        let entry = map.entry(model_key(rt)).or_insert((0, None));
-        entry.0 += 1;
-        let rest = rest.or((entry.0 >= FAILURES_BEFORE_REST).then_some(REST));
         if let Some(d) = rest {
-            *entry = (0, Some(Instant::now() + d));
+            entry.1 = Some(Instant::now() + d);
         }
     }
 
-    fn record_success(&self, rt: &ResolvedModelRuntime) {
+    pub(crate) fn record_success(&self, rt: &ResolvedModelRuntime) {
         self.inner.lock().unwrap().remove(&model_key(rt));
     }
 
@@ -94,8 +103,8 @@ impl ModelHealth {
     }
 }
 
-/// The models to try, in order: the chosen preset, then `fallbackModels`,
-/// then any other preset named in `modelCallOrder`.
+/// The models to try, in order: the chosen preset (of a combo all its models), then
+/// `fallbackModels`, then any other preset named in `modelCallOrder`.
 pub fn model_chain(cfg: &Config, preset: Option<&str>) -> Vec<ResolvedModelRuntime> {
     model_chain_for(cfg, preset, None)
 }
@@ -106,11 +115,18 @@ pub fn model_chain(cfg: &Config, preset: Option<&str>) -> Vec<ResolvedModelRunti
 pub fn model_chain_for(cfg: &Config, preset: Option<&str>, effort: Option<&str>) -> Vec<ResolvedModelRuntime> {
     let defaults = &cfg.agents.defaults;
     let mut chain = vec![resolve_for_chat(cfg, preset, effort)];
-    let mut candidates: Vec<ResolvedModelRuntime> = Vec::new();
+    // (A combo among the others stands for its models as well.)
+    let each = |name: &str| match crate::config::combo_models(cfg, name) {
+        models if models.is_empty() => vec![name.to_string()],
+        models => models,
+    };
+    let of = |combo: &str, name: &str| ResolvedModelRuntime { combo: combo.to_string(), ..resolve_for_chat(cfg, Some(name), effort) };
+    let combo = chain[0].combo.clone();
+    let mut candidates: Vec<ResolvedModelRuntime> = crate::config::combo_models(cfg, &combo).iter().map(|name| of(&combo, name)).collect();
     for fb in &defaults.fallback_models {
         if let Some(name) = fb.as_str() {
             if defaults.model_presets.contains_key(name) {
-                candidates.push(resolve_for_chat(cfg, Some(name), effort));
+                candidates.extend(each(name).iter().map(|name| of("", name)));
             }
         } else if let Some(model) = fb.get("model").and_then(Value::as_str) {
             let mut c = cfg.clone();
@@ -124,7 +140,7 @@ pub fn model_chain_for(cfg: &Config, preset: Option<&str>, effort: Option<&str>)
     }
     for name in &defaults.model_call_order {
         if defaults.model_presets.contains_key(name) {
-            candidates.push(resolve_for_chat(cfg, Some(name), effort));
+            candidates.extend(each(name).iter().map(|name| of("", name)));
         }
     }
     for c in candidates {
@@ -1020,7 +1036,29 @@ pub async fn call_with_recovery(
     call_for_turn(http, health, chain, retry_mode, system_prompt, messages, tools, held, false, Begins::Nothing, chunk_tx, cancel_rx).await
 }
 
-/// [`call_with_recovery`] for a turn. `signs`: the user has spoken, and `[wait]` or
+/// Which model of the chain a conversation is fitted to: the first one, and in a combo
+/// the first with room for real work. One that reads little is asked while the chat is
+/// short; it is no reason to cut the chat, the prompt and the tools for all the others.
+pub fn lead(chain: &[ResolvedModelRuntime]) -> usize {
+    const ROOMY: u32 = 48_000;
+    if chain.len() < 2 || chain[0].combo.is_empty() {
+        return 0;
+    }
+    let of_combo = chain.iter().take_while(|rt| rt.combo == chain[0].combo).count();
+    // (Of several with the same window the first.)
+    let largest = (0..of_combo).rev().max_by_key(|i| chain[*i].context_window_tokens).unwrap_or(0);
+    (0..of_combo).find(|i| chain[*i].context_window_tokens >= ROOMY).unwrap_or(largest)
+}
+
+/// What a reply has cost that is given up.
+fn all_of(r: LlmResponse) -> LlmUsage {
+    let mut all = r.usage;
+    all.add(&r.spent);
+    all
+}
+
+/// [`call_with_recovery`] for a turn. In a combo (`chain[0].combo`) whatever goes wrong
+/// with one model is a reason to ask the next. `signs`: the user has spoken, and `[wait]` or
 /// `[bye]` alone is a whole reply to that. Else it is an empty one, and the model
 /// is asked again as after any other. `begins`: see [`Begins`].
 #[allow(clippy::too_many_arguments)]
@@ -1041,20 +1079,80 @@ pub async fn call_for_turn(
     let mut last_err: Option<ProviderError> = None;
     // Used up by models that did not make it.
     let mut others: Vec<(usize, LlmUsage)> = Vec::new();
-    let n = chain.len();
-    for (idx, rt) in chain.iter().enumerate() {
-        // A model at rest is skipped unless nothing else is left to try.
-        if idx + 1 < n && health.resting(rt) {
-            continue;
-        }
+    let in_combo = chain.len() > 1 && !chain[0].combo.is_empty();
+    // A model at rest is asked only when none of the others has made it, and one of a
+    // combo that cannot read all of this only behind those that can.
+    let size = if in_combo { crate::context::estimate_tokens(system_prompt) + crate::context::messages_tokens(messages) + crate::context::estimate_tokens(&json!(tools).to_string()) } else { 0 };
+    // (With room for the answer: the conversation is cut in time for the one it is fitted
+    // to, for any other as much has to be left as would be then.)
+    let fitted = lead(chain);
+    let room = |rt: &ResolvedModelRuntime| 1_024 + if std::ptr::eq(rt, &chain[fitted]) { 0 } else { (rt.context_window_tokens as usize / 5).min(20_000) };
+    let small = |rt: &ResolvedModelRuntime| in_combo && rt.context_window_tokens > 0 && size + room(rt) > rt.context_window_tokens as usize;
+    let mut order: Vec<usize> = (0..chain.len()).collect();
+    order.sort_by_key(|i| (small(&chain[*i]), health.resting(&chain[*i])));
+    if in_combo && begins == Begins::Turn && order[0] != 0 {
+        let (first, now) = (model_label(&chain[0]), model_label(&chain[order[0]]));
+        let _ = chunk_tx.send(StreamChunk::Notice(if small(&chain[0]) {
+            say!("{first} reads only {} tokens, too few for this chat — using {now}", "{first} chỉ đọc được {} token, không đủ cho chat này — dùng {now}", chain[0].context_window_tokens)
+        } else {
+            say!("{first} has failed a moment ago and rests — using {now}", "{first} vừa lỗi nên đang tạm nghỉ — dùng {now}")
+        }));
+    }
+    // The beginning of an answer whose model broke off.
+    let mut half: Option<(LlmResponse, usize)> = None;
+    // The error of the one with the largest window that the conversation is too long for.
+    let mut too_long: Option<(u64, ProviderError)> = None;
+    // Of those whose trouble may pass, and that were given up early because others were
+    // there, the one that is back soonest: it is asked once more at the end.
+    let mut soonest: Option<(Duration, usize)> = None;
+    let mut went_round = false;
+    let mut at = 0;
+    while at < order.len() {
+        let idx = order[at];
+        at += 1;
+        let (rt, behind) = (&chain[idx], &order[at..]);
+        // (One that is at rest, or cannot read this, is no reason to give this one up early.)
+        let others_left = if health.resting(rt) { !behind.is_empty() } else { behind.iter().any(|i| !health.resting(&chain[*i]) && !small(&chain[*i])) };
         if let Some(prev) = &last_err {
             let _ = chunk_tx.send(StreamChunk::Reset);
             let _ = chunk_tx.send(StreamChunk::Notice(say!("{} — switching to {}", "{} — chuyển sang {}", short_error(prev), model_label(rt))));
         }
-        let call = Call { http, persistent: retry_mode == "persistent", others: idx + 1 < n, system_prompt, messages, tools, held, signs, begins, chunk_tx: &chunk_tx };
+        // (In a combo the next one takes over instead of waiting for this one for ever.)
+        let persistent = retry_mode == "persistent" && !(others_left && in_combo);
+        let call = Call { http, persistent, others: others_left, system_prompt, messages, tools, held, signs, begins, chunk_tx: &chunk_tx };
         match call_model(&call, rt, &mut cancel_rx).await {
             Ok(mut resp) => {
+                let broke = resp.broke_off.clone().filter(|e| in_combo && !behind.is_empty() && !e.ends_there() && e.kind != ErrorKind::Cancelled);
+                if let Some(mut e) = broke {
+                    // Half an answer: another one writes it whole.
+                    health.record_failure(rt, &e);
+                    // (The newest half is the one that stands on the screen.)
+                    if let Some((old, i)) = half.replace((resp, idx)) {
+                        others.push((i, all_of(old)));
+                    }
+                    e.at = idx;
+                    last_err = Some(e);
+                    continue;
+                }
+                let silent = in_combo && !rt.may_be_silent && resp.broke_off.is_none() && resp.tool_calls.is_empty() && resp.content.trim().is_empty();
+                if silent && (!behind.is_empty() || small(rt)) {
+                    // All its room went into thinking. Another one may have more, and for
+                    // the last one the caller makes some.
+                    let mut e = ProviderError::new(ErrorKind::OutputCap, say!("no room was left for an answer", "không còn chỗ để viết câu trả lời"));
+                    e.at = idx;
+                    if !behind.is_empty() {
+                        health.record_failure(rt, &e);
+                        others.push((idx, all_of(resp)));
+                        last_err = Some(e);
+                        continue;
+                    }
+                    e = ProviderError { kind: ErrorKind::Overflow, limit: Some(Limit::Window(rt.context_window_tokens as u64)), spent: all_of(resp), others, ..e };
+                    return Err(e);
+                }
                 health.record_success(rt);
+                if let Some((h, i)) = half {
+                    others.push((i, all_of(h)));
+                }
                 resp.others = others;
                 if let Some(e) = &mut resp.broke_off {
                     e.at = idx;
@@ -1064,16 +1162,80 @@ pub async fn call_for_turn(
             Err(mut e) => {
                 e.at = idx;
                 e.others = others.clone();
-                if matches!(e.kind, ErrorKind::Cancelled | ErrorKind::Overflow | ErrorKind::TooLarge) {
+                if e.kind == ErrorKind::Cancelled {
                     return Err(e);
                 }
-                health.record_failure(rt, &e);
-                if !e.spent.is_empty() {
-                    others.push((idx, e.spent.clone()));
+                if matches!(e.kind, ErrorKind::Overflow | ErrorKind::TooLarge) {
+                    // The caller makes it shorter, unless another one can read all of it.
+                    let window = |rt: &ResolvedModelRuntime| rt.context_window_tokens as u64;
+                    // (Without a number it is this very size that was too much.)
+                    let takes = match e.limit {
+                        Some(Limit::Window(n)) => n.min(window(rt)),
+                        _ => window(rt).min(size as u64),
+                    };
+                    let larger = |i: &usize| e.kind == ErrorKind::TooLarge || window(&chain[*i]) > takes;
+                    let goes_on = behind.iter().any(larger);
+                    if !in_combo {
+                        return Err(e);
+                    }
+                    if goes_on && e.kind == ErrorKind::Overflow && e.limit.is_none() && takes < window(rt) {
+                        // The next step of the turn need not ask it again.
+                        // (No model that can hold a conversation reads less than this.)
+                        model_limits::learn_window(rt, takes.max(4_096));
+                    }
+                    if !e.spent.is_empty() {
+                        others.push((idx, e.spent.clone()));
+                    }
+                    last_err = Some(e.clone());
+                    if too_long.as_ref().is_none_or(|(n, _)| takes > *n) {
+                        too_long = Some((takes, e));
+                    }
+                    if goes_on {
+                        continue;
+                    }
+                    // Those behind it read no more than this one.
+                    at = order.len();
+                } else {
+                    health.record_failure(rt, &e);
+                    if !e.spent.is_empty() {
+                        others.push((idx, e.spent.clone()));
+                    }
+                    let passes = matches!(e.kind, ErrorKind::RateLimited | ErrorKind::Server | ErrorKind::Network) && others_left && !small(rt);
+                    let wait = e.retry_after.unwrap_or(Duration::from_secs(5));
+                    if passes && wait <= LONGEST_WAIT && soonest.is_none_or(|(s, _)| wait < s) {
+                        soonest = Some((wait, idx));
+                    }
+                    last_err = Some(e);
                 }
-                last_err = Some(e);
             }
         }
+        // All of them have failed, and one of them only needs a moment: round once more,
+        // with all the patience one alone would get.
+        if at == order.len() && in_combo && !went_round {
+            if let Some((wait, idx)) = soonest {
+                went_round = true;
+                let wait = wait + pause(0) / 4;
+                let secs = wait.as_secs_f64().round().max(1.0);
+                let _ = chunk_tx.send(StreamChunk::Notice(say!("No model of the combo answers — asking {} again in {secs} s", "Chưa model nào trong combo trả lời được — hỏi lại {} sau {secs} giây", model_label(&chain[idx]))));
+                if !sleep_or_cancel(wait, &mut cancel_rx).await {
+                    return Err(ProviderError { at: idx, others, ..ProviderError::cancelled() });
+                }
+                order.push(idx);
+            }
+        }
+    }
+    // Better than an error: what one of them had written already.
+    if let Some((mut resp, idx)) = half {
+        resp.others = others;
+        if let Some(e) = &mut resp.broke_off {
+            e.at = idx;
+        }
+        return Ok((resp, idx));
+    }
+    if let Some((_, mut e)) = too_long {
+        others.retain(|(i, _)| *i != e.at);
+        e.others = others;
+        return Err(e);
     }
     Err(last_err.unwrap_or_else(|| ProviderError::new(ErrorKind::Other, "No model is configured.")))
 }
@@ -1166,6 +1328,52 @@ mod tests {
         assert_eq!(models, vec!["m-a", "m-b", "m-c"]);
     }
 
+    /// A combo is chosen like a model and stands for all of its models, in their order.
+    #[test]
+    fn a_combo_is_a_chain_of_its_models() {
+        use crate::config::{add_combo, combo_models, model_choices, remove_model, set_main_model, COMBO};
+        let mut cfg = Config::default();
+        let mk = |m: &str| crate::config::ModelPresetConfig { model: m.into(), provider: "openai".into(), ..Default::default() };
+        ["a", "b", "c", "d"].iter().for_each(|n| _ = cfg.agents.defaults.model_presets.insert(n.to_string(), mk(&format!("m-{n}"))));
+        assert!(set_main_model(&mut cfg, "d"));
+        let names = |all: &[&str]| all.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let combo = add_combo(&mut cfg, " Nhanh/rẻ ", &names(&["b", "a", "gone"])).unwrap();
+        assert_eq!((combo.as_str(), add_combo(&mut cfg, "", &names(&["c"])).as_deref(), add_combo(&mut cfg, "a", &names(&["c"])).as_deref()), ("Nhanh-rẻ", Some("Combo 1"), Some("a 2")));
+        assert_eq!((add_combo(&mut cfg, "x", &[]), add_combo(&mut cfg, "x", &names(&["gone", "Combo 1"]))), (None, None));
+        // It is kept as it is written down.
+        let cfg: Config = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        let models = |cfg: &Config, name: &str| model_chain(cfg, Some(name)).iter().map(|r| r.model.clone()).collect::<Vec<_>>();
+        assert_eq!((models(&cfg, &combo), models(&cfg, "a")), (names(&["m-b", "m-a"]), names(&["m-a"])));
+        assert!(model_chain(&cfg, Some(&combo)).iter().all(|r| r.combo == combo) && model_chain(&cfg, Some("a"))[0].combo.is_empty());
+        let listed: Vec<(String, String)> = model_choices(&cfg).into_iter().map(|c| (c.name, c.provider)).collect();
+        assert_eq!(listed[..3].iter().map(|(n, p)| (n.as_str(), p.as_str())).collect::<Vec<_>>(), [("a 2", COMBO), ("Combo 1", COMBO), ("Nhanh-rẻ", COMBO)]);
+        assert_eq!(crate::config::find_model_choice(&cfg, "nhanh-RẺ").map(|c| c.name).as_deref(), Some("Nhanh-rẻ"));
+        // As the main one it is what every chat runs on, and behind a model it stands in with all of its own.
+        let mut all = cfg.clone();
+        assert!(set_main_model(&mut all, &combo) && all.agents.defaults.model == "m-b");
+        assert_eq!(model_chain(&all, None).iter().map(|r| r.model.as_str()).collect::<Vec<_>>(), ["m-b", "m-a"]);
+        all.agents.defaults.fallback_models = vec![json!(combo)];
+        assert_eq!(models(&all, "c"), names(&["m-c", "m-b", "m-a"]));
+        // Taken apart: who was on it goes on with its first model, not with just any.
+        let mut apart = all.clone();
+        remove_model(&mut apart, &combo);
+        assert_eq!(crate::config::main_model(&apart).as_deref(), Some("b"));
+        // The chat is fitted to the first one with room for real work.
+        let windows = |w: &[u32]| {
+            let mut chain = model_chain(&cfg, Some(&combo));
+            chain.resize(w.len(), chain[0].clone());
+            chain.iter_mut().zip(w).for_each(|(rt, w)| rt.context_window_tokens = *w);
+            lead(&chain)
+        };
+        assert_eq!((windows(&[128_000, 1_000_000]), windows(&[8_000, 128_000, 1_000_000]), windows(&[8_000, 32_000, 32_000]), windows(&[8_000])), (0, 1, 1, 0));
+        // A model that is removed leaves it, and the last one takes it along.
+        remove_model(&mut all, "b");
+        assert_eq!((combo_models(&all, &combo), all.agents.defaults.model.as_str(), crate::config::main_model(&all).as_deref()), (names(&["a"]), "m-a", Some("Nhanh-rẻ")));
+        remove_model(&mut all, "a");
+        assert!(!all.agents.defaults.model_presets.contains_key(&combo));
+        assert!(crate::config::main_model(&all).is_some_and(|m| m != combo));
+    }
+
     #[test]
     fn the_chat_effort_goes_to_every_model_of_the_chain_as_far_as_it_fits() {
         let mut cfg = Config::default();
@@ -1233,7 +1441,7 @@ mod tests {
     fn a_failing_model_gets_a_rest() {
         let h = ModelHealth::default();
         let rt = resolve_model_runtime(&Config::default(), None);
-        let e = ProviderError::new(ErrorKind::Server, "x");
+        let e = ProviderError::new(ErrorKind::BadRequest, "x");
         for _ in 0..FAILURES_BEFORE_REST {
             assert!(!h.resting(&rt));
             h.record_failure(&rt, &e);
@@ -1241,11 +1449,19 @@ mod tests {
         assert!(h.resting(&rt));
         h.record_success(&rt);
         assert!(!h.resting(&rt));
-        // An empty account is not asked again and again.
-        h.record_failure(&rt, &ProviderError::new(ErrorKind::Quota, "x"));
-        assert!(h.resting(&rt));
-        h.clear();
-        assert!(!h.resting(&rt));
+        // An empty account is not asked again and again, nor is a server that is down,
+        // a key that is refused or a model that is gone.
+        for kind in [ErrorKind::Quota, ErrorKind::Server, ErrorKind::Network, ErrorKind::Auth, ErrorKind::NoModel] {
+            h.record_failure(&rt, &ProviderError::new(kind, "x"));
+            assert!(h.resting(&rt), "{kind:?}");
+            h.clear();
+            assert!(!h.resting(&rt));
+        }
+        // Longer each time.
+        let left = |h: &ModelHealth| h.inner.lock().unwrap()[&model_key(&rt)].1.unwrap().duration_since(Instant::now()).as_secs();
+        let server = ProviderError::new(ErrorKind::Server, "x");
+        let rests: Vec<u64> = (0..6).map(|_| { h.record_failure(&rt, &server); left(&h) + 1 }).collect();
+        assert_eq!(rests, [60, 120, 240, 480, 600, 600]);
     }
 
     #[test]

@@ -461,7 +461,7 @@ fn fmt_value(v: &Value, full: bool) -> String {
 async fn snapshot(state: &AppState, cfg: &Config, session_key: &str, tool_names: &[String]) -> Map<String, Value> {
     let d = &cfg.agents.defaults;
     let preset = crate::chat_model::of_chat(state, session_key).or_else(|| d.model_preset.clone());
-    let model = preset.as_ref().and_then(|p| d.model_presets.get(p)).map(|p| p.model.clone()).unwrap_or_else(|| d.model.clone());
+    let model = preset.as_ref().and_then(|p| d.model_presets.get(p)).filter(|p| p.combo.is_empty()).map(|p| p.model.clone());
     // The window in force: the config may leave it to the model (0). The
     // thinking level is the chat's own where it chose one.
     let rt = crate::config::resolve_for_chat(cfg, preset.as_deref(), crate::effort::of_chat(state, session_key).as_deref());
@@ -470,7 +470,7 @@ async fn snapshot(state: &AppState, cfg: &Config, session_key: &str, tool_names:
     m.insert("version".into(), json!(crate::config::APP_VERSION));
     m.insert("max_iterations".into(), json!(d.max_tool_iterations));
     m.insert("context_window_tokens".into(), json!(ctx));
-    m.insert("model".into(), json!(model));
+    m.insert("model".into(), json!(model.unwrap_or_else(|| if rt.combo.is_empty() { d.model.clone() } else { rt.model.clone() })));
     m.insert("model_preset".into(), json!(preset));
     m.insert("reasoning_effort".into(), json!(rt.reasoning_effort));
     m.insert("model_presets".into(), json!(d.model_presets.keys().collect::<Vec<_>>()));

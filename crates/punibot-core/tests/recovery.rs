@@ -368,6 +368,255 @@ async fn the_model_command_changes_the_chat_it_is_typed_in() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A combo: whatever is wrong with one of its models, the next one answers, and the ones
+/// that failed are left alone for a while instead of holding up every step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_combo_goes_on_with_the_models_that_work() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let down = Arc::new(Mutex::new(vec![("m-key", 401), ("m-gone", 404), ("m-full", 429)]));
+    let (is_down, calls) = (down.clone(), Arc::new(Mutex::new(0)));
+    let script: Script = Arc::new(move |_, req| {
+        let model = req["model"].as_str().unwrap_or("").to_string();
+        if let Some((_, status)) = is_down.lock().unwrap().iter().find(|(m, _)| *m == model) {
+            return error(*status, (*status == 429).then_some("600"));
+        }
+        let mut n = calls.lock().unwrap();
+        *n += 1;
+        if *n == 1 { tool_call("c1", "list_dir", json!({"path": "."})) } else { text(&format!("from {model}")) }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    {
+        let mut cfg = state.config.write().await;
+        let names: Vec<String> = ["m-key", "m-gone", "m-full", "m-good", "m-last"].map(String::from).to_vec();
+        for m in &names {
+            cfg.agents.defaults.model_presets.insert(m.clone(), ModelPresetConfig { model: m.clone(), provider: "custom".into(), ..Default::default() });
+        }
+        let combo = punibot_core::config::add_combo(&mut cfg, "Dự phòng", &names).unwrap();
+        assert!(punibot_core::config::set_main_model(&mut cfg, &combo));
+    }
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    let asked = |log: &Arc<Mutex<Vec<Value>>>| log.lock().unwrap().iter().map(|r| r["model"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    send(&state, &chat, "chào").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", "from m-good"));
+    // Each of the broken ones was asked once, and not again for the second step.
+    assert_eq!(asked(&log), ["m-key", "m-gone", "m-full", "m-good", "m-good"]);
+    let said = notices(&events);
+    assert!(["m-gone", "m-full", "m-good"].iter().all(|m| said.iter().any(|n| n.ends_with(&format!("switching to {m}")))), "{said:?}");
+    // Now that one fails, and the others are well again: none is left out for good.
+    *down.lock().unwrap() = vec![("m-good", 401), ("m-last", 401), ("m-key", 401)];
+    log.lock().unwrap().clear();
+    send(&state, &chat, "nữa nhé").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", "from m-gone"));
+    assert_eq!(asked(&log), ["m-good", "m-last", "m-key", "m-gone"]);
+    // The chat can be given one as well, and calls behind the scenes go round in the same way.
+    *down.lock().unwrap() = vec![("m-gone", 500)];
+    state.model_health.clear();
+    let rt = {
+        let mut cfg = state.config.write().await;
+        let other = punibot_core::config::add_combo(&mut cfg, "", &["m-gone".to_string(), "m-last".to_string()]).unwrap();
+        punibot_core::config::utility_runtime(&cfg, Some(&other))
+    };
+    assert_eq!((rt.combo.as_str(), rt.model.as_str()), ("Combo 1", "m-gone"));
+    let a = punibot_core::utility::ask(&state, &rt, "title", "Name it.", "chào", Duration::from_secs(30)).await.unwrap();
+    assert_eq!(a.text, "from m-last");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Also when a model breaks off in the middle of its answer or cannot read a conversation of
+/// this length.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_combo_goes_on_behind_every_kind_of_failure() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mood = Arc::new(Mutex::new("breaks"));
+    let now = mood.clone();
+    let script: Script = Arc::new(move |_, req| {
+        let first = req["model"] == "m-one";
+        match *now.lock().unwrap() {
+            // The connection ends in the middle of the words, and the server is gone.
+            "breaks" if first => {
+                let begun = req["messages"].as_array().unwrap().iter().any(|m| m["role"] == "assistant");
+                if begun { return error(500, None) }
+                let half = json!({"choices": [{"delta": {"content": "Nửa câu trả lời thứ nhất, rồi máy chủ"}}]});
+                Reply { body: format!("data: {half}\n\n"), ..sse(&[]) }
+            }
+            "short" if first => Reply { body: json!({"error": {"message": "This model's maximum context length is 900 tokens. However, your messages resulted in 20000 tokens.", "code": "context_length_exceeded"}}).to_string(), ..error(400, None) },
+            "half" if req["model"] == "m-four" => error(401, None),
+            "half" => {
+                let begun = req["messages"].as_array().unwrap().iter().any(|m| m["role"] == "assistant");
+                if begun { return error(500, None) }
+                let half = json!({"choices": [{"delta": {"content": "Nửa câu trả lời thứ ba, rồi máy chủ"}}]});
+                Reply { body: format!("data: {half}\n\n"), ..sse(&[]) }
+            }
+            _ => text(if first { "một" } else { "hai" }),
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    {
+        let mut cfg = state.config.write().await;
+        for m in ["m-one", "m-two"] {
+            cfg.agents.defaults.model_presets.insert(m.into(), ModelPresetConfig { model: m.into(), provider: "custom".into(), ..Default::default() });
+        }
+        let combo = punibot_core::config::add_combo(&mut cfg, "", &["m-one".to_string(), "m-two".to_string()]).unwrap();
+        assert!(punibot_core::config::set_main_model(&mut cfg, &combo));
+        for m in ["m-three", "m-four"] {
+            cfg.agents.defaults.model_presets.insert(m.into(), ModelPresetConfig { model: m.into(), provider: "custom".into(), ..Default::default() });
+        }
+        punibot_core::config::add_combo(&mut cfg, "", &["m-three".to_string(), "m-four".to_string()]).unwrap();
+    }
+    let mut bus = state.subscribe();
+    let asked = |log: &Arc<Mutex<Vec<Value>>>| std::mem::take(&mut *log.lock().unwrap()).iter().map(|r| r["model"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "chào").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", "hai"));
+    assert_eq!(asked(&log).last().map(String::as_str), Some("m-two"));
+    let kept = sessions::messages(&state, &local_session_key(&chat)).await;
+    assert!(!kept.iter().any(|m| m.content.contains("Nửa câu")), "the half answer is given up");
+
+    *mood.lock().unwrap() = "short";
+    state.model_health.clear();
+    let chat = sessions::new_chat(&state, None).await;
+    for _ in 0..2 {
+        send(&state, &chat, "chào").await;
+        let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+        assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", "hai"), "{events:#?}\n{:?}", asked(&log));
+    }
+    // Once it is known how little it can read, it is not asked first any more.
+    assert_eq!(asked(&log), ["m-one", "m-two", "m-two"]);
+
+    // Nobody writes the rest of an answer that broke off: what there is stays.
+    *mood.lock().unwrap() = "half";
+    state.model_health.clear();
+    let chat = sessions::new_chat(&state, None).await;
+    punibot_core::chat_model::set(&state, &local_session_key(&chat), Some("Combo 2"));
+    send(&state, &chat, "chào").await;
+    let (events, _) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!(asked(&log).last().map(String::as_str), Some("m-four"));
+    let kept = sessions::messages(&state, &local_session_key(&chat)).await;
+    assert!(kept.iter().any(|m| m.content.contains("Nửa câu")), "{kept:#?}\n{events:#?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The small model of a combo is the only one left, in a chat that leaves it no room for an
+/// answer: room is made for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_model_that_is_left_alone_gets_room_to_answer() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let down = Arc::new(Mutex::new(false));
+    let is_down = down.clone();
+    let script: Script = Arc::new(move |_, req| {
+        if req["tools"].as_array().is_none_or(|t| t.is_empty()) {
+            return text(&"Người dùng gửi những đoạn văn dài để đọc; chưa có việc gì cần làm tiếp. ".repeat(3));
+        }
+        let long = req["messages"].to_string().len() / 4 > 15_000;
+        match req["model"] == "m-large" {
+            true if *is_down.lock().unwrap() => error(401, None),
+            true => text("từ m-large"),
+            // It thinks until nothing is left.
+            false if long => sse(&[json!({"choices": [{"delta": {"reasoning_content": "nghĩ mãi"}}]}), json!({"choices": [{"delta": {}, "finish_reason": "length"}]})]),
+            false => text("từ m-small"),
+        }
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    {
+        let mut cfg = state.config.write().await;
+        for (m, window) in [("m-small", 32_000), ("m-large", 200_000)] {
+            cfg.agents.defaults.model_presets.insert(m.into(), ModelPresetConfig { model: m.into(), provider: "custom".into(), context_window_tokens: window, ..Default::default() });
+        }
+        let combo = punibot_core::config::add_combo(&mut cfg, "", &["m-small".to_string(), "m-large".to_string()]).unwrap();
+        assert!(punibot_core::config::set_main_model(&mut cfg, &combo));
+    }
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    let long = "một đoạn dài để đọc. ".repeat(900);
+    let mut answers = Vec::new();
+    for turn in 0..5 {
+        *down.lock().unwrap() = turn == 4;
+        send(&state, &chat, if turn < 4 { &long } else { "nói ngắn thôi" }).await;
+        let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+        assert_eq!(outcome, "completed", "{turn}: {events:#?}");
+        answers.push(final_text(&events));
+    }
+    // While there is room it answers itself, then the other one, and alone it does again.
+    assert_eq!((answers[0].as_str(), answers[3].as_str(), answers[4].as_str()), ("từ m-small", "từ m-large", "từ m-small"), "{answers:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The first model of a combo reads little: the others work with the whole prompt, all
+/// the tools and the whole chat, as they would alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_model_in_front_cuts_nothing_for_the_others() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let script: Script = Arc::new(|_, req| text(&format!("từ {}", req["model"].as_str().unwrap())));
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    {
+        let mut cfg = state.config.write().await;
+        for (m, window) in [("m-small", 6_000), ("m-large", 200_000)] {
+            cfg.agents.defaults.model_presets.insert(m.into(), ModelPresetConfig { model: m.into(), provider: "custom".into(), context_window_tokens: window, ..Default::default() });
+        }
+        punibot_core::config::add_combo(&mut cfg, "Cả hai", &["m-small".to_string(), "m-large".to_string()]).unwrap();
+    }
+    let mut bus = state.subscribe();
+    let long = "một đoạn dài để đọc. ".repeat(1_500);
+    let mut sizes = Vec::new();
+    for model in ["m-large", "Cả hai"] {
+        let chat = sessions::new_chat(&state, None).await;
+        punibot_core::chat_model::set(&state, &local_session_key(&chat), Some(model));
+        for words in [long.as_str(), "nói tiếp đi"] {
+            send(&state, &chat, words).await;
+            let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+            assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", "từ m-large"));
+            assert_eq!(notices(&events).iter().any(|n| n.contains("m-small reads only 6000 tokens")), model == "Cả hai", "{:?}", notices(&events));
+        }
+        let log = std::mem::take(&mut *log.lock().unwrap());
+        assert_eq!(log.len(), 2);
+        let last = log.last().unwrap();
+        assert!(last["messages"].to_string().contains(&long), "the whole chat");
+        sizes.push((last["tools"].as_array().unwrap().len(), last["messages"].as_array().unwrap().len()));
+    }
+    assert_eq!(sizes[0], sizes[1]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The only one that could still answer needs a moment: it gets it, though another
+/// one of the combo is there in name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_combo_waits_for_the_last_one_that_can_answer() {
+    waits_for_the_last_one(|| error(429, Some("1")), &["m-one", "m-one", "m-two", "m-one"]).await;
+    // Also when its server is down for a few seconds and does not say for how long.
+    waits_for_the_last_one(|| error(503, None), &["m-one", "m-one", "m-one", "m-two", "m-one"]).await;
+}
+
+async fn waits_for_the_last_one(trouble: fn() -> Reply, expected: &[&str]) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let tries = expected.len() - 2;
+    let script: Script = Arc::new(move |i, req| match i {
+        _ if req["model"] == "m-two" => error(401, None),
+        i if i < tries => trouble(),
+        _ => text("sau một lúc"),
+    });
+    let (state, root) = test_state(&fake_server(script, log.clone()).await);
+    {
+        let mut cfg = state.config.write().await;
+        for m in ["m-one", "m-two"] {
+            cfg.agents.defaults.model_presets.insert(m.into(), ModelPresetConfig { model: m.into(), provider: "custom".into(), ..Default::default() });
+        }
+        let combo = punibot_core::config::add_combo(&mut cfg, "", &["m-one".to_string(), "m-two".to_string()]).unwrap();
+        assert!(punibot_core::config::set_main_model(&mut cfg, &combo));
+    }
+    let mut bus = state.subscribe();
+    let chat = sessions::new_chat(&state, None).await;
+    send(&state, &chat, "chào").await;
+    let (events, outcome) = until_turn_end(&mut bus, &chat).await;
+    assert_eq!((outcome.as_str(), final_text(&events).as_str()), ("completed", "sau một lúc"));
+    let asked: Vec<String> = log.lock().unwrap().iter().map(|r| r["model"].as_str().unwrap().to_string()).collect();
+    assert_eq!(asked, expected);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Replies that were given up cost tokens too, and are booked once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_turn_books_what_it_cost() {

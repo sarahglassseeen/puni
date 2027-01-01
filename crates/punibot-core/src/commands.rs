@@ -1015,7 +1015,8 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
     if let Some(focus) = arg_of(trimmed, "/compact") {
         let cfg = state.config.read().await.clone();
         let preset = input.model_preset.clone().or_else(|| crate::chat_model::of_chat(state, &session_key));
-        let rt = crate::config::resolve_for_chat(&cfg, preset.as_deref(), crate::effort::of_chat(state, &session_key).as_deref());
+        let mut chain = crate::runner::model_chain_for(&cfg, preset.as_deref(), crate::effort::of_chat(state, &session_key).as_deref());
+        let rt = chain.swap_remove(crate::runner::lead(&chain));
         // Asked for: keep only the end of the conversation, or nothing of a short one.
         let keep = crate::context::Keep::Tail((crate::context::input_budget(&rt) / 12).clamp(1_000, 8_000));
         // It can take minutes, and nothing else on the screen says that it runs.
@@ -1190,10 +1191,11 @@ async fn handle_command(state: &Arc<AppState>, input: &UserInput, trimmed: &str)
         let archive = crate::context::load_archive(&meta, msgs.len()).sent_to(&rt);
         let used = crate::context::messages_tokens(&crate::context::wire_from(&msgs, &archive, false, crate::context::thinks_as(&rt).as_deref()));
         let mut lines = vec![
-            format!("Model: `{}` {} `{}`{}", rt.model, l!("via", "qua"), rt.provider_name, if rt.preset_name != "default" { format!(" (preset `{}`)", rt.preset_name) } else { String::new() }),
+            format!("Model: `{}` {} `{}`{}", rt.model, l!("via", "qua"), rt.provider_name, if !rt.combo.is_empty() { format!(" (combo `{}`: {})", rt.combo, crate::config::combo_models(&cfg, &rt.combo).join(" → ")) } else if rt.preset_name != "default" { format!(" (preset `{}`)", rt.preset_name) } else { String::new() }),
             format!("{}: `{}` ({})", l!("Workspace", "Thư mục làm việc"), scope.project_path, if scope.restrict_to_workspace { l!("restricted", "giới hạn") } else { l!("full access", "toàn quyền") }),
             {
-                let budget = crate::context::input_budget(&rt);
+                let chain = crate::runner::model_chain_for(&cfg, preset.as_deref(), chat_effort.as_deref());
+                let budget = crate::context::input_budget(&chain[crate::runner::lead(&chain)]);
                 let note = if archive.upto > 0 { l!(", older messages summarized", ", tin nhắn cũ đã được tóm tắt") } else { "" };
                 l!(format!("History: about {used} tokens of {budget} available{note}"), format!("Lịch sử: khoảng {used} trên {budget} token cho phép{note}"))
             },

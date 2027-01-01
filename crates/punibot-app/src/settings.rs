@@ -3,7 +3,7 @@
 //! MCP servers and Agent Plugins.
 
 use eframe::egui::{self, RichText};
-use punibot_core::config::{has_address, save_config, AgentDefaults, Config, ModelApiConfig, ModelPresetConfig, ProviderConfig, PROVIDER_SPECS};
+use punibot_core::config::{has_address, save_config, AgentDefaults, Config, ModelApiConfig, ModelPresetConfig, ProviderConfig, COMBO, PROVIDER_SPECS};
 use punibot_core::registry::ProviderSpec;
 use punibot_core::registry::find_provider_spec;
 use punibot_core::runtime::Runtime;
@@ -22,6 +22,7 @@ crate::tr_table! {
     pub struct SettingsTr ("settings") {
         endpoint_with_models: "Xoá {name} cùng {n} model của nó: {models}? Chat đang dùng các model này sẽ chuyển sang model chính.", "Remove {name} with its {n} models: {models}? Chats that use them go on with the main model.";
         endpoint_new_main: "Model chính sẽ là {model}.", "The main model will be {model}.";
+        endpoint_combos: "Combo {combos} không còn model nào nên cũng bị xoá.", "No model is left in the combo {combos}, so it is removed too.";
         endpoint_no_main: "Sau đó không còn model nào: hãy thêm một model để chat tiếp.", "No model is left then: add one to go on chatting.";
         stray_models: "Model không hiện ở nhà cung cấp nào bên dưới", "Models that stand at no provider below";
         stray_gone: "{model}: {provider} không còn trong PUNI nên model này không trả lời được.", "{model}: {provider} is gone from PUNI, so this model cannot answer.";
@@ -422,7 +423,8 @@ pub struct SettingsWindow {
     filter: String,
     proxy: String,
     new_api: NewApi,
-    /// APIs added since the window was opened: their cards stand open.
+    new_combo: String,
+    /// APIs and combos added since the window was opened: their cards stand open.
     added: HashSet<String>,
     /// provider name -> the model id typed (or picked) to add to it.
     new_model: HashMap<String, String>,
@@ -775,6 +777,7 @@ impl SettingsWindow {
             providers,
             filter: String::new(),
             new_api: NewApi::default(),
+            new_combo: String::new(),
             added: HashSet::new(),
             new_model: HashMap::new(),
             model_lists: Arc::new(Mutex::new(HashMap::new())),
@@ -830,9 +833,17 @@ impl SettingsWindow {
         }
         let (was, d) = (&left.base.agents.defaults, &mut left.cfg.agents.defaults);
         if was.model_presets.keys().any(|name| !d.model_presets.contains_key(name)) {
+            let presets_left: HashSet<String> = d.model_presets.keys().cloned().collect();
             // A model that was removed is there again: so is what its removal had
             // changed with it (the main model, the one for small jobs).
             let mut presets = was.model_presets.clone();
+            for (name, p) in &mut d.model_presets {
+                // (Its place in a combo as well.)
+                let Some(before) = was.model_presets.get(name).map(|w| &w.combo).filter(|c| !c.is_empty()) else { continue };
+                if before.iter().filter(|m| presets_left.contains(*m)).eq(&p.combo) {
+                    p.combo.clone_from(before);
+                }
+            }
             presets.extend(std::mem::take(&mut d.model_presets));
             *d = AgentDefaults { model_presets: presets, ..with_models_of(d.clone(), was) };
         }
@@ -1039,6 +1050,9 @@ impl SettingsWindow {
                 self.add_model(&provider, model.trim());
             }
         }
+        if !self.new_combo.trim().is_empty() {
+            self.add_combo();
+        }
         if !self.new_api.is_empty() && !self.add_api() {
             left.push(st.endpoint_taken.replace("{x}", &self.new_api.label()));
         }
@@ -1083,7 +1097,7 @@ impl SettingsWindow {
     fn stray_models(&self, eff: &Config) -> Vec<punibot_core::config::ModelChoice> {
         let shown = |c: &punibot_core::config::ModelChoice| {
             let spec = find_provider_spec(&c.provider);
-            spec.is_none_or(|s| s.settings_alias_for.is_empty()) && self.provider_is_ready(spec, &c.provider)
+            c.provider == COMBO || spec.is_none_or(|s| s.settings_alias_for.is_empty()) && self.provider_is_ready(spec, &c.provider)
         };
         punibot_core::config::model_choices(eff).into_iter().filter(|c| !shown(c)).collect()
     }
@@ -1092,12 +1106,136 @@ impl SettingsWindow {
     /// be used: the name typed, else one made from the address.
     fn new_api_as(&self) -> Option<(String, String)> {
         let address = punibot_core::config::api_address(&self.new_api.base)?;
-        let taken = |n: &str| self.providers.keys().any(|k| punibot_core::registry::normalize_name(k) == n);
+        let taken = |n: &str| n == COMBO || self.providers.keys().any(|k| punibot_core::registry::normalize_name(k) == n);
         let typed = punibot_core::registry::normalize_name(&self.new_api.name).replace([' ', '/'], "_");
         if typed.is_empty() {
             return Some((punibot_core::config::name_for_api(&address, taken), address));
         }
         (find_provider_spec(&typed).is_none() && !taken(&typed) && typed != "auto").then_some((typed, address))
+    }
+
+    /// Makes a combo with the name that was typed. It begins with the main model.
+    fn add_combo(&mut self) {
+        let choices = punibot_core::config::model_choices(&self.cfg);
+        let main = punibot_core::config::main_model(&self.cfg);
+        let mut single = choices.iter().filter(|c| c.provider != COMBO).map(|c| c.name.clone());
+        let Some(first) = main.filter(|m| single.clone().any(|n| n == *m)).or_else(|| single.next()) else { return };
+        if let Some(name) = punibot_core::config::add_combo(&mut self.cfg, &std::mem::take(&mut self.new_combo), &[first]) {
+            self.added.insert(name);
+        }
+    }
+
+    /// The combos: each with its models in the order they are tried, and the field for
+    /// one more.
+    fn combos_section(&mut self, ui: &mut egui::Ui, t: &Tr, eff: &Config) {
+        use crate::icons::Icon;
+        enum Act {
+            Order(String, Vec<String>),
+            Main(String),
+            Remove(String),
+        }
+        let p = *crate::style::palette(ui);
+        let (combos, single): (Vec<_>, Vec<_>) = punibot_core::config::model_choices(eff).into_iter().partition(|c| c.provider == COMBO);
+        let label_of = |name: &str| single.iter().find(|c| c.name == name).map_or_else(|| name.to_string(), |c| format!("{} · {}", c.short(), punibot_core::config::provider_label(&c.provider)));
+        let main = punibot_core::config::main_model(&self.cfg);
+        let mut act = None;
+        crate::style::section(ui, t.combos, Some(combos.len()), Some(t.combos_help), |_| {}, |ui| {
+            for c in &combos {
+                let models = punibot_core::config::combo_models(&self.cfg, &c.name);
+                let is_main = main.as_deref() == Some(c.name.as_str());
+                let mut job = egui::text::LayoutJob::default();
+                let mut add = |text: String, size: f32, color: egui::Color32| job.append(&text, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(size), color, valign: egui::Align::Center, ..Default::default() });
+                add(c.name.clone(), 14.0, p.fg);
+                add(format!("   {}", t.models_count.replace("{n}", &models.len().to_string())), 12.5, p.muted_fg);
+                if is_main {
+                    add(format!("   {}", t.main_badge), 12.5, p.accent);
+                }
+                crate::style::card(ui, |ui| {
+                    crate::style::collapsing(job).id_salt(("combo", c.name.as_str())).default_open(self.added.contains(&c.name)).show(ui, |ui| {
+                        // (Above the models, as in the list of an API: the menu stays open and in its place.)
+                        let pill = crate::style::pill_with(ui, Some(Icon::PLUS), t.combo_add_model, true, true);
+                        egui::Popup::menu(&pill).id(egui::Id::unique(("combo-models", c.name.as_str()))).align(egui::RectAlign::BOTTOM_START).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                            ui.set_min_width(300.0);
+                            egui::ScrollArea::vertical().id_salt(("combo-list", c.name.as_str())).max_height(340.0).show(ui, |ui| {
+                                for m in &single {
+                                    let there = models.contains(&m.name);
+                                    if crate::style::menu_item(ui, there, label_of(&m.name)).clicked() && !(there && models.len() == 1) {
+                                        let mut next = models.clone();
+                                        if there { next.retain(|n| *n != m.name) } else { next.push(m.name.clone()) }
+                                        act = Some(Act::Order(c.name.clone(), next));
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        for (i, m) in models.iter().enumerate() {
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let mut moved = None;
+                                if ui.add_enabled_ui(models.len() > 1, |ui| crate::style::icon_button(ui, Icon::X, t.combo_drop)).inner.clicked() {
+                                    moved = Some(None);
+                                }
+                                if ui.add_enabled_ui(i + 1 < models.len(), |ui| crate::style::icon_button(ui, Icon::ARROW_DOWN, t.combo_down)).inner.clicked() {
+                                    moved = Some(Some(i + 1));
+                                }
+                                if ui.add_enabled_ui(i > 0, |ui| crate::style::icon_button(ui, Icon::ARROW_UP, t.combo_up)).inner.clicked() {
+                                    moved = Some(Some(i - 1));
+                                }
+                                if let Some(to) = moved {
+                                    let mut next = models.clone();
+                                    let it = next.remove(i);
+                                    if let Some(to) = to {
+                                        next.insert(to, it);
+                                    }
+                                    act = Some(Act::Order(c.name.clone(), next));
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{}.", i + 1)).size(13.0).color(p.muted_fg));
+                                    ui.add(egui::Label::new(RichText::new(label_of(m)).size(13.5).color(p.body)).truncate());
+                                });
+                            });
+                        }
+                        if models.len() == 1 {
+                            ui.add(egui::Label::new(RichText::new(t.combo_only_one).size(12.5).color(p.warn)).wrap());
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if !is_main && crate::style::secondary_button(ui, Some(Icon::CHECK), t.set_main).clicked() {
+                                act = Some(Act::Main(c.name.clone()));
+                            }
+                            if crate::style::row_action(ui, Icon::TRASH, t.remove_combo, true).clicked() {
+                                act = Some(Act::Remove(c.name.clone()));
+                            }
+                        });
+                    });
+                });
+            }
+            ui.add_space(6.0);
+            if single.is_empty() {
+                ui.add(egui::Label::new(RichText::new(t.combo_needs_model).size(12.5).color(p.muted_fg)).wrap());
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                let field = ui.add(crate::style::line_edit(&mut self.new_combo).id_salt("new-combo").hint_text(t.combo_name).desired_width(crate::style::fit(ui, 260.0)));
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if crate::style::secondary_button(ui, Some(Icon::PLUS), t.add_combo).clicked() || enter {
+                    self.add_combo();
+                }
+            });
+        });
+        match act {
+            Some(Act::Order(name, models)) => {
+                if let Some(preset) = self.cfg.agents.defaults.model_presets.get_mut(&name) {
+                    preset.combo = models;
+                }
+                // (What is copied from the main one is its first model.)
+                if main.as_deref() == Some(name.as_str()) {
+                    punibot_core::config::set_main_model(&mut self.cfg, &name);
+                }
+            }
+            Some(Act::Main(name)) => _ = punibot_core::config::set_main_model(&mut self.cfg, &name),
+            Some(Act::Remove(name)) => punibot_core::config::remove_model(&mut self.cfg, &name),
+            None => {}
+        }
     }
 
     /// Adds that API beside those there are. `false`: it cannot be used.
@@ -1849,13 +1987,18 @@ impl SettingsWindow {
         let choices = punibot_core::config::model_choices(eff);
         let stray = self.stray_models(eff);
         let p = *crate::style::palette(ui);
-        crate::style::section(ui, t.models_section, Some(choices.len()), Some(t.models_section_help), |_| {}, |ui| {
+        crate::style::section(ui, t.models_section, Some(choices.iter().filter(|c| c.provider != COMBO).count()), Some(t.models_section_help), |_| {}, |ui| {
             if choices.is_empty() {
                 ui.label(RichText::new(t.provider_no_models).size(12.5).color(p.muted_fg));
                 return;
             }
+            // (A combo is nobody's: how many models it holds says more.)
+            let words_for = |c: &punibot_core::config::ModelChoice| match c.provider == COMBO {
+                true => format!("{} · {}", c.short(), t.models_count.replace("{n}", &punibot_core::config::combo_models(eff, &c.name).len().to_string())),
+                false => format!("{} · {}", c.short(), punibot_core::config::provider_label(&c.provider)),
+            };
             let label_of = |name: &str| {
-                choices.iter().find(|c| c.name == name).map(|c| format!("{} · {}", c.short(), punibot_core::config::provider_label(&c.provider)))
+                choices.iter().find(|c| c.name == name).map(words_for)
             };
             ui.spacing_mut().item_spacing.y = 2.0;
             let mut main = punibot_core::config::main_model(&self.cfg);
@@ -1863,7 +2006,7 @@ impl SettingsWindow {
                 let label = main.as_deref().and_then(label_of).unwrap_or_else(|| Some(self.cfg.agents.defaults.model.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| t.choose_model.to_string()));
                 crate::style::combo("main-model").selected_text(label).width((ui.available_width() * 0.62).min(300.0)).height(380.0).show_ui(ui, |ui| {
                     for c in &choices {
-                        crate::style::menu_value(ui, &mut main, Some(c.name.clone()), format!("{} · {}", c.short(), punibot_core::config::provider_label(&c.provider)));
+                        crate::style::menu_value(ui, &mut main, Some(c.name.clone()), words_for(c));
                     }
                 });
             });
@@ -1877,7 +2020,7 @@ impl SettingsWindow {
                 crate::style::combo("utility-model").selected_text(label).width((ui.available_width() * 0.62).min(300.0)).height(380.0).show_ui(ui, |ui| {
                     crate::style::menu_value(ui, &mut d.utility_model, String::new(), t.utility_model_same);
                     for c in &choices {
-                        crate::style::menu_value(ui, &mut d.utility_model, c.name.clone(), format!("{} · {}", c.short(), punibot_core::config::provider_label(&c.provider)));
+                        crate::style::menu_value(ui, &mut d.utility_model, c.name.clone(), words_for(c));
                     }
                 });
             });
@@ -2295,6 +2438,7 @@ impl SettingsWindow {
     fn providers(&mut self, ui: &mut egui::Ui, t: &Tr, lang: &Lang, rt: &Runtime, state: &Arc<AppState>) {
         let eff = Arc::new(self.effective_cfg());
         self.main_models_section(ui, t, lang, &eff);
+        self.combos_section(ui, t, &eff);
         let configured = self.configured_providers();
         let mut actions: Vec<ModelAction> = Vec::new();
         let count_of = |cfg: &Config, provider: &str| {
@@ -2496,14 +2640,21 @@ impl SettingsWindow {
 /// the main model. `None`: no answer yet.
 fn ask_removal(ui: &mut egui::Ui, t: &Tr, st: &SettingsTr, eff: &Config, name: &str) -> Option<bool> {
     let p = *crate::style::palette(ui);
-    let models = punibot_core::config::models_of(eff, name);
+    let mut models = punibot_core::config::models_of(eff, name);
     let main = punibot_core::config::main_model(eff);
+    let mut after = eff.clone();
+    punibot_core::config::remove_endpoint(&mut after, name);
     let mut words = st.endpoint_with_models.replace("{name}", name).replace("{n}", &models.len().to_string()).replace("{models}", &models.join(", "));
-    if main.is_some_and(|m| models.contains(&m)) {
-        let mut after = eff.clone();
-        punibot_core::config::remove_endpoint(&mut after, name);
+    // Combos that held nothing else go as well.
+    models = eff.agents.defaults.model_presets.iter().filter(|(n, p)| !p.combo.is_empty() && !after.agents.defaults.model_presets.contains_key(*n)).map(|(n, _)| n.clone()).collect();
+    if !models.is_empty() {
         words.push(' ');
-        words.push_str(&punibot_core::config::main_model(&after).map_or_else(|| st.endpoint_no_main.to_string(), |m| st.endpoint_new_main.replace("{model}", &m)));
+        words.push_str(&st.endpoint_combos.replace("{combos}", &models.join(", ")));
+    }
+    let next = punibot_core::config::main_model(&after);
+    if main.is_some() && next != main {
+        words.push(' ');
+        words.push_str(&next.map_or_else(|| st.endpoint_no_main.to_string(), |m| st.endpoint_new_main.replace("{model}", &m)));
     }
     ui.add(egui::Label::new(RichText::new(words).size(13.0).color(p.warn)).wrap());
     ui.add_space(4.0);
@@ -2774,16 +2925,7 @@ mod tests {
         win.model_lists.lock().unwrap().insert("nha".into(), Asked { with: (Some("http://127.0.0.1:9/v1".into()), Some("k".into())), list: ModelList::Ready(ids) });
         let ctx = a_window();
         let frame = |win: &mut SettingsWindow, events: Vec<egui::Event>| placed(&ctx, events, |ui| win.providers(ui, &Tr::EN, &Lang::En, &rt, &state));
-        let click = |win: &mut SettingsWindow, text: &str| {
-            // (A menu needs a frame to find its size.)
-            let mut said = Vec::new();
-            (0..3).for_each(|_| said = frame(win, Vec::new()));
-            let at = said.iter().rev().find(|(_, t)| t == text).unwrap_or_else(|| panic!("{text}: {said:?}")).0;
-            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            frame(win, vec![egui::Event::PointerMoved(at)]);
-            frame(win, vec![button(true)]);
-            frame(win, vec![button(false)]);
-        };
+        let click = |win: &mut SettingsWindow, text: &str| clicked(win, text, &frame);
         click(&mut win, "Pick from 3 models");
         for id in ["nha/one", "two", "three"] {
             click(&mut win, id);
@@ -2793,6 +2935,52 @@ mod tests {
         // One that is there already is not added again.
         click(&mut win, "two");
         assert_eq!(punibot_core::config::models_of(&win.effective_cfg(), "nha").len(), 3);
+    }
+
+    /// A combo is made, filled and put in order with the mouse, and every chat can run on it.
+    #[test]
+    fn a_combo_is_put_together_by_hand() {
+        use punibot_core::config::{combo_models, main_model, model_choices, resolve_model_runtime};
+        let cfg = opened();
+        let (state, rt) = puni(&cfg);
+        let mut win = SettingsWindow::new(cfg);
+        let ctx = a_window();
+        let frame = |win: &mut SettingsWindow, events: Vec<egui::Event>| placed(&ctx, events, |ui| { let eff = win.effective_cfg(); win.combos_section(ui, &Tr::EN, &eff) });
+        win.new_combo = "Ngày thường".into();
+        clicked(&mut win, "Make a combo", &frame);
+        let of = |win: &SettingsWindow| combo_models(&win.cfg, "Ngày thường");
+        assert_eq!((of(&win), win.new_combo.as_str()), (vec!["a".to_string()], ""));
+        clicked(&mut win, "Add models to the combo", &frame);
+        let b = frame(&mut win, Vec::new()).into_iter().rev().map(|(_, t)| t).find(|t| t.starts_with("b · ")).unwrap();
+        clicked(&mut win, &b, &frame);
+        assert_eq!(of(&win), ["a", "b"]);
+        // Once more takes it out again; the last one stays.
+        clicked(&mut win, &b, &frame);
+        assert_eq!(of(&win), ["a"]);
+        clicked(&mut win, &b, &frame);
+        clicked(&mut win, "Make it the main model", &frame);
+        assert_eq!((main_model(&win.cfg).as_deref(), win.unsaved()), (Some("Ngày thường"), vec![Tab::Providers]));
+        assert!(win.stray_models(&win.effective_cfg()).iter().all(|c| c.provider != COMBO));
+        win.save(&rt, &state, &Lang::En).unwrap();
+        let now = live(&rt, &state);
+        let chain = punibot_core::runner::model_chain(&now, None);
+        assert_eq!(chain.iter().map(|r| r.preset_name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!((resolve_model_runtime(&now, None).combo.as_str(), model_choices(&now)[0].name.as_str()), ("Ngày thường", "Ngày thường"));
+        // Its models stand with their providers as before, and it is no model of any of them.
+        let said = drawn(&ctx, Vec::new(), |ui| win.providers(ui, &Tr::EN, &Lang::En, &rt, &state)).join(" ");
+        assert!(said.contains("Model combos") && said.contains("Ngày thường"), "{said}");
+    }
+
+    /// Clicks on `text` in what `frame` draws.
+    fn clicked(win: &mut SettingsWindow, text: &str, frame: &dyn Fn(&mut SettingsWindow, Vec<egui::Event>) -> Vec<(egui::Pos2, String)>) {
+        // (A menu needs a frame to find its size.)
+        let mut said = Vec::new();
+        (0..3).for_each(|_| said = frame(win, Vec::new()));
+        let at = said.iter().rev().find(|(_, t)| t == text).unwrap_or_else(|| panic!("{text}: {said:?}")).0;
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(win, vec![egui::Event::PointerMoved(at)]);
+        frame(win, vec![button(true)]);
+        frame(win, vec![button(false)]);
     }
 
     /// The big button under every section: until 0.7.2 it said "Saved" and left
@@ -3035,6 +3223,7 @@ mod tests {
         cfg.agents.defaults.utility_model = house.clone();
         cfg.network.proxy = Some("http://127.0.0.1:1".into());
         let c = add_model(&mut cfg, "openai", "c");
+        let combo = punibot_core::config::add_combo(&mut cfg, "", &[house.clone(), "a".into(), c.clone()]).unwrap();
         let (state, rt) = puni(&cfg);
         let open = || SettingsWindow::new(live(&rt, &state));
 
@@ -3070,6 +3259,7 @@ mod tests {
         let now = live(&rt, &state);
         assert_eq!((now.providers["gw"].api_key.as_deref(), now.providers["openai"].api_key.as_deref()), (Some("gw-1"), Some("sk-1")));
         assert!(now.agents.defaults.model_presets.contains_key(&house) && now.agents.defaults.utility_model == house);
+        assert_eq!(punibot_core::config::combo_models(&now, &combo), [house.as_str(), "a", c.as_str()]);
         assert_eq!((main_model(&now).as_deref(), now.network.proxy.as_deref()), (Some("c"), Some("http://127.0.0.1:1")));
         assert_eq!((now.agents.defaults.model_presets["a"].max_tokens, now.tts.wake), (5_000, win.cfg.tts.wake));
 

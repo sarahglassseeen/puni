@@ -211,12 +211,15 @@ impl ModelMenu {
                 for c in mine {
                     shown += 1;
                     // A preset with a name of its own shows it next to the model.
-                    let label = if config::preset_has_own_name(&c.name, &c.model) {
+                    let of_combo = self.cfg.as_ref().filter(|_| c.provider == config::COMBO).map(|cfg| config::combo_models(cfg, &c.name).join(" → "));
+                    let label = if let Some(models) = &of_combo {
+                        RichText::new(format!("{} · {models}", c.name))
+                    } else if config::preset_has_own_name(&c.name, &c.model) {
                         RichText::new(format!("{} · {}", c.name, c.short()))
                     } else {
                         RichText::new(c.short())
                     };
-                    if style::menu_item(ui, current.as_deref() == Some(c.name.as_str()), label).on_hover_text(&c.model).clicked() {
+                    if style::menu_item(ui, current.as_deref() == Some(c.name.as_str()), label).on_hover_text(of_combo.as_ref().unwrap_or(&c.model)).clicked() {
                         pick = Some(Pick::Model(c.name.clone()));
                     }
                 }

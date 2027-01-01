@@ -21,6 +21,31 @@ pub struct Answer {
 /// Asks and waits at most `within`. `source` is the name the use is counted
 /// under (see the Usage page).
 pub async fn ask(state: &AppState, rt: &ResolvedModelRuntime, source: &str, system: &str, user: &str, within: Duration) -> Result<Answer, String> {
+    // The other models of a combo stand in here as well, those at rest last.
+    let mut all = crate::config::stand_ins(&*state.config.read().await, rt);
+    all[1..].iter_mut().for_each(|other| *other = crate::config::background_runtime(other, rt.max_tokens));
+    all.sort_by_key(|rt| state.model_health.resting(rt));
+    let mut last = String::new();
+    for rt in &all {
+        match ask_one(state, rt, source, system, user, within).await {
+            Ok(a) => {
+                state.model_health.record_success(rt);
+                return Ok(a);
+            }
+            Err(e) => {
+                // (Only what says something of the model itself: one that is too slow for
+                // a title in a minute is none that the chat has to do without.)
+                if matches!(e.kind, ErrorKind::Auth | ErrorKind::NoApiKey | ErrorKind::NoModel | ErrorKind::Quota | ErrorKind::RateLimited) {
+                    state.model_health.record_failure(rt, &e);
+                }
+                last = e.message;
+            }
+        }
+    }
+    Err(last)
+}
+
+async fn ask_one(state: &AppState, rt: &ResolvedModelRuntime, source: &str, system: &str, user: &str, within: Duration) -> Result<Answer, ProviderError> {
     let started = Instant::now();
     let mut rt = rt.clone();
     let messages = [json!({ "role": "user", "content": user })];
@@ -56,7 +81,7 @@ pub async fn ask(state: &AppState, rt: &ResolvedModelRuntime, source: &str, syst
     let usage = res.as_ref().map_or_else(|e| e.spent.clone(), |r| r.usage.clone());
     let ms = started.elapsed().as_millis() as i64;
     let _ = state.db.lock().unwrap().record_usage(&rt.provider_name, &rt.model, source, usage.prompt_tokens, usage.completion_tokens, usage.cache_read_tokens, usage.cache_write_tokens, res.is_err(), ms);
-    res.map_err(|e| e.message).map(|r| {
+    res.map(|r| {
         let (text, open) = without_thinking(&r.content);
         Answer { text, cut: open || r.finish_reason == "length" }
     })

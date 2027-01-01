@@ -977,7 +977,12 @@ impl Turn {
     }
 
     fn size(&self) -> usize {
-        self.size_for(0)
+        self.size_for(self.lead())
+    }
+
+    /// The model of the chain this conversation is fitted to.
+    fn lead(&self) -> usize {
+        crate::runner::lead(&self.chain)
     }
 
     fn size_for(&self, at: usize) -> usize {
@@ -2136,7 +2141,7 @@ impl Turn {
             temporary: self.req.temporary && b.is_none(),
             wakes: b.is_none(),
             // At most a third of the request, in characters.
-            round_chars: (context::input_budget(&self.chain[0]) * 4 / 3).clamp(12_000, 240_000),
+            round_chars: (context::input_budget(&self.chain[self.lead()]) * 4 / 3).clamp(12_000, 240_000),
         }
     }
 }
@@ -2520,7 +2525,7 @@ pub async fn run_sub(state: Arc<AppState>, brief: Brief, task: String, cancel: w
     let archive = archive.sent_to(&primary);
     let (wire, call_ids) = so_far(history, &archive, guard.as_ref(), false, mind.as_deref());
     let mut t = Turn {
-        meter: Meter::new(&primary),
+        meter: Meter::new(&chain[crate::runner::lead(&chain)]),
         wire,
         can_ask: brief.can_ask,
         away: false,
@@ -2650,7 +2655,8 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     let mut chain = model_chain_for(&cfg, req.model_preset.as_deref().or(session_preset.as_deref()), chat_effort.as_deref());
     // What the model can take: asked, not guessed.
     model_limits::probe_local(&state.http, &chain[0]).await;
-    model_limits::learn_in_background(&state.http, &chain[0]);
+    let of_combo = chain.iter().take_while(|rt| !rt.combo.is_empty()).count().max(1);
+    chain[..of_combo].iter().for_each(|rt| model_limits::learn_in_background(&state.http, rt));
     // One key for the whole install, not one per chat: the system prompt and
     // the tools are the same in every chat, so a new chat finds them cached
     // (OpenAI routes by key and prefix). It says nothing about the chat.
@@ -2660,16 +2666,18 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         rt.cache_key = cache_key.clone();
     }
     let primary = chain[0].clone();
+    // Whose window all of it is fitted to.
+    let measure = chain[crate::runner::lead(&chain)].clone();
 
     // Idle compaction: summarize old history once a session has been quiet for a while.
     if !req.temporary && cfg.agents.defaults.session_ttl_minutes > 0 {
         let last = state.db.lock().unwrap().get_messages(&req.session_key).ok().and_then(|m| m.last().map(|m| m.created_at_ms));
         let idle_ms = cfg.agents.defaults.session_ttl_minutes as i64 * 60_000;
         if last.is_some_and(|t| now_ms() - t > idle_ms) {
-            let keep = Keep::Tail((context::input_budget(&primary) / 8).clamp(2_000, 12_000));
+            let keep = Keep::Tail((context::input_budget(&measure) / 8).clamp(2_000, 12_000));
             // (Stop ends it with the turn, which then finds that it was stopped.)
             let c = Compact { session_key: &req.session_key, temporary: None, keep, live: None, focus: "", cancel: cancel.clone() };
-            let _ = context::compact(&state, &primary, c).await;
+            let _ = context::compact(&state, &measure, c).await;
         }
     }
 
@@ -2798,7 +2806,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
         rules: guard.is_some().then(|| rules_at_top.clone()),
         closed: guard.as_ref().and_then(|g| g.closed.clone()),
     };
-    let input = context::input_budget(&primary);
+    let input = context::input_budget(&measure);
     // What every request carries; the rest waits behind tool_search.
     let mcp_held = crate::tools::mcp_deferred(&state).await;
     let mut offer = crate::tools::offer(tools, crate::tools::is_code_project(&req.scope.project_path), &must, mcp_held);
@@ -2812,7 +2820,7 @@ async fn begin(state: Arc<AppState>, req: TurnRequest, em: Emitter, cancel: watc
     let of_tools = sizes(&tools);
 
     Turn {
-        meter: Meter::new(&primary),
+        meter: Meter::new(&measure),
         brief: None,
         state,
         cfg,
@@ -2990,7 +2998,7 @@ async fn work(t: &mut Turn) -> (&'static str, String, Option<String>) {
         let ended = std::mem::take(&mut wrapped);
         let cuts = t.cuts;
         if !ended {
-            t.shrink(0, None).await;
+            t.shrink(t.lead(), None).await;
         }
 
         let again = std::mem::take(&mut closed);
@@ -3658,7 +3666,7 @@ async fn finish(t: Turn, outcome: &'static str, final_text: String, failure: Opt
         "outcome": outcome,
         "usage": usage_json(&total),
         "round_usages": round_usages,
-        "context_window_tokens": chain[0].context_window_tokens,
+        "context_window_tokens": chain[crate::runner::lead(&chain)].context_window_tokens,
     });
     if quiet {
         // Nothing to notify the user of.

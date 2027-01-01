@@ -881,20 +881,22 @@ pub async fn compact(state: &AppState, rt: &ResolvedModelRuntime, c: Compact<'_>
     let prompt = format!("{}{focus}", crate::templates::render("agent/consolidator_archive.md", json!({ "words": words })));
 
     // On the chat's own model and room: a checkpoint may need its continuations.
-    let quiet = rt.clone();
-    let chain = std::slice::from_ref(&quiet);
+    // (In a combo the others can write it, too.)
+    let chain = crate::config::stand_ins(&*state.config.read().await, rt);
     let mut reply = None;
     // The time of the newest message the checkpoint knows of.
     let mut knows = messages[..cut].last().map_or(0, |m| m.created_at_ms);
     // First at the end of the running conversation: everything before the
     // question is in the provider's cache already.
     if let Some(live) = c.live.as_ref().filter(|l| l.size + 6_000 < rt.context_window_tokens as usize) {
-        let mut rt = quiet.clone();
-        fit_output(&mut rt, live.size + 1_000);
-        // In the middle of work a model goes on with it: only words count here.
-        rt.no_tool_calls = true;
+        let mut chain: Vec<_> = chain.iter().filter(|rt| live.size + 6_000 < rt.context_window_tokens as usize).cloned().collect();
+        for rt in &mut chain {
+            fit_output(rt, live.size + 1_000);
+            // In the middle of work a model goes on with it: only words count here.
+            rt.no_tool_calls = true;
+        }
         let msgs = [live.messages, &[json!({ "role": "user", "content": prompt })]].concat();
-        if let Ok((r, _)) = crate::runner::ask_counted_as(state, "compact", std::slice::from_ref(&rt), live.system, &msgs, live.tools, c.cancel.clone()).await {
+        if let Ok((r, _)) = crate::runner::ask_counted_as(state, "compact", &chain, live.system, &msgs, live.tools, c.cancel.clone()).await {
             reply = unusable(&r, older).is_none().then_some(r.content);
             if reply.is_some() {
                 // All of it was in front of the model, not only the older part.
@@ -914,7 +916,7 @@ pub async fn compact(state: &AppState, rt: &ResolvedModelRuntime, c: Compact<'_>
         }
         text.push_str(&transcript(&messages[from..cut], room));
         let msgs = [json!({ "role": "user", "content": format!("{text}\n=== END OF THE TRANSCRIPT ===\n\n{prompt}") })];
-        let (r, _) = crate::runner::ask_counted_as(state, "compact", chain, SUMMARISER, &msgs, &[], c.cancel.clone()).await.map_err(|e| e.message)?;
+        let (r, _) = crate::runner::ask_counted_as(state, "compact", &chain, SUMMARISER, &msgs, &[], c.cancel.clone()).await.map_err(|e| e.message)?;
         if let Some(why) = unusable(&r, older) {
             return Err(say!("the summary cannot be used: {why}", "bản tóm tắt không dùng được: {why}"));
         }

@@ -150,7 +150,8 @@ pub async fn context_report(state: &Arc<AppState>, session_key: &str) -> Context
     let preset = crate::chat_model::of_chat(state, session_key);
     // The chat's thinking level changes the room the model may answer in.
     let effort = crate::effort::of_chat(state, session_key);
-    let primary = model_chain_for(&cfg, preset.as_deref(), effort.as_deref()).swap_remove(0);
+    let mut chain = model_chain_for(&cfg, preset.as_deref(), effort.as_deref());
+    let primary = chain.swap_remove(crate::runner::lead(&chain));
     let goal = if temporary { None } else { crate::goals::read_goal(state, session_key) };
     let local = session_key.starts_with(crate::events::LOCAL_SESSION_PREFIX);
     let face = crate::mood::active() && local;

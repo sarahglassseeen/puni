@@ -388,6 +388,17 @@ tr_table! {
         api_format: "Kiểu API", "API format";
         thinking_style: "Kiểu bật suy luận", "Thinking switch";
         search_providers: "Tìm nhà cung cấp…", "Search providers…";
+        combos: "Combo model", "Model combos";
+        combos_help: "Ghép nhiều model thành một nhóm rồi chọn combo trong chat như chọn một model. PUNI dùng model đứng đầu; model nào lỗi, hết hạn mức hay bị giới hạn thì tự chuyển sang model kế tiếp, và dùng lại khi nó chạy được.", "Put several models together and pick the combo in a chat like a model. PUNI uses the first one; when a model fails, runs out of allowance or is rate limited, the next one takes over, and it is used again once it works.";
+        add_combo: "Tạo combo", "Make a combo";
+        remove_combo: "Xoá combo", "Remove the combo";
+        combo_name: "Tên combo (để trống cũng được)", "Name of the combo (may stay empty)";
+        combo_add_model: "Thêm model vào combo", "Add models to the combo";
+        combo_up: "Đưa lên trước", "Move up";
+        combo_down: "Đưa xuống sau", "Move down";
+        combo_drop: "Bỏ khỏi combo", "Take out of the combo";
+        combo_needs_model: "Hãy thêm ít nhất một model ở các mục bên dưới trước đã.", "Add at least one model in the sections below first.";
+        combo_only_one: "Combo mới có một model. Thêm model nữa để có cái chạy thay khi lỗi.", "There is only one model yet. Add another one that can take over.";
         own_apis: "API của bạn (Custom)", "Your own APIs (Custom)";
         own_apis_help: "Mỗi API có link, key và model riêng, thêm bao nhiêu cũng được. Trong chat bạn chỉ cần chọn model, PUNI tự dùng đúng link và key của model đó.", "Each API has its own address, key and models, and there may be as many as you like. In a chat you only pick the model: PUNI uses the address and key that belong to it.";
         add_api: "Thêm API", "Add an API";
